@@ -1,0 +1,479 @@
+//! wgpu によるマップ描画。
+//!
+//! - GPU リソース ([`MapGpu`]) は `egui_wgpu::Renderer::callback_resources` に 1 つだけ保持し、
+//!   フレーム間で再利用する。
+//! - ID テクスチャは `world.id_texture_dirty`、3 つの LUT は `world.lookup_dirty` が立っているときだけ
+//!   [`sync_world`] で転送し、転送後にフラグを下ろす。パン・ズーム・ホバー・アイドルでは
+//!   64 bytes の uniform バッファ以外は一切転送しない。
+//! - 実際の描画は [`MapCallback`] (`egui_wgpu::CallbackTrait`) が CentralPanel の矩形へ行う。
+
+use eframe::egui;
+use eframe::egui_wgpu::{self, wgpu};
+use gsg_core::{World, LUT_HEIGHT, LUT_WIDTH};
+
+use crate::camera::Camera2D;
+
+/// シェーダーソース (ビルド時埋め込み)。
+pub const MAP_SHADER_SOURCE: &str = include_str!("../../../assets/shaders/map.wgsl");
+
+/// `map.wgsl` の `Uniforms` と 1:1 対応する uniform ブロック (64 bytes, 16 byte 境界)。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct MapUniforms {
+    pub uv_min: [f32; 2],
+    pub uv_max: [f32; 2],
+    /// 論理ポイント 1 つあたりの UV 幅。
+    pub uv_per_px: [f32; 2],
+    pub map_size: [f32; 2],
+    pub zoom: f32,
+    pub hovered_prov_id: u32,
+    pub selected_prov_id: u32,
+    /// bit0: レンダーターゲットが sRGB フォーマット ([`FLAG_SRGB_TARGET`])。
+    pub flags: u32,
+    pub _pad: [f32; 4],
+}
+
+/// [`MapUniforms::flags`]: レンダーターゲットが sRGB。
+pub const FLAG_SRGB_TARGET: u32 = 1;
+/// [`MapUniforms::flags`]: 横方向 (X) ループ有効。
+pub const FLAG_WRAP_X: u32 = 2;
+/// [`MapUniforms::flags`]: 縦方向 (Y) ループ有効。
+pub const FLAG_WRAP_Y: u32 = 4;
+
+const _: () = assert!(std::mem::size_of::<MapUniforms>() == 64);
+const _: () = assert!(std::mem::size_of::<MapUniforms>().is_multiple_of(16));
+
+impl MapUniforms {
+    /// カメラ状態から uniform を組み立てる。
+    pub fn new(
+        camera: &Camera2D,
+        viewport_size: egui::Vec2,
+        map_size: (u32, u32),
+        hovered: u16,
+        selected: u16,
+    ) -> Self {
+        let (uv_min, uv_max) = camera.visible_uv_bounds(viewport_size, map_size);
+        let mut flags = 0u32;
+        if camera.wrap_x {
+            flags |= FLAG_WRAP_X;
+        }
+        if camera.wrap_y {
+            flags |= FLAG_WRAP_Y;
+        }
+        Self {
+            uv_min,
+            uv_max,
+            uv_per_px: camera.uv_per_point(viewport_size, map_size),
+            map_size: [map_size.0.max(1) as f32, map_size.1.max(1) as f32],
+            zoom: camera.zoom,
+            hovered_prov_id: u32::from(hovered),
+            selected_prov_id: u32::from(selected),
+            flags,
+            _pad: [0.0; 4],
+        }
+    }
+}
+
+/// GPU 転送のデバッグ統計 (HUD 表示用)。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuStats {
+    /// LUT 3 枚の転送回数 (1 回の転送で 3 枚まとめて 1 カウント)。
+    pub lut_upload_count: u64,
+    /// ID テクスチャの転送回数。
+    pub id_upload_count: u64,
+    /// 現在の ID テクスチャ解像度。
+    pub id_tex_size: (u32, u32),
+}
+
+/// `callback_resources` に保持する GPU リソース一式。
+pub struct MapGpu {
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    uniform_buffer: wgpu::Buffer,
+    id_tex: wgpu::Texture,
+    primary_lut: wgpu::Texture,
+    secondary_lut: wgpu::Texture,
+    hierarchy_lut: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    srgb_target: bool,
+    stats: GpuStats,
+}
+
+fn lut_extent() -> wgpu::Extent3d {
+    wgpu::Extent3d {
+        width: LUT_WIDTH as u32,
+        height: LUT_HEIGHT as u32,
+        depth_or_array_layers: 1,
+    }
+}
+
+fn create_texture(
+    device: &wgpu::Device,
+    label: &str,
+    size: wgpu::Extent3d,
+    format: wgpu::TextureFormat,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+fn write_texture(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    data: &[u8],
+    bytes_per_pixel: u32,
+    size: wgpu::Extent3d,
+) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(size.width * bytes_per_pixel),
+            rows_per_image: Some(size.height),
+        },
+        size,
+    );
+}
+
+fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+impl MapGpu {
+    fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gsg map shader"),
+            source: wgpu::ShaderSource::Wgsl(MAP_SHADER_SOURCE.into()),
+        });
+
+        let uint = wgpu::TextureSampleType::Uint;
+        // textureLoad しか使わないので filterable は不要。
+        let float = wgpu::TextureSampleType::Float { filterable: false };
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gsg map bind group layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<MapUniforms>() as u64),
+                    },
+                    count: None,
+                },
+                texture_entry(1, uint),
+                texture_entry(2, float),
+                texture_entry(3, float),
+                texture_entry(4, uint),
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gsg map pipeline layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("gsg map pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gsg map uniforms"),
+            size: std::mem::size_of::<MapUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let one = wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        };
+        let id_tex = create_texture(device, "gsg id_tex (placeholder)", one, wgpu::TextureFormat::R16Uint);
+        let primary_lut = create_texture(device, "gsg primary_lut", lut_extent(), wgpu::TextureFormat::Rgba8Unorm);
+        let secondary_lut =
+            create_texture(device, "gsg secondary_lut", lut_extent(), wgpu::TextureFormat::Rgba8Unorm);
+        let hierarchy_lut =
+            create_texture(device, "gsg hierarchy_lut", lut_extent(), wgpu::TextureFormat::Rgba16Uint);
+
+        let bind_group = Self::make_bind_group(
+            device,
+            &bind_group_layout,
+            &uniform_buffer,
+            [&id_tex, &primary_lut, &secondary_lut, &hierarchy_lut],
+        );
+
+        Self {
+            pipeline,
+            bind_group_layout,
+            uniform_buffer,
+            id_tex,
+            primary_lut,
+            secondary_lut,
+            hierarchy_lut,
+            bind_group,
+            srgb_target: target_format.is_srgb(),
+            stats: GpuStats::default(),
+        }
+    }
+
+    fn make_bind_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        uniform_buffer: &wgpu::Buffer,
+        textures: [&wgpu::Texture; 4],
+    ) -> wgpu::BindGroup {
+        let views = textures.map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()));
+        let mut entries = vec![wgpu::BindGroupEntry {
+            binding: 0,
+            resource: uniform_buffer.as_entire_binding(),
+        }];
+        entries.extend(views.iter().enumerate().map(|(i, view)| wgpu::BindGroupEntry {
+            binding: i as u32 + 1,
+            resource: wgpu::BindingResource::TextureView(view),
+        }));
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gsg map bind group"),
+            layout,
+            entries: &entries,
+        })
+    }
+
+    fn rebuild_bind_group(&mut self, device: &wgpu::Device) {
+        self.bind_group = Self::make_bind_group(
+            device,
+            &self.bind_group_layout,
+            &self.uniform_buffer,
+            [&self.id_tex, &self.primary_lut, &self.secondary_lut, &self.hierarchy_lut],
+        );
+    }
+
+    /// dirty フラグに応じて ID テクスチャ / LUT を転送し、フラグを下ろす。
+    fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &mut World) {
+        if world.id_texture_dirty {
+            let (w, h) = (world.map_width, world.map_height);
+            let expected = w as usize * h as usize;
+            let max_dim = device.limits().max_texture_dimension_2d;
+            if w > 0 && h > 0 && w <= max_dim && h <= max_dim && world.id_grid.len() == expected {
+                if self.stats.id_tex_size != (w, h) {
+                    // 解像度が変わった (初回 / reload) → テクスチャと BindGroup を作り直す。
+                    let size = wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    };
+                    self.id_tex = create_texture(device, "gsg id_tex", size, wgpu::TextureFormat::R16Uint);
+                    self.stats.id_tex_size = (w, h);
+                    self.rebuild_bind_group(device);
+                }
+                write_texture(
+                    queue,
+                    &self.id_tex,
+                    bytemuck::cast_slice(&world.id_grid),
+                    2,
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                self.stats.id_upload_count += 1;
+            }
+            world.id_texture_dirty = false;
+        }
+
+        if world.lookup_dirty {
+            let primary = world.build_primary_lut();
+            let secondary = world.build_secondary_lut();
+            let hierarchy = world.build_hierarchy_lut();
+            write_texture(queue, &self.primary_lut, &primary, 4, lut_extent());
+            write_texture(queue, &self.secondary_lut, &secondary, 4, lut_extent());
+            write_texture(queue, &self.hierarchy_lut, bytemuck::cast_slice(&hierarchy), 8, lut_extent());
+            self.stats.lut_upload_count += 1;
+            world.lookup_dirty = false;
+        }
+    }
+}
+
+/// 起動時に GPU リソースを作成して `callback_resources` に登録する。
+pub fn init(render_state: &egui_wgpu::RenderState) {
+    let gpu = MapGpu::new(&render_state.device, render_state.target_format);
+    render_state.renderer.write().callback_resources.insert(gpu);
+}
+
+/// ワールドの dirty フラグを見て必要なときだけ GPU 転送する。転送統計を返す。
+///
+/// `queue.write_texture` はキューに積まれ、同フレームの egui 描画 submit より前に反映される。
+pub fn sync_world(render_state: &egui_wgpu::RenderState, world: &mut World) -> GpuStats {
+    let mut renderer = render_state.renderer.write();
+    match renderer.callback_resources.get_mut::<MapGpu>() {
+        Some(gpu) => {
+            if world.id_texture_dirty || world.lookup_dirty {
+                gpu.sync(&render_state.device, &render_state.queue, world);
+            }
+            gpu.stats
+        }
+        None => GpuStats::default(),
+    }
+}
+
+/// CentralPanel のマップ矩形へ描画するペイントコールバック。毎フレーム uniform だけを更新する。
+pub struct MapCallback {
+    pub uniforms: MapUniforms,
+}
+
+impl egui_wgpu::CallbackTrait for MapCallback {
+    fn prepare(
+        &self,
+        _device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _screen_descriptor: &egui_wgpu::ScreenDescriptor,
+        _egui_encoder: &mut wgpu::CommandEncoder,
+        callback_resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        if let Some(gpu) = callback_resources.get::<MapGpu>() {
+            let mut uniforms = self.uniforms;
+            if gpu.srgb_target {
+                uniforms.flags |= FLAG_SRGB_TARGET;
+            }
+            queue.write_buffer(&gpu.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        }
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        _info: egui::PaintCallbackInfo,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        callback_resources: &egui_wgpu::CallbackResources,
+    ) {
+        // egui-wgpu がビューポートをコールバック矩形に、シザーをクリップ矩形に設定済み。
+        if let Some(gpu) = callback_resources.get::<MapGpu>() {
+            render_pass.set_pipeline(&gpu.pipeline);
+            render_pass.set_bind_group(0, &gpu.bind_group, &[]);
+            render_pass.draw(0..3, 0..1);
+        }
+    }
+}
+
+/// `rect` にマップを描くシェイプを追加する。
+pub fn paint_map(painter: &egui::Painter, rect: egui::Rect, uniforms: MapUniforms) {
+    painter.add(egui_wgpu::Callback::new_paint_callback(rect, MapCallback { uniforms }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::wgpu::naga;
+
+    fn parse_and_validate() -> (naga::Module, naga::valid::ModuleInfo) {
+        let module = naga::front::wgsl::parse_str(MAP_SHADER_SOURCE).expect("WGSL parse error");
+        let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+            .validate(&module)
+            .expect("WGSL validation error");
+        (module, info)
+    }
+
+    #[test]
+    fn shader_is_valid_wgsl() {
+        let (module, _) = parse_and_validate();
+        let names: Vec<_> = module.entry_points.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"vs_main") && names.contains(&"fs_main"));
+    }
+
+    #[test]
+    fn uniform_layout_matches_wgsl() {
+        let (module, _) = parse_and_validate();
+        let (_, ty) = module
+            .types
+            .iter()
+            .find(|(_, t)| t.name.as_deref() == Some("Uniforms"))
+            .expect("Uniforms struct");
+        let naga::TypeInner::Struct { members, span } = &ty.inner else {
+            panic!("Uniforms is not a struct");
+        };
+        assert_eq!(*span as usize, std::mem::size_of::<MapUniforms>());
+        let offsets: Vec<(String, u32)> = members
+            .iter()
+            .map(|m| (m.name.clone().unwrap_or_default(), m.offset))
+            .collect();
+        let expected = [
+            ("uv_min", std::mem::offset_of!(MapUniforms, uv_min)),
+            ("uv_max", std::mem::offset_of!(MapUniforms, uv_max)),
+            ("uv_per_px", std::mem::offset_of!(MapUniforms, uv_per_px)),
+            ("map_size", std::mem::offset_of!(MapUniforms, map_size)),
+            ("zoom", std::mem::offset_of!(MapUniforms, zoom)),
+            ("hovered_prov_id", std::mem::offset_of!(MapUniforms, hovered_prov_id)),
+            ("selected_prov_id", std::mem::offset_of!(MapUniforms, selected_prov_id)),
+            ("flags", std::mem::offset_of!(MapUniforms, flags)),
+            ("_pad", std::mem::offset_of!(MapUniforms, _pad)),
+        ];
+        assert_eq!(offsets.len(), expected.len());
+        for ((name, off), (ename, eoff)) in offsets.iter().zip(expected) {
+            assert_eq!(name, ename);
+            assert_eq!(*off as usize, eoff, "offset of {name}");
+        }
+    }
+
+    #[test]
+    fn uniforms_from_camera() {
+        let cam = Camera2D::default();
+        let u = MapUniforms::new(&cam, egui::vec2(800.0, 800.0), (100, 200), 3, 0);
+        assert_eq!(u.uv_min[1], 0.0);
+        assert_eq!(u.uv_max[1], 1.0);
+        assert_eq!(u.map_size, [100.0, 200.0]);
+        assert_eq!(u.hovered_prov_id, 3);
+        assert!((u.uv_per_px[1] - 1.0 / 800.0).abs() < 1e-7);
+    }
+}

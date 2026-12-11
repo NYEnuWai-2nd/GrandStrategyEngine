@@ -1,0 +1,11 @@
+[package]
+name = "gsg-core"
+version = "0.1.0"
+edition = "2021"
+description = "GrandStrategyEngine core: pure-Rust world model, loader, commands and console parser (no UI/GPU dependencies)"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+thiserror = "2"

@@ -1,0 +1,239 @@
+//! ID 型・データ型・イベント・エラー型。
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+macro_rules! define_id {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        pub struct $name(pub u16);
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}", self.0)
+            }
+        }
+    };
+}
+
+define_id!(
+    /// プロヴィンス ID。`0` は海域/未定義として予約。
+    ProvinceId
+);
+define_id!(
+    /// ステート ID。`0` は海域ダミーステートとして予約。
+    StateId
+);
+define_id!(
+    /// 国 ID。`0` は無所属(`NONE`)として予約。
+    CountryId
+);
+
+/// マップ表示モード。
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MapMode {
+    /// 所有国の色で塗り分け。
+    #[default]
+    Country,
+    /// ステートごとの色。
+    State,
+    /// プロヴィンス固有色。
+    Province,
+}
+
+impl MapMode {
+    /// コンソール等で使う小文字名。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MapMode::Country => "country",
+            MapMode::State => "state",
+            MapMode::Province => "province",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Province {
+    pub id: ProvinceId,
+    pub name: String,
+    pub rgb: [u8; 3],
+    pub state_id: StateId,
+    /// 現在の占領国(未占領時は所有国と同じ)。
+    pub controller: CountryId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct State {
+    pub id: StateId,
+    pub name: String,
+    pub owner: CountryId,
+    pub color: [u8; 3],
+    /// このステートに属するプロヴィンス(`provinces.json` の `state_id` から自動構築)。
+    pub provinces: Vec<ProvinceId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Country {
+    pub id: CountryId,
+    pub tag: String,
+    pub name: String,
+    pub color: [u8; 3],
+}
+
+/// ワールド状態の変化通知。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorldEvent {
+    StateOwnerChanged {
+        state: StateId,
+        old_owner: CountryId,
+        new_owner: CountryId,
+    },
+    ProvinceControllerChanged {
+        province: ProvinceId,
+        old_controller: CountryId,
+        new_controller: CountryId,
+    },
+    CountryAnnexed {
+        target: CountryId,
+        by: CountryId,
+        states_transferred: usize,
+        provinces_transferred: usize,
+    },
+    MapModeChanged {
+        mode: MapMode,
+    },
+    WorldReloaded,
+}
+
+/// `[r, g, b]` を `#RRGGBB` 形式にする。
+pub fn format_rgb_hex(rgb: &[u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+}
+
+/// データ読み込み・検証エラー。
+#[derive(Debug, Error)]
+pub enum LoadError {
+    #[error("ファイルを読み込めません / cannot read `{file}`: {source}")]
+    Io {
+        file: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(
+        "JSON 解析エラー / JSON error in `{file}` (行 line {line}, 列 column {column}): {message}"
+    )]
+    Json {
+        file: String,
+        line: usize,
+        column: usize,
+        message: String,
+    },
+    #[error("PNG のデコードに失敗 / cannot decode `{file}`: {message}")]
+    Image { file: String, message: String },
+    #[error(
+        "`{file}` は 8bit RGB PNG ではありません / not an 8-bit RGB PNG (検出 found: {found})"
+    )]
+    UnsupportedImageFormat { file: String, found: String },
+    #[error("`{file}` の画像サイズが不正です / invalid image size {width}x{height}")]
+    InvalidImageSize {
+        file: String,
+        width: u32,
+        height: u32,
+    },
+    #[error("{kind} の数が多すぎます / too many {kind}: {count} (最大 max 65535)")]
+    TooManyEntries { kind: &'static str, count: usize },
+
+    #[error("countries.json: #{index} のタグが空です / empty country tag")]
+    EmptyCountryTag { index: usize },
+    #[error("countries.json: タグ `NONE` は予約済みです / tag `NONE` is reserved")]
+    ReservedCountryTag,
+    #[error("countries.json: タグ `{tag}` が重複しています / duplicate country tag")]
+    DuplicateCountryTag { tag: String },
+
+    #[error("states.json: id 0 は海域用に予約されています / state id 0 is reserved")]
+    ZeroStateId,
+    #[error("states.json: id {0} が重複しています / duplicate state id")]
+    DuplicateStateId(u16),
+    #[error("states.json: id {0} が欠番です (1..=N の連番が必要) / missing state id")]
+    MissingStateId(u16),
+    #[error("states.json: ステート {state} の owner `{tag}` は countries.json に未定義です / unknown owner tag")]
+    UnknownStateOwner { state: u16, tag: String },
+
+    #[error("provinces.json: id 0 は海域用に予約されています / province id 0 is reserved")]
+    ZeroProvinceId,
+    #[error("provinces.json: id {0} が重複しています / duplicate province id")]
+    DuplicateProvinceId(u16),
+    #[error("provinces.json: id {0} が欠番です (1..=M の連番が必要) / missing province id")]
+    MissingProvinceId(u16),
+    #[error("provinces.json: プロヴィンス {province} の state_id {state_id} は states.json に未定義です / unknown state_id")]
+    UnknownProvinceState { province: u16, state_id: u16 },
+    #[error("provinces.json: プロヴィンス {province} の controller `{tag}` は countries.json に未定義です / unknown controller tag")]
+    UnknownProvinceController { province: u16, tag: String },
+    #[error("provinces.json: プロヴィンス {first} と {second} の rgb {} が重複しています / duplicate province rgb", format_rgb_hex(.rgb))]
+    DuplicateProvinceRgb {
+        rgb: [u8; 3],
+        first: u16,
+        second: u16,
+    },
+    #[error("provinces.json: プロヴィンス {province} の rgb {} は sea_rgb と同じです / province rgb equals sea_rgb", format_rgb_hex(.rgb))]
+    ProvinceRgbIsSea { province: u16, rgb: [u8; 3] },
+
+    #[error("japan_provinces.png: 座標 ({x}, {y}) に未定義の色 {} があります (アンチエイリアス混入?) / unknown map color", format_rgb_hex(.rgb))]
+    UnknownMapColor { x: u32, y: u32, rgb: [u8; 3] },
+}
+
+/// コマンド適用エラー。
+#[derive(Debug, Error)]
+pub enum CommandError {
+    #[error("StateId(0) は海域ダミーステートのため指定できません / state 0 is reserved")]
+    ReservedState,
+    #[error("ProvinceId(0) は海域のため指定できません / province 0 is reserved")]
+    ReservedProvince,
+    #[error("CountryId(0) (NONE) は指定できません / country 0 (NONE) is not allowed here")]
+    ReservedCountry,
+    #[error("ステート {0} は存在しません / unknown state")]
+    UnknownState(StateId),
+    #[error("プロヴィンス {0} は存在しません / unknown province")]
+    UnknownProvince(ProvinceId),
+    #[error("国 {0} は存在しません / unknown country")]
+    UnknownCountry(CountryId),
+    #[error("併合対象と併合国が同じです (国 {0}) / target and annexer are the same country")]
+    SameCountry(CountryId),
+    #[error("ReloadData には assets ディレクトリが必要です / assets directory is required for ReloadData")]
+    AssetsDirRequired,
+    #[error("再読み込みに失敗しました / reload failed: {0}")]
+    Reload(#[from] LoadError),
+}
+
+/// コンソール入力のパースエラー。
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum ParseError {
+    #[error("入力が空です / empty input")]
+    Empty,
+    #[error("未知のコマンド `{command}` です。`help` で一覧を表示 / unknown command")]
+    UnknownCommand { command: String },
+    #[error("`{command}`: 引数 <{argument}> が不足しています / missing argument")]
+    MissingArgument {
+        command: String,
+        argument: &'static str,
+    },
+    #[error("`{command}`: 余分な引数があります ({extra} 個) / too many arguments")]
+    TooManyArguments { command: String, extra: usize },
+    #[error("`{command}`: <{argument}> に数値以外が指定されました: `{value}` / invalid number")]
+    InvalidNumber {
+        command: String,
+        argument: &'static str,
+        value: String,
+    },
+    #[error("ステート {0} は存在しません / unknown state")]
+    UnknownState(StateId),
+    #[error("プロヴィンス {0} は存在しません / unknown province")]
+    UnknownProvince(ProvinceId),
+    #[error("国タグ `{0}` は存在しません / unknown country tag")]
+    UnknownCountryTag(String),
+    #[error("マップモード `{0}` は存在しません (country / state / province) / unknown map mode")]
+    UnknownMapMode(String),
+}

@@ -1,0 +1,14 @@
+[package]
+name = "gsg-app"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "GrandStrategyEngine app: wgpu map renderer, 2D camera, egui HUD and console"
+
+[dependencies]
+gsg-core = { path = "../gsg-core" }
+# eframe 0.38 の default features は `wgpu` を含み `glow` を含まない。
+# wgpu / egui-wgpu は eframe の再エクスポート (`eframe::wgpu`, `eframe::egui_wgpu`) のみを使い、
+# 直接依存しないことでバージョン衝突をゼロにする。
+eframe = "0.38.0"
+bytemuck = { version = "1", features = ["derive"] }
