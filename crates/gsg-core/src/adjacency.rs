@@ -1,0 +1,613 @@
+//! CSR 形式の無向隣接グラフ (陸路 + `adjacencies.json` の海峡/運河) と UV 重心。
+//!
+//! `id_grid` を 1 パス走査して陸路ペアと重心を同時に求める。
+//! 重心は先頭ピクセル基準のアンラップ (整数演算のみ) で、`wrap_x` / `wrap_y` を跨ぐ
+//! プロヴィンスでも破綻しない。
+//!
+//! コストは `ceil(S * m * d)` (最小 1)、A* ヒューリスティックは `floor(S * m_min * d)` とし、
+//! 許容的かつ一貫的になる (`floor(A + B) <= ceil(A) + floor(B)` による)。
+
+use std::collections::{HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::types::{LoadError, ProvinceId};
+
+/// UV 距離 `1.0` あたりの整数コストスケール。
+pub const DIST_SCALE: f64 = 10_000.0;
+
+/// ヒューリスティックの浮動小数誤差に対する安全マージン (整数コスト単位)。
+const HEURISTIC_EPS: f64 = 1e-6;
+
+/// 隣接エッジの種別。
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeKind {
+    Land = 0,
+    Strait = 1,
+    Canal = 2,
+}
+
+impl EdgeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EdgeKind::Land => "land",
+            EdgeKind::Strait => "strait",
+            EdgeKind::Canal => "canal",
+        }
+    }
+
+    /// JSON で `cost_multiplier` 省略時の既定係数 (`Land` = 1.0, `Strait` = 1.5, `Canal` = 1.0)。
+    pub fn default_multiplier(self) -> f64 {
+        match self {
+            EdgeKind::Land | EdgeKind::Canal => 1.0,
+            EdgeKind::Strait => 1.5,
+        }
+    }
+}
+
+/// CSR の 1 有向エッジ。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AdjacencyEdge {
+    pub to: ProvinceId,
+    pub kind: EdgeKind,
+    pub cost: u32,
+}
+
+/// `adjacencies.json` の 1 エントリ。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AdjacencyEntry {
+    pub from: u16,
+    pub to: u16,
+    pub kind: EdgeKind,
+    #[serde(default)]
+    pub cost_multiplier: Option<f64>,
+}
+
+/// CSR (Compressed Sparse Row) 形式の無向隣接グラフ。
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdjacencyGraph {
+    /// 長さ `num_provinces + 1` (`ProvinceId(0)` を含む)。
+    pub offsets: Vec<u32>,
+    /// 双方向展開済みの有向エッジ列。各頂点のスライス内は `to` 昇順。
+    pub edges: Vec<AdjacencyEdge>,
+    /// 長さ `num_provinces`。正規化 UV 重心 `[u, v]`。
+    pub centroids: Vec<[f32; 2]>,
+    pub wrap_x: bool,
+    pub wrap_y: bool,
+    /// ヒューリスティックの許容性を保つ最小エッジ係数 `min(1.0, min_e multiplier)`。
+    min_cost_multiplier: f64,
+}
+
+/// 作業用: 重心アキュムレータ。
+struct CentroidAcc {
+    count: Vec<u32>,
+    first_x: Vec<u32>,
+    first_y: Vec<u32>,
+    sum_dx: Vec<i64>,
+    sum_dy: Vec<i64>,
+}
+
+/// `d` を周期 `size` の最短側 (`|d| <= size / 2`) へ折り返す。
+#[inline]
+fn unwrap_delta(mut d: i64, size: i64) -> i64 {
+    let half = size / 2;
+    if d > half {
+        d -= size;
+    } else if d < -half {
+        d += size;
+    }
+    d
+}
+
+impl AdjacencyGraph {
+    /// `World::empty` 用の空グラフ (`ProvinceId(0)` の 1 頂点のみ、エッジ 0 本)。
+    pub fn empty() -> Self {
+        Self {
+            offsets: vec![0, 0],
+            edges: Vec::new(),
+            centroids: vec![[0.0, 0.0]],
+            wrap_x: false,
+            wrap_y: false,
+            min_cost_multiplier: 1.0,
+        }
+    }
+
+    /// 頂点数 (`ProvinceId(0)` を含む)。
+    pub fn num_provinces(&self) -> usize {
+        self.centroids.len()
+    }
+
+    /// 指定プロヴィンスの隣接エッジスライス。`ProvinceId(0)` や範囲外 ID は `&[]`。
+    #[inline]
+    pub fn neighbors(&self, id: ProvinceId) -> &[AdjacencyEdge] {
+        let i = usize::from(id.0);
+        match (self.offsets.get(i), self.offsets.get(i + 1)) {
+            (Some(&a), Some(&b)) => self.edges.get(a as usize..b as usize).unwrap_or(&[]),
+            _ => &[],
+        }
+    }
+
+    /// `id_grid` と追加接続定義 (`extra`) から CSR グラフと UV 重心を一括構築する。
+    pub fn build(
+        num_provinces: usize,
+        width: u32,
+        height: u32,
+        wrap_x: bool,
+        wrap_y: bool,
+        id_grid: &[u16],
+        extra: &[AdjacencyEntry],
+    ) -> Result<Self, LoadError> {
+        let n = num_provinces.max(1);
+
+        // --- extra の検証 ---
+        let mut extra_map: HashMap<(u16, u16), (EdgeKind, f64)> =
+            HashMap::with_capacity(extra.len());
+        for e in extra {
+            if e.from == 0 || e.to == 0 || usize::from(e.from) >= n || usize::from(e.to) >= n {
+                return Err(LoadError::UnknownAdjacencyProvince {
+                    from: e.from,
+                    to: e.to,
+                });
+            }
+            if e.from == e.to {
+                return Err(LoadError::SelfAdjacency { province: e.from });
+            }
+            let mult = e
+                .cost_multiplier
+                .unwrap_or_else(|| e.kind.default_multiplier());
+            if !mult.is_finite() || mult <= 0.0 {
+                return Err(LoadError::InvalidAdjacencyMultiplier {
+                    from: e.from,
+                    to: e.to,
+                    multiplier: mult,
+                });
+            }
+            let key = (e.from.min(e.to), e.from.max(e.to));
+            if extra_map.insert(key, (e.kind, mult)).is_some() {
+                return Err(LoadError::DuplicateAdjacency {
+                    from: e.from,
+                    to: e.to,
+                });
+            }
+        }
+
+        // --- id_grid 1 パス走査 ---
+        let (w, h) = (width as usize, height as usize);
+        let mut acc = CentroidAcc {
+            count: vec![0; n],
+            first_x: vec![0; n],
+            first_y: vec![0; n],
+            sum_dx: vec![0; n],
+            sum_dy: vec![0; n],
+        };
+        let mut land_pairs: Vec<(u16, u16)> = Vec::new();
+        if w > 0 && h > 0 && id_grid.len() == w * h {
+            Self::scan_grid(w, h, wrap_x, wrap_y, id_grid, n, &mut acc, &mut land_pairs);
+        }
+        land_pairs.sort_unstable();
+        land_pairs.dedup();
+
+        let centroids = Self::finalize_centroids(n, w, h, wrap_x, wrap_y, &acc);
+
+        // --- 無向ペアのマージ (extra が land を上書き) ---
+        let mut undirected: Vec<(u16, u16, EdgeKind, f64)> =
+            Vec::with_capacity(land_pairs.len() + extra_map.len());
+        let mut used: HashSet<(u16, u16)> = HashSet::with_capacity(extra_map.len());
+        for &(a, b) in &land_pairs {
+            match extra_map.get(&(a, b)) {
+                Some(&(kind, mult)) => {
+                    used.insert((a, b));
+                    undirected.push((a, b, kind, mult));
+                }
+                None => undirected.push((a, b, EdgeKind::Land, 1.0)),
+            }
+        }
+        for (&(a, b), &(kind, mult)) in &extra_map {
+            if !used.contains(&(a, b)) {
+                undirected.push((a, b, kind, mult));
+            }
+        }
+
+        let mut min_mult: f64 = 1.0;
+        let mut directed: Vec<(u16, AdjacencyEdge)> = Vec::with_capacity(undirected.len() * 2);
+        for &(a, b, kind, mult) in &undirected {
+            min_mult = min_mult.min(mult);
+            let d = uv_distance(
+                centroids[usize::from(a)],
+                centroids[usize::from(b)],
+                wrap_x,
+                wrap_y,
+            );
+            let cost = edge_cost(mult, d);
+            directed.push((
+                a,
+                AdjacencyEdge {
+                    to: ProvinceId(b),
+                    kind,
+                    cost,
+                },
+            ));
+            directed.push((
+                b,
+                AdjacencyEdge {
+                    to: ProvinceId(a),
+                    kind,
+                    cost,
+                },
+            ));
+        }
+        directed.sort_unstable_by_key(|(from, e)| (*from, e.to.0));
+
+        let mut offsets = vec![0u32; n + 1];
+        for (from, _) in &directed {
+            offsets[usize::from(*from) + 1] += 1;
+        }
+        for i in 0..n {
+            offsets[i + 1] += offsets[i];
+        }
+        let edges: Vec<AdjacencyEdge> = directed.into_iter().map(|(_, e)| e).collect();
+
+        Ok(Self {
+            offsets,
+            edges,
+            centroids,
+            wrap_x,
+            wrap_y,
+            min_cost_multiplier: min_mult,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_grid(
+        w: usize,
+        h: usize,
+        wrap_x: bool,
+        wrap_y: bool,
+        id_grid: &[u16],
+        n: usize,
+        acc: &mut CentroidAcc,
+        land_pairs: &mut Vec<(u16, u16)>,
+    ) {
+        let (wi, hi) = (w as i64, h as i64);
+        let mut last_pair: Option<(u16, u16)> = None;
+        let mut push = |a: u16, b: u16, pairs: &mut Vec<(u16, u16)>| {
+            if b != 0 && b != a && usize::from(b) < n {
+                let p = (a.min(b), a.max(b));
+                if last_pair != Some(p) {
+                    last_pair = Some(p);
+                    pairs.push(p);
+                }
+            }
+        };
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let a = id_grid[row + x];
+                let ai = usize::from(a);
+                if a == 0 || ai >= n {
+                    continue;
+                }
+                // 重心累積
+                if acc.count[ai] == 0 {
+                    acc.first_x[ai] = x as u32;
+                    acc.first_y[ai] = y as u32;
+                } else {
+                    let mut dx = x as i64 - i64::from(acc.first_x[ai]);
+                    let mut dy = y as i64 - i64::from(acc.first_y[ai]);
+                    if wrap_x {
+                        dx = unwrap_delta(dx, wi);
+                    }
+                    if wrap_y {
+                        dy = unwrap_delta(dy, hi);
+                    }
+                    acc.sum_dx[ai] += dx;
+                    acc.sum_dy[ai] += dy;
+                }
+                acc.count[ai] += 1;
+
+                // 右隣
+                if x + 1 < w {
+                    push(a, id_grid[row + x + 1], land_pairs);
+                } else if wrap_x && w > 1 {
+                    push(a, id_grid[row], land_pairs);
+                }
+                // 下隣
+                if y + 1 < h {
+                    push(a, id_grid[row + w + x], land_pairs);
+                } else if wrap_y && h > 1 {
+                    push(a, id_grid[x], land_pairs);
+                }
+            }
+        }
+    }
+
+    fn finalize_centroids(
+        n: usize,
+        w: usize,
+        h: usize,
+        wrap_x: bool,
+        wrap_y: bool,
+        acc: &CentroidAcc,
+    ) -> Vec<[f32; 2]> {
+        let mut centroids = vec![[0.0f32, 0.0f32]; n];
+        for (p, c) in centroids.iter_mut().enumerate() {
+            let cnt = acc.count[p];
+            if cnt == 0 || w == 0 || h == 0 {
+                continue;
+            }
+            let cnt = f64::from(cnt);
+            let mean_x = f64::from(acc.first_x[p]) + acc.sum_dx[p] as f64 / cnt + 0.5;
+            let mean_y = f64::from(acc.first_y[p]) + acc.sum_dy[p] as f64 / cnt + 0.5;
+            let mut u = mean_x / w as f64;
+            let mut v = mean_y / h as f64;
+            if wrap_x {
+                u = u.rem_euclid(1.0);
+            }
+            if wrap_y {
+                v = v.rem_euclid(1.0);
+            }
+            *c = [u as f32, v as f32];
+        }
+        centroids
+    }
+
+    /// 2 プロヴィンス重心間の最短正規化 UV 距離 (`wrap_x` / `wrap_y` 考慮)。範囲外 ID は `0.0`。
+    pub fn centroid_uv_distance(&self, a: ProvinceId, b: ProvinceId) -> f64 {
+        match (
+            self.centroids.get(usize::from(a.0)),
+            self.centroids.get(usize::from(b.0)),
+        ) {
+            (Some(&ca), Some(&cb)) => uv_distance(ca, cb, self.wrap_x, self.wrap_y),
+            _ => 0.0,
+        }
+    }
+
+    /// A* 用の許容的・一貫的ヒューリスティック値。
+    #[inline]
+    pub fn heuristic(&self, from: ProvinceId, goal: ProvinceId) -> u32 {
+        let d = self.centroid_uv_distance(from, goal);
+        let v = DIST_SCALE * self.min_cost_multiplier * d - HEURISTIC_EPS;
+        if v <= 0.0 {
+            0
+        } else {
+            v.floor() as u32
+        }
+    }
+}
+
+/// 正規化 UV 重心間の最短距離。
+fn uv_distance(a: [f32; 2], b: [f32; 2], wrap_x: bool, wrap_y: bool) -> f64 {
+    let axis = |p: f32, q: f32, wrap: bool| {
+        let d = (f64::from(p) - f64::from(q)).abs();
+        if wrap {
+            d.min(1.0 - d).max(0.0)
+        } else {
+            d
+        }
+    };
+    let dx = axis(a[0], b[0], wrap_x);
+    let dy = axis(a[1], b[1], wrap_y);
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// `max(1, ceil(S * mult * d))`。
+fn edge_cost(mult: f64, d: f64) -> u32 {
+    let c = (DIST_SCALE * mult * d).ceil();
+    if c < 1.0 {
+        1
+    } else if c >= f64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        c as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(from: u16, to: u16, kind: EdgeKind) -> AdjacencyEntry {
+        AdjacencyEntry {
+            from,
+            to,
+            kind,
+            cost_multiplier: None,
+        }
+    }
+
+    fn nb(g: &AdjacencyGraph, id: u16) -> Vec<u16> {
+        g.neighbors(ProvinceId(id)).iter().map(|e| e.to.0).collect()
+    }
+
+    #[test]
+    fn edge_is_eight_bytes() {
+        assert_eq!(std::mem::size_of::<AdjacencyEdge>(), 8);
+    }
+
+    #[test]
+    fn builds_land_csr_from_grid_and_ignores_sea_zero() {
+        // 4x2: [0 1 1 0 / 2 2 3 3]
+        let grid = [0, 1, 1, 0, 2, 2, 3, 3];
+        let g = AdjacencyGraph::build(4, 4, 2, false, false, &grid, &[]).unwrap();
+        assert_eq!(g.offsets.len(), 5);
+        assert_eq!(nb(&g, 0), Vec::<u16>::new()); // 海はエッジを持たない
+        assert_eq!(nb(&g, 1), vec![2, 3]);
+        assert_eq!(nb(&g, 2), vec![1, 3]);
+        assert_eq!(nb(&g, 3), vec![1, 2]);
+        assert!(g
+            .neighbors(ProvinceId(1))
+            .iter()
+            .all(|e| e.kind == EdgeKind::Land && e.cost >= 1));
+        // 範囲外はパニックしない。
+        assert!(g.neighbors(ProvinceId(99)).is_empty());
+        // 無向: コストは両方向で一致。
+        assert_eq!(
+            g.neighbors(ProvinceId(1))[0].cost,
+            g.neighbors(ProvinceId(2))[0].cost
+        );
+        // 重心 (通常プロヴィンスは算術平均)。P1 = x∈{1,2}, y=0 → u = 2/4, v = 0.5/2。
+        let c1 = g.centroids[1];
+        assert!(
+            (c1[0] - 0.5).abs() < 1e-6 && (c1[1] - 0.25).abs() < 1e-6,
+            "{c1:?}"
+        );
+        let c3 = g.centroids[3];
+        assert!(
+            (c3[0] - 0.75).abs() < 1e-6 && (c3[1] - 0.75).abs() < 1e-6,
+            "{c3:?}"
+        );
+    }
+
+    #[test]
+    fn wrap_x_connects_seam_and_unwraps_dateline_centroid() {
+        // 10x1: P1 = x=9 と x=0 (継ぎ目を跨ぐ)、P2 = x=5。
+        let mut grid = vec![0u16; 10];
+        grid[9] = 1;
+        grid[0] = 1;
+        grid[1] = 3;
+        grid[5] = 2;
+        // wrap なし: P1 の重心は算術平均 (0.5+9.5)/2/10 = 0.5 に飛ぶ。
+        let flat = AdjacencyGraph::build(4, 10, 1, false, false, &grid, &[]).unwrap();
+        assert!((flat.centroids[1][0] - 0.5).abs() < 1e-6);
+        assert!(nb(&flat, 1) == vec![3]);
+
+        let g = AdjacencyGraph::build(4, 10, 1, true, false, &grid, &[]).unwrap();
+        // P1 の重心は継ぎ目 (u≈0.0 / 1.0) 付近。0.5 には飛ばない。
+        let u = g.centroids[1][0];
+        assert!(u < 0.05 || u > 0.95, "u = {u}");
+        assert!((0.0..1.0).contains(&u));
+        // 継ぎ目を跨いだ隣接: x=9 と x=0 は同一 P1 なので、P1-P3 (x=0/x=1) のみ。
+        assert_eq!(nb(&g, 1), vec![3]);
+
+        // x=9 (P1) と x=0 (P2) が継ぎ目で隣り合うケース。
+        let mut grid2 = vec![0u16; 10];
+        grid2[9] = 1;
+        grid2[0] = 2;
+        let flat = AdjacencyGraph::build(3, 10, 1, false, false, &grid2, &[]).unwrap();
+        assert!(nb(&flat, 1).is_empty());
+        let g2 = AdjacencyGraph::build(3, 10, 1, true, false, &grid2, &[]).unwrap();
+        assert_eq!(nb(&g2, 1), vec![2]);
+        assert_eq!(nb(&g2, 2), vec![1]);
+        // 距離も継ぎ目を跨いだ最短側 (0.1)。
+        let d = g2.centroid_uv_distance(ProvinceId(1), ProvinceId(2));
+        assert!((d - 0.1).abs() < 1e-6, "d = {d}");
+        // f32 重心の丸めにより ceil が 1 だけ上振れしうる。
+        assert!(matches!(g2.neighbors(ProvinceId(1))[0].cost, 1000 | 1001));
+    }
+
+    #[test]
+    fn wrap_y_connects_vertical_seam() {
+        let mut grid = vec![0u16; 4]; // 1x4
+        grid[0] = 1;
+        grid[3] = 2;
+        let flat = AdjacencyGraph::build(3, 1, 4, false, false, &grid, &[]).unwrap();
+        assert!(nb(&flat, 1).is_empty());
+        let g = AdjacencyGraph::build(3, 1, 4, false, true, &grid, &[]).unwrap();
+        assert_eq!(nb(&g, 1), vec![2]);
+    }
+
+    #[test]
+    fn extra_entries_add_and_override_edges() {
+        // 3x1: [1 2 0]、P3 は離れた島。
+        let grid = [1, 2, 0];
+        let extra = [
+            entry(1, 3, EdgeKind::Strait),
+            AdjacencyEntry {
+                from: 2,
+                to: 1,
+                kind: EdgeKind::Canal,
+                cost_multiplier: Some(0.5),
+            },
+        ];
+        let g = AdjacencyGraph::build(4, 3, 1, false, false, &grid, &extra).unwrap();
+        let e12 = g
+            .neighbors(ProvinceId(1))
+            .iter()
+            .find(|e| e.to.0 == 2)
+            .unwrap();
+        assert_eq!(e12.kind, EdgeKind::Canal); // extra が陸路を上書き
+        let e13 = g
+            .neighbors(ProvinceId(1))
+            .iter()
+            .find(|e| e.to.0 == 3)
+            .unwrap();
+        assert_eq!(e13.kind, EdgeKind::Strait);
+        // 逆方向にも登録されている。
+        assert_eq!(nb(&g, 3), vec![1]);
+        // min_cost_multiplier が 0.5 に下がる → ヒューリスティックは 0.5 倍。
+        let d = g.centroid_uv_distance(ProvinceId(1), ProvinceId(3));
+        assert_eq!(
+            g.heuristic(ProvinceId(1), ProvinceId(3)),
+            (DIST_SCALE * 0.5 * d - HEURISTIC_EPS).floor() as u32
+        );
+    }
+
+    #[test]
+    fn rejects_bad_extra_entries() {
+        let grid = [1, 2, 0];
+        let build = |extra: &[AdjacencyEntry]| {
+            AdjacencyGraph::build(3, 3, 1, false, false, &grid, extra).unwrap_err()
+        };
+        assert!(matches!(
+            build(&[entry(0, 1, EdgeKind::Strait)]),
+            LoadError::UnknownAdjacencyProvince { from: 0, to: 1 }
+        ));
+        assert!(matches!(
+            build(&[entry(1, 3, EdgeKind::Strait)]),
+            LoadError::UnknownAdjacencyProvince { .. }
+        ));
+        assert!(matches!(
+            build(&[entry(1, 1, EdgeKind::Strait)]),
+            LoadError::SelfAdjacency { province: 1 }
+        ));
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let e = AdjacencyEntry {
+                from: 1,
+                to: 2,
+                kind: EdgeKind::Strait,
+                cost_multiplier: Some(bad),
+            };
+            assert!(matches!(
+                build(&[e]),
+                LoadError::InvalidAdjacencyMultiplier { .. }
+            ));
+        }
+        assert!(matches!(
+            build(&[entry(1, 2, EdgeKind::Strait), entry(2, 1, EdgeKind::Canal)]),
+            LoadError::DuplicateAdjacency { .. }
+        ));
+    }
+
+    #[test]
+    fn empty_graph_is_safe() {
+        let g = AdjacencyGraph::empty();
+        assert!(g.neighbors(ProvinceId(0)).is_empty());
+        assert!(g.neighbors(ProvinceId(5)).is_empty());
+        assert_eq!(g.heuristic(ProvinceId(0), ProvinceId(9)), 0);
+        assert_eq!(g.centroid_uv_distance(ProvinceId(0), ProvinceId(9)), 0.0);
+        // 空の画像でもビルドできる。
+        let g = AdjacencyGraph::build(1, 0, 0, false, false, &[], &[]).unwrap();
+        assert_eq!(g, AdjacencyGraph::empty());
+    }
+
+    #[test]
+    fn heuristic_is_admissible_and_consistent_on_grid() {
+        // 20x20 グリッド (各セルが 1 プロヴィンス) 全エッジで一貫性を確認。
+        let (w, h) = (20usize, 20usize);
+        let grid: Vec<u16> = (0..w * h).map(|i| i as u16 + 1).collect();
+        let g =
+            AdjacencyGraph::build(w * h + 1, w as u32, h as u32, true, false, &grid, &[]).unwrap();
+        for goal in [1u16, 57, 200, 400] {
+            for u in 1..=(w * h) as u16 {
+                for e in g.neighbors(ProvinceId(u)) {
+                    let hu = g.heuristic(ProvinceId(u), ProvinceId(goal));
+                    let hv = g.heuristic(e.to, ProvinceId(goal));
+                    assert!(hu <= e.cost + hv, "u={u} v={} goal={goal}", e.to.0);
+                }
+            }
+            assert_eq!(g.heuristic(ProvinceId(goal), ProvinceId(goal)), 0);
+        }
+    }
+}

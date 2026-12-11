@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eframe::egui;
-use gsg_core::{format_rgb_hex, CountryId, ProvinceId, World};
+use gsg_core::{format_rgb_hex, CountryId, EdgeKind, ProvinceId, World};
 
 /// 日本語グリフを持つシステムフォント候補 (優先順)。`.ttc` は先頭フェイス (index 0) を使う。
 const JAPANESE_FONT_CANDIDATES: &[&str] = &[
@@ -82,6 +82,29 @@ pub fn province_info_lines(world: &World, id: ProvinceId) -> Option<Vec<String>>
         lines.push(format!("  占領国: {}", country_label(world, p.controller)));
     }
     lines.push(format!("  RGB: {} {:?}", format_rgb_hex(&p.rgb), p.rgb));
+    Some(lines)
+}
+
+/// 隣接一覧 (コンソール `adj` 用のテキスト行)。存在しない / 海域なら `None`。
+pub fn adjacency_lines(world: &World, id: ProvinceId) -> Option<Vec<String>> {
+    if id.0 == 0 {
+        return None;
+    }
+    let p = world.province(id)?;
+    let edges = world.adjacency().neighbors(id);
+    let mut lines = vec![format!("プロヴィンス {}: {} の隣接 {} 件", p.id, p.name, edges.len())];
+    for e in edges {
+        let name = world.province(e.to).map_or("?", |q| q.name.as_str());
+        let kind = match e.kind {
+            EdgeKind::Land => "陸路",
+            EdgeKind::Strait => "海峡",
+            EdgeKind::Canal => "運河",
+        };
+        lines.push(format!("  → {:>5} {:<10} {} ({})  コスト {}", e.to.0, name, kind, e.kind.as_str(), e.cost));
+    }
+    if edges.is_empty() {
+        lines.push("  (隣接なし)".into());
+    }
     Some(lines)
 }
 

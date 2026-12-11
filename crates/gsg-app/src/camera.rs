@@ -107,8 +107,7 @@ impl Camera2D {
         ]
     }
 
-    /// マップ UV → スクリーン座標 (論理ポイント)。[`Self::screen_to_uv`] の逆変換 (検証用)。
-    #[cfg(test)]
+    /// マップ UV → スクリーン座標 (論理ポイント)。[`Self::screen_to_uv`] の逆変換。
     pub fn uv_to_screen(&self, uv: [f32; 2], viewport_rect: Rect, map_size: (u32, u32)) -> Pos2 {
         let (uv_min, uv_max) = self.visible_uv_bounds(viewport_rect.size(), map_size);
         let t = [
@@ -119,6 +118,109 @@ impl Camera2D {
             viewport_rect.min.x + t[0] * viewport_rect.width(),
             viewport_rect.min.y + t[1] * viewport_rect.height(),
         )
+    }
+
+    /// 2 点の UV 座標 `from` → `to` 間の最短変位 `[du, dv]` を返す。
+    ///
+    /// ラップ有効軸では `[0, 1)` に正規化した上で `|d| <= 0.5` の短い側を選択する。
+    /// 無効軸では単純差分 `to - from` を返す。非有限値を含む場合は `[0.0, 0.0]`。
+    /// (描画は `project_uv_segment` が同じ軸計算を内部で行うため、現状はテスト検証用。)
+    #[cfg(test)]
+    pub fn shortest_uv_delta(&self, from: [f32; 2], to: [f32; 2]) -> [f32; 2] {
+        [
+            shortest_axis_delta(from[0], to[0], self.wrap_x).unwrap_or(0.0),
+            shortest_axis_delta(from[1], to[1], self.wrap_y).unwrap_or(0.0),
+        ]
+    }
+
+    /// 単一 UV 点を、ビューポート内に見えるすべての周期コピーのスクリーン座標へ投影する。
+    ///
+    /// 経路の始点・終点・中継点マーカー描画に用いる。`wrap_x` / `wrap_y` 無効時は最大 1 点、
+    /// 有効時は全体縮小表示などで同一地点が複数回見えている場合に複数点を返す。
+    pub fn project_uv_point(
+        &self,
+        uv: [f32; 2],
+        viewport_rect: Rect,
+        map_size: (u32, u32),
+    ) -> Vec<Pos2> {
+        let (uv_min, uv_max) = self.visible_uv_bounds(viewport_rect.size(), map_size);
+        let Some((ax, _, kx_range)) =
+            wrapped_segment_axis(uv[0], uv[0], self.wrap_x, uv_min[0], uv_max[0])
+        else {
+            return Vec::new();
+        };
+        let Some((ay, _, ky_range)) =
+            wrapped_segment_axis(uv[1], uv[1], self.wrap_y, uv_min[1], uv_max[1])
+        else {
+            return Vec::new();
+        };
+
+        let mut out = Vec::new();
+        for ky in ky_range {
+            let v = ay + ky as f32;
+            for kx in kx_range.clone() {
+                let u = ax + kx as f32;
+                out.push(self.uv_to_screen([u, v], viewport_rect, map_size));
+            }
+        }
+        out
+    }
+
+    /// 2 点 UV (`a` → `b`) を結ぶ線分を、最短側 (`|du| <= 0.5`) かつビューポートと交差する
+    /// すべての周期コピーについてスクリーン座標ペア `(p0, p1)` へ投影する。
+    ///
+    /// 日付変更線を跨ぐ場合や全体縮小表示時に同一線分が画面左右に重複表示される場合も、
+    /// 可視範囲と交差するすべてのシフト `k` を漏れなく返す。
+    pub fn project_uv_segment(
+        &self,
+        a: [f32; 2],
+        b: [f32; 2],
+        viewport_rect: Rect,
+        map_size: (u32, u32),
+    ) -> Vec<(Pos2, Pos2)> {
+        let (uv_min, uv_max) = self.visible_uv_bounds(viewport_rect.size(), map_size);
+        let Some((ax, du, kx_range)) =
+            wrapped_segment_axis(a[0], b[0], self.wrap_x, uv_min[0], uv_max[0])
+        else {
+            return Vec::new();
+        };
+        let Some((ay, dv, ky_range)) =
+            wrapped_segment_axis(a[1], b[1], self.wrap_y, uv_min[1], uv_max[1])
+        else {
+            return Vec::new();
+        };
+
+        let mut out = Vec::new();
+        for ky in ky_range {
+            let v0 = ay + ky as f32;
+            let v1 = v0 + dv;
+            for kx in kx_range.clone() {
+                let u0 = ax + kx as f32;
+                let u1 = u0 + du;
+                let p0 = self.uv_to_screen([u0, v0], viewport_rect, map_size);
+                let p1 = self.uv_to_screen([u1, v1], viewport_rect, map_size);
+                out.push((p0, p1));
+            }
+        }
+        out
+    }
+
+    /// [`Self::project_uv_segment`] の結果を [`clip_segment_to_rect`] で `clip_rect` に切り詰める。
+    ///
+    /// 高ズーム時に画面外へ大きくはみ出す破線・太線が大量の頂点を生成するのを防ぐために、
+    /// `clip_rect` には通常 `viewport_rect.expand(16.0)` などを渡す。
+    pub fn project_uv_segment_clipped(
+        &self,
+        a: [f32; 2],
+        b: [f32; 2],
+        viewport_rect: Rect,
+        clip_rect: Rect,
+        map_size: (u32, u32),
+    ) -> Vec<(Pos2, Pos2)> {
+        self.project_uv_segment(a, b, viewport_rect, map_size)
+            .into_iter()
+            .filter_map(|(p0, p1)| clip_segment_to_rect(p0, p1, clip_rect))
+            .collect()
     }
 
     /// ドラッグパン。`pointer_delta` (論理ポイント) だけマップを手で掴んで動かす。
@@ -163,13 +265,164 @@ impl Camera2D {
             if !c.is_finite() {
                 *c = 0.5;
             } else if wrap {
-                let w = c.rem_euclid(1.0);
-                *c = if w >= 1.0 { 0.0 } else { w };
+                *c = wrap_01(*c);
             } else {
                 *c = c.clamp(0.0, 1.0);
             }
         }
     }
+}
+
+/// 値を `[0.0, 1.0)` に周期折り返しする (`rem_euclid` が `1.0` へ丸められた場合も `0.0` に揃える)。
+#[inline]
+fn wrap_01(v: f32) -> f32 {
+    let w = v.rem_euclid(1.0);
+    if w >= 1.0 { 0.0 } else { w }
+}
+
+/// 1 軸上の `from` → `to` 最短変位。`wrap` 有効時は `[0, 1)` 正規化後に `|d| <= 0.5` を選ぶ。
+fn shortest_axis_delta(from: f32, to: f32, wrap: bool) -> Option<f32> {
+    if !from.is_finite() || !to.is_finite() {
+        return None;
+    }
+    if wrap {
+        let a = wrap_01(from);
+        let b = wrap_01(to);
+        let mut d = b - a;
+        if d > 0.5 {
+            d -= 1.0;
+        } else if d < -0.5 {
+            d += 1.0;
+        }
+        Some(d)
+    } else {
+        Some(to - from)
+    }
+}
+
+/// 1 軸上の基準位置 `a_base`・変位 `delta`・可視範囲 `[uv_min, uv_max]` と交差する整数シフト範囲を返す。
+fn wrapped_segment_axis(
+    a: f32,
+    b: f32,
+    wrap: bool,
+    uv_min: f32,
+    uv_max: f32,
+) -> Option<(f32, f32, std::ops::RangeInclusive<i32>)> {
+    if !uv_min.is_finite() || !uv_max.is_finite() || uv_min > uv_max {
+        return None;
+    }
+    let delta = shortest_axis_delta(a, b, wrap)?;
+    let a_base = if wrap { wrap_01(a) } else { a };
+    let seg_min = a_base.min(a_base + delta);
+    let seg_max = a_base.max(a_base + delta);
+
+    if wrap {
+        let k_min = (uv_min - seg_max).ceil();
+        let k_max = (uv_max - seg_min).floor();
+        if !k_min.is_finite() || !k_max.is_finite() || k_min > k_max {
+            return None;
+        }
+        // 異常な zoom 値で巨大ループになるのを防ぐ。
+        let k_min_i = k_min.clamp(-1024.0, 1024.0) as i32;
+        let k_max_i = k_max.clamp(-1024.0, 1024.0) as i32;
+        if k_min_i > k_max_i {
+            return None;
+        }
+        Some((a_base, delta, k_min_i..=k_max_i))
+    } else if seg_max >= uv_min && seg_min <= uv_max {
+        Some((a_base, delta, 0..=0))
+    } else {
+        None
+    }
+}
+
+/// Liang-Barsky アルゴリズムにより線分 `(p0, p1)` を `rect` 内にクリップする。
+///
+/// 線分が `rect` と交差しない場合、または入力座標・矩形が非有限・空 (`width < 0` / `height < 0`)
+/// の場合は `None` を返す。`Some((c0, c1))` を返すときは元の向き `p0 -> p1` を保ち、
+/// 端点 `c0, c1` はともに `rect.contains(...)` を満たす。
+pub fn clip_segment_to_rect(p0: Pos2, p1: Pos2, rect: Rect) -> Option<(Pos2, Pos2)> {
+    if !p0.x.is_finite()
+        || !p0.y.is_finite()
+        || !p1.x.is_finite()
+        || !p1.y.is_finite()
+        || !rect.min.x.is_finite()
+        || !rect.min.y.is_finite()
+        || !rect.max.x.is_finite()
+        || !rect.max.y.is_finite()
+        || rect.min.x > rect.max.x
+        || rect.min.y > rect.max.y
+    {
+        return None;
+    }
+
+    let x0 = f64::from(p0.x);
+    let y0 = f64::from(p0.y);
+    let dx = f64::from(p1.x) - x0;
+    let dy = f64::from(p1.y) - y0;
+
+    let min_x = f64::from(rect.min.x);
+    let max_x = f64::from(rect.max.x);
+    let min_y = f64::from(rect.min.y);
+    let max_y = f64::from(rect.max.y);
+
+    let edges = [
+        (-dx, x0 - min_x),
+        (dx, max_x - x0),
+        (-dy, y0 - min_y),
+        (dy, max_y - y0),
+    ];
+
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+
+    for (p, q) in edges {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+
+    if t0 > t1 {
+        return None;
+    }
+
+    let c0 = if t0 == 0.0 {
+        p0
+    } else {
+        Pos2::new(
+            ((x0 + t0 * dx) as f32).clamp(rect.min.x, rect.max.x),
+            ((y0 + t0 * dy) as f32).clamp(rect.min.y, rect.max.y),
+        )
+    };
+    let c1 = if t1 == 1.0 {
+        p1
+    } else {
+        Pos2::new(
+            ((x0 + t1 * dx) as f32).clamp(rect.min.x, rect.max.x),
+            ((y0 + t1 * dy) as f32).clamp(rect.min.y, rect.max.y),
+        )
+    };
+
+    Some((c0, c1))
 }
 
 #[cfg(test)]
@@ -346,5 +599,164 @@ mod tests {
         cam.reset();
         assert!(cam.wrap_x && !cam.wrap_y);
         assert_eq!(cam.center_uv, [0.5, 0.5]);
+    }
+
+    #[test]
+    fn wrap_x_shortest_segment_crosses_seam_instead_of_long_way() {
+        let map = (2000, 1000);
+        let vp = rect(0.0, 0.0, 1000.0, 500.0);
+        // カメラは日付変更線 u = 0.0 上に中心がある。
+        let cam = Camera2D {
+            center_uv: [0.0, 0.5],
+            zoom: 2.0,
+            wrap_x: true,
+            wrap_y: false,
+        };
+        // u = 0.95 -> 0.05 は最短側 (+0.10) を選ぶべきで、中央経由 (-0.90) にはならない。
+        let delta = cam.shortest_uv_delta([0.95, 0.5], [0.05, 0.5]);
+        assert!(approx(delta, [0.10, 0.0]), "delta={delta:?}");
+
+        let segs = cam.project_uv_segment([0.95, 0.5], [0.05, 0.5], vp, map);
+        assert_eq!(segs.len(), 1, "segs={segs:?}");
+        let (p0, p1) = segs[0];
+        // zoom=2, アスペクト一致 (2:1) → 可視 UV X は [-0.25, +0.25] (幅 0.5)。
+        // u = -0.05 は t = 0.4 → x = 400、u = +0.05 は t = 0.6 → x = 600。
+        assert!((p0.x - 400.0).abs() < 1e-2 && (p0.y - 250.0).abs() < 1e-2, "p0={p0:?}");
+        assert!((p1.x - 600.0).abs() < 1e-2 && (p1.y - 250.0).abs() < 1e-2, "p1={p1:?}");
+        assert!((p1.x - p0.x) < 250.0, "must cross seam instead of long way");
+
+        // 逆向き (0.05 -> 0.95) でも同様に短い側 (-0.10) で日付変更線を跨ぐ。
+        let rev = cam.project_uv_segment([0.05, 0.5], [0.95, 0.5], vp, map);
+        assert_eq!(rev.len(), 1);
+        assert!((rev[0].0.x - 600.0).abs() < 1e-2);
+        assert!((rev[0].1.x - 400.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn wrap_x_emits_multiple_visible_copies_when_zoomed_out() {
+        let map = (1000, 1000);
+        let vp = rect(0.0, 0.0, 1000.0, 1000.0);
+        let cam = Camera2D {
+            center_uv: [0.5, 0.5],
+            zoom: MIN_ZOOM, // 0.8 -> 可視 UV は [-0.125, 1.125]
+            wrap_x: true,
+            wrap_y: false,
+        };
+        // 日付変更線跨ぎの線分 0.95 -> 0.05 は左右両端に 2 本現れる。
+        let segs = cam.project_uv_segment([0.95, 0.5], [0.05, 0.5], vp, map);
+        assert_eq!(segs.len(), 2, "expected 2 periodic copies, got {segs:?}");
+        for &(p0, p1) in &segs {
+            // どちらも最短長 (0.1 UV = 0.1 / 1.25 * 1000 = 80pt) のまま。
+            assert!(((p1.x - p0.x) - 80.0).abs() < 1e-2, "len={}", p1.x - p0.x);
+        }
+
+        // 点投影も両端に 2 回現れる (u = 0.05 -> u = 0.05 と u = 1.05)。
+        let pts = cam.project_uv_point([0.05, 0.5], vp, map);
+        assert_eq!(pts.len(), 2, "pts={pts:?}");
+    }
+
+    #[test]
+    fn wrap_y_shortest_segment_and_non_wrapped_culling() {
+        let map = (1000, 1000);
+        let vp = rect(0.0, 0.0, 500.0, 500.0);
+
+        // wrap_y 有効時は Y 方向も最短側で折り返す。
+        let cam_y = Camera2D {
+            center_uv: [0.5, 0.0],
+            zoom: 2.0,
+            wrap_x: false,
+            wrap_y: true,
+        };
+        let segs = cam_y.project_uv_segment([0.5, 0.95], [0.5, 0.05], vp, map);
+        assert_eq!(segs.len(), 1);
+        assert!((segs[0].0.y - 200.0).abs() < 1e-2);
+        assert!((segs[0].1.y - 300.0).abs() < 1e-2);
+
+        // wrap 無効時は長経路をそのまま使い、完全に画面外なら空になる。
+        let cam_plain = Camera2D {
+            center_uv: [0.5, 0.5],
+            zoom: 4.0, // 可視範囲 [0.375, 0.625]
+            wrap_x: false,
+            wrap_y: false,
+        };
+        assert_eq!(cam_plain.shortest_uv_delta([0.95, 0.5], [0.05, 0.5]), [-0.90, 0.0]);
+        assert!(
+            cam_plain
+                .project_uv_segment([0.05, 0.1], [0.15, 0.2], vp, map)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn segment_clipping_stays_inside_viewport_rect() {
+        let clip = rect(100.0, 50.0, 400.0, 300.0); // [100..500] x [50..350]
+
+        // 完全内側: 変化なし。
+        let inside = clip_segment_to_rect(Pos2::new(150.0, 100.0), Pos2::new(400.0, 300.0), clip);
+        assert_eq!(inside, Some((Pos2::new(150.0, 100.0), Pos2::new(400.0, 300.0))));
+
+        // 斜め横断: 左右上下境界で切り詰められ、向きを保ったまま clip 内に収まる。
+        let (c0, c1) =
+            clip_segment_to_rect(Pos2::new(0.0, 200.0), Pos2::new(600.0, 200.0), clip).unwrap();
+        assert_eq!(c0, Pos2::new(100.0, 200.0));
+        assert_eq!(c1, Pos2::new(500.0, 200.0));
+        assert!(clip.contains(c0) && clip.contains(c1));
+
+        // 巨大座標 (32x ズーム想定の画面外頂点) でも高精度にクリップされる。
+        let (c0, c1) = clip_segment_to_rect(
+            Pos2::new(-100_000.0, -50_000.0),
+            Pos2::new(100_600.0, 50_400.0),
+            clip,
+        )
+        .unwrap();
+        assert!(clip.contains(c0) && clip.contains(c1));
+        assert!((c0.x - 100.0).abs() < 1e-2);
+        assert!((c1.x - 500.0).abs() < 1e-2);
+
+        // 完全外側 (平行および斜めコーナー外)。
+        assert_eq!(
+            clip_segment_to_rect(Pos2::new(50.0, 0.0), Pos2::new(50.0, 400.0), clip),
+            None
+        );
+        assert_eq!(
+            clip_segment_to_rect(Pos2::new(0.0, 100.0), Pos2::new(100.0, 0.0), clip),
+            None
+        );
+
+        // 境界上・角1点接触・非有限値・空矩形。
+        assert_eq!(
+            clip_segment_to_rect(Pos2::new(50.0, 50.0), Pos2::new(600.0, 50.0), clip),
+            Some((Pos2::new(100.0, 50.0), Pos2::new(500.0, 50.0)))
+        );
+        assert_eq!(
+            clip_segment_to_rect(Pos2::new(90.0, 60.0), Pos2::new(110.0, 40.0), clip),
+            Some((Pos2::new(100.0, 50.0), Pos2::new(100.0, 50.0)))
+        );
+        assert_eq!(
+            clip_segment_to_rect(Pos2::new(f32::NAN, 100.0), Pos2::new(200.0, 200.0), clip),
+            None
+        );
+        assert_eq!(
+            clip_segment_to_rect(Pos2::new(150.0, 150.0), Pos2::new(200.0, 200.0), Rect::NOTHING),
+            None
+        );
+    }
+
+    #[test]
+    fn project_uv_segment_clipped_combines_wrap_and_clip() {
+        let map = (2000, 1000);
+        let vp = rect(100.0, 50.0, 800.0, 400.0);
+        let cam = Camera2D {
+            center_uv: [0.0, 0.5],
+            zoom: 4.0, // 可視 X: [-0.125, 0.125]
+            wrap_x: true,
+            wrap_y: false,
+        };
+        // 左端 (u = -0.125) を跨いで外へ出る線分 (0.80 -> 0.05、最短変位 +0.25)。
+        let clipped = cam.project_uv_segment_clipped([0.80, 0.5], [0.05, 0.5], vp, vp, map);
+        assert_eq!(clipped.len(), 1);
+        let (p0, p1) = clipped[0];
+        assert!(vp.contains(p0) && vp.contains(p1), "p0={p0:?} p1={p1:?}");
+        assert!((p0.x - vp.min.x).abs() < 1e-2);
     }
 }

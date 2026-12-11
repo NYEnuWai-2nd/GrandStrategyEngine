@@ -1,0 +1,8 @@
+[
+  { "from": 1,  "to": 2,  "kind": "strait", "cost_multiplier": 1.5 },
+  { "from": 35, "to": 40, "kind": "strait", "cost_multiplier": 1.5 },
+  { "from": 33, "to": 37, "kind": "strait", "cost_multiplier": 1.5 },
+  { "from": 34, "to": 38, "kind": "strait", "cost_multiplier": 1.5 },
+  { "from": 28, "to": 36, "kind": "strait", "cost_multiplier": 1.5 },
+  { "from": 46, "to": 47, "kind": "strait", "cost_multiplier": 1.5 }
+]

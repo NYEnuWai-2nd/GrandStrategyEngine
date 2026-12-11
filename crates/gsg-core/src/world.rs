@@ -7,6 +7,8 @@
 
 use std::collections::HashMap;
 
+use crate::adjacency::AdjacencyGraph;
+use crate::clock::GameClock;
 use crate::types::{Country, CountryId, MapMode, Province, ProvinceId, State, StateId};
 
 /// LUT テクスチャの幅(固定)。座標は `(id % 256, id / 256)`。
@@ -50,6 +52,10 @@ pub struct World {
     pub id_texture_dirty: bool,
     /// LUT を再生成・再転送する必要がある。
     pub lookup_dirty: bool,
+    /// ゲーム内時計 (`reload` では引き継がれる)。
+    pub clock: GameClock,
+    /// 陸路 + `adjacencies.json` の CSR 隣接グラフ (ロード時に構築)。
+    pub adjacency: AdjacencyGraph,
 }
 
 impl World {
@@ -91,7 +97,19 @@ impl World {
             map_mode: MapMode::default(),
             id_texture_dirty: true,
             lookup_dirty: true,
+            clock: GameClock::default(),
+            adjacency: AdjacencyGraph::empty(),
         }
+    }
+
+    /// ゲーム内時計 (読み取り専用)。
+    pub fn clock(&self) -> &GameClock {
+        &self.clock
+    }
+
+    /// CSR 隣接グラフ (読み取り専用)。
+    pub fn adjacency(&self) -> &AdjacencyGraph {
+        &self.adjacency
     }
 
     /// 正規化 UV からプロヴィンスを O(1) で引く。

@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use crate::clock::{GameClock, MAX_ADVANCE_TICKS, MAX_SPEED, MIN_SPEED};
 use crate::types::{CommandError, CountryId, MapMode, ProvinceId, StateId, WorldEvent};
 use crate::world::World;
 
@@ -21,6 +22,12 @@ pub enum Command {
     },
     SetMapMode(MapMode),
     ReloadData,
+    /// `n` ティック進める (日・月境界イベントを発行)。一時停止中でも適用できる。
+    AdvanceTicks(u32),
+    /// 速度 `1..=5`。
+    SetSpeed(u8),
+    SetPaused(bool),
+    TogglePause,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,6 +102,86 @@ impl World {
                     message: "データを再読み込みしました".to_string(),
                 })
             }
+            Command::AdvanceTicks(n) => self.cmd_advance_ticks(n),
+            Command::SetSpeed(speed) => self.cmd_set_speed(speed),
+            Command::SetPaused(paused) => Ok(self.set_paused(paused)),
+            Command::TogglePause => {
+                let paused = !self.clock.paused;
+                Ok(self.set_paused(paused))
+            }
+        }
+    }
+
+    // 時間系コマンドは描画色を変えないため dirty フラグは立てない。
+    fn cmd_advance_ticks(&mut self, n: u32) -> Result<CommandResult, CommandError> {
+        if n > MAX_ADVANCE_TICKS {
+            return Err(CommandError::TickCountTooLarge {
+                requested: n,
+                max: MAX_ADVANCE_TICKS,
+            });
+        }
+        if n == 0 {
+            return Ok(CommandResult {
+                events: Vec::new(),
+                message: "0 ティック (変更なし)".to_string(),
+            });
+        }
+        let old_days = self.clock.total_days();
+        self.clock.tick = self.clock.tick.saturating_add(u64::from(n));
+        let new_days = self.clock.total_days();
+
+        let mut events = Vec::new();
+        for d in (old_days + 1)..=new_days {
+            let (year, month, day) = GameClock::days_to_ymd(self.clock.start_year, d);
+            events.push(WorldEvent::DayChanged { year, month, day });
+            if day == 1 {
+                events.push(WorldEvent::MonthChanged { year, month });
+            }
+        }
+        events.push(WorldEvent::TickAdvanced {
+            tick: self.clock.tick,
+        });
+        Ok(CommandResult {
+            events,
+            message: format!(
+                "{} ティック進めました → {}",
+                n,
+                self.clock.format_datetime()
+            ),
+        })
+    }
+
+    fn cmd_set_speed(&mut self, speed: u8) -> Result<CommandResult, CommandError> {
+        if !(MIN_SPEED..=MAX_SPEED).contains(&speed) {
+            return Err(CommandError::InvalidSpeed(speed));
+        }
+        if self.clock.speed == speed {
+            return Ok(CommandResult {
+                events: Vec::new(),
+                message: format!("速度は既に {speed} です (変更なし)"),
+            });
+        }
+        self.clock.speed = speed;
+        Ok(CommandResult {
+            events: vec![WorldEvent::SpeedChanged { speed }],
+            message: format!("速度を {speed} に変更しました"),
+        })
+    }
+
+    fn set_paused(&mut self, paused: bool) -> CommandResult {
+        if self.clock.paused == paused {
+            return CommandResult {
+                events: Vec::new(),
+                message: format!(
+                    "既に{}です (変更なし)",
+                    if paused { "一時停止中" } else { "再生中" }
+                ),
+            };
+        }
+        self.clock.paused = paused;
+        CommandResult {
+            events: vec![WorldEvent::PauseChanged { paused }],
+            message: if paused { "一時停止しました" } else { "再生を開始しました" }.to_string(),
         }
     }
 

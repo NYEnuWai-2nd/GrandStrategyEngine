@@ -2,6 +2,7 @@
 //!
 //! 読み込み対象:
 //! - `data/countries.json`, `data/states.json`, `data/provinces.json`
+//! - `data/adjacencies.json` (任意。無ければ陸路のみ)
 //! - `map/japan_provinces.png` (8bit RGB PNG)
 
 use std::collections::BTreeMap;
@@ -11,6 +12,7 @@ use image::DynamicImage;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
+use crate::adjacency::{AdjacencyEntry, AdjacencyGraph};
 use crate::types::{
     Country, CountryId, LoadError, MapMode, Province, ProvinceId, State, StateId, WorldEvent,
 };
@@ -19,6 +21,7 @@ use crate::world::World;
 pub const COUNTRIES_FILE: &str = "data/countries.json";
 pub const STATES_FILE: &str = "data/states.json";
 pub const PROVINCES_FILE: &str = "data/provinces.json";
+pub const ADJACENCIES_FILE: &str = "data/adjacencies.json";
 pub const MAP_FILE: &str = "map/japan_provinces.png";
 
 #[derive(Deserialize)]
@@ -56,20 +59,35 @@ struct ProvinceDef {
     controller: Option<String>,
 }
 
-fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, LoadError> {
-    let file = path.display().to_string();
-    let text = std::fs::read_to_string(path).map_err(|source| LoadError::Io {
-        file: file.clone(),
-        source,
-    })?;
+fn parse_json<T: DeserializeOwned>(file: String, text: &str) -> Result<T, LoadError> {
     // Windows のエディタが付ける UTF-8 BOM を許容する。
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     serde_json::from_str(text).map_err(|e| LoadError::Json {
         file,
         line: e.line(),
         column: e.column(),
         message: e.to_string(),
     })
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, LoadError> {
+    let file = path.display().to_string();
+    let text = std::fs::read_to_string(path).map_err(|source| LoadError::Io {
+        file: file.clone(),
+        source,
+    })?;
+    parse_json(file, &text)
+}
+
+/// ファイルが存在しない (`NotFound`) ときのみ `None`。それ以外の IO・JSON エラーは `Err`。
+fn read_optional_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, LoadError> {
+    let file = path.display().to_string();
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(LoadError::Io { file, source }),
+    };
+    parse_json(file, &text).map(Some)
 }
 
 #[derive(Copy, Clone)]
@@ -286,6 +304,17 @@ pub fn load_from_dir(assets_dir: impl AsRef<Path>) -> Result<World, LoadError> {
     let provinces: ProvincesFile = read_json(&dir.join(PROVINCES_FILE))?;
     let mut world = build_world(countries, states, provinces)?;
     load_id_grid(&mut world, &dir.join(MAP_FILE))?;
+    let extra: Vec<AdjacencyEntry> =
+        read_optional_json(&dir.join(ADJACENCIES_FILE))?.unwrap_or_default();
+    world.adjacency = AdjacencyGraph::build(
+        world.provinces.len(),
+        world.map_width,
+        world.map_height,
+        world.wrap_x,
+        world.wrap_y,
+        &world.id_grid,
+        &extra,
+    )?;
     world.id_texture_dirty = true;
     world.lookup_dirty = true;
     Ok(world)
@@ -300,7 +329,8 @@ impl World {
     /// Staging 方式のホットリロード。
     ///
     /// 一時 `World` の構築・検証に成功したときのみ `self` と入れ替える。
-    /// 現在の `map_mode` は引き継ぐ。失敗時は `self` を一切変更しない。
+    /// 現在の `map_mode` と `clock` は引き継ぐ。失敗時は `self` を一切変更しない。
+    /// `adjacencies.json` の検証失敗も同様にロールバックされる。
     pub fn reload_from_dir(
         &mut self,
         assets_dir: impl AsRef<Path>,
@@ -308,6 +338,7 @@ impl World {
         let mut staged = load_from_dir(assets_dir)?;
         let mode: MapMode = self.map_mode;
         staged.map_mode = mode;
+        staged.clock = self.clock;
         staged.id_texture_dirty = true;
         staged.lookup_dirty = true;
         *self = staged;
@@ -520,5 +551,83 @@ mod tests {
         let before = format!("{w:?}");
         assert!(w.reload_from_dir(&dir).is_err());
         assert_eq!(format!("{w:?}"), before);
+    }
+
+    fn nb(w: &World, id: u16) -> Vec<(u16, crate::adjacency::EdgeKind)> {
+        w.adjacency
+            .neighbors(ProvinceId(id))
+            .iter()
+            .map(|e| (e.to.0, e.kind))
+            .collect()
+    }
+
+    #[test]
+    fn missing_adjacencies_file_loads_land_only() {
+        let dir = Fixture::default().write();
+        assert!(!dir.join(ADJACENCIES_FILE).exists());
+        let w = load_from_dir(&dir).unwrap();
+        use crate::adjacency::EdgeKind::Land;
+        assert_eq!(nb(&w, 1), vec![(2, Land), (3, Land)]);
+        assert_eq!(nb(&w, 2), vec![(1, Land), (3, Land)]);
+        assert_eq!(w.adjacency().centroids.len(), w.provinces.len());
+        assert_eq!(w.clock(), &crate::clock::GameClock::default());
+    }
+
+    #[test]
+    fn adjacencies_file_adds_edges_and_bom_is_tolerated() {
+        let dir = Fixture::default().write();
+        std::fs::write(
+            dir.join(ADJACENCIES_FILE),
+            "\u{feff}[{\"from\":1,\"to\":3,\"kind\":\"strait\",\"cost_multiplier\":2.0}]",
+        )
+        .unwrap();
+        let w = load_from_dir(&dir).unwrap();
+        use crate::adjacency::EdgeKind::{Land, Strait};
+        // 1-3 は陸路でも隣接しているので上書きされる。
+        assert_eq!(nb(&w, 1), vec![(2, Land), (3, Strait)]);
+        assert_eq!(nb(&w, 3), vec![(1, Strait), (2, Land)]);
+    }
+
+    #[test]
+    fn rejects_zero_or_unknown_province_id_and_rolls_back_on_reload() {
+        let dir = Fixture::default().write();
+        let mut w = load_from_dir(&dir).unwrap();
+        w.apply_command(crate::command::Command::AdvanceTicks(5), None)
+            .unwrap();
+        w.apply_command(crate::command::Command::SetPaused(false), None)
+            .unwrap();
+        let ok_adj = r#"[{"from":1,"to":3,"kind":"canal"}]"#;
+        std::fs::write(dir.join(ADJACENCIES_FILE), ok_adj).unwrap();
+        w.reload_from_dir(&dir).unwrap();
+        assert_eq!(w.clock.tick, 5, "clock is carried over by reload");
+        assert!(!w.clock.paused);
+        let good_edges = nb(&w, 1);
+
+        let cases = [
+            r#"[{"from":0,"to":1,"kind":"strait"}]"#,
+            r#"[{"from":1,"to":4,"kind":"strait"}]"#,
+            r#"[{"from":1,"to":1,"kind":"strait"}]"#,
+            r#"[{"from":1,"to":2,"kind":"strait","cost_multiplier":0}]"#,
+            r#"[{"from":1,"to":2,"kind":"strait"},{"from":2,"to":1,"kind":"strait"}]"#,
+            r#"[{"from":1,"to":2,"kind":"bridge"}]"#,
+            r#"{"not":"an array"}"#,
+            "[garbage",
+        ];
+        for bad in cases {
+            std::fs::write(dir.join(ADJACENCIES_FILE), bad).unwrap();
+            let before = format!("{w:?}");
+            let err = w.reload_from_dir(&dir).unwrap_err();
+            assert_eq!(format!("{w:?}"), before, "world must be untouched for {bad}: {err}");
+            assert_eq!(nb(&w, 1), good_edges);
+            // 起動時ロードも同じエラーで失敗する。
+            assert!(load_from_dir(&dir).is_err(), "{bad}");
+        }
+        assert!(matches!(
+            {
+                std::fs::write(dir.join(ADJACENCIES_FILE), cases[0]).unwrap();
+                load_from_dir(&dir).unwrap_err()
+            },
+            LoadError::UnknownAdjacencyProvince { from: 0, to: 1 }
+        ));
     }
 }

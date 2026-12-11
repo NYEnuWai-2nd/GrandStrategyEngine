@@ -42,6 +42,19 @@ pub struct LogLine {
     pub text: String,
 }
 
+/// コンソールから `GsgApp` へ委譲する経路オーバーレイ操作 (`Pathfinder` はアプリ側が保持する)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathOverlayCmd {
+    /// `path <from> <to> [same_owner]`
+    Find {
+        from: ProvinceId,
+        to: ProvinceId,
+        same_owner: bool,
+    },
+    /// `path clear`
+    Clear,
+}
+
 /// [`Console::submit`] の結果。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SubmitOutcome {
@@ -49,6 +62,10 @@ pub struct SubmitOutcome {
     pub world_changed: bool,
     /// ワールドが再読み込みされた (選択 ID などの再検証が必要)。
     pub reloaded: bool,
+    /// 領土 (所有国・占領国) が変わった可能性がある (保持中の経路の再計算が必要)。
+    pub territory_changed: bool,
+    /// アプリ側で実行すべき経路操作。
+    pub path_cmd: Option<PathOverlayCmd>,
 }
 
 const MAX_LOG_LINES: usize = 1000;
@@ -123,6 +140,16 @@ impl Console {
             let excess = self.log.len() - MAX_LOG_LINES;
             self.log.drain(..excess);
         }
+    }
+
+    #[cfg(test)]
+    pub fn last_log(&self) -> Option<&LogLine> {
+        self.log.last()
+    }
+
+    #[cfg(test)]
+    pub fn log_len(&self) -> usize {
+        self.log.len()
     }
 
     pub fn set_open(&mut self, ctx: &egui::Context, open: bool) {
@@ -208,14 +235,44 @@ impl Console {
                 }
                 SubmitOutcome::default()
             }
+            Ok(ConsoleAction::Adj(prov)) => {
+                let target = prov.unwrap_or(selected);
+                if prov.is_none() && target.0 == 0 {
+                    self.push(
+                        LogKind::Error,
+                        "プロヴィンスが選択されていません。`adj <province_id>` で指定するかマップをクリックしてください",
+                    );
+                } else {
+                    match crate::ui::adjacency_lines(world, target) {
+                        Some(lines) => self.push(LogKind::Info, lines.join("\n")),
+                        None => self.push(LogKind::Error, format!("プロヴィンス {target} は存在しません")),
+                    }
+                }
+                SubmitOutcome::default()
+            }
+            Ok(ConsoleAction::Path { from, to, same_owner }) => SubmitOutcome {
+                path_cmd: Some(PathOverlayCmd::Find { from, to, same_owner }),
+                ..SubmitOutcome::default()
+            },
+            Ok(ConsoleAction::PathClear) => SubmitOutcome {
+                path_cmd: Some(PathOverlayCmd::Clear),
+                ..SubmitOutcome::default()
+            },
             Ok(ConsoleAction::Command(cmd)) => {
-                let is_reload = matches!(cmd, gsg_core::Command::ReloadData);
+                use gsg_core::Command as C;
+                let is_reload = matches!(cmd, C::ReloadData);
+                let territory = matches!(
+                    cmd,
+                    C::SetOwner { .. } | C::SetController { .. } | C::Annex { .. } | C::ReloadData
+                );
                 match world.apply_command(cmd, assets_dir) {
                     Ok(result) => {
                         self.push(LogKind::Success, result.message);
                         SubmitOutcome {
                             world_changed: true,
                             reloaded: is_reload,
+                            territory_changed: territory,
+                            path_cmd: None,
                         }
                     }
                     Err(e) => {

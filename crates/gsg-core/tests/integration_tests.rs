@@ -5,15 +5,17 @@
 //! - アンチエイリアス混入検知と Staging リロードの安全性
 //! - コンソールパーサー / オートコンプリートの網羅検証
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gsg_core::{
-    autocomplete_candidates, help_text, parse_console_line, CommandResult, ConsoleAction,
-    CountryId, LoadError, MapMode, ParseError, ProvinceId, StateId, World, WorldEvent,
-    HIERARCHY_FLAG_OCCUPIED,
+    autocomplete_candidates, help_text, parse_console_line, AdjacencyGraph, Command, CommandError,
+    CommandResult, ConsoleAction, CountryId, EdgeKind, LoadError, MapMode, ParseError, PathResult,
+    Pathfinder, ProvinceId, StateId, World, WorldEvent, HIERARCHY_FLAG_OCCUPIED,
 };
 use serde_json::{json, Value};
 
@@ -616,14 +618,19 @@ fn parser_rejects_invalid_input() {
 fn autocomplete_first_token_offers_canonical_commands_only() {
     let world = load_real();
     let all = vec![
+        "adj",
         "annex",
         "clear",
         "help",
         "info",
         "mapmode",
+        "path",
+        "pause",
         "reload",
         "setcontroller",
         "setowner",
+        "speed",
+        "tick",
     ];
     assert_eq!(autocomplete_candidates(&world, ""), all);
     assert_eq!(autocomplete_candidates(&world, "   "), all);
@@ -635,7 +642,10 @@ fn autocomplete_first_token_offers_canonical_commands_only() {
         autocomplete_candidates(&world, "setc"),
         vec!["setcontroller"]
     );
-    assert_eq!(autocomplete_candidates(&world, "s"), vec!["setcontroller", "setowner"]);
+    assert_eq!(
+        autocomplete_candidates(&world, "s"),
+        vec!["setcontroller", "setowner", "speed"]
+    );
     assert_eq!(autocomplete_candidates(&world, "m"), vec!["mapmode"]);
     assert_eq!(autocomplete_candidates(&world, "he"), vec!["help"]);
     assert!(autocomplete_candidates(&world, "zzz").is_empty());
@@ -765,4 +775,499 @@ fn help_text_lists_canonical_commands_and_examples() {
     }
     assert!(help.contains("set_owner") && help.contains("set_controller"));
     assert!(help.contains("map_mode"));
+}
+
+// ---------------------------------------------------------------------------
+// 5. Milestone 2: 時間進行・隣接グラフ・A* 経路探索の結合検証
+// ---------------------------------------------------------------------------
+
+fn path_ids(result: &PathResult) -> Vec<u16> {
+    result.provinces.iter().map(|p| p.0).collect()
+}
+
+/// `path ... same_owner` 相当の通行条件 (始点の controller と同じ県のみ通れる)。
+fn same_controller(world: &World, start: ProvinceId) -> impl Fn(ProvinceId) -> bool + '_ {
+    let start_controller = world.provinces[start.0 as usize].controller;
+    move |p: ProvinceId| {
+        world
+            .province(p)
+            .is_some_and(|province| province.controller == start_controller)
+    }
+}
+
+fn edge_kind(world: &World, from: u16, to: u16) -> Option<EdgeKind> {
+    world
+        .adjacency()
+        .neighbors(ProvinceId(from))
+        .iter()
+        .find(|e| e.to.0 == to)
+        .map(|e| e.kind)
+}
+
+fn path_cost(graph: &AdjacencyGraph, result: &PathResult) -> u32 {
+    result
+        .provinces
+        .windows(2)
+        .map(|w| {
+            graph
+                .neighbors(w[0])
+                .iter()
+                .find(|e| e.to == w[1])
+                .unwrap_or_else(|| panic!("エッジ {} -> {} がありません", w[0], w[1]))
+                .cost
+        })
+        .sum()
+}
+
+/// A* の最適性を照合するための独立 Dijkstra (`h = 0`)。
+fn dijkstra_cost(graph: &AdjacencyGraph, start: ProvinceId, goal: ProvinceId) -> Option<u32> {
+    let mut dist = vec![u32::MAX; graph.num_provinces()];
+    let mut heap = BinaryHeap::new();
+    dist[usize::from(start.0)] = 0;
+    heap.push(Reverse((0u32, start.0)));
+    while let Some(Reverse((cost, id))) = heap.pop() {
+        if cost > dist[usize::from(id)] {
+            continue;
+        }
+        if id == goal.0 {
+            return Some(cost);
+        }
+        for edge in graph.neighbors(ProvinceId(id)) {
+            let next = cost.saturating_add(edge.cost);
+            let slot = usize::from(edge.to.0);
+            if next < dist[slot] {
+                dist[slot] = next;
+                heap.push(Reverse((next, edge.to.0)));
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn real_clock_advance_hits_day_and_month_boundary_events() {
+    let mut world = load_real();
+    assert!(world.clock().paused);
+    assert_eq!(world.clock().format_datetime(), "1936-01-01 00:00");
+
+    // 1/31 23:00 (= 30 日 + 23 時間) まで進める。
+    let first = run(&mut world, "tick 743");
+    assert_eq!(world.clock().tick, 743);
+    assert_eq!(world.clock().format_datetime(), "1936-01-31 23:00");
+    // 1/2..=1/31 の 30 日分の DayChanged と最後の TickAdvanced のみ (月跨ぎなし)。
+    assert_eq!(first.events.len(), 31);
+    assert_eq!(
+        first
+            .events
+            .iter()
+            .filter(|e| matches!(e, WorldEvent::DayChanged { .. }))
+            .count(),
+        30
+    );
+    assert!(!first
+        .events
+        .iter()
+        .any(|e| matches!(e, WorldEvent::MonthChanged { .. })));
+    assert_eq!(
+        first.events.first(),
+        Some(&WorldEvent::DayChanged {
+            year: 1936,
+            month: 1,
+            day: 2
+        })
+    );
+    assert_eq!(
+        first.events.last(),
+        Some(&WorldEvent::TickAdvanced { tick: 743 })
+    );
+
+    world.id_texture_dirty = false;
+    world.lookup_dirty = false;
+
+    // 23:00 -> 24:00 で日付と月が同時に替わる。
+    let second = world
+        .apply_command(Command::AdvanceTicks(1), None)
+        .unwrap();
+    assert_eq!(
+        second.events,
+        vec![
+            WorldEvent::DayChanged {
+                year: 1936,
+                month: 2,
+                day: 1
+            },
+            WorldEvent::MonthChanged {
+                year: 1936,
+                month: 2
+            },
+            WorldEvent::TickAdvanced { tick: 744 },
+        ]
+    );
+    assert_eq!(world.clock().format_datetime(), "1936-02-01 00:00");
+    assert_eq!(world.clock().total_days(), 31);
+    // 時間進行はマップ描画の再転送フラグを立てない。
+    assert!(!world.id_texture_dirty && !world.lookup_dirty);
+}
+
+#[test]
+fn japan_straits_link_hokkaido_to_okinawa_through_seam_pairs() {
+    let world = load_real();
+    // コンソールの `path` パースから経路探索までの結合。
+    assert_eq!(
+        parse_console_line(&world, "path 1 47").unwrap(),
+        ConsoleAction::Path {
+            from: ProvinceId(1),
+            to: ProvinceId(47),
+            same_owner: false
+        }
+    );
+
+    let mut pathfinder = Pathfinder::new();
+    let result = pathfinder
+        .find_path(world.adjacency(), ProvinceId(1), ProvinceId(47), |_| true)
+        .expect("北海道 -> 沖縄 は海峡経由で到達できる");
+    assert_eq!(result.provinces.first(), Some(&ProvinceId(1)));
+    assert_eq!(result.provinces.last(), Some(&ProvinceId(47)));
+    assert!(result.provinces.len() > 2);
+    assert!(!result.provinces.contains(&ProvinceId(0)));
+
+    // 北海道-青森と鹿児島-沖縄の海峡ペアが経路に含まれる。
+    for (from, to) in [(1u16, 2u16), (46, 47)] {
+        assert!(
+            result
+                .provinces
+                .windows(2)
+                .any(|w| w[0] == ProvinceId(from) && w[1] == ProvinceId(to)),
+            "{from} -> {to} が経路に含まれません: {:?}",
+            path_ids(&result)
+        );
+        assert_eq!(edge_kind(&world, from, to), Some(EdgeKind::Strait));
+    }
+
+    // 経路の各エッジコスト合計は A* の総コストと一致する。
+    assert_eq!(path_cost(world.adjacency(), &result), result.total_cost);
+    assert_eq!(
+        Some(result.total_cost),
+        dijkstra_cost(world.adjacency(), ProvinceId(1), ProvinceId(47))
+    );
+}
+
+#[test]
+fn unreachable_without_adjacencies_but_honshu_stays_connected() {
+    let temp = TempAssets::new();
+    let adjacencies = temp.path().join("data/adjacencies.json");
+    assert!(adjacencies.exists());
+    fs::remove_file(&adjacencies).unwrap();
+
+    let world = World::load_from_dir(temp.path()).unwrap();
+    assert_eq!(world.provinces.len(), 48);
+    assert_eq!(world.adjacency().centroids.len(), world.provinces.len());
+    // 陸路のみ: 北海道 (1) と沖縄 (47) は島で孤立する。
+    assert!(world.adjacency().neighbors(ProvinceId(1)).is_empty());
+    assert!(world.adjacency().neighbors(ProvinceId(47)).is_empty());
+
+    let mut pathfinder = Pathfinder::new();
+    assert!(pathfinder
+        .find_path(world.adjacency(), ProvinceId(1), ProvinceId(47), |_| true)
+        .is_none());
+    assert!(pathfinder
+        .find_path(world.adjacency(), ProvinceId(1), ProvinceId(13), |_| true)
+        .is_none());
+
+    // 本州内 (東京 -> 大阪) は海峡なしでも到達できる。
+    let honshu = pathfinder
+        .find_path(world.adjacency(), ProvinceId(13), ProvinceId(27), |_| true)
+        .expect("本州内は陸路で到達できる");
+    assert_eq!(honshu.provinces.first(), Some(&ProvinceId(13)));
+    assert_eq!(honshu.provinces.last(), Some(&ProvinceId(27)));
+    assert!(
+        honshu.provinces.iter().all(|p| (2..=35).contains(&p.0)),
+        "本州外の県を通っています: {:?}",
+        path_ids(&honshu)
+    );
+    assert!(honshu.total_cost > 0);
+}
+
+#[test]
+fn unknown_adjacency_id_reload_rolls_back_clock_and_graph() {
+    let temp = TempAssets::new();
+    let mut world = World::load_from_dir(temp.path()).unwrap();
+    let wjp = cid(&world, "WJP");
+
+    run(&mut world, "tick 100");
+    run(&mut world, "pause"); // 一時停止 -> 再生
+    run(&mut world, "speed 4");
+    run(&mut world, "setcontroller 34 EJP");
+    assert_eq!(world.clock().tick, 100);
+    assert!(!world.clock().paused);
+    assert_eq!(world.clock().speed, 4);
+
+    let before_debug = format!("{world:?}");
+    let before_clock = *world.clock();
+    let before_adjacency = world.adjacency().clone();
+    let before_controllers: Vec<CountryId> =
+        world.provinces.iter().map(|p| p.controller).collect();
+    let adjacencies = temp.path().join("data/adjacencies.json");
+
+    for bad in [
+        r#"[{"from":1,"to":48,"kind":"strait"}]"#, // provinces.len() == 48 は範囲外
+        r#"[{"from":0,"to":2,"kind":"strait"}]"#,  // 0 は海域
+    ] {
+        fs::write(&adjacencies, bad).unwrap();
+        assert!(
+            matches!(
+                world.reload_from_dir(temp.path()),
+                Err(LoadError::UnknownAdjacencyProvince { .. })
+            ),
+            "{bad}"
+        );
+        assert_eq!(format!("{world:?}"), before_debug, "{bad}");
+        assert_eq!(*world.clock(), before_clock);
+        assert_eq!(world.adjacency(), &before_adjacency);
+        assert_eq!(
+            world
+                .provinces
+                .iter()
+                .map(|p| p.controller)
+                .collect::<Vec<_>>(),
+            before_controllers,
+            "ロールバック後も占領状態は維持される"
+        );
+    }
+
+    // `ReloadData` コマンド経由でも同じ検証エラーでロールバックする。
+    fs::write(&adjacencies, r#"[{"from":1,"to":48,"kind":"strait"}]"#).unwrap();
+    assert!(matches!(
+        world.apply_command(Command::ReloadData, Some(temp.path())),
+        Err(CommandError::Reload(
+            LoadError::UnknownAdjacencyProvince { .. }
+        ))
+    ));
+    assert_eq!(format!("{world:?}"), before_debug);
+
+    // 正常なファイルならグラフだけが差し替わり、clock は引き継がれる。
+    fs::write(&adjacencies, r#"[{"from":1,"to":3,"kind":"canal"}]"#).unwrap();
+    assert_eq!(
+        world.reload_from_dir(temp.path()).unwrap(),
+        vec![WorldEvent::WorldReloaded]
+    );
+    assert_eq!(*world.clock(), before_clock);
+    assert_ne!(world.adjacency(), &before_adjacency);
+    assert_eq!(edge_kind(&world, 1, 3), Some(EdgeKind::Canal));
+    assert_eq!(world.provinces[34].controller, wjp, "リロードで占領は破棄");
+}
+
+#[test]
+fn same_owner_route_reroutes_then_breaks_after_setcontroller() {
+    let mut world = load_real();
+    let ejp = cid(&world, "EJP");
+    let kyu = cid(&world, "KYU");
+    let mut pathfinder = Pathfinder::new();
+
+    assert_eq!(world.provinces[1].controller, ejp);
+    let base = pathfinder
+        .find_path(
+            world.adjacency(),
+            ProvinceId(1),
+            ProvinceId(13),
+            same_controller(&world, ProvinceId(1)),
+        )
+        .expect("同一 controller の経路");
+    assert_eq!(path_ids(&base), vec![1, 2, 5, 6, 7, 8, 12, 13]);
+    // 九州所有の大阪 (27) は same_owner では入れない。
+    assert!(pathfinder
+        .find_path(
+            world.adjacency(),
+            ProvinceId(1),
+            ProvinceId(27),
+            same_controller(&world, ProvinceId(1)),
+        )
+        .is_none());
+
+    // 経路途中の秋田 (5) を九州が占領 -> 同一 controller の県だけを辿ると迂回する。
+    world
+        .apply_command(
+            Command::SetController {
+                province: ProvinceId(5),
+                country: kyu,
+            },
+            None,
+        )
+        .unwrap();
+    let detour = pathfinder
+        .find_path(
+            world.adjacency(),
+            ProvinceId(1),
+            ProvinceId(13),
+            same_controller(&world, ProvinceId(1)),
+        )
+        .expect("秋田を避ける迂回路");
+    assert_ne!(detour, base, "経路が変わっていません");
+    assert!(!detour.provinces.contains(&ProvinceId(5)));
+    assert!(detour.total_cost > base.total_cost);
+    assert!(detour
+        .provinces
+        .iter()
+        .all(|p| world.provinces[p.0 as usize].controller == ejp));
+    // フィルタなしなら幾何的に最短の元の経路のまま。
+    assert_eq!(
+        pathfinder
+            .find_path(world.adjacency(), ProvinceId(1), ProvinceId(13), |_| {
+                true
+            })
+            .unwrap(),
+        base
+    );
+
+    // 北海道の唯一の出入口である青森 (2) を占領されると同一 controller では到達不可。
+    world
+        .apply_command(
+            Command::SetController {
+                province: ProvinceId(2),
+                country: kyu,
+            },
+            None,
+        )
+        .unwrap();
+    assert!(pathfinder
+        .find_path(
+            world.adjacency(),
+            ProvinceId(1),
+            ProvinceId(13),
+            same_controller(&world, ProvinceId(1)),
+        )
+        .is_none());
+    assert!(pathfinder
+        .find_path(world.adjacency(), ProvinceId(1), ProvinceId(13), |_| true)
+        .is_some());
+}
+
+#[test]
+fn reused_pathfinder_matches_fresh_searches_on_real_map() {
+    let world = load_real();
+    let mut reused = Pathfinder::new();
+    let mut rng = 0x1234_5678u32;
+    let mut found = 0;
+    let mut unreachable = 0;
+
+    for i in 0..120 {
+        rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let start = ((rng >> 8) % 47) as u16 + 1;
+        rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let goal = ((rng >> 8) % 47) as u16 + 1;
+        let same_owner = i % 3 == 0;
+        let start_controller = world.provinces[start as usize].controller;
+        let filter = |p: ProvinceId| {
+            !same_owner
+                || world
+                    .province(p)
+                    .is_some_and(|province| province.controller == start_controller)
+        };
+
+        let reused_result =
+            reused.find_path(world.adjacency(), ProvinceId(start), ProvinceId(goal), filter);
+        let fresh_result = Pathfinder::new().find_path(
+            world.adjacency(),
+            ProvinceId(start),
+            ProvinceId(goal),
+            filter,
+        );
+        assert_eq!(
+            reused_result, fresh_result,
+            "{i}: {start} -> {goal} (same_owner={same_owner})"
+        );
+        if reused_result.is_some() {
+            found += 1;
+        } else {
+            unreachable += 1;
+        }
+    }
+
+    assert!(found >= 80, "到達可能ケースが少なすぎます: {found}");
+    assert!(unreachable >= 1, "到達不可ケースがありません");
+}
+
+#[test]
+fn synthetic_10k_grid_csr_and_corner_to_corner_astar_matches_dijkstra() {
+    let (width, height) = (100u32, 100u32);
+    let count = 10_000usize;
+    let grid: Vec<u16> = (1..=10_000u16).collect();
+
+    let build_start = std::time::Instant::now();
+    let graph = AdjacencyGraph::build(count + 1, width, height, false, false, &grid, &[]).unwrap();
+    let build_time = build_start.elapsed();
+    assert_eq!(graph.num_provinces(), count + 1);
+    assert_eq!(graph.offsets.len(), count + 2);
+    // 水平 99*100 本 + 垂直 99*100 本を双方向に展開した数。
+    assert_eq!(graph.edges.len(), 39_600);
+    assert_eq!(graph.neighbors(ProvinceId(1)).len(), 2); // 左上角
+    assert_eq!(graph.neighbors(ProvinceId(10_000)).len(), 2); // 右下角
+    assert_eq!(graph.neighbors(ProvinceId(5_050)).len(), 4); // 内部
+
+    let mut pathfinder = Pathfinder::with_capacity(count + 1);
+    let search_start = std::time::Instant::now();
+    let result = pathfinder
+        .find_path(&graph, ProvinceId(1), ProvinceId(10_000), |_| true)
+        .expect("角から角への経路");
+    let search_time = search_start.elapsed();
+
+    assert_eq!(result.provinces.len(), 199); // マンハッタン 198 ホップ + 始点
+    assert_eq!(result.provinces.first(), Some(&ProvinceId(1)));
+    assert_eq!(result.provinces.last(), Some(&ProvinceId(10_000)));
+    assert_eq!(
+        Some(result.total_cost),
+        dijkstra_cost(&graph, ProvinceId(1), ProvinceId(10_000))
+    );
+    assert_eq!(path_cost(&graph, &result), result.total_cost);
+
+    // 各辺は名目 DIST_SCALE / 100 = 100 コスト (f32 重心の丸めで 101 になりうる)。
+    let mut costs: Vec<u32> = graph.edges.iter().map(|e| e.cost).collect();
+    costs.sort_unstable();
+    costs.dedup();
+    assert!(
+        costs.iter().all(|c| (100..=101).contains(c)),
+        "均一グリッドのエッジコストが想定外です: {costs:?}"
+    );
+    // 最短ホップ数 198 を保ったまま、全エッジ同一コスト相当の総コストになる。
+    assert!((198 * 100..=198 * 101).contains(&result.total_cost));
+
+    assert!(build_time.as_secs() < 5, "CSR 構築に {build_time:?}");
+    assert!(search_time.as_secs() < 5, "A* に {search_time:?}");
+}
+
+#[test]
+fn wrap_x_synthetic_map_routes_through_the_seam() {
+    let (width, height) = (20u32, 4u32);
+    let grid: Vec<u16> = (1..=80u16).collect();
+    let graph = AdjacencyGraph::build(81, width, height, true, false, &grid, &[]).unwrap();
+    assert!(graph.wrap_x && !graph.wrap_y);
+
+    // 左端 x=0 (id 1) と右端 x=19 (id 20) が継ぎ目で隣接する。
+    let seam = graph
+        .neighbors(ProvinceId(1))
+        .iter()
+        .find(|e| e.to == ProvinceId(20))
+        .expect("継ぎ目の隣接エッジ");
+    assert_eq!(seam.kind, EdgeKind::Land);
+    // 重心距離も継ぎ目越しの最短側 (0.05 ≒ 1/20) である。
+    assert!((graph.centroid_uv_distance(ProvinceId(1), ProvinceId(20)) - 0.05).abs() < 0.02);
+
+    let mut pathfinder = Pathfinder::new();
+    let direct = pathfinder
+        .find_path(&graph, ProvinceId(1), ProvinceId(20), |_| true)
+        .unwrap();
+    assert_eq!(path_ids(&direct), vec![1, 20]);
+    assert_eq!(direct.total_cost, seam.cost);
+
+    // x=1 から x=19 へは継ぎ目経由 (2 ホップ) が内陸 (18 ホップ) より短い。
+    let across = pathfinder
+        .find_path(&graph, ProvinceId(2), ProvinceId(20), |_| true)
+        .unwrap();
+    assert_eq!(path_ids(&across), vec![2, 1, 20]);
+
+    let mirrored = pathfinder
+        .find_path(&graph, ProvinceId(1), ProvinceId(19), |_| true)
+        .unwrap();
+    assert_eq!(path_ids(&mirrored), vec![1, 20, 19]);
+    assert!(mirrored.total_cost < 18 * seam.cost);
 }

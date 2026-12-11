@@ -106,6 +106,27 @@ pub enum WorldEvent {
         mode: MapMode,
     },
     WorldReloaded,
+    /// `AdvanceTicks` 適用後の現在ティック。
+    TickAdvanced {
+        tick: u64,
+    },
+    /// 日付が 1 日進んだ (新しい日付)。
+    DayChanged {
+        year: i32,
+        month: u8,
+        day: u8,
+    },
+    /// 月が替わった (新しい年月、`DayChanged` の直後に発行)。
+    MonthChanged {
+        year: i32,
+        month: u8,
+    },
+    SpeedChanged {
+        speed: u8,
+    },
+    PauseChanged {
+        paused: bool,
+    },
 }
 
 /// `[r, g, b]` を `#RRGGBB` 形式にする。
@@ -183,6 +204,15 @@ pub enum LoadError {
 
     #[error("japan_provinces.png: 座標 ({x}, {y}) に未定義の色 {} があります (アンチエイリアス混入?) / unknown map color", format_rgb_hex(.rgb))]
     UnknownMapColor { x: u32, y: u32, rgb: [u8; 3] },
+
+    #[error("adjacencies.json: プロヴィンス {from} - {to} のいずれかが 0 または未定義です / unknown or reserved province id in adjacency")]
+    UnknownAdjacencyProvince { from: u16, to: u16 },
+    #[error("adjacencies.json: プロヴィンス {province} が自分自身に接続されています / self adjacency")]
+    SelfAdjacency { province: u16 },
+    #[error("adjacencies.json: {from} - {to} の cost_multiplier {multiplier} は不正です (有限の正数が必要) / invalid cost multiplier")]
+    InvalidAdjacencyMultiplier { from: u16, to: u16, multiplier: f64 },
+    #[error("adjacencies.json: {from} - {to} の接続が重複しています / duplicate adjacency")]
+    DuplicateAdjacency { from: u16, to: u16 },
 }
 
 /// コマンド適用エラー。
@@ -206,6 +236,10 @@ pub enum CommandError {
     AssetsDirRequired,
     #[error("再読み込みに失敗しました / reload failed: {0}")]
     Reload(#[from] LoadError),
+    #[error("速度 {0} は範囲外です (1..=5) / invalid speed")]
+    InvalidSpeed(u8),
+    #[error("ティック数 {requested} が大きすぎます (最大 {max}) / tick count too large")]
+    TickCountTooLarge { requested: u32, max: u32 },
 }
 
 /// コンソール入力のパースエラー。
@@ -236,4 +270,10 @@ pub enum ParseError {
     UnknownCountryTag(String),
     #[error("マップモード `{0}` は存在しません (country / state / province) / unknown map mode")]
     UnknownMapMode(String),
+    #[error("速度 {0} は範囲外です (1..=5) / invalid speed")]
+    InvalidSpeed(u8),
+    #[error("ティック数 {requested} が大きすぎます (最大 {max}) / tick count too large")]
+    TickCountTooLarge { requested: u32, max: u32 },
+    #[error("`{command}`: 不明なオプション `{option}` です / unknown option")]
+    UnknownOption { command: String, option: String },
 }
