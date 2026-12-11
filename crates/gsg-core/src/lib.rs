@@ -4,18 +4,20 @@
 //! - [`types`]: ID 型・データ型・イベント・エラー型
 //! - [`world`]: [`World`] 本体、ピック、GPU 転送用 LUT 生成
 //! - [`loader`]: `assets/` ディレクトリからの厳格ローダーとホットリロード
-//! - [`command`]: [`Command`] と [`World::apply_command`]
-//! - `clock`: 決定論的なゲーム内時計 (固定 365 日暦)
+//! - [`command`]: [`SimCommand`] と [`World::apply_command`]
+//! - `clock`: 決定論的なゲーム内時計 (tick と固定 365 日暦のみ。進行は [`World::step`] / [`World::step_n`])
 //! - `adjacency`: CSR 隣接グラフ・海峡・UV 重心
 //! - `pathfind`: 世代カウンタ式 A* 経路探索
-//! - `console_parser`: コンソール入力のパーサ
+//! - `console_parser`: コンソール入力のパーサ (SimCommand と問い合わせ [`Query`] のみ)
 
 pub mod adjacency;
 pub mod clock;
 pub mod command;
 pub mod console_parser;
+mod data_hash;
 pub mod loader;
 pub mod pathfind;
+pub mod scenario;
 pub mod types;
 pub mod world;
 
@@ -23,15 +25,23 @@ pub mod world;
 mod test_support;
 
 pub use adjacency::{AdjacencyEdge, AdjacencyEntry, AdjacencyGraph, EdgeKind, DIST_SCALE};
-pub use clock::{CalendarDate, GameClock, TickUnit, MAX_ADVANCE_TICKS};
-pub use command::{Command, CommandResult};
-pub use console_parser::{autocomplete_candidates, help_text, parse_console_line, ConsoleAction};
-pub use loader::load_from_dir;
+pub use clock::{
+    CalendarDate, CalendarDays, CalendarError, GameClock, TickUnit, DEFAULT_MONTH_DAYS,
+    DEFAULT_START_DAY, DEFAULT_START_HOUR, DEFAULT_START_MONTH, DEFAULT_START_YEAR,
+    MAX_ADVANCE_TICKS, MAX_MONTHS,
+};
+pub use command::{CommandResult, SimCommand};
+pub use console_parser::{
+    autocomplete_candidates, help_text, parse_console_line, ConsoleAction, Query,
+};
+pub use loader::{load_from_dir, load_from_dir_with_warnings, SCENARIO_FILE};
 pub use pathfind::{PathResult, Pathfinder};
+pub use scenario::{Labels, Scenario};
 pub use types::{
-    format_rgb_hex, CommandError, Country, CountryId, LoadError, MapMode, ParseError, Province,
-    ProvinceId, State, StateId, WorldEvent,
+    format_rgb_hex, CommandError, LoadError, MapMode, ParseError, Province, ProvinceId,
+    ProvinceKind, Realm, RealmId, State, StateId, WorldEvent,
 };
 pub use world::{
-    World, HIERARCHY_FLAG_OCCUPIED, HIERARCHY_FLAG_SEA, LUT_ENTRIES, LUT_HEIGHT, LUT_WIDTH,
+    LookupTables, World, HIERARCHY_FLAG_OCCUPIED, HIERARCHY_FLAG_SEA, LUT_ENTRIES, LUT_HEIGHT,
+    LUT_WIDTH, PROVINCE_FLAG_IMPASSABLE, PROVINCE_FLAG_LAKE, PROVINCE_FLAG_SEA,
 };

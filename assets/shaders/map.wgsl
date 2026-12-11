@@ -24,10 +24,13 @@ struct Uniforms {
 @group(0) @binding(2) var primary_lut: texture_2d<f32>;     // Rgba8Unorm: rgb = 表示色, a = 占領中
 @group(0) @binding(3) var secondary_lut: texture_2d<f32>;   // Rgba8Unorm: rgb = 占領国色
 @group(0) @binding(4) var hierarchy_lut: texture_2d<u32>;   // Rgba16Uint: state, owner, controller, flags
+@group(0) @binding(5) var flags_lut: texture_2d<u32>;       // R8Uint: ProvinceKind フラグ
 
 const FLAG_SRGB_TARGET: u32 = 1u;
 const FLAG_WRAP_X: u32 = 2u;
 const FLAG_WRAP_Y: u32 = 4u;
+
+const PROV_FLAG_SEA: u32 = 1u;
 
 const SEA_DISPLAY_COLOR: vec3<f32> = vec3<f32>(0.680, 0.820, 0.930);
 const BACKGROUND: vec3<f32> = vec3<f32>(0.680, 0.820, 0.930);
@@ -89,6 +92,14 @@ fn hier(id: u32) -> vec4<u32> {
     return textureLoad(hierarchy_lut, lut_coord(id), 0);
 }
 
+fn prov_flags(id: u32) -> u32 {
+    return textureLoad(flags_lut, lut_coord(id), 0).r;
+}
+
+fn is_sea_id(id: u32) -> bool {
+    return id == 0u || (prov_flags(id) & PROV_FLAG_SEA) != 0u;
+}
+
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     let lo = c / 12.92;
     let hi = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
@@ -113,11 +124,16 @@ fn base_color_for_id(id: u32, stripe: f32, selected_state_id: u32) -> vec3<f32> 
     if (id == 0u) {
         return SEA_DISPLAY_COLOR;
     }
-    let primary = textureLoad(primary_lut, lut_coord(id), 0);
-    var color = primary.rgb;
-    if (primary.a > 0.5) {
-        let occupier = textureLoad(secondary_lut, lut_coord(id), 0).rgb;
-        color = mix(primary.rgb, occupier, stripe);
+    var color: vec3<f32>;
+    if (is_sea_id(id)) {
+        color = SEA_DISPLAY_COLOR;
+    } else {
+        let primary = textureLoad(primary_lut, lut_coord(id), 0);
+        color = primary.rgb;
+        if (primary.a > 0.5) {
+            let occupier = textureLoad(secondary_lut, lut_coord(id), 0).rgb;
+            color = mix(primary.rgb, occupier, stripe);
+        }
     }
     let luma = luma_of(color);
     let bright_t = smoothstep(0.55, 0.82, luma);
@@ -161,7 +177,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let id = id_at(uv);
     let h = hier(id);
-    let is_sea = id == 0u;
+    let is_sea = is_sea_id(id);
     let selected_state_id = select(0u, hier(u.selected_prov_id).x, u.selected_prov_id != 0u);
 
     // 縮小表示時の海岸線ジャギーを抑えるため、4点回転グリッド (RGSS) でベース色をサブピクセル平均する。
@@ -196,7 +212,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var coast_hits = 0.0;
     for (var i = 0; i < 8; i++) {
         let n = id_at(uv + dirs8[i] * (r_coast * u.uv_per_px));
-        if (is_sea != (n == 0u)) {
+        if (is_sea != is_sea_id(n)) {
             coast_hits += 1.0;
         }
     }
@@ -212,7 +228,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var front_hits = 0.0;
     for (var i = 0; i < 8; i++) {
         let n = id_at(uv + dirs8[i] * (r_country * u.uv_per_px));
-        if (n != id && !is_sea && n != 0u) {
+        if (n != id && !is_sea && !is_sea_id(n)) {
             let hn = hier(n);
             if (hn.y != h.y) {
                 country_hits += 1.0;
@@ -224,7 +240,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     var sel_hits = 0.0;
     var sel_state_hits = 0.0;
-    let selected = !is_sea && id == u.selected_prov_id;
+    let selected = id != 0u && id == u.selected_prov_id;
     let in_selected_state = !is_sea && selected_state_id != 0u && h.x == selected_state_id;
     if (selected || in_selected_state) {
         for (var i = 0; i < 8; i++) {
@@ -233,7 +249,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 if (selected) {
                     sel_hits += 1.0;
                 }
-                if (in_selected_state && (n == 0u || hier(n).x != selected_state_id)) {
+                if (in_selected_state && (is_sea_id(n) || hier(n).x != selected_state_id)) {
                     sel_state_hits += 1.0;
                 }
             }
@@ -252,13 +268,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // ステート境は 8 方向サンプルで斜め境界も途切れずくっきり描く。
         for (var i = 0; i < 8; i++) {
             let n = id_at(uv + dirs8[i] * (r_state * u.uv_per_px));
-            if (n != id && n != 0u && hier(n).x != h.x) {
+            if (n != id && !is_sea_id(n) && hier(n).x != h.x) {
                 state_hits += 1.0;
             }
         }
         for (var i = 0; i < 4; i++) {
             let n = id_at(uv + dirs8[i] * (R_PROVINCE * u.uv_per_px));
-            if (n != id && n != 0u) {
+            if (n != id && !is_sea_id(n)) {
                 prov_hits += 1.0;
             }
         }

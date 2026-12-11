@@ -1,0 +1,208 @@
+//! 正規化データハッシュ (FNV-1a 64bit)。
+//!
+//! ロード後のコア構造体から決定論的にハッシュを計算する。JSON の生バイトは使わないので、
+//! 空白・改行コード (CRLF/LF)・キー順の違いでは値が変わらない。
+//! `HashMap` (`tag_to_realm` / `rgb_to_province`) は反復しない — タグや RGB は
+//! `realms` / `provinces` の Vec 側から読むので、ハッシュ順序は常にファイル由来の Vec 順。
+//!
+//! 対象: `realms` / `states` / `provinces` / `scenario` / 隣接グラフ / `id_grid` と
+//! マップ寸法・`sea_rgb`・wrap 設定。
+//! 対象外: `lookup_dirty` / `id_texture_dirty` / `clock.tick` (表示・進行状態)。
+//!
+//! **Province のフィールドを増やすときは [`hash_province`] だけを直せばよい**
+//! (Step 3 の `kind` 追加など)。
+
+use crate::adjacency::AdjacencyGraph;
+use crate::scenario::Scenario;
+use crate::types::{Province, Realm, State};
+use crate::world::World;
+
+/// FNV-1a 64bit。外部クレートを使わず、プラットフォーム非依存。
+struct Fnv1a(u64);
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+impl Fnv1a {
+    fn new() -> Self {
+        Self(FNV_OFFSET_BASIS)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(FNV_PRIME);
+        }
+    }
+
+    fn u8(&mut self, value: u8) {
+        self.write(&[value]);
+    }
+
+    fn bool(&mut self, value: bool) {
+        self.u8(u8::from(value));
+    }
+
+    fn u16(&mut self, value: u16) {
+        self.write(&value.to_le_bytes());
+    }
+
+    fn u32(&mut self, value: u32) {
+        self.write(&value.to_le_bytes());
+    }
+
+    fn u64(&mut self, value: u64) {
+        self.write(&value.to_le_bytes());
+    }
+
+    fn i32(&mut self, value: i32) {
+        self.write(&value.to_le_bytes());
+    }
+
+    /// 長さを先に書くので、連結の区切りが曖昧にならない。
+    fn string(&mut self, value: &str) {
+        self.u64(value.len() as u64);
+        self.write(value.as_bytes());
+    }
+
+    fn strings(&mut self, values: &[String]) {
+        self.u64(values.len() as u64);
+        for value in values {
+            self.string(value);
+        }
+    }
+}
+
+fn hash_realm(h: &mut Fnv1a, realm: &Realm) {
+    h.u16(realm.id.0);
+    h.string(&realm.tag);
+    h.string(&realm.name);
+    h.write(&realm.color);
+    match realm.parent {
+        Some(parent) => {
+            h.u8(1);
+            h.u16(parent.0);
+        }
+        None => h.u8(0),
+    }
+}
+
+fn hash_state(h: &mut Fnv1a, state: &State) {
+    h.u16(state.id.0);
+    h.string(&state.name);
+    h.u16(state.owner.0);
+    h.write(&state.color);
+    h.u64(state.provinces.len() as u64);
+    for province in &state.provinces {
+        h.u16(province.0);
+    }
+}
+
+/// Province のハッシュ対象フィールドを列挙する唯一の関数。
+/// **フィールド追加時はここだけを更新する** (Step 3 の `kind` など)。
+fn hash_province(h: &mut Fnv1a, province: &Province) {
+    h.u16(province.id.0);
+    h.string(&province.name);
+    h.write(&province.rgb);
+    h.u8(match province.kind {
+        crate::types::ProvinceKind::Land => 0,
+        crate::types::ProvinceKind::Sea => 1,
+        crate::types::ProvinceKind::Lake => 2,
+        crate::types::ProvinceKind::Impassable => 3,
+    });
+    match province.state_id {
+        Some(sid) => {
+            h.u8(1);
+            h.u16(sid.0);
+        }
+        None => h.u8(0),
+    }
+    match province.controller {
+        Some(ctl) => {
+            h.u8(1);
+            h.u16(ctl.0);
+        }
+        None => h.u8(0),
+    }
+}
+
+fn hash_scenario(h: &mut Fnv1a, scenario: &Scenario) {
+    h.i32(scenario.start.year);
+    h.u8(scenario.start.month);
+    h.u8(scenario.start.day);
+    h.u8(scenario.start.hour);
+    h.u8(match scenario.tick_unit {
+        crate::clock::TickUnit::Hour => 0,
+        crate::clock::TickUnit::Day => 1,
+    });
+    h.u64(scenario.calendar.month_days().len() as u64);
+    for &days in scenario.calendar.month_days() {
+        h.u16(days);
+    }
+    match &scenario.month_names {
+        Some(names) => {
+            h.u8(1);
+            h.strings(names);
+        }
+        None => h.u8(0),
+    }
+    h.string(&scenario.labels.realm);
+    h.string(&scenario.labels.state);
+    h.string(&scenario.labels.province);
+}
+
+/// 隣接グラフ。CSR は `(from, to)` 昇順に正規化済みなので反復は決定的。
+/// 浮動小数の重心は環境差を避けるため含めない (整数のエッジとコストで入力差は捉えられる)。
+fn hash_adjacency(h: &mut Fnv1a, graph: &AdjacencyGraph) {
+    h.u64(graph.num_provinces() as u64);
+    h.bool(graph.wrap_x);
+    h.bool(graph.wrap_y);
+    h.u64(graph.offsets.len() as u64);
+    for &offset in &graph.offsets {
+        h.u32(offset);
+    }
+    h.u64(graph.edges.len() as u64);
+    for edge in &graph.edges {
+        h.u16(edge.to.0);
+        h.u8(edge.kind as u8);
+        h.u32(edge.cost);
+    }
+}
+
+/// `World::data_hash` の実体。
+pub(crate) fn compute(world: &World) -> u64 {
+    let mut h = Fnv1a::new();
+    // ハッシュ対象のバージョン。構造を変えたら更新する。
+    h.string("gsg-core/data-hash/v1");
+
+    h.u32(world.map_width);
+    h.u32(world.map_height);
+    h.write(&world.sea_rgb);
+    h.bool(world.wrap_x);
+    h.bool(world.wrap_y);
+
+    h.u64(world.realms.len() as u64);
+    for realm in &world.realms {
+        hash_realm(&mut h, realm);
+    }
+
+    h.u64(world.states.len() as u64);
+    for state in &world.states {
+        hash_state(&mut h, state);
+    }
+
+    h.u64(world.provinces.len() as u64);
+    for province in &world.provinces {
+        hash_province(&mut h, province);
+    }
+
+    hash_scenario(&mut h, &world.scenario);
+    hash_adjacency(&mut h, &world.adjacency);
+
+    h.u64(world.id_grid.len() as u64);
+    for &id in &world.id_grid {
+        h.u16(id);
+    }
+
+    h.0
+}

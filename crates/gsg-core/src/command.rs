@@ -1,33 +1,30 @@
-//! ゲーム内コマンドと [`World::apply_command`]。
+//! シミュレーション状態を変えるコマンド ([`SimCommand`]) と [`World::apply_command`]。
+//!
+//! 表示・再生制御 (マップモード・速度・一時停止・リロード) は含まない (`gsg-app` の `AppCommand`)。
+//! 時間進行も `SimCommand` ではなく [`World::step`] / [`World::step_n`] で行う。
 
-use std::path::Path;
-
-use crate::clock::{GameClock, MAX_ADVANCE_TICKS, MAX_SPEED, MIN_SPEED};
-use crate::types::{CommandError, CountryId, MapMode, ProvinceId, StateId, WorldEvent};
+use crate::types::{CommandError, ProvinceId, ProvinceKind, RealmId, StateId, WorldEvent};
 use crate::world::World;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Command {
+pub enum SimCommand {
     SetOwner {
         state: StateId,
-        country: CountryId,
+        realm: RealmId,
     },
     SetController {
         province: ProvinceId,
-        country: CountryId,
+        realm: RealmId,
     },
     Annex {
-        target: CountryId,
-        by: CountryId,
+        target: RealmId,
+        by: RealmId,
     },
-    SetMapMode(MapMode),
-    ReloadData,
-    /// `n` ティック進める (日・月境界イベントを発行)。一時停止中でも適用できる。
-    AdvanceTicks(u32),
-    /// 速度 `1..=5`。
-    SetSpeed(u8),
-    SetPaused(bool),
-    TogglePause,
+    /// 宗主 (`parent`) の設定。`None` で独立。自己参照・循環はエラー。
+    SetParent {
+        realm: RealmId,
+        parent: Option<RealmId>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,167 +37,132 @@ impl World {
     fn check_state(&self, id: StateId) -> Result<(), CommandError> {
         if id.0 == 0 {
             Err(CommandError::ReservedState)
-        } else if self.state(id).is_none() {
-            Err(CommandError::UnknownState(id))
+        } else if let Some(st) = self.state(id) {
+            let has_land = st.provinces.iter().any(|&pid| {
+                self.province(pid)
+                    .is_some_and(|p| p.kind == ProvinceKind::Land)
+            });
+            if has_land {
+                Ok(())
+            } else {
+                Err(CommandError::NonLandState(id))
+            }
         } else {
-            Ok(())
+            Err(CommandError::UnknownState(id))
         }
     }
 
     fn check_province(&self, id: ProvinceId) -> Result<(), CommandError> {
         if id.0 == 0 {
             Err(CommandError::ReservedProvince)
-        } else if self.province(id).is_none() {
+        } else if let Some(p) = self.province(id) {
+            if p.kind != ProvinceKind::Land {
+                Err(CommandError::NonLandProvince {
+                    province: id,
+                    kind: p.kind,
+                })
+            } else {
+                Ok(())
+            }
+        } else {
             Err(CommandError::UnknownProvince(id))
-        } else {
-            Ok(())
         }
     }
 
-    fn check_country(&self, id: CountryId) -> Result<(), CommandError> {
+    fn check_realm(&self, id: RealmId) -> Result<(), CommandError> {
         if id.0 == 0 {
-            Err(CommandError::ReservedCountry)
-        } else if self.country(id).is_none() {
-            Err(CommandError::UnknownCountry(id))
+            Err(CommandError::ReservedRealm)
+        } else if self.realm(id).is_none() {
+            Err(CommandError::UnknownRealm(id))
         } else {
             Ok(())
         }
     }
 
-    fn country_label(&self, id: CountryId) -> String {
-        self.country(id)
+    fn realm_label(&self, id: RealmId) -> String {
+        self.realm(id)
             .map_or_else(|| id.to_string(), |c| format!("{} ({})", c.name, c.tag))
     }
 
     /// コマンドを適用する。失敗時は `self` を変更しない。
-    ///
-    /// `assets_dir` は [`Command::ReloadData`] でのみ使用する。
-    pub fn apply_command(
-        &mut self,
-        cmd: Command,
-        assets_dir: Option<&Path>,
-    ) -> Result<CommandResult, CommandError> {
+    pub fn apply_command(&mut self, cmd: SimCommand) -> Result<CommandResult, CommandError> {
         match cmd {
-            Command::SetOwner { state, country } => self.cmd_set_owner(state, country),
-            Command::SetController { province, country } => {
-                self.cmd_set_controller(province, country)
+            SimCommand::SetOwner { state, realm } => self.cmd_set_owner(state, realm),
+            SimCommand::SetController { province, realm } => {
+                self.cmd_set_controller(province, realm)
             }
-            Command::Annex { target, by } => self.cmd_annex(target, by),
-            Command::SetMapMode(mode) => {
-                self.map_mode = mode;
-                self.lookup_dirty = true;
-                Ok(CommandResult {
-                    events: vec![WorldEvent::MapModeChanged { mode }],
-                    message: format!("マップモードを {} に変更しました", mode.as_str()),
-                })
-            }
-            Command::ReloadData => {
-                let dir = assets_dir.ok_or(CommandError::AssetsDirRequired)?;
-                let events = self.reload_from_dir(dir)?;
-                Ok(CommandResult {
-                    events,
-                    message: "データを再読み込みしました".to_string(),
-                })
-            }
-            Command::AdvanceTicks(n) => self.cmd_advance_ticks(n),
-            Command::SetSpeed(speed) => self.cmd_set_speed(speed),
-            Command::SetPaused(paused) => Ok(self.set_paused(paused)),
-            Command::TogglePause => {
-                let paused = !self.clock.paused;
-                Ok(self.set_paused(paused))
-            }
+            SimCommand::Annex { target, by } => self.cmd_annex(target, by),
+            SimCommand::SetParent { realm, parent } => self.cmd_set_parent(realm, parent),
         }
     }
 
-    // 時間系コマンドは描画色を変えないため dirty フラグは立てない。
-    fn cmd_advance_ticks(&mut self, n: u32) -> Result<CommandResult, CommandError> {
-        if n > MAX_ADVANCE_TICKS {
-            return Err(CommandError::TickCountTooLarge {
-                requested: n,
-                max: MAX_ADVANCE_TICKS,
-            });
-        }
-        if n == 0 {
-            return Ok(CommandResult {
-                events: Vec::new(),
-                message: "0 ティック (変更なし)".to_string(),
-            });
-        }
-        let old_days = self.clock.total_days();
-        self.clock.tick = self.clock.tick.saturating_add(u64::from(n));
-        let new_days = self.clock.total_days();
-
-        let mut events = Vec::new();
-        for d in (old_days + 1)..=new_days {
-            let (year, month, day) = GameClock::days_to_ymd(self.clock.start_year, d);
-            events.push(WorldEvent::DayChanged { year, month, day });
-            if day == 1 {
-                events.push(WorldEvent::MonthChanged { year, month });
+    fn cmd_set_parent(
+        &mut self,
+        realm: RealmId,
+        parent: Option<RealmId>,
+    ) -> Result<CommandResult, CommandError> {
+        self.check_realm(realm)?;
+        if let Some(parent) = parent {
+            self.check_realm(parent)?;
+            if parent == realm {
+                return Err(CommandError::SelfParent(realm));
+            }
+            // `parent` の祖先に `realm` がいれば、`realm -> parent` を足すと輪になる。
+            let mut cur = parent;
+            for _ in 0..self.realms.len() {
+                match self.realm(cur).and_then(|r| r.parent) {
+                    Some(up) if up == realm => {
+                        return Err(CommandError::ParentCycle { realm, parent });
+                    }
+                    Some(up) => cur = up,
+                    None => break,
+                }
             }
         }
-        events.push(WorldEvent::TickAdvanced {
-            tick: self.clock.tick,
-        });
+
+        let old_parent = self.realms[realm.0 as usize].parent;
+        if old_parent == parent {
+            return Ok(CommandResult {
+                events: Vec::new(),
+                message: format!("{} の宗主は既に同じです (変更なし)", self.realm_label(realm)),
+            });
+        }
+        self.realms[realm.0 as usize].parent = parent;
+        self.lookup_dirty = true;
+        let describe = |w: &World, p: Option<RealmId>| {
+            p.map_or_else(|| "独立".to_string(), |p| w.realm_label(p))
+        };
         Ok(CommandResult {
-            events,
             message: format!(
-                "{} ティック進めました → {}",
-                n,
-                self.clock.format_datetime()
+                "{} の宗主を {} → {} に変更しました",
+                self.realm_label(realm),
+                describe(self, old_parent),
+                describe(self, parent)
             ),
+            events: vec![WorldEvent::RealmParentChanged {
+                realm,
+                old_parent,
+                new_parent: parent,
+            }],
         })
-    }
-
-    fn cmd_set_speed(&mut self, speed: u8) -> Result<CommandResult, CommandError> {
-        if !(MIN_SPEED..=MAX_SPEED).contains(&speed) {
-            return Err(CommandError::InvalidSpeed(speed));
-        }
-        if self.clock.speed == speed {
-            return Ok(CommandResult {
-                events: Vec::new(),
-                message: format!("速度は既に {speed} です (変更なし)"),
-            });
-        }
-        self.clock.speed = speed;
-        Ok(CommandResult {
-            events: vec![WorldEvent::SpeedChanged { speed }],
-            message: format!("速度を {speed} に変更しました"),
-        })
-    }
-
-    fn set_paused(&mut self, paused: bool) -> CommandResult {
-        if self.clock.paused == paused {
-            return CommandResult {
-                events: Vec::new(),
-                message: format!(
-                    "既に{}です (変更なし)",
-                    if paused { "一時停止中" } else { "再生中" }
-                ),
-            };
-        }
-        self.clock.paused = paused;
-        CommandResult {
-            events: vec![WorldEvent::PauseChanged { paused }],
-            message: if paused { "一時停止しました" } else { "再生を開始しました" }.to_string(),
-        }
     }
 
     fn cmd_set_owner(
         &mut self,
         state: StateId,
-        country: CountryId,
+        realm: RealmId,
     ) -> Result<CommandResult, CommandError> {
         self.check_state(state)?;
-        self.check_country(country)?;
+        self.check_realm(realm)?;
 
         let old_owner = self.states[state.0 as usize].owner;
-        if old_owner == country {
+        if old_owner == realm {
             return Ok(CommandResult {
                 events: Vec::new(),
                 message: format!(
                     "ステート {} は既に {} の所有です (変更なし)",
                     self.states[state.0 as usize].name,
-                    self.country_label(country)
+                    self.realm_label(realm)
                 ),
             });
         }
@@ -208,19 +170,19 @@ impl World {
         let mut events = vec![WorldEvent::StateOwnerChanged {
             state,
             old_owner,
-            new_owner: country,
+            new_owner: realm,
         }];
         let st = &mut self.states[state.0 as usize];
-        st.owner = country;
-        // 旧所有国が占領していたプロヴィンスのみ連動。第三国占領中は維持する。
+        st.owner = realm;
+        // 旧所有国が占領していた陸地プロヴィンスのみ連動。第三国占領中は維持する。
         for pid in &st.provinces {
             let prov = &mut self.provinces[pid.0 as usize];
-            if prov.controller == old_owner {
-                prov.controller = country;
+            if prov.kind == ProvinceKind::Land && prov.controller == Some(old_owner) {
+                prov.controller = Some(realm);
                 events.push(WorldEvent::ProvinceControllerChanged {
                     province: prov.id,
                     old_controller: old_owner,
-                    new_controller: country,
+                    new_controller: realm,
                 });
             }
         }
@@ -231,8 +193,8 @@ impl World {
             message: format!(
                 "ステート {} の所有国を {} → {} に変更しました (連動したプロヴィンス: {})",
                 self.states[state.0 as usize].name,
-                self.country_label(old_owner),
-                self.country_label(country),
+                self.realm_label(old_owner),
+                self.realm_label(realm),
                 linked
             ),
             events,
@@ -242,46 +204,46 @@ impl World {
     fn cmd_set_controller(
         &mut self,
         province: ProvinceId,
-        country: CountryId,
+        realm: RealmId,
     ) -> Result<CommandResult, CommandError> {
         self.check_province(province)?;
-        self.check_country(country)?;
+        self.check_realm(realm)?;
 
         let prov = &mut self.provinces[province.0 as usize];
-        let old_controller = prov.controller;
-        if old_controller == country {
+        let old_controller = prov.controller.unwrap_or(RealmId(0));
+        if prov.controller == Some(realm) {
             return Ok(CommandResult {
                 events: Vec::new(),
                 message: format!("プロヴィンス {} は既に占領済みです (変更なし)", prov.name),
             });
         }
-        prov.controller = country;
+        prov.controller = Some(realm);
         let name = prov.name.clone();
         self.lookup_dirty = true;
         Ok(CommandResult {
             events: vec![WorldEvent::ProvinceControllerChanged {
                 province,
                 old_controller,
-                new_controller: country,
+                new_controller: realm,
             }],
             message: format!(
                 "プロヴィンス {} の占領国を {} → {} に変更しました",
                 name,
-                self.country_label(old_controller),
-                self.country_label(country)
+                self.realm_label(old_controller),
+                self.realm_label(realm)
             ),
         })
     }
 
     fn cmd_annex(
         &mut self,
-        target: CountryId,
-        by: CountryId,
+        target: RealmId,
+        by: RealmId,
     ) -> Result<CommandResult, CommandError> {
-        self.check_country(target)?;
-        self.check_country(by)?;
+        self.check_realm(target)?;
+        self.check_realm(by)?;
         if target == by {
-            return Err(CommandError::SameCountry(target));
+            return Err(CommandError::SameRealm(target));
         }
 
         let mut states_transferred = 0;
@@ -290,8 +252,12 @@ impl World {
             states_transferred += 1;
         }
         let mut provinces_transferred = 0;
-        for prov in self.provinces.iter_mut().filter(|p| p.controller == target) {
-            prov.controller = by;
+        for prov in self
+            .provinces
+            .iter_mut()
+            .filter(|p| p.kind == ProvinceKind::Land && p.controller == Some(target))
+        {
+            prov.controller = Some(by);
             provinces_transferred += 1;
         }
         self.lookup_dirty = true;
@@ -299,12 +265,12 @@ impl World {
         Ok(CommandResult {
             message: format!(
                 "{} が {} を併合しました (ステート {} / プロヴィンス {})",
-                self.country_label(by),
-                self.country_label(target),
+                self.realm_label(by),
+                self.realm_label(target),
                 states_transferred,
                 provinces_transferred
             ),
-            events: vec![WorldEvent::CountryAnnexed {
+            events: vec![WorldEvent::RealmAnnexed {
                 target,
                 by,
                 states_transferred,
@@ -323,28 +289,27 @@ mod tests {
     fn set_owner_links_controller_but_keeps_third_party_occupation() {
         let mut w = sample_world();
         // 州1 = {P1, P2}、AAA(1) 所有。P2 は BBB(2) が占領中。
-        w.provinces[2].controller = CountryId(2);
+        w.provinces[2].controller = Some(RealmId(2));
         w.lookup_dirty = false;
         let r = w
             .apply_command(
-                Command::SetOwner {
+                SimCommand::SetOwner {
                     state: StateId(1),
-                    country: CountryId(3),
+                    realm: RealmId(3),
                 },
-                None,
             )
             .unwrap();
-        assert_eq!(w.states[1].owner, CountryId(3));
-        assert_eq!(w.provinces[1].controller, CountryId(3)); // 連動
-        assert_eq!(w.provinces[2].controller, CountryId(2)); // 占領維持
+        assert_eq!(w.states[1].owner, RealmId(3));
+        assert_eq!(w.provinces[1].controller, Some(RealmId(3))); // 連動
+        assert_eq!(w.provinces[2].controller, Some(RealmId(2))); // 占領維持
         assert!(w.lookup_dirty);
         assert_eq!(r.events.len(), 2);
         assert_eq!(
             r.events[0],
             WorldEvent::StateOwnerChanged {
                 state: StateId(1),
-                old_owner: CountryId(1),
-                new_owner: CountryId(3)
+                old_owner: RealmId(1),
+                new_owner: RealmId(3)
             }
         );
     }
@@ -354,20 +319,19 @@ mod tests {
         let mut w = sample_world();
         let e = |w: &mut World, s, c| {
             w.apply_command(
-                Command::SetOwner {
+                SimCommand::SetOwner {
                     state: StateId(s),
-                    country: CountryId(c),
+                    realm: RealmId(c),
                 },
-                None,
             )
             .unwrap_err()
         };
         assert!(matches!(e(&mut w, 0, 1), CommandError::ReservedState));
         assert!(matches!(e(&mut w, 9, 1), CommandError::UnknownState(_)));
-        assert!(matches!(e(&mut w, 1, 0), CommandError::ReservedCountry));
-        assert!(matches!(e(&mut w, 1, 9), CommandError::UnknownCountry(_)));
+        assert!(matches!(e(&mut w, 1, 0), CommandError::ReservedRealm));
+        assert!(matches!(e(&mut w, 1, 9), CommandError::UnknownRealm(_)));
         // 失敗時は無変更
-        assert_eq!(w.states[1].owner, CountryId(1));
+        assert_eq!(w.states[1].owner, RealmId(1));
     }
 
     #[test]
@@ -376,35 +340,32 @@ mod tests {
         w.lookup_dirty = false;
         let r = w
             .apply_command(
-                Command::SetController {
+                SimCommand::SetController {
                     province: ProvinceId(1),
-                    country: CountryId(2),
+                    realm: RealmId(2),
                 },
-                None,
             )
             .unwrap();
-        assert_eq!(w.provinces[1].controller, CountryId(2));
+        assert_eq!(w.provinces[1].controller, Some(RealmId(2)));
         assert!(w.lookup_dirty);
         assert_eq!(r.events.len(), 1);
         assert!(matches!(
             w.apply_command(
-                Command::SetController {
+                SimCommand::SetController {
                     province: ProvinceId(0),
-                    country: CountryId(2)
-                },
-                None
+                    realm: RealmId(2)
+                }
             ),
             Err(CommandError::ReservedProvince)
         ));
         assert!(matches!(
             w.apply_command(
-                Command::SetController {
+                SimCommand::SetController {
                     province: ProvinceId(1),
-                    country: CountryId(0)
-                },
-                None
+                    realm: RealmId(0)
+                }
             ),
-            Err(CommandError::ReservedCountry)
+            Err(CommandError::ReservedRealm)
         ));
     }
 
@@ -412,68 +373,197 @@ mod tests {
     fn annex() {
         let mut w = sample_world();
         // P1 は AAA 所有だが BBB が占領、P3 は BBB 所有。BBB(2) を CCC(3) が併合。
-        w.provinces[1].controller = CountryId(2);
+        w.provinces[1].controller = Some(RealmId(2));
         let r = w
             .apply_command(
-                Command::Annex {
-                    target: CountryId(2),
-                    by: CountryId(3),
+                SimCommand::Annex {
+                    target: RealmId(2),
+                    by: RealmId(3),
                 },
-                None,
             )
             .unwrap();
-        assert_eq!(w.states[2].owner, CountryId(3));
-        assert_eq!(w.provinces[1].controller, CountryId(3));
-        assert_eq!(w.provinces[3].controller, CountryId(3));
+        assert_eq!(w.states[2].owner, RealmId(3));
+        assert_eq!(w.provinces[1].controller, Some(RealmId(3)));
+        assert_eq!(w.provinces[3].controller, Some(RealmId(3)));
         assert_eq!(
             r.events,
-            vec![WorldEvent::CountryAnnexed {
-                target: CountryId(2),
-                by: CountryId(3),
+            vec![WorldEvent::RealmAnnexed {
+                target: RealmId(2),
+                by: RealmId(3),
                 states_transferred: 1,
                 provinces_transferred: 2
             }]
         );
         assert!(matches!(
             w.apply_command(
-                Command::Annex {
-                    target: CountryId(1),
-                    by: CountryId(1)
-                },
-                None
+                SimCommand::Annex {
+                    target: RealmId(1),
+                    by: RealmId(1)
+                }
             ),
-            Err(CommandError::SameCountry(_))
+            Err(CommandError::SameRealm(_))
         ));
         assert!(matches!(
             w.apply_command(
-                Command::Annex {
-                    target: CountryId(0),
-                    by: CountryId(1)
-                },
-                None
+                SimCommand::Annex {
+                    target: RealmId(0),
+                    by: RealmId(1)
+                }
             ),
-            Err(CommandError::ReservedCountry)
+            Err(CommandError::ReservedRealm)
         ));
     }
 
+    fn set_parent(w: &mut World, realm: u16, parent: Option<u16>) -> Result<CommandResult, CommandError> {
+        w.apply_command(SimCommand::SetParent {
+            realm: RealmId(realm),
+            parent: parent.map(RealmId),
+        })
+    }
+
     #[test]
-    fn map_mode_and_reload_requires_dir() {
+    fn set_parent_sets_clears_and_reports_events() {
         let mut w = sample_world();
         w.lookup_dirty = false;
-        let r = w
-            .apply_command(Command::SetMapMode(MapMode::State), None)
-            .unwrap();
-        assert_eq!(w.map_mode, MapMode::State);
-        assert!(w.lookup_dirty);
+        let r = set_parent(&mut w, 2, Some(1)).unwrap();
+        assert_eq!(w.realms[2].parent, Some(RealmId(1)));
+        assert!(w.lookup_dirty, "国家モードの色が変わるので LUT 再生成が必要");
         assert_eq!(
             r.events,
-            vec![WorldEvent::MapModeChanged {
-                mode: MapMode::State
+            vec![WorldEvent::RealmParentChanged {
+                realm: RealmId(2),
+                old_parent: None,
+                new_parent: Some(RealmId(1)),
             }]
         );
+        assert!(r.message.contains("Beta") && r.message.contains("Alpha"), "{}", r.message);
+
+        // 3 段目 (CCC -> BBB -> AAA)。
+        set_parent(&mut w, 3, Some(2)).unwrap();
+        assert_eq!(w.top_realm(RealmId(3)), RealmId(1));
+
+        // 同じ指定は変更なし (イベントなし・dirty も立てない)。
+        w.lookup_dirty = false;
+        let r = set_parent(&mut w, 3, Some(2)).unwrap();
+        assert!(r.events.is_empty());
+        assert!(!w.lookup_dirty);
+
+        // 付け替えと独立化。
+        let r = set_parent(&mut w, 3, Some(1)).unwrap();
+        assert_eq!(
+            r.events,
+            vec![WorldEvent::RealmParentChanged {
+                realm: RealmId(3),
+                old_parent: Some(RealmId(2)),
+                new_parent: Some(RealmId(1)),
+            }]
+        );
+        let r = set_parent(&mut w, 3, None).unwrap();
+        assert_eq!(w.realms[3].parent, None);
+        assert!(r.message.contains("独立"), "{}", r.message);
+        assert_eq!(w.top_realm(RealmId(3)), RealmId(3));
+    }
+
+    #[test]
+    fn set_parent_rejects_self_cycles_and_invalid_ids_without_changing_the_world() {
+        let mut w = sample_world();
+        set_parent(&mut w, 2, Some(1)).unwrap(); // BBB -> AAA
+        set_parent(&mut w, 3, Some(2)).unwrap(); // CCC -> BBB -> AAA
+        let before = format!("{w:?}");
+
         assert!(matches!(
-            w.apply_command(Command::ReloadData, None),
-            Err(CommandError::AssetsDirRequired)
+            set_parent(&mut w, 1, Some(1)),
+            Err(CommandError::SelfParent(RealmId(1)))
         ));
+        // 直接の輪 (AAA <-> BBB) と、3 段の輪 (AAA -> CCC -> BBB -> AAA)。
+        assert!(matches!(
+            set_parent(&mut w, 1, Some(2)),
+            Err(CommandError::ParentCycle { realm: RealmId(1), parent: RealmId(2) })
+        ));
+        assert!(matches!(
+            set_parent(&mut w, 1, Some(3)),
+            Err(CommandError::ParentCycle { realm: RealmId(1), parent: RealmId(3) })
+        ));
+        assert!(matches!(
+            set_parent(&mut w, 2, Some(3)),
+            Err(CommandError::ParentCycle { .. })
+        ));
+        assert!(matches!(set_parent(&mut w, 0, Some(1)), Err(CommandError::ReservedRealm)));
+        assert!(matches!(set_parent(&mut w, 1, Some(0)), Err(CommandError::ReservedRealm)));
+        assert!(matches!(set_parent(&mut w, 9, Some(1)), Err(CommandError::UnknownRealm(_))));
+        assert!(matches!(set_parent(&mut w, 1, Some(9)), Err(CommandError::UnknownRealm(_))));
+        assert_eq!(format!("{w:?}"), before, "失敗したコマンドは World を変更しない");
+
+        // 独立化 (None) は常に通る。
+        assert!(set_parent(&mut w, 2, None).is_ok());
+    }
+
+    #[test]
+    fn non_land_provinces_and_states_reject_set_controller_and_set_owner() {
+        let mut w = sample_world();
+        w.provinces.push(crate::types::Province {
+            id: ProvinceId(4),
+            name: "Sea4".into(),
+            rgb: [4, 4, 4],
+            kind: ProvinceKind::Sea,
+            state_id: None,
+            controller: None,
+        });
+        w.provinces.push(crate::types::Province {
+            id: ProvinceId(5),
+            name: "Lake5".into(),
+            rgb: [5, 5, 5],
+            kind: ProvinceKind::Lake,
+            state_id: None,
+            controller: None,
+        });
+        w.provinces.push(crate::types::Province {
+            id: ProvinceId(6),
+            name: "Alps6".into(),
+            rgb: [6, 6, 6],
+            kind: ProvinceKind::Impassable,
+            state_id: Some(StateId(3)),
+            controller: None,
+        });
+        w.states.push(crate::types::State {
+            id: StateId(3),
+            name: "ImpassableOnly".into(),
+            owner: RealmId(1),
+            color: [30, 30, 30],
+            provinces: vec![ProvinceId(6)],
+        });
+        let before = format!("{w:?}");
+
+        for (pid, expected_kind) in [
+            (4, ProvinceKind::Sea),
+            (5, ProvinceKind::Lake),
+            (6, ProvinceKind::Impassable),
+        ] {
+            let err = w
+                .apply_command(SimCommand::SetController {
+                    province: ProvinceId(pid),
+                    realm: RealmId(2),
+                })
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    CommandError::NonLandProvince {
+                        province,
+                        kind
+                    } if province == ProvinceId(pid) && kind == expected_kind
+                ),
+                "{err}"
+            );
+        }
+
+        let err = w
+            .apply_command(SimCommand::SetOwner {
+                state: StateId(3),
+                realm: RealmId(2),
+            })
+            .unwrap_err();
+        assert!(matches!(err, CommandError::NonLandState(StateId(3))), "{err}");
+        assert_eq!(format!("{w:?}"), before);
     }
 }

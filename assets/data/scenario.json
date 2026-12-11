@@ -1,0 +1,6 @@
+{
+  "start": { "year": 1936, "month": 1, "day": 1, "hour": 0 },
+  "tick_unit": "hour",
+  "calendar": { "month_days": [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31], "month_names": null },
+  "labels": { "realm": "国家", "state": "地方", "province": "県" }
+}

@@ -2,14 +2,15 @@
 //!
 //! - GPU リソース ([`MapGpu`]) は `egui_wgpu::Renderer::callback_resources` に 1 つだけ保持し、
 //!   フレーム間で再利用する。
-//! - ID テクスチャは `world.id_texture_dirty`、3 つの LUT は `world.lookup_dirty` が立っているときだけ
-//!   [`sync_world`] で転送し、転送後にフラグを下ろす。パン・ズーム・ホバー・アイドルでは
-//!   64 bytes の uniform バッファ以外は一切転送しない。
+//! - ID テクスチャは `world.id_texture_dirty`、3 つの LUT は `world.lookup_dirty` が立っているか、
+//!   アプリが保持するマップモードが最後に転送した LUT のモードと違うときだけ [`sync_world`] で転送し、
+//!   転送後にフラグを下ろす (マップモードは `World` の外にあるので、モード変更の検知は `MapGpu` が持つ)。
+//!   パン・ズーム・ホバー・アイドルでは 64 bytes の uniform バッファ以外は一切転送しない。
 //! - 実際の描画は [`MapCallback`] (`egui_wgpu::CallbackTrait`) が CentralPanel の矩形へ行う。
 
 use eframe::egui;
 use eframe::egui_wgpu::{self, wgpu};
-use gsg_core::{World, LUT_HEIGHT, LUT_WIDTH};
+use gsg_core::{MapMode, World, LUT_HEIGHT, LUT_WIDTH};
 
 use crate::camera::Camera2D;
 
@@ -94,9 +95,12 @@ pub struct MapGpu {
     primary_lut: wgpu::Texture,
     secondary_lut: wgpu::Texture,
     hierarchy_lut: wgpu::Texture,
+    flags_lut: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     srgb_target: bool,
     stats: GpuStats,
+    /// 最後に転送した primary LUT のマップモード (`None` = 未転送)。
+    lut_mode: Option<MapMode>,
 }
 
 fn lut_extent() -> wgpu::Extent3d {
@@ -189,6 +193,7 @@ impl MapGpu {
                 texture_entry(2, float),
                 texture_entry(3, float),
                 texture_entry(4, uint),
+                texture_entry(5, uint),
             ],
         });
 
@@ -246,12 +251,14 @@ impl MapGpu {
             create_texture(device, "gsg secondary_lut", lut_extent(), wgpu::TextureFormat::Rgba8Unorm);
         let hierarchy_lut =
             create_texture(device, "gsg hierarchy_lut", lut_extent(), wgpu::TextureFormat::Rgba16Uint);
+        let flags_lut =
+            create_texture(device, "gsg flags_lut", lut_extent(), wgpu::TextureFormat::R8Uint);
 
         let bind_group = Self::make_bind_group(
             device,
             &bind_group_layout,
             &uniform_buffer,
-            [&id_tex, &primary_lut, &secondary_lut, &hierarchy_lut],
+            [&id_tex, &primary_lut, &secondary_lut, &hierarchy_lut, &flags_lut],
         );
 
         Self {
@@ -262,9 +269,11 @@ impl MapGpu {
             primary_lut,
             secondary_lut,
             hierarchy_lut,
+            flags_lut,
             bind_group,
             srgb_target: target_format.is_srgb(),
             stats: GpuStats::default(),
+            lut_mode: None,
         }
     }
 
@@ -272,7 +281,7 @@ impl MapGpu {
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         uniform_buffer: &wgpu::Buffer,
-        textures: [&wgpu::Texture; 4],
+        textures: [&wgpu::Texture; 5],
     ) -> wgpu::BindGroup {
         let views = textures.map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()));
         let mut entries = vec![wgpu::BindGroupEntry {
@@ -295,12 +304,23 @@ impl MapGpu {
             device,
             &self.bind_group_layout,
             &self.uniform_buffer,
-            [&self.id_tex, &self.primary_lut, &self.secondary_lut, &self.hierarchy_lut],
+            [
+                &self.id_tex,
+                &self.primary_lut,
+                &self.secondary_lut,
+                &self.hierarchy_lut,
+                &self.flags_lut,
+            ],
         );
     }
 
-    /// dirty フラグに応じて ID テクスチャ / LUT を転送し、フラグを下ろす。
-    fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &mut World) {
+    /// LUT を再転送する必要があるか (`World` の dirty フラグ、またはマップモード変更)。
+    fn lut_needs_upload(&self, world: &World, mode: MapMode) -> bool {
+        world.lookup_dirty || self.lut_mode != Some(mode)
+    }
+
+    /// dirty フラグ / マップモード変更に応じて ID テクスチャ / LUT を転送し、フラグを下ろす。
+    fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &mut World, mode: MapMode) {
         if world.id_texture_dirty {
             let (w, h) = (world.map_width, world.map_height);
             let expected = w as usize * h as usize;
@@ -333,14 +353,20 @@ impl MapGpu {
             world.id_texture_dirty = false;
         }
 
-        if world.lookup_dirty {
-            let primary = world.build_primary_lut();
-            let secondary = world.build_secondary_lut();
-            let hierarchy = world.build_hierarchy_lut();
-            write_texture(queue, &self.primary_lut, &primary, 4, lut_extent());
-            write_texture(queue, &self.secondary_lut, &secondary, 4, lut_extent());
-            write_texture(queue, &self.hierarchy_lut, bytemuck::cast_slice(&hierarchy), 8, lut_extent());
+        if self.lut_needs_upload(world, mode) {
+            let tables = world.build_lookup(mode);
+            write_texture(queue, &self.primary_lut, &tables.primary, 4, lut_extent());
+            write_texture(queue, &self.secondary_lut, &tables.secondary, 4, lut_extent());
+            write_texture(
+                queue,
+                &self.hierarchy_lut,
+                bytemuck::cast_slice(&tables.hierarchy),
+                8,
+                lut_extent(),
+            );
+            write_texture(queue, &self.flags_lut, &tables.flags, 1, lut_extent());
             self.stats.lut_upload_count += 1;
+            self.lut_mode = Some(mode);
             world.lookup_dirty = false;
         }
     }
@@ -352,15 +378,15 @@ pub fn init(render_state: &egui_wgpu::RenderState) {
     render_state.renderer.write().callback_resources.insert(gpu);
 }
 
-/// ワールドの dirty フラグを見て必要なときだけ GPU 転送する。転送統計を返す。
+/// ワールドの dirty フラグとアプリのマップモードを見て、必要なときだけ GPU 転送する。転送統計を返す。
 ///
 /// `queue.write_texture` はキューに積まれ、同フレームの egui 描画 submit より前に反映される。
-pub fn sync_world(render_state: &egui_wgpu::RenderState, world: &mut World) -> GpuStats {
+pub fn sync_world(render_state: &egui_wgpu::RenderState, world: &mut World, mode: MapMode) -> GpuStats {
     let mut renderer = render_state.renderer.write();
     match renderer.callback_resources.get_mut::<MapGpu>() {
         Some(gpu) => {
-            if world.id_texture_dirty || world.lookup_dirty {
-                gpu.sync(&render_state.device, &render_state.queue, world);
+            if world.id_texture_dirty || gpu.lut_needs_upload(world, mode) {
+                gpu.sync(&render_state.device, &render_state.queue, world, mode);
             }
             gpu.stats
         }
@@ -475,5 +501,51 @@ mod tests {
         assert_eq!(u.map_size, [100.0, 200.0]);
         assert_eq!(u.hovered_prov_id, 3);
         assert!((u.uv_per_px[1] - 1.0 / 800.0).abs() < 1e-7);
+    }
+
+    #[test]
+    fn bind_group_bindings_match_wgsl() {
+        let (module, _) = parse_and_validate();
+        let mut actual: Vec<(u32, String, naga::AddressSpace)> = module
+            .global_variables
+            .iter()
+            .filter_map(|(_, gv)| {
+                let b = gv.binding.as_ref()?;
+                assert_eq!(b.group, 0);
+                Some((b.binding, gv.name.clone().unwrap_or_default(), gv.space))
+            })
+            .collect();
+        actual.sort_by_key(|(b, _, _)| *b);
+        let expected = [
+            (0, "u", naga::AddressSpace::Uniform),
+            (1, "id_tex", naga::AddressSpace::Handle),
+            (2, "primary_lut", naga::AddressSpace::Handle),
+            (3, "secondary_lut", naga::AddressSpace::Handle),
+            (4, "hierarchy_lut", naga::AddressSpace::Handle),
+            (5, "flags_lut", naga::AddressSpace::Handle),
+        ];
+        assert_eq!(actual.len(), expected.len());
+        for ((b, name, space), (eb, ename, espace)) in actual.iter().zip(expected) {
+            assert_eq!(*b, eb);
+            assert_eq!(name, ename);
+            assert_eq!(*space, espace);
+        }
+        // flags_lut のテクスチャ型が texture_2d<u32> であること。
+        let (_, flags_gv) = module
+            .global_variables
+            .iter()
+            .find(|(_, gv)| gv.name.as_deref() == Some("flags_lut"))
+            .unwrap();
+        assert!(matches!(
+            module.types[flags_gv.ty].inner,
+            naga::TypeInner::Image {
+                dim: naga::ImageDimension::D2,
+                class: naga::ImageClass::Sampled {
+                    kind: naga::ScalarKind::Uint,
+                    multi: false,
+                },
+                ..
+            }
+        ));
     }
 }

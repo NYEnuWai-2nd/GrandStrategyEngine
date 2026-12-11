@@ -13,9 +13,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gsg_core::{
-    autocomplete_candidates, help_text, parse_console_line, AdjacencyGraph, Command, CommandError,
-    CommandResult, ConsoleAction, CountryId, EdgeKind, LoadError, MapMode, ParseError, PathResult,
-    Pathfinder, ProvinceId, StateId, World, WorldEvent, HIERARCHY_FLAG_OCCUPIED,
+    autocomplete_candidates, help_text, parse_console_line, AdjacencyGraph, CommandError,
+    CommandResult, ConsoleAction, EdgeKind, LoadError, MapMode, ParseError, PathResult, Pathfinder,
+    ProvinceId, ProvinceKind, Query, RealmId, SimCommand, StateId, World, WorldEvent,
+    HIERARCHY_FLAG_OCCUPIED, HIERARCHY_FLAG_SEA, MAX_ADVANCE_TICKS, PROVINCE_FLAG_LAKE,
+    PROVINCE_FLAG_SEA,
 };
 use serde_json::{json, Value};
 
@@ -31,18 +33,18 @@ fn load_real() -> World {
     World::load_from_dir(assets_dir()).expect("assets の読み込みに失敗")
 }
 
-fn cid(world: &World, tag: &str) -> CountryId {
+fn cid(world: &World, tag: &str) -> RealmId {
     world
-        .country_by_tag(tag)
+        .realm_by_tag(tag)
         .unwrap_or_else(|| panic!("国タグ {tag} がありません"))
 }
 
-/// 1 行をパースして実アセットを対象に適用する。
+/// 1 行をパースして実アセットを対象に適用する (`SimCommand` のみ。app 側コマンドは gsg-app のテストで扱う)。
 fn run(world: &mut World, line: &str) -> CommandResult {
     let action = parse_console_line(world, line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
     match action {
-        ConsoleAction::Command(cmd) => world
-            .apply_command(cmd, Some(&assets_dir()))
+        ConsoleAction::Sim(cmd) => world
+            .apply_command(cmd)
             .unwrap_or_else(|e| panic!("apply `{line}`: {e}")),
         other => panic!("コマンドを期待しましたが {other:?} でした: `{line}`"),
     }
@@ -116,8 +118,8 @@ fn real_assets_dimensions_and_counts() {
     assert_eq!(world.id_grid.len(), 2048 * 2048);
     assert_eq!(world.provinces.len(), 48); // 海 0 + 47 都道府県
     assert_eq!(world.states.len(), 9); // 海 0 + 8 地方
-    assert_eq!(world.countries.len(), 4); // NONE + EJP / WJP / KYU
-    assert_eq!(world.countries[0].tag, "NONE");
+    assert_eq!(world.realms.len(), 4); // NONE + EJP / WJP / KYU
+    assert_eq!(world.realms[0].tag, "NONE");
     assert_eq!(world.provinces[0].id, ProvinceId(0));
     assert_eq!(world.states[0].id, StateId(0));
     assert_eq!(world.sea_rgb, [18, 38, 64]);
@@ -146,7 +148,7 @@ fn real_assets_state_membership() {
     // 各都道府県の親ステートが所属リストと一致する。
     for state in world.states.iter().skip(1) {
         for pid in &state.provinces {
-            assert_eq!(world.provinces[pid.0 as usize].state_id, state.id);
+            assert_eq!(world.provinces[pid.0 as usize].state_id, Some(state.id));
         }
     }
 }
@@ -201,18 +203,18 @@ fn setcontroller_updates_state_and_luts() {
     let mut world = load_real();
     let ejp = cid(&world, "EJP");
     let wjp = cid(&world, "WJP");
-    let ejp_color = world.countries[ejp.0 as usize].color;
+    let ejp_color = world.realms[ejp.0 as usize].color;
 
     world.lookup_dirty = false;
     run(&mut world, "setcontroller 34 EJP");
 
     assert!(world.lookup_dirty);
     assert_eq!(world.province_owner(ProvinceId(34)), wjp);
-    assert_eq!(world.provinces[34].controller, ejp);
+    assert_eq!(world.provinces[34].controller, Some(ejp));
 
-    let primary = world.build_primary_lut();
+    let primary = world.build_primary_lut(MapMode::Country);
     assert_eq!(px(&primary, 34)[3], 255); // 占領斜線 ON
-    assert_eq!(&px(&primary, 34)[..3], &world.countries[wjp.0 as usize].color);
+    assert_eq!(&px(&primary, 34)[..3], &world.realms[wjp.0 as usize].color);
     assert_eq!(px(&primary, 35)[3], 0); // 未占領は斜線 OFF
 
     let secondary = world.build_secondary_lut();
@@ -237,10 +239,10 @@ fn setowner_keeps_third_party_occupation() {
 
     // 中国地方は九州の所有になるが、広島だけは東日本の占領が維持される。
     assert_eq!(world.state_owner(StateId(6)), kyu);
-    assert_eq!(world.provinces[34].controller, ejp);
+    assert_eq!(world.provinces[34].controller, Some(ejp));
     for id in [31u16, 32, 33, 35] {
         assert_eq!(world.province_owner(ProvinceId(id)), kyu);
-        assert_eq!(world.provinces[id as usize].controller, kyu);
+        assert_eq!(world.provinces[id as usize].controller, Some(kyu));
     }
 }
 
@@ -253,7 +255,7 @@ fn annex_transfers_states_and_provinces() {
     let result = run(&mut world, "annex WJP EJP");
     assert_eq!(
         result.events,
-        vec![WorldEvent::CountryAnnexed {
+        vec![WorldEvent::RealmAnnexed {
             target: wjp,
             by: ejp,
             states_transferred: 3,
@@ -266,13 +268,14 @@ fn annex_transfers_states_and_provinces() {
     }
     for province in world.provinces.iter().skip(1) {
         assert_ne!(
-            province.controller, wjp,
+            province.controller,
+            Some(wjp),
             "プロヴィンス {} が WJP 占領のまま",
             province.id
         );
     }
     for id in 24u16..=39 {
-        assert_eq!(world.provinces[id as usize].controller, ejp);
+        assert_eq!(world.provinces[id as usize].controller, Some(ejp));
     }
 }
 
@@ -281,19 +284,20 @@ fn map_modes_switch_lut_colors_and_hatching() {
     let mut world = load_real();
     let wjp = cid(&world, "WJP");
     run(&mut world, "setcontroller 34 EJP");
+    let before = format!("{world:?}");
 
+    // マップモードは World の外 (gsg-app) にあり、LUT 生成時に引数で渡す。
     let cases = [
         ("country", MapMode::Country),
         ("state", MapMode::State),
         ("province", MapMode::Province),
     ];
     for (name, mode) in cases {
-        run(&mut world, &format!("mapmode {name}"));
-        assert_eq!(world.map_mode, mode);
-        let primary = world.build_primary_lut();
+        assert_eq!(mode.as_str(), name);
+        let primary = world.build_lookup(mode).primary;
 
         let expected_rgb = match mode {
-            MapMode::Country => world.countries[wjp.0 as usize].color,
+            MapMode::Country => world.realms[wjp.0 as usize].color,
             MapMode::State => world.states[6].color,
             MapMode::Province => world.provinces[34].rgb,
         };
@@ -313,6 +317,7 @@ fn map_modes_switch_lut_colors_and_hatching() {
             );
         }
     }
+    assert_eq!(format!("{world:?}"), before, "LUT 生成で World は変化しない");
 }
 
 // ---------------------------------------------------------------------------
@@ -323,7 +328,6 @@ fn map_modes_switch_lut_colors_and_hatching() {
 fn antialiased_pixel_is_rejected_and_world_is_untouched() {
     let temp = TempAssets::new();
     let mut world = World::load_from_dir(temp.path()).unwrap();
-    world.map_mode = MapMode::Province;
     run(&mut world, "setcontroller 34 EJP");
     let before_debug = format!("{world:?}");
     let before_grid = world.id_grid.clone();
@@ -348,15 +352,13 @@ fn antialiased_pixel_is_rejected_and_world_is_untouched() {
 
     assert_eq!(format!("{world:?}"), before_debug);
     assert_eq!(world.id_grid, before_grid);
-    assert_eq!(world.map_mode, MapMode::Province);
-    assert_eq!(world.provinces[34].controller, cid(&world, "EJP"));
+    assert_eq!(world.provinces[34].controller, Some(cid(&world, "EJP")));
 }
 
 #[test]
 fn broken_json_reload_keeps_world_untouched() {
     let temp = TempAssets::new();
     let mut world = World::load_from_dir(temp.path()).unwrap();
-    world.map_mode = MapMode::State;
     let before_debug = format!("{world:?}");
     let before_grid = world.id_grid.clone();
 
@@ -368,30 +370,29 @@ fn broken_json_reload_keeps_world_untouched() {
 
     assert_eq!(format!("{world:?}"), before_debug);
     assert_eq!(world.id_grid, before_grid);
-    assert_eq!(world.map_mode, MapMode::State);
 }
 
 #[test]
-fn successful_reload_preserves_map_mode_and_marks_dirty() {
+fn successful_reload_preserves_tick_and_marks_dirty() {
     let temp = TempAssets::new();
     let mut world = World::load_from_dir(temp.path()).unwrap();
-    world.map_mode = MapMode::Province;
+    world.step_n(48).unwrap();
     world.id_texture_dirty = false;
     world.lookup_dirty = false;
 
     // 正常な変更(国の色)を加えた JSON を書き込む。
-    let countries_path = temp.path().join("data/countries.json");
-    let text = fs::read_to_string(&countries_path).unwrap();
+    let realms_path = temp.path().join("data/realms.json");
+    let text = fs::read_to_string(&realms_path).unwrap();
     let mut value: Value = serde_json::from_str(&text).unwrap();
     value[0]["color"] = json!([9, 8, 7]);
-    fs::write(&countries_path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+    fs::write(&realms_path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
 
     let events = world.reload_from_dir(temp.path()).unwrap();
     assert_eq!(events, vec![WorldEvent::WorldReloaded]);
-    assert_eq!(world.map_mode, MapMode::Province);
+    assert_eq!(world.clock().tick, 48);
     assert!(world.id_texture_dirty);
     assert!(world.lookup_dirty);
-    assert_eq!(world.countries[1].color, [9, 8, 7]);
+    assert_eq!(world.realms[1].color, [9, 8, 7]);
     assert_eq!(world.provinces.len(), 48);
 }
 
@@ -405,19 +406,13 @@ fn parser_accepts_all_commands_and_aliases() {
     let ejp = cid(&world, "EJP");
     let wjp = cid(&world, "WJP");
 
-    assert_eq!(parse_console_line(&world, "help").unwrap(), ConsoleAction::Help);
-    assert_eq!(parse_console_line(&world, "?").unwrap(), ConsoleAction::Help);
-    assert_eq!(parse_console_line(&world, "HELP").unwrap(), ConsoleAction::Help);
-    assert_eq!(parse_console_line(&world, "clear").unwrap(), ConsoleAction::Clear);
-    assert_eq!(parse_console_line(&world, "cls").unwrap(), ConsoleAction::Clear);
-    assert_eq!(parse_console_line(&world, "CLS").unwrap(), ConsoleAction::Clear);
     assert_eq!(
         parse_console_line(&world, "info").unwrap(),
-        ConsoleAction::Info(None)
+        ConsoleAction::Query(Query::Info(None))
     );
     assert_eq!(
         parse_console_line(&world, "info 34").unwrap(),
-        ConsoleAction::Info(Some(ProvinceId(34)))
+        ConsoleAction::Query(Query::Info(Some(ProvinceId(34))))
     );
 
     for line in [
@@ -429,9 +424,9 @@ fn parser_accepts_all_commands_and_aliases() {
     ] {
         assert_eq!(
             parse_console_line(&world, line).unwrap(),
-            ConsoleAction::Command(gsg_core::Command::SetOwner {
+            ConsoleAction::Sim(SimCommand::SetOwner {
                 state: StateId(6),
-                country: ejp
+                realm: ejp
             }),
             "line: {line}"
         );
@@ -444,9 +439,9 @@ fn parser_accepts_all_commands_and_aliases() {
     ] {
         assert_eq!(
             parse_console_line(&world, line).unwrap(),
-            ConsoleAction::Command(gsg_core::Command::SetController {
+            ConsoleAction::Sim(SimCommand::SetController {
                 province: ProvinceId(34),
-                country: ejp
+                realm: ejp
             }),
             "line: {line}"
         );
@@ -455,7 +450,7 @@ fn parser_accepts_all_commands_and_aliases() {
     for line in ["annex WJP EJP", "ANNEX wjp ejp", "  annex   WJP   EJP  "] {
         assert_eq!(
             parse_console_line(&world, line).unwrap(),
-            ConsoleAction::Command(gsg_core::Command::Annex {
+            ConsoleAction::Sim(SimCommand::Annex {
                 target: wjp,
                 by: ejp
             }),
@@ -463,28 +458,19 @@ fn parser_accepts_all_commands_and_aliases() {
         );
     }
 
-    for (line, mode) in [
-        ("mapmode country", MapMode::Country),
-        ("MAPMODE Country", MapMode::Country),
-        ("mapmode state", MapMode::State),
-        ("map_mode Province", MapMode::Province),
-        ("  map_mode   state  ", MapMode::State),
+    // 表示・再生制御コマンドはコア側パーサーでは未知のコマンド (gsg-app の 1 段目パーサーが処理する)。
+    for line in [
+        "help", "?", "clear", "cls", "mapmode state", "map_mode province", "reload", "pause",
+        "speed 3", "tick 5",
     ] {
-        assert_eq!(
-            parse_console_line(&world, line).unwrap(),
-            ConsoleAction::Command(gsg_core::Command::SetMapMode(mode)),
+        assert!(
+            matches!(
+                parse_console_line(&world, line),
+                Err(ParseError::UnknownCommand { .. })
+            ),
             "line: {line}"
         );
     }
-
-    assert_eq!(
-        parse_console_line(&world, "reload").unwrap(),
-        ConsoleAction::Command(gsg_core::Command::ReloadData)
-    );
-    assert_eq!(
-        parse_console_line(&world, "ReLoad").unwrap(),
-        ConsoleAction::Command(gsg_core::Command::ReloadData)
-    );
 }
 
 #[test]
@@ -541,7 +527,6 @@ fn parser_rejects_invalid_input() {
         "setcontroller 34",
         "annex",
         "annex WJP",
-        "mapmode",
     ] {
         assert!(
             matches!(
@@ -554,16 +539,10 @@ fn parser_rejects_invalid_input() {
 
     // 引数過剰。
     for line in [
-        "help x",
-        "? x",
-        "clear x",
-        "cls x",
-        "reload x",
         "info 1 2",
         "setowner 6 EJP x",
         "setcontroller 34 EJP x",
         "annex WJP EJP KYU",
-        "mapmode state x",
     ] {
         assert!(
             matches!(
@@ -591,52 +570,43 @@ fn parser_rejects_invalid_input() {
         );
     }
 
-    // 未知の国タグ・マップモード。
+    // 未知の国タグ。
     assert_eq!(
         parse_console_line(&world, "setowner 6 ZZZ"),
-        Err(ParseError::UnknownCountryTag("ZZZ".to_string()))
+        Err(ParseError::UnknownRealmTag("ZZZ".to_string()))
     );
     assert_eq!(
         parse_console_line(&world, "setcontroller 34 ZZZ"),
-        Err(ParseError::UnknownCountryTag("ZZZ".to_string()))
+        Err(ParseError::UnknownRealmTag("ZZZ".to_string()))
     );
     assert_eq!(
         parse_console_line(&world, "annex ZZZ EJP"),
-        Err(ParseError::UnknownCountryTag("ZZZ".to_string()))
+        Err(ParseError::UnknownRealmTag("ZZZ".to_string()))
     );
     assert_eq!(
         parse_console_line(&world, "annex WJP ZZZ"),
-        Err(ParseError::UnknownCountryTag("ZZZ".to_string()))
-    );
-    assert_eq!(
-        parse_console_line(&world, "mapmode terrain"),
-        Err(ParseError::UnknownMapMode("terrain".to_string()))
+        Err(ParseError::UnknownRealmTag("ZZZ".to_string()))
     );
 }
 
 #[test]
 fn autocomplete_first_token_offers_canonical_commands_only() {
     let world = load_real();
+    // コア側が返すのはシミュレーション / 問い合わせコマンドのみ (app 側の分は gsg-app が結合する)。
     let all = vec![
         "adj",
         "annex",
-        "clear",
-        "help",
         "info",
-        "mapmode",
         "path",
-        "pause",
-        "reload",
         "setcontroller",
         "setowner",
-        "speed",
-        "tick",
+        "setparent",
     ];
     assert_eq!(autocomplete_candidates(&world, ""), all);
     assert_eq!(autocomplete_candidates(&world, "   "), all);
     assert_eq!(
         autocomplete_candidates(&world, "se"),
-        vec!["setcontroller", "setowner"]
+        vec!["setcontroller", "setowner", "setparent"]
     );
     assert_eq!(
         autocomplete_candidates(&world, "setc"),
@@ -644,10 +614,9 @@ fn autocomplete_first_token_offers_canonical_commands_only() {
     );
     assert_eq!(
         autocomplete_candidates(&world, "s"),
-        vec!["setcontroller", "setowner", "speed"]
+        vec!["setcontroller", "setowner", "setparent"]
     );
-    assert_eq!(autocomplete_candidates(&world, "m"), vec!["mapmode"]);
-    assert_eq!(autocomplete_candidates(&world, "he"), vec!["help"]);
+    assert!(autocomplete_candidates(&world, "m").is_empty());
     assert!(autocomplete_candidates(&world, "zzz").is_empty());
 
     // エイリアスは第一候補としては返さない。
@@ -725,56 +694,23 @@ fn autocomplete_argument_positions() {
         vec!["annex WJP EJP", "annex WJP KYU", "annex WJP WJP"]
     );
 
-    // マップモード。
-    assert_eq!(
-        autocomplete_candidates(&world, "mapmode "),
-        vec![
-            "mapmode country",
-            "mapmode province",
-            "mapmode state"
-        ]
-    );
-    assert_eq!(
-        autocomplete_candidates(&world, "map_mode p"),
-        vec!["map_mode province"]
-    );
-    assert_eq!(
-        autocomplete_candidates(&world, "mapmode CO"),
-        vec!["mapmode country"]
-    );
-
     // 未知コマンド・過剰な引数位置は候補なし。
     assert!(autocomplete_candidates(&world, "foo ").is_empty());
-    assert!(autocomplete_candidates(&world, "reload ").is_empty());
-    assert!(autocomplete_candidates(&world, "help ").is_empty());
+    assert!(autocomplete_candidates(&world, "mapmode ").is_empty());
 }
 
 #[test]
-fn help_text_lists_canonical_commands_and_examples() {
+fn help_text_lists_core_commands_and_examples() {
     let help = help_text();
-    for command in [
-        "help",
-        "clear",
-        "info",
-        "setowner",
-        "setcontroller",
-        "annex",
-        "mapmode",
-        "reload",
-    ] {
+    for command in ["info", "setowner", "setcontroller", "annex", "adj", "path"] {
         assert!(help.contains(command), "help に {command} がありません");
     }
-    for example in [
-        "setowner 6 EJP",
-        "setcontroller 34 EJP",
-        "annex WJP EJP",
-        "mapmode state",
-        "reload",
-    ] {
+    for example in ["setowner 6 EJP", "setcontroller 34 EJP", "annex WJP EJP", "path 1 47"] {
         assert!(help.contains(example), "help に例 {example} がありません");
     }
     assert!(help.contains("set_owner") && help.contains("set_controller"));
-    assert!(help.contains("map_mode"));
+    // 表示・再生制御は gsg-app のヘルプ側。
+    assert!(!help.contains("mapmode") && !help.contains("reload"));
 }
 
 // ---------------------------------------------------------------------------
@@ -785,13 +721,15 @@ fn path_ids(result: &PathResult) -> Vec<u16> {
     result.provinces.iter().map(|p| p.0).collect()
 }
 
-/// `path ... same_owner` 相当の通行条件 (始点の controller と同じ県のみ通れる)。
+/// `path ... same_owner` 相当の通行条件 (始点の controller と同じ陸地県のみ通れる)。
 fn same_controller(world: &World, start: ProvinceId) -> impl Fn(ProvinceId) -> bool + '_ {
     let start_controller = world.provinces[start.0 as usize].controller;
     move |p: ProvinceId| {
-        world
-            .province(p)
-            .is_some_and(|province| province.controller == start_controller)
+        world.province(p).is_some_and(|province| {
+            province.kind == ProvinceKind::Land
+                && start_controller.is_some()
+                && province.controller == start_controller
+        })
     }
 }
 
@@ -847,29 +785,27 @@ fn dijkstra_cost(graph: &AdjacencyGraph, start: ProvinceId, goal: ProvinceId) ->
 #[test]
 fn real_clock_advance_hits_day_and_month_boundary_events() {
     let mut world = load_real();
-    assert!(world.clock().paused);
+    assert_eq!(world.clock().tick, 0);
     assert_eq!(world.clock().format_datetime(), "1936-01-01 00:00");
 
     // 1/31 23:00 (= 30 日 + 23 時間) まで進める。
-    let first = run(&mut world, "tick 743");
+    let first_events = world.step_n(743).unwrap();
     assert_eq!(world.clock().tick, 743);
     assert_eq!(world.clock().format_datetime(), "1936-01-31 23:00");
     // 1/2..=1/31 の 30 日分の DayChanged と最後の TickAdvanced のみ (月跨ぎなし)。
-    assert_eq!(first.events.len(), 31);
+    assert_eq!(first_events.len(), 31);
     assert_eq!(
-        first
-            .events
+        first_events
             .iter()
             .filter(|e| matches!(e, WorldEvent::DayChanged { .. }))
             .count(),
         30
     );
-    assert!(!first
-        .events
+    assert!(!first_events
         .iter()
         .any(|e| matches!(e, WorldEvent::MonthChanged { .. })));
     assert_eq!(
-        first.events.first(),
+        first_events.first(),
         Some(&WorldEvent::DayChanged {
             year: 1936,
             month: 1,
@@ -877,7 +813,7 @@ fn real_clock_advance_hits_day_and_month_boundary_events() {
         })
     );
     assert_eq!(
-        first.events.last(),
+        first_events.last(),
         Some(&WorldEvent::TickAdvanced { tick: 743 })
     );
 
@@ -885,11 +821,9 @@ fn real_clock_advance_hits_day_and_month_boundary_events() {
     world.lookup_dirty = false;
 
     // 23:00 -> 24:00 で日付と月が同時に替わる。
-    let second = world
-        .apply_command(Command::AdvanceTicks(1), None)
-        .unwrap();
+    let second = world.step();
     assert_eq!(
-        second.events,
+        second,
         vec![
             WorldEvent::DayChanged {
                 year: 1936,
@@ -907,6 +841,13 @@ fn real_clock_advance_hits_day_and_month_boundary_events() {
     assert_eq!(world.clock().total_days(), 31);
     // 時間進行はマップ描画の再転送フラグを立てない。
     assert!(!world.id_texture_dirty && !world.lookup_dirty);
+
+    // 上限超過は拒否され、時計は進まない。
+    assert!(matches!(
+        world.step_n(MAX_ADVANCE_TICKS + 1),
+        Err(CommandError::TickCountTooLarge { .. })
+    ));
+    assert_eq!(world.clock().tick, 744);
 }
 
 #[test]
@@ -915,11 +856,11 @@ fn japan_straits_link_hokkaido_to_okinawa_through_seam_pairs() {
     // コンソールの `path` パースから経路探索までの結合。
     assert_eq!(
         parse_console_line(&world, "path 1 47").unwrap(),
-        ConsoleAction::Path {
+        ConsoleAction::Query(Query::Path {
             from: ProvinceId(1),
             to: ProvinceId(47),
             same_owner: false
-        }
+        })
     );
 
     let mut pathfinder = Pathfinder::new();
@@ -994,18 +935,14 @@ fn unknown_adjacency_id_reload_rolls_back_clock_and_graph() {
     let mut world = World::load_from_dir(temp.path()).unwrap();
     let wjp = cid(&world, "WJP");
 
-    run(&mut world, "tick 100");
-    run(&mut world, "pause"); // 一時停止 -> 再生
-    run(&mut world, "speed 4");
+    world.step_n(100).unwrap();
     run(&mut world, "setcontroller 34 EJP");
     assert_eq!(world.clock().tick, 100);
-    assert!(!world.clock().paused);
-    assert_eq!(world.clock().speed, 4);
 
     let before_debug = format!("{world:?}");
     let before_clock = *world.clock();
     let before_adjacency = world.adjacency().clone();
-    let before_controllers: Vec<CountryId> =
+    let before_controllers: Vec<Option<RealmId>> =
         world.provinces.iter().map(|p| p.controller).collect();
     let adjacencies = temp.path().join("data/adjacencies.json");
 
@@ -1035,16 +972,6 @@ fn unknown_adjacency_id_reload_rolls_back_clock_and_graph() {
         );
     }
 
-    // `ReloadData` コマンド経由でも同じ検証エラーでロールバックする。
-    fs::write(&adjacencies, r#"[{"from":1,"to":48,"kind":"strait"}]"#).unwrap();
-    assert!(matches!(
-        world.apply_command(Command::ReloadData, Some(temp.path())),
-        Err(CommandError::Reload(
-            LoadError::UnknownAdjacencyProvince { .. }
-        ))
-    ));
-    assert_eq!(format!("{world:?}"), before_debug);
-
     // 正常なファイルならグラフだけが差し替わり、clock は引き継がれる。
     fs::write(&adjacencies, r#"[{"from":1,"to":3,"kind":"canal"}]"#).unwrap();
     assert_eq!(
@@ -1054,7 +981,7 @@ fn unknown_adjacency_id_reload_rolls_back_clock_and_graph() {
     assert_eq!(*world.clock(), before_clock);
     assert_ne!(world.adjacency(), &before_adjacency);
     assert_eq!(edge_kind(&world, 1, 3), Some(EdgeKind::Canal));
-    assert_eq!(world.provinces[34].controller, wjp, "リロードで占領は破棄");
+    assert_eq!(world.provinces[34].controller, Some(wjp), "リロードで占領は破棄");
 }
 
 #[test]
@@ -1064,7 +991,7 @@ fn same_owner_route_reroutes_then_breaks_after_setcontroller() {
     let kyu = cid(&world, "KYU");
     let mut pathfinder = Pathfinder::new();
 
-    assert_eq!(world.provinces[1].controller, ejp);
+    assert_eq!(world.provinces[1].controller, Some(ejp));
     let base = pathfinder
         .find_path(
             world.adjacency(),
@@ -1087,11 +1014,10 @@ fn same_owner_route_reroutes_then_breaks_after_setcontroller() {
     // 経路途中の秋田 (5) を九州が占領 -> 同一 controller の県だけを辿ると迂回する。
     world
         .apply_command(
-            Command::SetController {
+            SimCommand::SetController {
                 province: ProvinceId(5),
-                country: kyu,
+                realm: kyu,
             },
-            None,
         )
         .unwrap();
     let detour = pathfinder
@@ -1108,7 +1034,7 @@ fn same_owner_route_reroutes_then_breaks_after_setcontroller() {
     assert!(detour
         .provinces
         .iter()
-        .all(|p| world.provinces[p.0 as usize].controller == ejp));
+        .all(|p| world.provinces[p.0 as usize].controller == Some(ejp)));
     // フィルタなしなら幾何的に最短の元の経路のまま。
     assert_eq!(
         pathfinder
@@ -1122,11 +1048,10 @@ fn same_owner_route_reroutes_then_breaks_after_setcontroller() {
     // 北海道の唯一の出入口である青森 (2) を占領されると同一 controller では到達不可。
     world
         .apply_command(
-            Command::SetController {
+            SimCommand::SetController {
                 province: ProvinceId(2),
-                country: kyu,
+                realm: kyu,
             },
-            None,
         )
         .unwrap();
     assert!(pathfinder
@@ -1270,4 +1195,304 @@ fn wrap_x_synthetic_map_routes_through_the_seam() {
         .unwrap();
     assert_eq!(path_ids(&mirrored), vec![1, 20, 19]);
     assert!(mirrored.total_cost < 18 * seam.cost);
+}
+
+// ---------------------------------------------------------------------------
+// 6. Milestone 2.5 Step 2: Realm ツリー
+// ---------------------------------------------------------------------------
+
+#[test]
+fn real_assets_load_from_realms_json_without_parents_or_warnings() {
+    assert!(assets_dir().join("data/realms.json").is_file());
+    assert!(
+        !assets_dir().join("data/countries.json").exists(),
+        "日本地図アセットは realms.json へ移行済み"
+    );
+    let (world, warnings) = gsg_core::load_from_dir_with_warnings(assets_dir()).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(world.realms.len(), 4);
+    assert!(world.realms.iter().all(|r| r.parent.is_none()));
+    for r in world.realms.iter().skip(1) {
+        assert_eq!(world.top_realm(r.id), r.id);
+    }
+}
+
+#[test]
+fn legacy_countries_json_assets_still_load_and_match_realms_json() {
+    let temp = TempAssets::new();
+    fs::rename(
+        temp.path().join("data/realms.json"),
+        temp.path().join("data/countries.json"),
+    )
+    .unwrap();
+    let (legacy, warnings) = gsg_core::load_from_dir_with_warnings(temp.path()).unwrap();
+    assert_eq!(warnings.len(), 1, "非推奨警告: {warnings:?}");
+    let current = load_real();
+    assert_eq!(legacy.realms, current.realms);
+    assert_eq!(legacy.states, current.states);
+    assert_eq!(legacy.provinces, current.provinces);
+    assert_eq!(legacy.id_grid, current.id_grid);
+}
+
+#[test]
+fn setparent_makes_puppet_territory_suzerain_colored_and_rejects_cycles_on_real_map() {
+    let mut world = load_real();
+    let (ejp, wjp, kyu) = (cid(&world, "EJP"), cid(&world, "WJP"), cid(&world, "KYU"));
+    let color = |w: &World, id: RealmId| w.realms[id.0 as usize].color;
+
+    // 傀儡化前: 九州 (県 40..=47) は九州沖縄連合の色。
+    let lut = world.build_primary_lut(MapMode::Country);
+    assert_eq!(&px(&lut, 43)[..3], &color(&world, kyu));
+
+    world.lookup_dirty = false;
+    let r = run(&mut world, "setparent KYU WJP");
+    assert!(world.lookup_dirty);
+    assert_eq!(
+        r.events,
+        vec![WorldEvent::RealmParentChanged {
+            realm: kyu,
+            old_parent: None,
+            new_parent: Some(wjp),
+        }]
+    );
+    assert_eq!(world.top_realm(kyu), wjp);
+    assert!(world.same_top_realm(kyu, wjp));
+    assert!(!world.same_top_realm(kyu, ejp));
+    // 直接の所有者はそのまま KYU。国家モードの色だけが宗主 WJP の色になる。
+    assert_eq!(world.province_owner(ProvinceId(43)), kyu);
+    let lut = world.build_primary_lut(MapMode::Country);
+    for id in 40..=47u16 {
+        assert_eq!(&px(&lut, id)[..3], &color(&world, wjp), "県 {id}");
+        assert_eq!(px(&lut, id)[3], 0);
+    }
+    // ステート / プロヴィンスモードは階層の影響を受けない。
+    assert_eq!(
+        &px(&world.build_primary_lut(MapMode::State), 43)[..3],
+        &world.states[8].color
+    );
+    assert_eq!(
+        &px(&world.build_primary_lut(MapMode::Province), 43)[..3],
+        &world.provinces[43].rgb
+    );
+
+    // 宗主 WJP が傀儡 KYU の県を駐留 → 占領斜線なし。EJP が駐留 → 斜線あり。
+    run(&mut world, "setcontroller 43 WJP");
+    assert_eq!(px(&world.build_primary_lut(MapMode::Country), 43)[3], 0);
+    let hier = world.build_hierarchy_lut();
+    assert_eq!(hier[43 * 4 + 3] & HIERARCHY_FLAG_OCCUPIED, 0);
+    run(&mut world, "setcontroller 43 EJP");
+    let lut = world.build_primary_lut(MapMode::Country);
+    assert_eq!(px(&lut, 43)[3], 255);
+    assert_eq!(&px(&world.build_secondary_lut(), 43)[..3], &color(&world, ejp));
+    let hier = world.build_hierarchy_lut();
+    assert_eq!(hier[43 * 4 + 1], wjp.0, "owner 列は最上位 Realm");
+    assert_eq!(hier[43 * 4 + 2], ejp.0);
+    assert_eq!(hier[43 * 4 + 3] & HIERARCHY_FLAG_OCCUPIED, HIERARCHY_FLAG_OCCUPIED);
+
+    // 循環・自己参照は拒否され、World は変化しない。
+    let before = format!("{world:?}");
+    for line in ["setparent WJP KYU", "setparent KYU KYU"] {
+        let action = parse_console_line(&world, line).unwrap();
+        let ConsoleAction::Sim(cmd) = action else {
+            panic!("{line}")
+        };
+        let err = world.apply_command(cmd).unwrap_err();
+        assert!(
+            matches!(err, CommandError::ParentCycle { .. } | CommandError::SelfParent(_)),
+            "{line}: {err}"
+        );
+    }
+    assert_eq!(format!("{world:?}"), before);
+
+    // 独立に戻す。
+    run(&mut world, "setparent KYU none");
+    assert_eq!(world.top_realm(kyu), kyu);
+    let lut = world.build_primary_lut(MapMode::Country);
+    assert_eq!(&px(&lut, 47)[..3], &color(&world, kyu));
+}
+
+#[test]
+fn same_owner_path_filter_stays_direct_controller_equality_even_for_puppets() {
+    let mut world = load_real();
+    run(&mut world, "setparent KYU WJP");
+    // 近畿 (WJP) の大阪 27 と、九州 (KYU) の福岡 40 は同じ最上位だが、直接の controller は別。
+    let (wjp, kyu) = (cid(&world, "WJP"), cid(&world, "KYU"));
+    assert!(world.same_top_realm(
+        world.provinces[27].controller.unwrap(),
+        world.provinces[40].controller.unwrap()
+    ));
+    let same = same_controller(&world, ProvinceId(27));
+    assert!(same(ProvinceId(27)));
+    assert!(!same(ProvinceId(40)), "same_owner は直接一致のまま (same_top_realm にしない)");
+    assert_eq!(world.provinces[27].controller, Some(wjp));
+    assert_eq!(world.provinces[40].controller, Some(kyu));
+}
+
+/// `local_maps/hoi4_mod` (git 管理外・countries.json 形式) が互換読み込みでロードできること。
+/// ディレクトリが無い環境 (CI / クローン直後) ではスキップする。
+#[test]
+fn local_hoi4_mod_map_loads_through_legacy_countries_json() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local_maps/hoi4_mod");
+    if !dir.join("data").is_dir() {
+        eprintln!("skip: {} が無い", dir.display());
+        return;
+    }
+    let (world, warnings) = gsg_core::load_from_dir_with_warnings(&dir).expect("hoi4_mod を読み込めること");
+    if dir.join("data/realms.json").exists() {
+        assert!(warnings.is_empty());
+    } else {
+        assert!(warnings.iter().any(|w| w.contains("countries.json")), "{warnings:?}");
+    }
+    assert!(world.realms.len() > 100, "HoI4 の国数: {}", world.realms.len());
+    assert!(world.realms.iter().all(|r| r.parent.is_none()), "旧形式は常に独立");
+    assert!(world.provinces.len() > 1000);
+    assert_eq!(
+        world.id_grid.len(),
+        world.map_width as usize * world.map_height as usize
+    );
+    // 傀儡化も旧形式データの上でそのまま動く。
+    let mut world = world;
+    let a = RealmId(1);
+    let b = RealmId(2);
+    world
+        .apply_command(SimCommand::SetParent {
+            realm: b,
+            parent: Some(a),
+        })
+        .unwrap();
+    assert_eq!(world.top_realm(b), a);
+}
+
+// ---------------------------------------------------------------------------
+// 7. Milestone 2.5 Step 3: ProvinceKind (海・湖・通行不可)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn japan_path_1_to_47_matches_m2_exact_route_and_cost() {
+    let world = load_real();
+    let mut pathfinder = Pathfinder::new();
+    let result = pathfinder
+        .find_path(world.adjacency(), ProvinceId(1), ProvinceId(47), |p| {
+            world
+                .province(p)
+                .is_some_and(|q| q.kind == ProvinceKind::Land)
+        })
+        .expect("北海道 -> 沖縄");
+    assert_eq!(
+        path_ids(&result),
+        vec![1, 2, 5, 6, 15, 16, 17, 18, 26, 28, 33, 34, 35, 40, 43, 46, 47]
+    );
+    assert_eq!(result.total_cost, 12371);
+}
+
+#[test]
+fn synthetic_sea_lake_impassable_keeps_sea_edges_but_land_pathfinder_uses_strait() {
+    let temp = TempAssets::new();
+    let dir = temp.path();
+    fs::write(
+        dir.join("data/realms.json"),
+        r#"[{"tag":"AAA","name":"Alpha","color":[200,0,0]}]"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("data/states.json"),
+        r#"[{"id":1,"name":"S1","owner":"AAA","color":[10,10,10]}]"#,
+    )
+    .unwrap();
+    // 5x1: [P1(Land), P3(Sea), P2(Land), P4(Lake), P5(Impassable)]
+    fs::write(
+        dir.join("data/provinces.json"),
+        r#"{"sea_rgb":[0,0,255],"provinces":[
+            {"id":1,"name":"L1","rgb":[1,1,1],"state_id":1},
+            {"id":2,"name":"L2","rgb":[2,2,2],"state_id":1},
+            {"id":3,"name":"Sea","rgb":[3,3,3],"kind":"sea"},
+            {"id":4,"name":"Lake","rgb":[4,4,4],"kind":"lake"},
+            {"id":5,"name":"Peak","rgb":[5,5,5],"kind":"impassable"}]}"#,
+    )
+    .unwrap();
+    let mut img = image::RgbImage::new(5, 1);
+    for (x, rgb) in [
+        [1, 1, 1],
+        [3, 3, 3],
+        [2, 2, 2],
+        [4, 4, 4],
+        [5, 5, 5],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        img.put_pixel(x as u32, 0, image::Rgb(rgb));
+    }
+    img.save(dir.join("map/japan_provinces.png")).unwrap();
+    let _ = fs::remove_file(dir.join("data/adjacencies.json"));
+
+    let world = World::load_from_dir(dir).unwrap();
+    // 隣接グラフ自体には海 (P3) も含まれる (P1 - P3 - P2)。
+    let n1: Vec<u16> = world
+        .adjacency()
+        .neighbors(ProvinceId(1))
+        .iter()
+        .map(|e| e.to.0)
+        .collect();
+    assert_eq!(n1, vec![3]);
+
+    // 陸の経路探索は Land のみ通行可なので、海 (P3) を通って P1 -> P2 へは行けない。
+    let mut pf = Pathfinder::new();
+    let is_land = |p: ProvinceId| {
+        world
+            .province(p)
+            .is_some_and(|q| q.kind == ProvinceKind::Land)
+    };
+    assert!(pf.find_path(world.adjacency(), ProvinceId(1), ProvinceId(2), is_land).is_none());
+    assert!(pf.find_path(world.adjacency(), ProvinceId(1), ProvinceId(3), is_land).is_none());
+    assert!(pf.find_path(world.adjacency(), ProvinceId(2), ProvinceId(5), is_land).is_none());
+
+    // 海峡定義 (P1 <-> P2) を追加すると海峡経由で到達できる。
+    fs::write(
+        dir.join("data/adjacencies.json"),
+        r#"[{"from":1,"to":2,"kind":"strait"}]"#,
+    )
+    .unwrap();
+    let world = World::load_from_dir(dir).unwrap();
+    let res = pf
+        .find_path(world.adjacency(), ProvinceId(1), ProvinceId(2), |p| {
+            world
+                .province(p)
+                .is_some_and(|q| q.kind == ProvinceKind::Land)
+        })
+        .expect("海峡経由で到達できること");
+    assert_eq!(path_ids(&res), vec![1, 2]);
+}
+
+#[test]
+fn local_hoi4_mod_reconverted_with_sea_and_lake_loads_and_builds_luts() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local_maps/hoi4_mod");
+    if !dir.join("data/realms.json").is_file() {
+        eprintln!("skip: {} が無い (または未再変換)", dir.display());
+        return;
+    }
+    let (world, warnings) = gsg_core::load_from_dir_with_warnings(&dir).expect("再変換済み hoi4_mod をロードできること");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let land = world.provinces.iter().filter(|p| p.id.0 != 0 && p.kind == ProvinceKind::Land).count();
+    let sea = world.provinces.iter().filter(|p| p.id.0 != 0 && p.kind == ProvinceKind::Sea).count();
+    let lake = world.provinces.iter().filter(|p| p.id.0 != 0 && p.kind == ProvinceKind::Lake).count();
+    assert_eq!(land, 10_197);
+    assert_eq!(sea, 3_133);
+    assert_eq!(lake, 129);
+    assert_eq!(world.realms.len() - 1, 100);
+    assert_eq!(world.states.len() - 1, 1075);
+
+    let lut = world.build_lookup(MapMode::Country);
+    let first_sea = world.provinces.iter().find(|p| p.id.0 != 0 && p.kind == ProvinceKind::Sea).unwrap();
+    let first_lake = world.provinces.iter().find(|p| p.id.0 != 0 && p.kind == ProvinceKind::Lake).unwrap();
+    assert_eq!(lut.flags[first_sea.id.0 as usize], PROVINCE_FLAG_SEA);
+    assert_eq!(lut.flags[first_lake.id.0 as usize], PROVINCE_FLAG_SEA | PROVINCE_FLAG_LAKE);
+    assert_eq!(
+        lut.hierarchy[first_sea.id.0 as usize * 4 + 3] & HIERARCHY_FLAG_SEA,
+        HIERARCHY_FLAG_SEA
+    );
+    assert_eq!(
+        lut.hierarchy[first_lake.id.0 as usize * 4 + 3] & HIERARCHY_FLAG_SEA,
+        HIERARCHY_FLAG_SEA
+    );
 }

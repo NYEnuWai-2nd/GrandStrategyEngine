@@ -1,15 +1,19 @@
 //! [`World`] 本体、ピック、GPU 転送用 LUT 生成。
 //!
 //! ID `0` の予約ルール:
-//! - `ProvinceId(0)` = 海域/未定義 (`name: "海"`, `rgb: sea_rgb`, `state_id: StateId(0)`, `controller: CountryId(0)`)
-//! - `StateId(0)` = 海域ダミーステート (`owner: CountryId(0)`、`provinces` は空)
-//! - `CountryId(0)` = 無所属 (`tag: "NONE"`, `name: "無所属"`)
+//! - `ProvinceId(0)` = 海域/未定義 (`name: "海"`, `rgb: sea_rgb`, `state_id: StateId(0)`, `controller: RealmId(0)`)
+//! - `StateId(0)` = 海域ダミーステート (`owner: RealmId(0)`、`provinces` は空)
+//! - `RealmId(0)` = 無所属 (`tag: "NONE"`, `name: "無所属"`)
 
 use std::collections::HashMap;
 
 use crate::adjacency::AdjacencyGraph;
-use crate::clock::GameClock;
-use crate::types::{Country, CountryId, MapMode, Province, ProvinceId, State, StateId};
+use crate::clock::{GameClock, MAX_ADVANCE_TICKS};
+use crate::scenario::Scenario;
+use crate::types::{
+    CommandError, MapMode, Province, ProvinceId, ProvinceKind, Realm, RealmId, State, StateId,
+    WorldEvent,
+};
 
 /// LUT テクスチャの幅(固定)。座標は `(id % 256, id / 256)`。
 pub const LUT_WIDTH: usize = 256;
@@ -20,11 +24,18 @@ pub const LUT_ENTRIES: usize = LUT_WIDTH * LUT_HEIGHT;
 
 /// hierarchy LUT の `flags` ビット: 占領中 (`owner != controller` かつ海域でない)。
 pub const HIERARCHY_FLAG_OCCUPIED: u16 = 1 << 0;
-/// hierarchy LUT の `flags` ビット: 海域 (`ProvinceId(0)`)。
+/// hierarchy LUT の `flags` ビット: 海域 (`ProvinceId(0)` または `Sea` / `Lake`)。
 pub const HIERARCHY_FLAG_SEA: u16 = 1 << 1;
 
-/// 無所属国 (`CountryId(0)`) の表示色。
-pub(crate) const NONE_COUNTRY_COLOR: [u8; 3] = [128, 128, 128];
+/// `flags_lut` (`R8Uint` 256x256) のビット: 海描画対象 (`ProvinceId(0)` / `Sea` / `Lake`)。
+pub const PROVINCE_FLAG_SEA: u8 = 1 << 0;
+/// `flags_lut` (`R8Uint` 256x256) のビット: 湖沼 (`Lake`)。`PROVINCE_FLAG_SEA` と併用する。
+pub const PROVINCE_FLAG_LAKE: u8 = 1 << 1;
+/// `flags_lut` (`R8Uint` 256x256) のビット: 通行不可 (`Impassable`)。
+pub const PROVINCE_FLAG_IMPASSABLE: u8 = 1 << 2;
+
+/// 無所属国 (`RealmId(0)`) の表示色。
+pub(crate) const NONE_REALM_COLOR: [u8; 3] = [128, 128, 128];
 
 #[derive(Clone, Debug)]
 pub struct World {
@@ -32,11 +43,11 @@ pub struct World {
     pub provinces: Vec<Province>,
     /// `index == StateId.0`
     pub states: Vec<State>,
-    /// `index == CountryId.0`
-    pub countries: Vec<Country>,
+    /// `index == RealmId.0`
+    pub realms: Vec<Realm>,
     pub sea_rgb: [u8; 3],
-    /// 大文字正規化済みタグ → 国 ID (`"NONE"` → `CountryId(0)` を含む)。
-    pub tag_to_country: HashMap<String, CountryId>,
+    /// 大文字正規化済みタグ → 国 ID (`"NONE"` → `RealmId(0)` を含む)。
+    pub tag_to_realm: HashMap<String, RealmId>,
     /// プロヴィンス RGB → ID (`sea_rgb` → `ProvinceId(0)` を含む)。
     pub rgb_to_province: HashMap<[u8; 3], ProvinceId>,
     pub map_width: u32,
@@ -47,13 +58,14 @@ pub struct World {
     pub wrap_y: bool,
     /// `len == map_width * map_height`。行優先で各ピクセルの `ProvinceId.0`。
     pub id_grid: Vec<u16>,
-    pub map_mode: MapMode,
     /// `id_grid` を GPU の ID テクスチャへ再転送する必要がある。
     pub id_texture_dirty: bool,
     /// LUT を再生成・再転送する必要がある。
     pub lookup_dirty: bool,
-    /// ゲーム内時計 (`reload` では引き継がれる)。
+    /// ゲーム内時計 (`tick` と暦のみ。`reload` では tick だけ引き継がれる)。
     pub clock: GameClock,
+    /// 暦・開始日時・UI ラベル (`data/scenario.json`。無ければ既定値)。
+    pub scenario: Scenario,
     /// 陸路 + `adjacencies.json` の CSR 隣接グラフ (ロード時に構築)。
     pub adjacency: AdjacencyGraph,
 }
@@ -61,8 +73,8 @@ pub struct World {
 impl World {
     /// ID 0 の予約エントリのみを持つ空のワールド。
     pub fn empty(sea_rgb: [u8; 3]) -> Self {
-        let mut tag_to_country = HashMap::new();
-        tag_to_country.insert("NONE".to_string(), CountryId(0));
+        let mut tag_to_realm = HashMap::new();
+        tag_to_realm.insert("NONE".to_string(), RealmId(0));
         let mut rgb_to_province = HashMap::new();
         rgb_to_province.insert(sea_rgb, ProvinceId(0));
         World {
@@ -70,34 +82,36 @@ impl World {
                 id: ProvinceId(0),
                 name: "海".to_string(),
                 rgb: sea_rgb,
-                state_id: StateId(0),
-                controller: CountryId(0),
+                kind: ProvinceKind::Sea,
+                state_id: None,
+                controller: None,
             }],
             states: vec![State {
                 id: StateId(0),
                 name: "海".to_string(),
-                owner: CountryId(0),
+                owner: RealmId(0),
                 color: sea_rgb,
                 provinces: Vec::new(),
             }],
-            countries: vec![Country {
-                id: CountryId(0),
+            realms: vec![Realm {
+                id: RealmId(0),
                 tag: "NONE".to_string(),
                 name: "無所属".to_string(),
-                color: NONE_COUNTRY_COLOR,
+                color: NONE_REALM_COLOR,
+                parent: None,
             }],
             sea_rgb,
-            tag_to_country,
+            tag_to_realm,
             rgb_to_province,
             map_width: 0,
             map_height: 0,
             wrap_x: false,
             wrap_y: false,
             id_grid: Vec::new(),
-            map_mode: MapMode::default(),
             id_texture_dirty: true,
             lookup_dirty: true,
             clock: GameClock::default(),
+            scenario: Scenario::default(),
             adjacency: AdjacencyGraph::empty(),
         }
     }
@@ -105,6 +119,32 @@ impl World {
     /// ゲーム内時計 (読み取り専用)。
     pub fn clock(&self) -> &GameClock {
         &self.clock
+    }
+
+    /// シナリオ定義 (暦・開始日時・UI ラベル)。
+    pub fn scenario(&self) -> &Scenario {
+        &self.scenario
+    }
+
+    /// HUD・ログ表示用の現在日時。`scenario.json` に `month_names` があれば月名を使う。
+    pub fn format_datetime(&self) -> String {
+        let d = self.clock.current_date();
+        let month = self.scenario.month_text(d.month);
+        match self.clock.tick_unit {
+            crate::clock::TickUnit::Hour => {
+                format!("{:04}-{}-{:02} {:02}:00", d.year, month, d.day, d.hour)
+            }
+            crate::clock::TickUnit::Day => format!("{:04}-{}-{:02}", d.year, month, d.day),
+        }
+    }
+
+    /// ロード済みコアデータの正規化ハッシュ (FNV-1a 64bit)。
+    ///
+    /// JSON の生バイトではなく構造体から計算するため、空白・改行コード・キー順では変わらない。
+    /// `realms` / `states` / `provinces` / `scenario` / 隣接グラフ / `id_grid` が対象で、
+    /// `lookup_dirty` / `id_texture_dirty` / `clock.tick` は含まない。
+    pub fn data_hash(&self) -> u64 {
+        crate::data_hash::compute(self)
     }
 
     /// CSR 隣接グラフ (読み取り専用)。
@@ -151,52 +191,107 @@ impl World {
         self.states.get(id.0 as usize)
     }
 
-    pub fn country(&self, id: CountryId) -> Option<&Country> {
-        self.countries.get(id.0 as usize)
+    pub fn realm(&self, id: RealmId) -> Option<&Realm> {
+        self.realms.get(id.0 as usize)
     }
 
     /// タグから国を引く(大文字小文字を区別しない)。
-    pub fn country_by_tag(&self, tag: &str) -> Option<CountryId> {
-        self.tag_to_country.get(&tag.trim().to_uppercase()).copied()
+    pub fn realm_by_tag(&self, tag: &str) -> Option<RealmId> {
+        self.tag_to_realm.get(&tag.trim().to_uppercase()).copied()
     }
 
-    /// ステートの所有国。存在しないステートは `CountryId(0)`。
-    pub fn state_owner(&self, state: StateId) -> CountryId {
-        self.state(state).map_or(CountryId(0), |s| s.owner)
+    /// ステートの所有国。存在しないステートは `RealmId(0)`。
+    pub fn state_owner(&self, state: StateId) -> RealmId {
+        self.state(state).map_or(RealmId(0), |s| s.owner)
     }
 
-    /// プロヴィンスの所有国(親ステートの `owner`)。存在しないプロヴィンスは `CountryId(0)`。
-    pub fn province_owner(&self, prov: ProvinceId) -> CountryId {
+    /// プロヴィンスの所有国(親ステートの `owner`)。ステートなし/存在しないプロヴィンスは `RealmId(0)`。
+    pub fn province_owner(&self, prov: ProvinceId) -> RealmId {
         self.province(prov)
-            .map_or(CountryId(0), |p| self.state_owner(p.state_id))
+            .and_then(|p| p.state_id)
+            .map_or(RealmId(0), |sid| self.state_owner(sid))
     }
 
-    fn country_color(&self, id: CountryId) -> [u8; 3] {
-        self.country(id).map_or(NONE_COUNTRY_COLOR, |c| c.color)
+    fn realm_color(&self, id: RealmId) -> [u8; 3] {
+        self.realm(id).map_or(NONE_REALM_COLOR, |c| c.color)
     }
 
-    /// 現マップモードにおけるプロヴィンスの基本色。
-    fn primary_rgb(&self, p: &Province) -> [u8; 3] {
-        if p.id.0 == 0 {
+    /// `parent` を辿った最上位の Realm。独立している (または存在しない) Realm はそのまま返す。
+    ///
+    /// ロード時と `SetParent` が循環を拒否するので必ず終端するが、直接書き換えられた
+    /// 壊れたデータでも無限ループしないよう、Realm 数で探索を打ち切る。
+    pub fn top_realm(&self, id: RealmId) -> RealmId {
+        let mut cur = id;
+        for _ in 0..self.realms.len() {
+            match self.realm(cur).and_then(|r| r.parent) {
+                Some(parent) => cur = parent,
+                None => break,
+            }
+        }
+        cur
+    }
+
+    /// 2 つの Realm の最上位が同じか (同じ陣営か)。
+    ///
+    /// **直接一致 `a == b` とは別物**: 宗主と傀儡 (`a != b`) でも、最上位が同じなら `true`。
+    /// 直接の所有者・占領者を比べたいとき (例: `path ... same_owner`) は `==` を使うこと。
+    pub fn same_top_realm(&self, a: RealmId, b: RealmId) -> bool {
+        a == b || self.top_realm(a) == self.top_realm(b)
+    }
+
+    /// `index == RealmId.0` で最上位 Realm を引く表 (LUT 生成用に 1 回だけ計算する)。
+    fn top_realm_table(&self) -> Vec<RealmId> {
+        self.realms.iter().map(|r| self.top_realm(r.id)).collect()
+    }
+
+    /// 最上位 Realm の表から引く (表に無い ID は無所属)。
+    fn top_of(tops: &[RealmId], id: RealmId) -> RealmId {
+        tops.get(usize::from(id.0)).copied().unwrap_or(RealmId(0))
+    }
+
+    /// `mode` におけるプロヴィンスの基本色。国家モードは **最上位 Realm** (`top_realm(owner)`) の色。
+    fn primary_rgb(&self, p: &Province, mode: MapMode, tops: &[RealmId]) -> [u8; 3] {
+        if p.kind.is_water() {
             return self.sea_rgb;
         }
-        match self.map_mode {
-            MapMode::Country => self.country_color(self.province_owner(p.id)),
-            MapMode::State => self.state(p.state_id).map_or(self.sea_rgb, |s| s.color),
+        match mode {
+            MapMode::Country => {
+                self.realm_color(Self::top_of(tops, self.province_owner(p.id)))
+            }
+            MapMode::State => p
+                .state_id
+                .and_then(|sid| self.state(sid))
+                .map_or(NONE_REALM_COLOR, |s| s.color),
             MapMode::Province => p.rgb,
         }
     }
 
-    /// `Rgba8Unorm` 256x256 LUT。`rgb` = 現マップモードの色、
-    /// `a` = Country モードで占領中(`owner != controller`)なら 255、それ以外 0。
-    pub fn build_primary_lut(&self) -> Vec<u8> {
+    /// 4 枚の LUT を `mode` で一括生成する (マップモードは `World` に持たず、呼び出し側が引数で渡す)。
+    pub fn build_lookup(&self, mode: MapMode) -> LookupTables {
+        let tops = self.top_realm_table();
+        LookupTables {
+            primary: self.primary_lut(mode, &tops),
+            secondary: self.secondary_lut(&tops),
+            hierarchy: self.hierarchy_lut(&tops),
+            flags: self.build_flags_lut(),
+        }
+    }
+
+    /// `Rgba8Unorm` 256x256 LUT。`rgb` = `mode` の色、`a` = Country モードで占領中なら 255、それ以外 0。
+    ///
+    /// 国家モードの色は `top_realm(owner)` の色 (傀儡国の領土は宗主国と同色)。
+    /// 占領は `top_realm(controller) != top_realm(owner)` のときだけ (宗主国による傀儡国領の
+    /// 駐留は占領斜線を出さない)。State / Province モードの色は Realm 階層の影響を受けない。
+    pub fn build_primary_lut(&self, mode: MapMode) -> Vec<u8> {
+        self.primary_lut(mode, &self.top_realm_table())
+    }
+
+    fn primary_lut(&self, mode: MapMode, tops: &[RealmId]) -> Vec<u8> {
         let mut lut = vec![0u8; LUT_ENTRIES * 4];
         for p in &self.provinces {
             let i = p.id.0 as usize * 4;
-            let occupied = self.map_mode == MapMode::Country
-                && p.id.0 != 0
-                && self.province_owner(p.id) != p.controller;
-            let [r, g, b] = self.primary_rgb(p);
+            let occupied = mode == MapMode::Country && self.is_occupied(p, tops);
+            let [r, g, b] = self.primary_rgb(p, mode, tops);
             if let Some(slot) = lut.get_mut(i..i + 4) {
                 slot.copy_from_slice(&[r, g, b, if occupied { 255 } else { 0 }]);
             }
@@ -204,12 +299,25 @@ impl World {
         lut
     }
 
-    /// `Rgba8Unorm` 256x256 LUT。`rgb` = 占領国(`controller`)の表示色、`a` = 255。
+    /// 占領中か: 陸地で `top_realm(controller) != top_realm(owner)`。
+    fn is_occupied(&self, p: &Province, tops: &[RealmId]) -> bool {
+        p.kind == ProvinceKind::Land
+            && p.controller.is_some_and(|c| {
+                Self::top_of(tops, self.province_owner(p.id)) != Self::top_of(tops, c)
+            })
+    }
+
+    /// `Rgba8Unorm` 256x256 LUT。`rgb` = 占領者 (`top_realm(controller)`) の表示色、`a` = 255。
     pub fn build_secondary_lut(&self) -> Vec<u8> {
+        self.secondary_lut(&self.top_realm_table())
+    }
+
+    fn secondary_lut(&self, tops: &[RealmId]) -> Vec<u8> {
         let mut lut = vec![0u8; LUT_ENTRIES * 4];
         for p in &self.provinces {
             let i = p.id.0 as usize * 4;
-            let [r, g, b] = self.country_color(p.controller);
+            let controller = p.controller.unwrap_or(RealmId(0));
+            let [r, g, b] = self.realm_color(Self::top_of(tops, controller));
             if let Some(slot) = lut.get_mut(i..i + 4) {
                 slot.copy_from_slice(&[r, g, b, 255]);
             }
@@ -217,25 +325,109 @@ impl World {
         lut
     }
 
-    /// `Rgba16Uint` 256x256 LUT。`[state_id, owner_country_id, controller_country_id, flags]`。
+    /// `Rgba16Uint` 256x256 LUT。`[state_id, top_realm(owner), top_realm(controller), flags]`。
     /// `flags` は [`HIERARCHY_FLAG_OCCUPIED`] / [`HIERARCHY_FLAG_SEA`] のビット和。
+    ///
+    /// 国境・前線のシェーダー判定が国家モードの色分け (最上位 Realm) と一致するよう、
+    /// owner / controller 列は最上位 Realm の ID に射影している (傀儡国と宗主国の間に国境線は引かない)。
     pub fn build_hierarchy_lut(&self) -> Vec<u16> {
+        self.hierarchy_lut(&self.top_realm_table())
+    }
+
+    fn hierarchy_lut(&self, tops: &[RealmId]) -> Vec<u16> {
         let mut lut = vec![0u16; LUT_ENTRIES * 4];
         for p in &self.provinces {
             let i = p.id.0 as usize * 4;
-            let owner = self.province_owner(p.id);
+            let owner = Self::top_of(tops, self.province_owner(p.id));
+            let controller = Self::top_of(tops, p.controller.unwrap_or(RealmId(0)));
             let mut flags = 0;
-            if p.id.0 == 0 {
+            if p.kind.is_water() {
                 flags |= HIERARCHY_FLAG_SEA;
-            } else if owner != p.controller {
+            } else if p.kind == ProvinceKind::Land && owner != controller {
                 flags |= HIERARCHY_FLAG_OCCUPIED;
             }
+            let state_id = p.state_id.map_or(0, |s| s.0);
             if let Some(slot) = lut.get_mut(i..i + 4) {
-                slot.copy_from_slice(&[p.state_id.0, owner.0, p.controller.0, flags]);
+                slot.copy_from_slice(&[state_id, owner.0, controller.0, flags]);
             }
         }
         lut
     }
+
+    /// `R8Uint` 256x256 LUT。各プロヴィンス種別のビットフラグ ([`PROVINCE_FLAG_SEA`] 等)。
+    pub fn build_flags_lut(&self) -> Vec<u8> {
+        let mut lut = vec![0u8; LUT_ENTRIES];
+        for p in &self.provinces {
+            let flags = match p.kind {
+                ProvinceKind::Land => 0,
+                ProvinceKind::Sea => PROVINCE_FLAG_SEA,
+                ProvinceKind::Lake => PROVINCE_FLAG_SEA | PROVINCE_FLAG_LAKE,
+                ProvinceKind::Impassable => PROVINCE_FLAG_IMPASSABLE,
+            };
+            if let Some(slot) = lut.get_mut(p.id.0 as usize) {
+                *slot = flags;
+            }
+        }
+        lut
+    }
+
+    // ---- 時間進行 ----
+
+    /// 1 ティック進める。日・月境界を跨いだ場合は `DayChanged` / `MonthChanged` を、
+    /// 最後に `TickAdvanced` を返す。描画色は変わらないので dirty フラグは立てない。
+    pub fn step(&mut self) -> Vec<WorldEvent> {
+        self.advance_ticks(1)
+    }
+
+    /// `n` ティック進める。`n > MAX_ADVANCE_TICKS` はエラーで、`self` は変更しない。
+    /// `n == 0` は何もせず空のイベント列を返す。
+    ///
+    /// 一括進行のイベント列は `n` 回の [`World::step`] を連結したものと
+    /// (`TickAdvanced` を除いて) 一致する。
+    pub fn step_n(&mut self, n: u32) -> Result<Vec<WorldEvent>, CommandError> {
+        if n > MAX_ADVANCE_TICKS {
+            return Err(CommandError::TickCountTooLarge {
+                requested: n,
+                max: MAX_ADVANCE_TICKS,
+            });
+        }
+        Ok(self.advance_ticks(n))
+    }
+
+    fn advance_ticks(&mut self, n: u32) -> Vec<WorldEvent> {
+        if n == 0 {
+            return Vec::new();
+        }
+        let old_days = self.clock.day_index();
+        self.clock.tick = self.clock.tick.saturating_add(u64::from(n));
+        let new_days = self.clock.day_index();
+
+        let mut events = Vec::new();
+        for d in (old_days + 1)..=new_days {
+            let (year, month, day) = self.clock.ymd_at_day(d);
+            events.push(WorldEvent::DayChanged { year, month, day });
+            if day == 1 {
+                events.push(WorldEvent::MonthChanged { year, month });
+            }
+        }
+        events.push(WorldEvent::TickAdvanced {
+            tick: self.clock.tick,
+        });
+        events
+    }
+}
+
+/// [`World::build_lookup`] の結果 (GPU 転送用の LUT 一式)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LookupTables {
+    /// `Rgba8Unorm` 256x256: `rgb` = マップモードの色、`a` = 占領中。
+    pub primary: Vec<u8>,
+    /// `Rgba8Unorm` 256x256: `rgb` = 占領国の色。
+    pub secondary: Vec<u8>,
+    /// `Rgba16Uint` 256x256: `[state, owner, controller, flags]`。
+    pub hierarchy: Vec<u16>,
+    /// `R8Uint` 256x256: `ProvinceKind` フラグ (`PROVINCE_FLAG_*`)。
+    pub flags: Vec<u8>,
 }
 
 #[cfg(test)]
@@ -281,43 +473,150 @@ mod tests {
     #[test]
     fn lookups() {
         let w = sample_world();
-        assert_eq!(w.country_by_tag("aaa"), Some(CountryId(1)));
-        assert_eq!(w.country_by_tag(" Bbb "), Some(CountryId(2)));
-        assert_eq!(w.country_by_tag("none"), Some(CountryId(0)));
-        assert_eq!(w.country_by_tag("zzz"), None);
-        assert_eq!(w.province_owner(ProvinceId(3)), CountryId(2));
-        assert_eq!(w.province_owner(ProvinceId(0)), CountryId(0));
-        assert_eq!(w.state_owner(StateId(1)), CountryId(1));
+        assert_eq!(w.realm_by_tag("aaa"), Some(RealmId(1)));
+        assert_eq!(w.realm_by_tag(" Bbb "), Some(RealmId(2)));
+        assert_eq!(w.realm_by_tag("none"), Some(RealmId(0)));
+        assert_eq!(w.realm_by_tag("zzz"), None);
+        assert_eq!(w.province_owner(ProvinceId(3)), RealmId(2));
+        assert_eq!(w.province_owner(ProvinceId(0)), RealmId(0));
+        assert_eq!(w.state_owner(StateId(1)), RealmId(1));
         assert!(w.province(ProvinceId(99)).is_none());
     }
 
     #[test]
     fn primary_lut_modes() {
         let mut w = sample_world();
-        let lut = w.build_primary_lut();
+        let lut = w.build_primary_lut(MapMode::Country);
         assert_eq!(lut.len(), LUT_ENTRIES * 4);
         assert_eq!(px(&lut, 0), &[0, 0, 255, 0]); // sea_rgb
         assert_eq!(px(&lut, 1), &[200, 0, 0, 0]); // AAA 色
         assert_eq!(px(&lut, 3), &[0, 200, 0, 0]); // BBB 色
 
-        w.provinces[1].controller = CountryId(2);
-        let lut = w.build_primary_lut();
+        w.provinces[1].controller = Some(RealmId(2));
+        let lut = w.build_primary_lut(MapMode::Country);
         assert_eq!(px(&lut, 1)[3], 255); // 占領中
         assert_eq!(px(&lut, 2)[3], 0);
 
-        w.map_mode = MapMode::State;
-        let lut = w.build_primary_lut();
+        let lut = w.build_primary_lut(MapMode::State);
         assert_eq!(px(&lut, 1), &[10, 10, 10, 0]);
-        w.map_mode = MapMode::Province;
-        let lut = w.build_primary_lut();
+        let lut = w.build_primary_lut(MapMode::Province);
         assert_eq!(px(&lut, 1), &[1, 1, 1, 0]);
         assert_eq!(px(&lut, 0), &[0, 0, 255, 0]);
     }
 
     #[test]
+    fn build_lookup_takes_mode_as_argument_and_does_not_mutate_world() {
+        let mut w = sample_world();
+        w.provinces[1].controller = Some(RealmId(2));
+        let before = format!("{w:?}");
+        for mode in [MapMode::Country, MapMode::State, MapMode::Province] {
+            let t = w.build_lookup(mode);
+            assert_eq!(t.primary, w.build_primary_lut(mode));
+            assert_eq!(t.secondary, w.build_secondary_lut());
+            assert_eq!(t.hierarchy, w.build_hierarchy_lut());
+            assert_eq!(t.flags, w.build_flags_lut());
+        }
+        // マップモードを切り替えて LUT を作っても World は変化しない。
+        assert_eq!(format!("{w:?}"), before);
+        assert!(!before.contains("map_mode"));
+        assert!(!before.contains("speed") && !before.contains("paused"));
+    }
+
+    #[test]
+    fn top_realm_follows_parents_through_three_levels() {
+        use crate::test_support::realm_tree_world;
+        let w = realm_tree_world();
+        let id = |t: &str| w.realm_by_tag(t).unwrap();
+        let (a, b, c, d) = (id("AAA"), id("BBB"), id("CCC"), id("DDD"));
+        assert_eq!(w.realm(b).unwrap().parent, Some(a));
+        assert_eq!(w.realm(c).unwrap().parent, Some(b));
+        assert_eq!(w.realm(d).unwrap().parent, None);
+
+        assert_eq!(w.top_realm(a), a);
+        assert_eq!(w.top_realm(b), a);
+        assert_eq!(w.top_realm(c), a, "CCC -> BBB -> AAA の 3 段");
+        assert_eq!(w.top_realm(d), d);
+        // 無所属 / 存在しない ID はそのまま。
+        assert_eq!(w.top_realm(RealmId(0)), RealmId(0));
+        assert_eq!(w.top_realm(RealmId(99)), RealmId(99));
+    }
+
+    #[test]
+    fn same_top_realm_is_not_direct_equality() {
+        use crate::test_support::realm_tree_world;
+        let w = realm_tree_world();
+        let id = |t: &str| w.realm_by_tag(t).unwrap();
+        let (a, b, c, d) = (id("AAA"), id("BBB"), id("CCC"), id("DDD"));
+        assert!(w.same_top_realm(a, a));
+        assert!(w.same_top_realm(a, b), "宗主と傀儡は同じ陣営");
+        assert!(w.same_top_realm(b, c), "同じ宗主を持つ傀儡同士");
+        assert!(w.same_top_realm(a, c));
+        assert!(!w.same_top_realm(c, d));
+        assert!(!w.same_top_realm(a, d));
+        assert!(w.same_top_realm(RealmId(0), RealmId(0)));
+        assert!(!w.same_top_realm(RealmId(0), a));
+        // 直接一致 (`==`) とは別物であること。
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn top_realm_terminates_even_if_data_was_corrupted_into_a_cycle() {
+        let mut w = crate::test_support::realm_tree_world();
+        let (a, c) = (w.realm_by_tag("AAA").unwrap(), w.realm_by_tag("CCC").unwrap());
+        w.realms[a.0 as usize].parent = Some(c); // ロード検証を迂回した不正データ
+        let _ = w.top_realm(c); // 無限ループしない
+        let _ = w.build_lookup(MapMode::Country);
+    }
+
+    #[test]
+    fn puppet_territory_is_painted_in_suzerain_color_and_garrison_by_suzerain_is_not_occupation() {
+        use crate::test_support::realm_tree_world;
+        let mut w = realm_tree_world();
+        let id = |w: &World, t: &str| w.realm_by_tag(t).unwrap();
+        let (a, b, d) = (id(&w, "AAA"), id(&w, "BBB"), id(&w, "DDD"));
+        let (aaa_rgb, ddd_rgb) = ([200, 0, 0], [200, 200, 0]);
+
+        // P3 は傀儡 BBB の所有 (ステート 2) だが、国家モードでは宗主 AAA の色。
+        assert_eq!(w.province_owner(ProvinceId(3)), b);
+        assert_eq!(w.provinces[3].controller, Some(b));
+        let lut = w.build_primary_lut(MapMode::Country);
+        assert_eq!(px(&lut, 3), &[aaa_rgb[0], aaa_rgb[1], aaa_rgb[2], 0]);
+        assert_eq!(px(&lut, 1), &[200, 0, 0, 0]);
+        // State / Province モードは Realm 階層の影響を受けない。
+        assert_eq!(px(&w.build_primary_lut(MapMode::State), 3), &[20, 20, 20, 0]);
+        assert_eq!(px(&w.build_primary_lut(MapMode::Province), 3), &[3, 3, 3, 0]);
+
+        // 宗主 AAA が傀儡 BBB の領土 P3 に駐留 → 占領斜線なし。
+        w.provinces[3].controller = Some(a);
+        let t = w.build_lookup(MapMode::Country);
+        assert_eq!(px(&t.primary, 3), &[aaa_rgb[0], aaa_rgb[1], aaa_rgb[2], 0]);
+        assert_eq!(&t.hierarchy[12..16], &[2, a.0, a.0, 0], "占領フラグなし");
+        // 逆 (傀儡 BBB が宗主 AAA の領土 P1 に駐留) も同じ陣営なので占領ではない。
+        w.provinces[1].controller = Some(b);
+        let t = w.build_lookup(MapMode::Country);
+        assert_eq!(px(&t.primary, 1)[3], 0);
+        assert_eq!(t.hierarchy[4 + 3] & HIERARCHY_FLAG_OCCUPIED, 0);
+
+        // 別陣営 DDD が P3 を占領 → 斜線あり。占領者色は DDD、owner 列は最上位 (AAA)。
+        w.provinces[3].controller = Some(d);
+        let t = w.build_lookup(MapMode::Country);
+        assert_eq!(px(&t.primary, 3), &[aaa_rgb[0], aaa_rgb[1], aaa_rgb[2], 255]);
+        assert_eq!(px(&t.secondary, 3), &[ddd_rgb[0], ddd_rgb[1], ddd_rgb[2], 255]);
+        assert_eq!(&t.hierarchy[12..16], &[2, a.0, d.0, HIERARCHY_FLAG_OCCUPIED]);
+        // State モードでは斜線 (alpha) は出ない。
+        assert_eq!(px(&w.build_primary_lut(MapMode::State), 3)[3], 0);
+
+        // 傀儡 CCC (BBB の傀儡 = AAA の孫) が占領した場合も、宗主 AAA の領土なら占領ではない。
+        let c = id(&w, "CCC");
+        w.provinces[3].controller = Some(c);
+        let t = w.build_lookup(MapMode::Country);
+        assert_eq!(px(&t.primary, 3)[3], 0);
+    }
+
+    #[test]
     fn secondary_and_hierarchy_lut() {
         let mut w = sample_world();
-        w.provinces[1].controller = CountryId(2);
+        w.provinces[1].controller = Some(RealmId(2));
         let sec = w.build_secondary_lut();
         assert_eq!(px(&sec, 1), &[0, 200, 0, 255]);
         assert_eq!(px(&sec, 2), &[200, 0, 0, 255]);
@@ -327,5 +626,66 @@ mod tests {
         assert_eq!(&h[4..8], &[1, 1, 2, HIERARCHY_FLAG_OCCUPIED]);
         assert_eq!(&h[8..12], &[1, 1, 1, 0]);
         assert_eq!(&h[0..4], &[0, 0, 0, HIERARCHY_FLAG_SEA]);
+    }
+
+    #[test]
+    fn flags_lut_and_hierarchy_match_province_kinds() {
+        let mut w = sample_world();
+        // P4: Sea, P5: Lake, P6: Impassable (no state), P7: Impassable (in State 2)
+        w.provinces.push(Province {
+            id: ProvinceId(4),
+            name: "Sea".into(),
+            rgb: [4, 4, 4],
+            kind: ProvinceKind::Sea,
+            state_id: None,
+            controller: None,
+        });
+        w.provinces.push(Province {
+            id: ProvinceId(5),
+            name: "Lake".into(),
+            rgb: [5, 5, 5],
+            kind: ProvinceKind::Lake,
+            state_id: None,
+            controller: None,
+        });
+        w.provinces.push(Province {
+            id: ProvinceId(6),
+            name: "Alps".into(),
+            rgb: [6, 6, 6],
+            kind: ProvinceKind::Impassable,
+            state_id: None,
+            controller: None,
+        });
+        w.provinces.push(Province {
+            id: ProvinceId(7),
+            name: "Sahara".into(),
+            rgb: [7, 7, 7],
+            kind: ProvinceKind::Impassable,
+            state_id: Some(StateId(2)),
+            controller: None,
+        });
+
+        let t = w.build_lookup(MapMode::Country);
+        assert_eq!(t.flags.len(), LUT_ENTRIES);
+        assert_eq!(t.flags[0], PROVINCE_FLAG_SEA);
+        assert_eq!(t.flags[1], 0);
+        assert_eq!(t.flags[4], PROVINCE_FLAG_SEA);
+        assert_eq!(t.flags[5], PROVINCE_FLAG_SEA | PROVINCE_FLAG_LAKE);
+        assert_eq!(t.flags[6], PROVINCE_FLAG_IMPASSABLE);
+        assert_eq!(t.flags[7], PROVINCE_FLAG_IMPASSABLE);
+
+        assert_eq!(&t.hierarchy[4 * 4..4 * 4 + 4], &[0, 0, 0, HIERARCHY_FLAG_SEA]);
+        assert_eq!(&t.hierarchy[5 * 4..5 * 4 + 4], &[0, 0, 0, HIERARCHY_FLAG_SEA]);
+        assert_eq!(&t.hierarchy[6 * 4..6 * 4 + 4], &[0, 0, 0, 0]);
+        // Sahara has state 2 (owner BBB = 2), controller None (0), not occupied.
+        assert_eq!(&t.hierarchy[7 * 4..7 * 4 + 4], &[2, 2, 0, 0]);
+
+        // Sea / Lake get sea_rgb in primary LUT regardless of map mode; Impassable with state gets owner color.
+        assert_eq!(px(&t.primary, 4), &[0, 0, 255, 0]);
+        assert_eq!(px(&t.primary, 5), &[0, 0, 255, 0]);
+        assert_eq!(px(&t.primary, 6), &[128, 128, 128, 0]);
+        assert_eq!(px(&t.primary, 7), &[0, 200, 0, 0]);
+        assert_eq!(px(&w.build_primary_lut(MapMode::Province), 4), &[0, 0, 255, 0]);
+        assert_eq!(px(&w.build_primary_lut(MapMode::Province), 6), &[6, 6, 6, 0]);
     }
 }

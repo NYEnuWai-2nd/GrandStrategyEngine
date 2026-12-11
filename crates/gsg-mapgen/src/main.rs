@@ -1,19 +1,39 @@
+mod hoi4;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use clap::Parser;
+use clap::{Args, Parser, Subcommand};
 use image::{ImageBuffer, Rgb, RgbImage};
 use serde::Serialize;
 use serde_json::Value;
 
-const SEA_RGB: [u8; 3] = [18, 38, 64];
+pub(crate) const SEA_RGB: [u8; 3] = [18, 38, 64];
 
 #[derive(Parser, Debug)]
 #[command(
     name = "gsg-mapgen",
-    about = "Clean-room 47-prefecture Japan map rasterizer and data generator for GrandStrategyEngine"
+    about = "Map rasterizer and HoI4 mod converter for GrandStrategyEngine",
+    args_conflicts_with_subcommands = true
 )]
+struct RootCli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+
+    #[command(flatten)]
+    japan: Cli,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Generate the 47-prefecture Japan map (default)
+    Japan(Cli),
+    /// Convert a HoI4 mod map (provinces.bmp + definition.csv + mod dir) with individual sea/lake provinces
+    Hoi4(hoi4::Hoi4Args),
+}
+
+#[derive(Args, Debug)]
 struct Cli {
     /// Input Natural Earth Japan Admin-1 GeoJSON path
     #[arg(long, default_value = "tools/source_data/ne_10m_japan_admin1.geojson")]
@@ -23,7 +43,7 @@ struct Cli {
     #[arg(long, default_value = "assets/map/japan_provinces.png")]
     output_png: PathBuf,
 
-    /// Output JSON data directory (countries.json, states.json, provinces.json)
+    /// Output JSON data directory (realms.json, states.json, provinces.json)
     #[arg(long, default_value = "assets/data")]
     output_data_dir: PathBuf,
 
@@ -124,7 +144,7 @@ const PREFECTURES: [PrefectureMeta; 47] = [
 ];
 
 #[derive(Serialize)]
-struct CountryJson {
+struct RealmJson {
     tag: &'static str,
     name: &'static str,
     color: [u8; 3],
@@ -533,7 +553,7 @@ fn filter_small_islands(
     (removed_components, removed_pixels)
 }
 
-fn hsv_to_rgb(h_deg: f64, s: f64, v: f64) -> [u8; 3] {
+pub(crate) fn hsv_to_rgb(h_deg: f64, s: f64, v: f64) -> [u8; 3] {
     let h = ((h_deg % 360.0) + 360.0) % 360.0;
     let c = v * s;
     let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
@@ -613,10 +633,10 @@ fn write_json_assets(dir: &Path, palette: &[[u8; 3]; 48]) -> Result<(), String> 
     fs::create_dir_all(dir)
         .map_err(|e| format!("Failed to create directory {}: {e}", dir.display()))?;
 
-    let countries = vec![
-        CountryJson { tag: "EJP", name: "東日本連邦", color: [68, 122, 188] },
-        CountryJson { tag: "WJP", name: "西日本連合", color: [198, 88, 76] },
-        CountryJson { tag: "KYU", name: "九州沖縄連合", color: [92, 164, 104] },
+    let realms = vec![
+        RealmJson { tag: "EJP", name: "東日本連邦", color: [68, 122, 188] },
+        RealmJson { tag: "WJP", name: "西日本連合", color: [198, 88, 76] },
+        RealmJson { tag: "KYU", name: "九州沖縄連合", color: [92, 164, 104] },
     ];
     let states = vec![
         StateJson { id: 1, name: "北海道", owner: "EJP", color: [110, 150, 210] },
@@ -648,8 +668,8 @@ fn write_json_assets(dir: &Path, palette: &[[u8; 3]; 48]) -> Result<(), String> 
     };
 
     write_pretty(
-        "countries.json",
-        serde_json::to_string_pretty(&countries).map_err(|e| e.to_string())?,
+        "realms.json",
+        serde_json::to_string_pretty(&realms).map_err(|e| e.to_string())?,
     )?;
     write_pretty(
         "states.json",
@@ -750,9 +770,8 @@ fn verify_output_png(
     Ok(())
 }
 
-fn run() -> Result<(), String> {
-    let cli = Cli::parse();
-    let proj = Projection::new(&cli)?;
+fn run_japan(cli: &Cli) -> Result<(), String> {
+    let proj = Projection::new(cli)?;
     let palette = generate_palette()?;
     let polygons = load_polygons(&cli.input, &proj)?;
 
@@ -784,6 +803,18 @@ fn run() -> Result<(), String> {
 
     verify_output_png(&cli.output_png, &palette, cli.width, cli.height)?;
     Ok(())
+}
+
+fn run() -> Result<(), String> {
+    let root = RootCli::parse();
+    match root.command {
+        Some(Commands::Japan(cli)) => run_japan(&cli),
+        Some(Commands::Hoi4(args)) => {
+            hoi4::run_hoi4(&args)?;
+            Ok(())
+        }
+        None => run_japan(&root.japan),
+    }
 }
 
 fn main() {

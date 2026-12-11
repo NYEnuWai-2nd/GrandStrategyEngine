@@ -1,9 +1,12 @@
 //! HUD: 上部バー、ホバーツールチップ、選択詳細パネル、マップ上のオーバーレイ線分。
 
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Shape, Stroke};
-use gsg_core::{EdgeKind, MapMode, PathResult, ProvinceId, World};
+use gsg_core::{EdgeKind, Labels, MapMode, PathResult, ProvinceId, ProvinceKind, World};
 
-use super::{color_swatch, country_color, country_label, occupied_badge};
+use super::{
+    color_swatch, is_occupied, occupied_badge, province_kind_label, realm_color, realm_label,
+    suzerain_of,
+};
 use crate::camera::Camera2D;
 use crate::render::GpuStats;
 
@@ -30,12 +33,14 @@ pub struct TopBarState {
     pub paused: bool,
     pub speed: u8,
     pub show_adjacency: bool,
+    /// `scenario.json` の UI ラベル (国家 / 地方 / 県 など)。
+    pub labels: Labels,
 }
 
-const MAP_MODES: [(MapMode, &str, &str); 3] = [
-    (MapMode::Country, "国家 (Country)", "1"),
-    (MapMode::State, "地方 (State)", "2"),
-    (MapMode::Province, "都道府県 (Province)", "3"),
+const MAP_MODES: [(MapMode, &str); 3] = [
+    (MapMode::Country, "1"),
+    (MapMode::State, "2"),
+    (MapMode::Province, "3"),
 ];
 
 /// 上部バーを描き、押された操作を返す。
@@ -74,7 +79,12 @@ pub fn top_bar(ui: &mut egui::Ui, state: &TopBarState) -> Vec<HudAction> {
             }
             ui.separator();
             ui.label(RichText::new("マップモード").strong());
-            for (mode, label, key) in MAP_MODES {
+            for (mode, key) in MAP_MODES {
+                let label = match mode {
+                    MapMode::Country => format!("{} (Country)", state.labels.realm),
+                    MapMode::State => format!("{} (State)", state.labels.state),
+                    MapMode::Province => format!("{} (Province)", state.labels.province),
+                };
                 let resp = ui
                     .selectable_label(state.map_mode == mode, label)
                     .on_hover_text(format!("ショートカット: {key}"));
@@ -131,7 +141,7 @@ pub fn top_bar(ui: &mut egui::Ui, state: &TopBarState) -> Vec<HudAction> {
     actions
 }
 
-/// マップ上の陸地プロヴィンスにホバー中のコンパクトなツールチップ。
+/// マップ上のプロヴィンスにホバー中のコンパクトなツールチップ。
 pub fn hover_tooltip(ctx: &egui::Context, world: &World, prov: ProvinceId, pointer: egui::Pos2) {
     if prov.0 == 0 {
         return;
@@ -140,7 +150,10 @@ pub fn hover_tooltip(ctx: &egui::Context, world: &World, prov: ProvinceId, point
         return;
     };
     let owner = world.province_owner(prov);
-    let state_name = world.state(p.state_id).map_or("?", |s| s.name.as_str());
+    let state_name = p
+        .state_id
+        .and_then(|sid| world.state(sid))
+        .map(|s| s.name.as_str());
     egui::Area::new(egui::Id::unique("gsg_hover_tooltip"))
         .order(egui::Order::Tooltip)
         .fixed_pos(pointer + egui::vec2(18.0, 18.0))
@@ -151,18 +164,40 @@ pub fn hover_tooltip(ctx: &egui::Context, world: &World, prov: ProvinceId, point
                 ui.set_max_width(280.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&p.name).strong().size(15.0));
-                    ui.label(RichText::new(state_name).color(Color32::from_gray(100)));
+                    let sub = match (p.kind, state_name) {
+                        (ProvinceKind::Land, Some(s)) => s,
+                        (ProvinceKind::Land, None) => "?",
+                        (_, Some(s)) => s,
+                        (_, None) => province_kind_label(p.kind),
+                    };
+                    ui.label(RichText::new(sub).color(Color32::from_gray(100)));
                 });
-                ui.horizontal(|ui| {
-                    color_swatch(ui, country_color(world, owner));
-                    ui.label(format!("所有: {}", country_label(world, owner)));
-                });
-                if p.controller != owner {
+                if !p.kind.is_water() && (p.kind == ProvinceKind::Land || owner.0 != 0) {
                     ui.horizontal(|ui| {
-                        color_swatch(ui, country_color(world, p.controller));
-                        ui.label(format!("占領: {}", country_label(world, p.controller)));
-                        occupied_badge(ui);
+                        color_swatch(ui, realm_color(world, owner));
+                        ui.label(format!("所有: {}", realm_label(world, owner)));
                     });
+                    if let Some(top) = suzerain_of(world, owner) {
+                        ui.horizontal(|ui| {
+                            color_swatch(ui, realm_color(world, top));
+                            ui.label(format!("宗主: {}", realm_label(world, top)));
+                        });
+                    }
+                }
+                if p.kind == ProvinceKind::Impassable {
+                    ui.label(
+                        RichText::new(format!("種別: {}", province_kind_label(p.kind)))
+                            .color(Color32::from_gray(100)),
+                    );
+                }
+                if is_occupied(world, p) {
+                    if let Some(ctl) = p.controller {
+                        ui.horizontal(|ui| {
+                            color_swatch(ui, realm_color(world, ctl));
+                            ui.label(format!("占領: {}", realm_label(world, ctl)));
+                            occupied_badge(ui);
+                        });
+                    }
                 }
             });
         });
@@ -186,7 +221,8 @@ pub fn selection_panel(ctx: &egui::Context, world: &World, selected: ProvinceId)
         return false;
     };
     let owner = world.province_owner(selected);
-    let state = world.state(p.state_id);
+    let state = p.state_id.and_then(|sid| world.state(sid));
+    let labels = &world.scenario().labels;
     let mut close = false;
 
     egui::Area::new(selection_panel_id())
@@ -200,7 +236,7 @@ pub fn selection_panel(ctx: &egui::Context, world: &World, selected: ProvinceId)
                     ui.set_min_width(260.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&p.name).heading().strong());
-                        if p.controller != owner {
+                        if is_occupied(world, p) {
                             occupied_badge(ui);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -214,7 +250,7 @@ pub fn selection_panel(ctx: &egui::Context, world: &World, selected: ProvinceId)
                         .num_columns(2)
                         .spacing([12.0, 4.0])
                         .show(ui, |ui| {
-                            ui.label("プロヴィンス");
+                            ui.label(&labels.province);
                             ui.horizontal(|ui| {
                                 color_swatch(ui, Color32::from_rgb(p.rgb[0], p.rgb[1], p.rgb[2]));
                                 ui.label(format!(
@@ -225,49 +261,72 @@ pub fn selection_panel(ctx: &egui::Context, world: &World, selected: ProvinceId)
                             });
                             ui.end_row();
 
-                            ui.label("ステート");
-                            match state {
-                                Some(s) => {
-                                    ui.horizontal(|ui| {
-                                        color_swatch(ui, Color32::from_rgb(s.color[0], s.color[1], s.color[2]));
-                                        ui.label(format!(
-                                            "{} (ID {}, {} プロヴィンス)",
-                                            s.name,
-                                            s.id,
-                                            s.provinces.len()
-                                        ));
-                                    });
+                            ui.label("種別");
+                            ui.label(province_kind_label(p.kind));
+                            ui.end_row();
+
+                            if !p.kind.is_water() {
+                                ui.label(&labels.state);
+                                match state {
+                                    Some(s) => {
+                                        ui.horizontal(|ui| {
+                                            color_swatch(ui, Color32::from_rgb(s.color[0], s.color[1], s.color[2]));
+                                            ui.label(format!(
+                                                "{} (ID {}, {} {})",
+                                                s.name,
+                                                s.id,
+                                                s.provinces.len(),
+                                                labels.province
+                                            ));
+                                        });
+                                    }
+                                    None => {
+                                        ui.label("なし");
+                                    }
                                 }
-                                None => {
-                                    ui.label("?");
-                                }
-                            }
-                            ui.end_row();
-
-                            ui.label("所有国");
-                            ui.horizontal(|ui| {
-                                color_swatch(ui, country_color(world, owner));
-                                ui.label(country_label(world, owner));
-                            });
-                            ui.end_row();
-
-                            ui.label("占領国");
-                            ui.horizontal(|ui| {
-                                color_swatch(ui, country_color(world, p.controller));
-                                ui.label(country_label(world, p.controller));
-                            });
-                            ui.end_row();
-
-                            if owner.0 != 0 {
-                                let owned_states = world.states.iter().filter(|s| s.owner == owner).count();
-                                let controlled = world
-                                    .provinces
-                                    .iter()
-                                    .filter(|q| q.id.0 != 0 && q.controller == owner)
-                                    .count();
-                                ui.label("国家規模");
-                                ui.label(format!("ステート {owned_states} / 支配プロヴィンス {controlled}"));
                                 ui.end_row();
+
+                                if p.kind == ProvinceKind::Land || owner.0 != 0 {
+                                    ui.label(format!("所有{}", labels.realm));
+                                    ui.horizontal(|ui| {
+                                        color_swatch(ui, realm_color(world, owner));
+                                        ui.label(realm_label(world, owner));
+                                    });
+                                    ui.end_row();
+
+                                    if let Some(top) = suzerain_of(world, owner) {
+                                        ui.label(format!("宗主{} (最上位)", labels.realm));
+                                        ui.horizontal(|ui| {
+                                            color_swatch(ui, realm_color(world, top));
+                                            ui.label(realm_label(world, top));
+                                        });
+                                        ui.end_row();
+                                    }
+                                }
+
+                                if let Some(ctl) = p.controller {
+                                    ui.label(format!("占領{}", labels.realm));
+                                    ui.horizontal(|ui| {
+                                        color_swatch(ui, realm_color(world, ctl));
+                                        ui.label(realm_label(world, ctl));
+                                    });
+                                    ui.end_row();
+                                }
+
+                                if owner.0 != 0 {
+                                    let owned_states = world.states.iter().filter(|s| s.owner == owner).count();
+                                    let controlled = world
+                                        .provinces
+                                        .iter()
+                                        .filter(|q| q.id.0 != 0 && q.controller == Some(owner))
+                                        .count();
+                                    ui.label(format!("{}規模", labels.realm));
+                                    ui.label(format!(
+                                        "{} {owned_states} / 支配{} {controlled}",
+                                        labels.state, labels.province
+                                    ));
+                                    ui.end_row();
+                                }
                             }
                         });
                 });

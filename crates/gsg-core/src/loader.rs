@@ -1,8 +1,9 @@
 //! `assets/` ディレクトリからの厳格ローダーとホットリロード。
 //!
 //! 読み込み対象:
-//! - `data/countries.json`, `data/states.json`, `data/provinces.json`
+//! - `data/realms.json` (互換: 無ければ旧名 `data/countries.json`), `data/states.json`, `data/provinces.json`
 //! - `data/adjacencies.json` (任意。無ければ陸路のみ)
+//! - `data/scenario.json` (任意。無ければ既定の暦・ラベル)
 //! - `map/japan_provinces.png` (8bit RGB PNG)
 
 use std::collections::BTreeMap;
@@ -13,22 +14,30 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
 use crate::adjacency::{AdjacencyEntry, AdjacencyGraph};
+use crate::scenario::ScenarioFile;
 use crate::types::{
-    Country, CountryId, LoadError, MapMode, Province, ProvinceId, State, StateId, WorldEvent,
+    LoadError, Province, ProvinceId, ProvinceKind, Realm, RealmId, State, StateId, WorldEvent,
 };
 use crate::world::World;
 
-pub const COUNTRIES_FILE: &str = "data/countries.json";
+pub const REALMS_FILE: &str = "data/realms.json";
+/// `realms.json` の旧名。`realms.json` が無いときだけ読む (非推奨)。
+pub const LEGACY_COUNTRIES_FILE: &str = "data/countries.json";
 pub const STATES_FILE: &str = "data/states.json";
 pub const PROVINCES_FILE: &str = "data/provinces.json";
 pub const ADJACENCIES_FILE: &str = "data/adjacencies.json";
+/// 任意のシナリオ定義 (暦・開始日時・UI ラベル)。無ければ既定値。
+pub const SCENARIO_FILE: &str = "data/scenario.json";
 pub const MAP_FILE: &str = "map/japan_provinces.png";
 
 #[derive(Deserialize)]
-struct CountryDef {
+struct RealmDef {
     tag: String,
     name: String,
     color: [u8; 3],
+    /// 宗主のタグ (省略 / `null` = 独立)。`countries.json` 形式にはこの項目が無い。
+    #[serde(default)]
+    parent: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -54,7 +63,10 @@ struct ProvinceDef {
     id: u16,
     name: String,
     rgb: [u8; 3],
-    state_id: u16,
+    #[serde(default)]
+    kind: ProvinceKind,
+    #[serde(default)]
+    state_id: Option<u16>,
     #[serde(default)]
     controller: Option<String>,
 }
@@ -139,9 +151,73 @@ fn check_count(kind: &'static str, count: usize) -> Result<(), LoadError> {
     }
 }
 
+/// `parent` タグを解決し、未定義・自己参照・循環を `LoadError` にする。
+fn resolve_realm_parents(
+    world: &mut World,
+    parent_tags: Vec<(RealmId, String)>,
+) -> Result<(), LoadError> {
+    for (id, parent_tag) in parent_tags {
+        let tag = world.realms[usize::from(id.0)].tag.clone();
+        // `NONE` (無所属) は宗主にできない。
+        let parent = world
+            .realm_by_tag(&parent_tag)
+            .filter(|p| p.0 != 0)
+            .ok_or_else(|| LoadError::UnknownRealmParent {
+                tag: tag.clone(),
+                parent: parent_tag.clone(),
+            })?;
+        if parent == id {
+            return Err(LoadError::SelfParent { tag });
+        }
+        world.realms[usize::from(id.0)].parent = Some(parent);
+    }
+
+    // 循環検出 (0 = 未訪問 / 1 = 探索中 / 2 = 完了)。
+    let mut mark = vec![0u8; world.realms.len()];
+    for start in 1..world.realms.len() {
+        let mut path: Vec<usize> = Vec::new();
+        let mut cur = start;
+        let mut closed_loop = false;
+        loop {
+            match mark[cur] {
+                0 => {}
+                // 探索中 (= 今回の経路上) の Realm に戻ってきた。
+                1 => {
+                    closed_loop = true;
+                    break;
+                }
+                // 検証済みの経路に合流した。
+                _ => break,
+            }
+            mark[cur] = 1;
+            path.push(cur);
+            match world.realms[cur].parent {
+                Some(p) => cur = usize::from(p.0),
+                None => break,
+            }
+        }
+        if closed_loop {
+            // `cur` から経路を一周している = 循環。
+            let from = path.iter().position(|&i| i == cur).unwrap_or(0);
+            let mut names: Vec<&str> = path[from..]
+                .iter()
+                .map(|&i| world.realms[i].tag.as_str())
+                .collect();
+            names.push(world.realms[cur].tag.as_str());
+            return Err(LoadError::RealmParentCycle {
+                cycle: names.join(" -> "),
+            });
+        }
+        for i in path {
+            mark[i] = 2;
+        }
+    }
+    Ok(())
+}
+
 /// JSON 3 種から(画像なしの)ワールドを構築・検証する。
 fn build_world(
-    country_defs: Vec<CountryDef>,
+    realm_defs: Vec<RealmDef>,
     state_defs: Vec<StateDef>,
     provinces_file: ProvincesFile,
 ) -> Result<World, LoadError> {
@@ -150,34 +226,41 @@ fn build_world(
     world.wrap_x = provinces_file.wrap_x;
     world.wrap_y = provinces_file.wrap_y;
 
-    // --- countries ---
-    check_count("countries", country_defs.len())?;
-    for (index, def) in country_defs.into_iter().enumerate() {
+    // --- realms ---
+    check_count("realms", realm_defs.len())?;
+    // parent は他の Realm より後ろで定義されていてもよいので、タグを全部登録した後で解決する。
+    let mut parent_tags: Vec<(RealmId, String)> = Vec::new();
+    for (index, def) in realm_defs.into_iter().enumerate() {
         let tag = def.tag.trim().to_uppercase();
         if tag.is_empty() {
-            return Err(LoadError::EmptyCountryTag { index });
+            return Err(LoadError::EmptyRealmTag { index });
         }
         if tag == "NONE" {
-            return Err(LoadError::ReservedCountryTag);
+            return Err(LoadError::ReservedRealmTag);
         }
-        let id = CountryId(world.countries.len() as u16);
-        if world.tag_to_country.insert(tag.clone(), id).is_some() {
-            return Err(LoadError::DuplicateCountryTag { tag });
+        let id = RealmId(world.realms.len() as u16);
+        if world.tag_to_realm.insert(tag.clone(), id).is_some() {
+            return Err(LoadError::DuplicateRealmTag { tag });
         }
-        world.countries.push(Country {
+        if let Some(parent) = def.parent {
+            parent_tags.push((id, parent));
+        }
+        world.realms.push(Realm {
             id,
             tag,
             name: def.name,
             color: def.color,
+            parent: None,
         });
     }
+    resolve_realm_parents(&mut world, parent_tags)?;
 
     // --- states ---
     check_count("states", state_defs.len())?;
     for def in order_by_id(IdKind::State, state_defs, |d| d.id)? {
         let owner =
             world
-                .country_by_tag(&def.owner)
+                .realm_by_tag(&def.owner)
                 .ok_or_else(|| LoadError::UnknownStateOwner {
                     state: def.id,
                     tag: def.owner.clone(),
@@ -194,23 +277,48 @@ fn build_world(
     // --- provinces ---
     check_count("provinces", provinces_file.provinces.len())?;
     for def in order_by_id(IdKind::Province, provinces_file.provinces, |d| d.id)? {
-        let state_idx = usize::from(def.state_id);
-        if def.state_id == 0 || state_idx >= world.states.len() {
-            return Err(LoadError::UnknownProvinceState {
-                province: def.id,
-                state_id: def.state_id,
-            });
-        }
-        let controller =
-            match &def.controller {
-                Some(tag) => world.country_by_tag(tag).ok_or_else(|| {
-                    LoadError::UnknownProvinceController {
+        let state_id = match (def.kind, def.state_id) {
+            (ProvinceKind::Land, None) => {
+                return Err(LoadError::MissingProvinceState { province: def.id });
+            }
+            (ProvinceKind::Sea | ProvinceKind::Lake, Some(_)) => {
+                return Err(LoadError::UnexpectedProvinceState {
+                    province: def.id,
+                    kind: def.kind,
+                });
+            }
+            (ProvinceKind::Sea | ProvinceKind::Lake, None) => None,
+            (ProvinceKind::Land | ProvinceKind::Impassable, Some(sid)) => {
+                let state_idx = usize::from(sid);
+                if sid == 0 || state_idx >= world.states.len() {
+                    return Err(LoadError::UnknownProvinceState {
                         province: def.id,
-                        tag: tag.clone(),
-                    }
-                })?,
-                None => world.states[state_idx].owner,
-            };
+                        state_id: sid,
+                    });
+                }
+                Some(StateId(sid))
+            }
+            (ProvinceKind::Impassable, None) => None,
+        };
+        let controller = match (def.kind, &def.controller) {
+            (ProvinceKind::Land, Some(tag)) => Some(world.realm_by_tag(tag).ok_or_else(|| {
+                LoadError::UnknownProvinceController {
+                    province: def.id,
+                    tag: tag.clone(),
+                }
+            })?),
+            (ProvinceKind::Land, None) => {
+                let sid = state_id.expect("land province must have state_id");
+                Some(world.states[usize::from(sid.0)].owner)
+            }
+            (_, Some(_)) => {
+                return Err(LoadError::UnexpectedProvinceController {
+                    province: def.id,
+                    kind: def.kind,
+                });
+            }
+            (_, None) => None,
+        };
         if def.rgb == sea_rgb {
             return Err(LoadError::ProvinceRgbIsSea {
                 province: def.id,
@@ -225,12 +333,15 @@ fn build_world(
                 second: def.id,
             });
         }
-        world.states[state_idx].provinces.push(id);
+        if let Some(sid) = state_id {
+            world.states[usize::from(sid.0)].provinces.push(id);
+        }
         world.provinces.push(Province {
             id,
             name: def.name,
             rgb: def.rgb,
-            state_id: StateId(def.state_id),
+            kind: def.kind,
+            state_id,
             controller,
         });
     }
@@ -296,13 +407,47 @@ fn load_id_grid(world: &mut World, path: &Path) -> Result<(), LoadError> {
     Ok(())
 }
 
+/// `realms.json` を読む。無ければ旧名 `countries.json` を (警告付きで) 読む。
+///
+/// どちらも無いときは `realms.json` の読み込みエラーを返す。`realms.json` が在って壊れているときは
+/// `countries.json` へはフォールバックせずそのエラーを返す。
+fn read_realm_defs(dir: &Path, warnings: &mut Vec<String>) -> Result<Vec<RealmDef>, LoadError> {
+    if let Some(defs) = read_optional_json(&dir.join(REALMS_FILE))? {
+        return Ok(defs);
+    }
+    match read_optional_json(&dir.join(LEGACY_COUNTRIES_FILE))? {
+        Some(defs) => {
+            warnings.push(format!(
+                "{LEGACY_COUNTRIES_FILE} は非推奨です。{REALMS_FILE} に改名してください / deprecated: rename to {REALMS_FILE}"
+            ));
+            Ok(defs)
+        }
+        None => read_json(&dir.join(REALMS_FILE)),
+    }
+}
+
 /// `assets_dir` から [`World`] を読み込み・検証する。
 pub fn load_from_dir(assets_dir: impl AsRef<Path>) -> Result<World, LoadError> {
+    load_from_dir_with_warnings(assets_dir).map(|(world, _warnings)| world)
+}
+
+/// [`load_from_dir`] と同じだが、非推奨形式の使用などの警告文も返す (呼び出し側がログに出す)。
+pub fn load_from_dir_with_warnings(
+    assets_dir: impl AsRef<Path>,
+) -> Result<(World, Vec<String>), LoadError> {
     let dir = assets_dir.as_ref();
-    let countries: Vec<CountryDef> = read_json(&dir.join(COUNTRIES_FILE))?;
+    let mut warnings = Vec::new();
+    let realms = read_realm_defs(dir, &mut warnings)?;
+    // scenario.json は任意。realm 定義の直後に読み、不正な暦はここで失敗させる
+    // (staging reload なら直前の World がそのまま残る)。
+    let scenario = read_optional_json::<ScenarioFile>(&dir.join(SCENARIO_FILE))?
+        .unwrap_or_default()
+        .into_scenario()?;
     let states: Vec<StateDef> = read_json(&dir.join(STATES_FILE))?;
     let provinces: ProvincesFile = read_json(&dir.join(PROVINCES_FILE))?;
-    let mut world = build_world(countries, states, provinces)?;
+    let mut world = build_world(realms, states, provinces)?;
+    world.clock = scenario.new_clock();
+    world.scenario = scenario;
     load_id_grid(&mut world, &dir.join(MAP_FILE))?;
     let extra: Vec<AdjacencyEntry> =
         read_optional_json(&dir.join(ADJACENCIES_FILE))?.unwrap_or_default();
@@ -317,7 +462,7 @@ pub fn load_from_dir(assets_dir: impl AsRef<Path>) -> Result<World, LoadError> {
     )?;
     world.id_texture_dirty = true;
     world.lookup_dirty = true;
-    Ok(world)
+    Ok((world, warnings))
 }
 
 impl World {
@@ -329,20 +474,29 @@ impl World {
     /// Staging 方式のホットリロード。
     ///
     /// 一時 `World` の構築・検証に成功したときのみ `self` と入れ替える。
-    /// 現在の `map_mode` と `clock` は引き継ぐ。失敗時は `self` を一切変更しない。
-    /// `adjacencies.json` の検証失敗も同様にロールバックされる。
+    /// `tick` だけを引き継ぎ、暦・開始日時・tick_unit は新しい `scenario.json` のものを使う。
+    /// マップモード等の表示状態は `World` が持たないので対象外。
+    /// 失敗時は `self` を一切変更しない。
+    /// `adjacencies.json` / `scenario.json` の検証失敗も同様にロールバックされる。
     pub fn reload_from_dir(
         &mut self,
         assets_dir: impl AsRef<Path>,
     ) -> Result<Vec<WorldEvent>, LoadError> {
-        let mut staged = load_from_dir(assets_dir)?;
-        let mode: MapMode = self.map_mode;
-        staged.map_mode = mode;
-        staged.clock = self.clock;
+        self.reload_from_dir_with_warnings(assets_dir)
+            .map(|(events, _warnings)| events)
+    }
+
+    /// [`World::reload_from_dir`] と同じだが、ロード時の警告文も返す。
+    pub fn reload_from_dir_with_warnings(
+        &mut self,
+        assets_dir: impl AsRef<Path>,
+    ) -> Result<(Vec<WorldEvent>, Vec<String>), LoadError> {
+        let (mut staged, warnings) = load_from_dir_with_warnings(assets_dir)?;
+        staged.clock.tick = self.clock.tick;
         staged.id_texture_dirty = true;
         staged.lookup_dirty = true;
         *self = staged;
-        Ok(vec![WorldEvent::WorldReloaded])
+        Ok((vec![WorldEvent::WorldReloaded], warnings))
     }
 }
 
@@ -356,18 +510,23 @@ mod tests {
     fn loads_sample() {
         let dir = Fixture::default().write();
         let w = load_from_dir(&dir).unwrap();
-        assert_eq!(w.countries.len(), 4);
+        assert_eq!(w.realms.len(), 4);
         assert_eq!(w.states.len(), 3);
         assert_eq!(w.provinces.len(), 4);
         assert_eq!(w.states[1].provinces, vec![ProvinceId(1), ProvinceId(2)]);
         assert_eq!(w.states[2].provinces, vec![ProvinceId(3)]);
-        assert_eq!(w.provinces[1].controller, CountryId(1)); // 省略 → owner
-        assert_eq!(w.provinces[3].controller, CountryId(2));
+        assert_eq!(w.provinces[1].kind, ProvinceKind::Land);
+        assert_eq!(w.provinces[1].state_id, Some(StateId(1)));
+        assert_eq!(w.provinces[1].controller, Some(RealmId(1))); // 省略 → owner
+        assert_eq!(w.provinces[3].controller, Some(RealmId(2)));
         assert_eq!((w.map_width, w.map_height), (4, 2));
         assert_eq!(w.id_grid, vec![0, 1, 1, 0, 2, 2, 3, 3]);
         assert!(w.id_texture_dirty && w.lookup_dirty);
         assert_eq!(w.provinces[0].name, "海");
-        assert_eq!(w.countries[0].tag, "NONE");
+        assert_eq!(w.provinces[0].kind, ProvinceKind::Sea);
+        assert_eq!(w.provinces[0].state_id, None);
+        assert_eq!(w.provinces[0].controller, None);
+        assert_eq!(w.realms[0].tag, "NONE");
         assert_eq!(w.rgb_to_province[&[1, 1, 1]], ProvinceId(1));
     }
 
@@ -380,8 +539,8 @@ mod tests {
             {"id":3,"name":"P3","rgb":[3,3,3],"state_id":2}]}"#
             .into();
         let w = load_from_dir(f.write()).unwrap();
-        assert_eq!(w.provinces[1].controller, CountryId(2));
-        assert_eq!(w.provinces[2].controller, CountryId(1));
+        assert_eq!(w.provinces[1].controller, Some(RealmId(2)));
+        assert_eq!(w.provinces[2].controller, Some(RealmId(1)));
     }
 
     fn expect_err(f: Fixture) -> LoadError {
@@ -389,15 +548,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_bad_countries() {
+    fn rejects_bad_realms() {
         let mut f = Fixture::default();
-        f.countries = r#"[{"tag":"none","name":"x","color":[1,2,3]}]"#.into();
-        assert!(matches!(expect_err(f), LoadError::ReservedCountryTag));
+        f.realms = r#"[{"tag":"none","name":"x","color":[1,2,3]}]"#.into();
+        assert!(matches!(expect_err(f), LoadError::ReservedRealmTag));
         let mut f = Fixture::default();
-        f.countries = r#"[{"tag":"AAA","name":"x","color":[1,2,3]},{"tag":"aaa","name":"y","color":[1,2,3]}]"#.into();
+        f.realms = r#"[{"tag":"AAA","name":"x","color":[1,2,3]},{"tag":"aaa","name":"y","color":[1,2,3]}]"#.into();
         assert!(matches!(
             expect_err(f),
-            LoadError::DuplicateCountryTag { .. }
+            LoadError::DuplicateRealmTag { .. }
         ));
     }
 
@@ -494,12 +653,12 @@ mod tests {
     #[test]
     fn json_error_has_location_and_missing_file() {
         let mut f = Fixture::default();
-        f.countries = "[\n  {oops}\n]".into();
+        f.realms = "[\n  {oops}\n]".into();
         match expect_err(f) {
             LoadError::Json {
                 file, line, column, ..
             } => {
-                assert!(file.contains("countries.json"));
+                assert!(file.contains("realms.json"));
                 assert_eq!(line, 2);
                 assert!(column > 0);
             }
@@ -524,7 +683,7 @@ mod tests {
     #[test]
     fn bom_is_tolerated() {
         let mut f = Fixture::default();
-        f.countries = format!("\u{feff}{}", f.countries);
+        f.realms = format!("\u{feff}{}", f.realms);
         assert!(load_from_dir(f.write()).is_ok());
     }
 
@@ -532,25 +691,211 @@ mod tests {
     fn reload_swaps_on_success_and_keeps_self_on_failure() {
         let dir = Fixture::default().write();
         let mut w = load_from_dir(&dir).unwrap();
-        w.map_mode = MapMode::State;
+        w.step_n(7).unwrap();
         w.id_texture_dirty = false;
         w.lookup_dirty = false;
-        w.provinces[1].controller = CountryId(2); // ランタイム変更はリロードで破棄される
+        w.provinces[1].controller = Some(RealmId(2)); // ランタイム変更はリロードで破棄される
 
         let events = w.reload_from_dir(&dir).unwrap();
         assert_eq!(events, vec![WorldEvent::WorldReloaded]);
-        assert_eq!(w.map_mode, MapMode::State);
-        assert_eq!(w.provinces[1].controller, CountryId(1));
+        assert_eq!(w.clock.tick, 7, "tick は reload で引き継がれる");
+        assert_eq!(w.provinces[1].controller, Some(RealmId(1)));
         assert!(w.id_texture_dirty && w.lookup_dirty);
 
         // 壊れたデータでのリロードは self を変えない
         std::fs::write(dir.join(STATES_FILE), "[]garbage").unwrap();
-        w.provinces[1].controller = CountryId(3);
+        w.provinces[1].controller = Some(RealmId(3));
         w.id_texture_dirty = false;
         w.lookup_dirty = false;
         let before = format!("{w:?}");
         assert!(w.reload_from_dir(&dir).is_err());
         assert_eq!(format!("{w:?}"), before);
+    }
+
+    // ---- Realm ツリー (Milestone 2.5 Step 2) ----
+
+    fn fixture_with_realms(json: &str) -> Fixture {
+        Fixture {
+            realms: json.into(),
+            ..Fixture::default()
+        }
+    }
+
+    #[test]
+    fn loads_parents_in_any_order_including_forward_references_and_null() {
+        let w = load_from_dir(
+            fixture_with_realms(
+                r#"[{"tag":"AAA","name":"a","color":[1,1,1],"parent":"ccc"},
+                    {"tag":"BBB","name":"b","color":[2,2,2],"parent":null},
+                    {"tag":"CCC","name":"c","color":[3,3,3]}]"#,
+            )
+            .write(),
+        )
+        .unwrap();
+        assert_eq!(w.realms[1].parent, Some(RealmId(3)), "後ろで定義された親も参照できる");
+        assert_eq!(w.realms[2].parent, None);
+        assert_eq!(w.realms[3].parent, None);
+        assert_eq!(w.realms[0].parent, None);
+        assert_eq!(w.top_realm(RealmId(1)), RealmId(3));
+    }
+
+    #[test]
+    fn shared_parent_and_chains_are_not_mistaken_for_cycles() {
+        // 菱形ではなく「同じ親を持つ兄弟」と「長い鎖」。いずれも循環ではない。
+        let w = load_from_dir(
+            fixture_with_realms(
+                r#"[{"tag":"AAA","name":"a","color":[1,1,1]},
+                    {"tag":"BBB","name":"b","color":[2,2,2],"parent":"AAA"},
+                    {"tag":"CCC","name":"c","color":[3,3,3],"parent":"AAA"},
+                    {"tag":"DDD","name":"d","color":[4,4,4],"parent":"CCC"},
+                    {"tag":"EEE","name":"e","color":[5,5,5],"parent":"DDD"}]"#,
+            )
+            .write(),
+        )
+        .unwrap();
+        assert_eq!(w.top_realm(RealmId(5)), RealmId(1));
+        assert_eq!(w.top_realm(RealmId(2)), RealmId(1));
+    }
+
+    #[test]
+    fn rejects_unknown_self_and_cyclic_parents() {
+        let mk = |body: &str| expect_err(fixture_with_realms(&format!("[{body}]")));
+        let r = |tag: &str, parent: &str| {
+            format!(r#"{{"tag":"{tag}","name":"x","color":[1,2,3],"parent":"{parent}"}}"#)
+        };
+        let plain = |tag: &str| format!(r#"{{"tag":"{tag}","name":"x","color":[1,2,3]}}"#);
+
+        match mk(&format!("{},{}", plain("AAA"), r("BBB", "ZZZ"))) {
+            LoadError::UnknownRealmParent { tag, parent } => {
+                assert_eq!((tag.as_str(), parent.as_str()), ("BBB", "ZZZ"));
+            }
+            other => panic!("unexpected: {other}"),
+        }
+        // `NONE` (無所属) は宗主にできない。
+        assert!(matches!(
+            mk(&format!("{},{}", plain("AAA"), r("BBB", "none"))),
+            LoadError::UnknownRealmParent { .. }
+        ));
+        assert!(matches!(
+            mk(&format!("{},{}", plain("AAA"), r("BBB", "BBB"))),
+            LoadError::SelfParent { tag } if tag == "BBB"
+        ));
+        // 2 者・3 者の輪、および輪へ繋がる尾 (DDD -> AAA -> BBB -> CCC -> AAA)。
+        for body in [
+            format!("{},{}", r("AAA", "BBB"), r("BBB", "AAA")),
+            format!("{},{},{}", r("AAA", "BBB"), r("BBB", "CCC"), r("CCC", "AAA")),
+            format!(
+                "{},{},{},{}",
+                r("DDD", "AAA"),
+                r("AAA", "BBB"),
+                r("BBB", "CCC"),
+                r("CCC", "AAA")
+            ),
+        ] {
+            match mk(&body) {
+                LoadError::RealmParentCycle { cycle } => {
+                    assert!(cycle.contains(" -> "), "{cycle}");
+                    let tags: Vec<&str> = cycle.split(" -> ").collect();
+                    assert_eq!(tags.first(), tags.last(), "輪は始点に戻る: {cycle}");
+                    assert!(!cycle.contains("DDD"), "尾は輪に含めない: {cycle}");
+                }
+                other => panic!("unexpected: {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn realm_parent_errors_roll_back_reload_and_keep_world_untouched() {
+        let dir = Fixture::default().write();
+        let mut w = load_from_dir(&dir).unwrap();
+        w.step_n(9).unwrap();
+        w.provinces[1].controller = Some(RealmId(2));
+        let before = format!("{w:?}");
+
+        for bad in [
+            r#"[{"tag":"AAA","name":"a","color":[1,1,1],"parent":"ZZZ"}]"#,
+            r#"[{"tag":"AAA","name":"a","color":[1,1,1],"parent":"AAA"}]"#,
+            r#"[{"tag":"AAA","name":"a","color":[1,1,1],"parent":"BBB"},
+                {"tag":"BBB","name":"b","color":[2,2,2],"parent":"AAA"}]"#,
+        ] {
+            std::fs::write(dir.join(REALMS_FILE), bad).unwrap();
+            let err = w.reload_from_dir(&dir).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    LoadError::UnknownRealmParent { .. }
+                        | LoadError::SelfParent { .. }
+                        | LoadError::RealmParentCycle { .. }
+                ),
+                "{err}"
+            );
+            assert_eq!(format!("{w:?}"), before, "World は無変更: {bad}");
+            assert!(load_from_dir(&dir).is_err(), "起動時ロードも同じ理由で失敗する");
+        }
+        // 正しいデータへ直せば reload は成功し、tick は引き継がれる。
+        std::fs::write(
+            dir.join(REALMS_FILE),
+            r#"[{"tag":"AAA","name":"a","color":[1,1,1]},{"tag":"BBB","name":"b","color":[2,2,2],"parent":"AAA"},
+                {"tag":"CCC","name":"c","color":[3,3,3]}]"#,
+        )
+        .unwrap();
+        w.reload_from_dir(&dir).unwrap();
+        assert_eq!(w.clock.tick, 9);
+        assert_eq!(w.realms[2].parent, Some(RealmId(1)));
+    }
+
+    #[test]
+    fn legacy_countries_json_is_read_with_a_deprecation_warning() {
+        let fixture = Fixture {
+            realms_file: "data/countries.json",
+            ..Fixture::default()
+        };
+        let dir = fixture.write();
+        assert!(!dir.join(REALMS_FILE).exists());
+        let (w, warnings) = load_from_dir_with_warnings(&dir).unwrap();
+        assert_eq!(w.realms.len(), 4);
+        assert!(w.realms.iter().all(|r| r.parent.is_none()), "旧形式は常に独立");
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains("countries.json") && warnings[0].contains("realms.json"),
+            "{}",
+            warnings[0]
+        );
+        // `load_from_dir` / reload も同じデータを読める。
+        let mut w2 = load_from_dir(&dir).unwrap();
+        let (events, warnings) = w2.reload_from_dir_with_warnings(&dir).unwrap();
+        assert_eq!(events, vec![WorldEvent::WorldReloaded]);
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn realms_json_takes_priority_over_countries_json_without_warning() {
+        let dir = Fixture::default().write();
+        std::fs::write(
+            dir.join(LEGACY_COUNTRIES_FILE),
+            r#"[{"tag":"OLD","name":"old","color":[9,9,9]}]"#,
+        )
+        .unwrap();
+        let (w, warnings) = load_from_dir_with_warnings(&dir).unwrap();
+        assert!(warnings.is_empty());
+        assert!(w.realm_by_tag("AAA").is_some() && w.realm_by_tag("OLD").is_none());
+
+        // 壊れた realms.json は countries.json へフォールバックせずそのエラーを返す。
+        std::fs::write(dir.join(REALMS_FILE), "[oops").unwrap();
+        match load_from_dir(&dir).unwrap_err() {
+            LoadError::Json { file, .. } => assert!(file.contains("realms.json"), "{file}"),
+            other => panic!("unexpected: {other}"),
+        }
+    }
+
+    #[test]
+    fn missing_realms_and_countries_json_reports_realms_json_io_error() {
+        let dir = Fixture::default().write();
+        std::fs::remove_file(dir.join(REALMS_FILE)).unwrap();
+        match load_from_dir(&dir).unwrap_err() {
+            LoadError::Io { file, .. } => assert!(file.contains("realms.json"), "{file}"),
+            other => panic!("unexpected: {other}"),
+        }
     }
 
     fn nb(w: &World, id: u16) -> Vec<(u16, crate::adjacency::EdgeKind)> {
@@ -592,15 +937,11 @@ mod tests {
     fn rejects_zero_or_unknown_province_id_and_rolls_back_on_reload() {
         let dir = Fixture::default().write();
         let mut w = load_from_dir(&dir).unwrap();
-        w.apply_command(crate::command::Command::AdvanceTicks(5), None)
-            .unwrap();
-        w.apply_command(crate::command::Command::SetPaused(false), None)
-            .unwrap();
+        w.step_n(5).unwrap();
         let ok_adj = r#"[{"from":1,"to":3,"kind":"canal"}]"#;
         std::fs::write(dir.join(ADJACENCIES_FILE), ok_adj).unwrap();
         w.reload_from_dir(&dir).unwrap();
         assert_eq!(w.clock.tick, 5, "clock is carried over by reload");
-        assert!(!w.clock.paused);
         let good_edges = nb(&w, 1);
 
         let cases = [
@@ -629,5 +970,345 @@ mod tests {
             },
             LoadError::UnknownAdjacencyProvince { from: 0, to: 1 }
         ));
+    }
+
+    // ---- ProvinceKind (Milestone 2.5 Step 3) ----
+
+    #[test]
+    fn loads_all_province_kinds_and_validates_state_and_controller() {
+        let mut f = Fixture::default();
+        // 4x2: P1(land, S1), P2(sea), P3(lake), P4(impassable without state), P5(impassable in S2)
+        f.provinces = r#"{"sea_rgb":[0,0,255],"provinces":[
+            {"id":1,"name":"Land","rgb":[1,1,1],"state_id":1},
+            {"id":2,"name":"SeaTile","rgb":[2,2,2],"kind":"sea"},
+            {"id":3,"name":"LakeTile","rgb":[3,3,3],"kind":"lake","state_id":null,"controller":null},
+            {"id":4,"name":"Alps","rgb":[4,4,4],"kind":"impassable"},
+            {"id":5,"name":"Sahara","rgb":[5,5,5],"kind":"impassable","state_id":2}]}"#
+            .into();
+        f.pixels = vec![
+            [0, 0, 255],
+            [1, 1, 1],
+            [2, 2, 2],
+            [3, 3, 3],
+            [4, 4, 4],
+            [5, 5, 5],
+            [1, 1, 1],
+            [2, 2, 2],
+        ];
+        let w = load_from_dir(f.write()).unwrap();
+        assert_eq!(w.provinces[1].kind, ProvinceKind::Land);
+        assert_eq!(w.provinces[1].state_id, Some(StateId(1)));
+        assert_eq!(w.provinces[1].controller, Some(RealmId(1)));
+
+        assert_eq!(w.provinces[2].kind, ProvinceKind::Sea);
+        assert_eq!(w.provinces[2].state_id, None);
+        assert_eq!(w.provinces[2].controller, None);
+
+        assert_eq!(w.provinces[3].kind, ProvinceKind::Lake);
+        assert_eq!(w.provinces[3].state_id, None);
+        assert_eq!(w.provinces[3].controller, None);
+
+        assert_eq!(w.provinces[4].kind, ProvinceKind::Impassable);
+        assert_eq!(w.provinces[4].state_id, None);
+        assert_eq!(w.provinces[4].controller, None);
+
+        assert_eq!(w.provinces[5].kind, ProvinceKind::Impassable);
+        assert_eq!(w.provinces[5].state_id, Some(StateId(2)));
+        assert_eq!(w.provinces[5].controller, None);
+        assert_eq!(w.states[2].provinces, vec![ProvinceId(5)]);
+    }
+
+    #[test]
+    fn rejects_invalid_province_kind_state_or_controller() {
+        let mk = |body: &str| {
+            let mut f = Fixture::default();
+            f.provinces = format!(r#"{{"sea_rgb":[0,0,255],"provinces":[{body}]}}"#);
+            expect_err(f)
+        };
+        assert!(matches!(
+            mk(r#"{"id":1,"name":"LandNoState","rgb":[1,1,1]}"#),
+            LoadError::MissingProvinceState { province: 1 }
+        ));
+        assert!(matches!(
+            mk(r#"{"id":1,"name":"SeaWithState","rgb":[1,1,1],"kind":"sea","state_id":1}"#),
+            LoadError::UnexpectedProvinceState {
+                province: 1,
+                kind: ProvinceKind::Sea
+            }
+        ));
+        assert!(matches!(
+            mk(r#"{"id":1,"name":"LakeWithState","rgb":[1,1,1],"kind":"lake","state_id":1}"#),
+            LoadError::UnexpectedProvinceState {
+                province: 1,
+                kind: ProvinceKind::Lake
+            }
+        ));
+        assert!(matches!(
+            mk(r#"{"id":1,"name":"SeaWithCtl","rgb":[1,1,1],"kind":"sea","controller":"AAA"}"#),
+            LoadError::UnexpectedProvinceController {
+                province: 1,
+                kind: ProvinceKind::Sea
+            }
+        ));
+        assert!(matches!(
+            mk(r#"{"id":1,"name":"ImpassableWithCtl","rgb":[1,1,1],"kind":"impassable","state_id":1,"controller":"AAA"}"#),
+            LoadError::UnexpectedProvinceController {
+                province: 1,
+                kind: ProvinceKind::Impassable
+            }
+        ));
+        assert!(matches!(
+            mk(r#"{"id":1,"name":"ImpassableBadState","rgb":[1,1,1],"kind":"impassable","state_id":99}"#),
+            LoadError::UnknownProvinceState {
+                province: 1,
+                state_id: 99
+            }
+        ));
+    }
+
+    // ---- scenario.json / data_hash (Milestone 2.5 Step 4) ----
+
+    fn write_scenario(dir: &Path, json: &str) {
+        std::fs::write(dir.join(SCENARIO_FILE), json).unwrap();
+    }
+
+    const THIRTY_DAY_CALENDAR: &str = r#"{
+        "start": { "year": 1936, "month": 1, "day": 1, "hour": 0 },
+        "tick_unit": "hour",
+        "calendar": {
+            "month_days": [30,30,30,30,30,30,30,30,30,30,30,30],
+            "month_names": null
+        },
+        "labels": { "realm": "国", "state": "州", "province": "郡" }
+    }"#;
+
+    #[test]
+    fn scenario_json_absent_uses_current_defaults() {
+        let dir = Fixture::default().write();
+        assert!(!dir.join(SCENARIO_FILE).exists());
+        let w = load_from_dir(&dir).unwrap();
+        assert_eq!(w.scenario(), &crate::scenario::Scenario::default());
+        assert_eq!(w.scenario().calendar.days_in_year(), 365);
+        assert_eq!(w.scenario().labels.realm, "国家");
+        assert_eq!(w.format_datetime(), "1936-01-01 00:00");
+    }
+
+    #[test]
+    fn scenario_json_drives_calendar_boundaries_and_labels() {
+        let dir = Fixture::default().write();
+        write_scenario(&dir, THIRTY_DAY_CALENDAR);
+        let (mut w, warnings) = load_from_dir_with_warnings(&dir).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(w.scenario().calendar.days_in_year(), 360);
+        assert_eq!(w.scenario().calendar.month_count(), 12);
+        assert_eq!(w.scenario().labels.realm, "国");
+        assert_eq!(w.scenario().labels.state, "州");
+        assert_eq!(w.scenario().labels.province, "郡");
+        // month_names が無ければ数字表示 (既定と同じ書式)。
+        assert_eq!(w.format_datetime(), "1936-01-01 00:00");
+        assert_eq!(w.clock().format_datetime(), "1936-01-01 00:00");
+
+        // 30 日で 1 か月: 1/30 23:00 → 24:00 で 2/1 (MonthChanged)。
+        let events = w.step_n(29 * 24 + 23).unwrap();
+        assert_eq!(w.format_datetime(), "1936-01-30 23:00");
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, WorldEvent::MonthChanged { .. })));
+        let events = w.step();
+        assert_eq!(
+            events,
+            vec![
+                WorldEvent::DayChanged {
+                    year: 1936,
+                    month: 2,
+                    day: 1
+                },
+                WorldEvent::MonthChanged {
+                    year: 1936,
+                    month: 2
+                },
+                WorldEvent::TickAdvanced { tick: 30 * 24 },
+            ]
+        );
+
+        // 1 年 = 360 日。1936-01-01 の 360 日後は 1937-01-01。
+        let mut w2 = load_from_dir(&dir).unwrap();
+        let events = w2.step_n(360 * 24).unwrap();
+        assert_eq!(w2.format_datetime(), "1937-01-01 00:00");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, WorldEvent::MonthChanged { .. }))
+                .count(),
+            12
+        );
+    }
+
+    #[test]
+    fn scenario_start_date_and_month_names_are_displayed() {
+        let dir = Fixture::default().write();
+        write_scenario(
+            &dir,
+            r#"{
+                "start": { "year": 1940, "month": 5, "day": 30, "hour": 12 },
+                "tick_unit": "hour",
+                "calendar": {
+                    "month_days": [31,28,31,30,31,30,31,31,30,31,30,31],
+                    "month_names": ["M1","M2","M3","M4","M5","M6","M7","M8","M9","M10","M11","M12"]
+                }
+            }"#,
+        );
+        let mut w = load_from_dir(&dir).unwrap();
+        assert_eq!(w.scenario().labels, crate::scenario::Labels::default());
+        assert_eq!(w.format_datetime(), "1940-M5-30 12:00");
+        assert_eq!(w.clock().format_datetime(), "1940-05-30 12:00");
+        // 12 時間で翌日 00:00。開始時刻が 12 時でも日跨ぎイベントは 00 時基準。
+        let events = w.step_n(12).unwrap();
+        assert_eq!(w.format_datetime(), "1940-M5-31 00:00");
+        assert!(events.contains(&WorldEvent::DayChanged {
+            year: 1940,
+            month: 5,
+            day: 31
+        }));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, WorldEvent::MonthChanged { .. })));
+        // 5 月は 31 日なので、もう 1 日で 6/1。
+        let events = w.step_n(24).unwrap();
+        assert_eq!(w.format_datetime(), "1940-M6-01 00:00");
+        assert!(events.contains(&WorldEvent::MonthChanged {
+            year: 1940,
+            month: 6
+        }));
+        assert_eq!(w.scenario().month_text(6), "M6");
+        assert_eq!(w.scenario().month_text(0), "00");
+    }
+
+    #[test]
+    fn invalid_scenario_rolls_back_reload_and_keeps_world() {
+        let dir = Fixture::default().write();
+        let mut w = load_from_dir(&dir).unwrap();
+        w.step_n(5).unwrap();
+
+        let bad_scenarios = [
+            r#"{ "calendar": { "month_days": [] } }"#,
+            r#"{ "calendar": { "month_days": [31,0,31] } }"#,
+            r#"{ "calendar": { "month_days": [1,2,3,4,5,6,7,8,9,10,11,12,13] } }"#,
+            r#"{ "calendar": { "month_days": [30,30], "month_names": ["a"] } }"#,
+            r#"{ "start": { "year": 1936, "month": 13, "day": 1, "hour": 0 } }"#,
+            r#"{ "start": { "year": 1936, "month": 2, "day": 29, "hour": 0 } }"#,
+            r#"{ "start": { "year": 1936, "month": 1, "day": 1, "hour": 24 } }"#,
+        ];
+        for bad in bad_scenarios {
+            write_scenario(&dir, bad);
+            let before = format!("{w:?}");
+            let err = w.reload_from_dir(&dir).unwrap_err();
+            assert!(
+                matches!(err, LoadError::InvalidScenarioCalendar { .. }),
+                "{bad}: {err}"
+            );
+            assert_eq!(format!("{w:?}"), before, "World は無変更: {bad}");
+            assert!(load_from_dir(&dir).is_err(), "起動時ロードも失敗する: {bad}");
+        }
+        // JSON 自体が壊れている場合もロールバック。
+        write_scenario(&dir, "{oops");
+        let before = format!("{w:?}");
+        assert!(matches!(
+            w.reload_from_dir(&dir).unwrap_err(),
+            LoadError::Json { .. }
+        ));
+        assert_eq!(format!("{w:?}"), before);
+        assert_eq!(w.clock.tick, 5);
+
+        // 正しい暦へ直せば reload 成功。tick は引き継ぐ。
+        write_scenario(&dir, THIRTY_DAY_CALENDAR);
+        w.reload_from_dir(&dir).unwrap();
+        assert_eq!(w.clock.tick, 5);
+        assert_eq!(w.scenario().calendar.days_in_year(), 360);
+        assert_eq!(w.format_datetime(), "1936-01-01 05:00");
+    }
+
+    #[test]
+    fn reload_uses_new_scenario_calendar_but_keeps_tick() {
+        let dir = Fixture::default().write();
+        let mut w = load_from_dir(&dir).unwrap();
+        w.step_n(100).unwrap();
+        assert_eq!(w.format_datetime(), "1936-01-05 04:00");
+
+        write_scenario(
+            &dir,
+            r#"{ "start": { "year": 2000, "month": 3, "day": 1, "hour": 0 },
+                 "calendar": { "month_days": [30,30,30,30,30,30,30,30,30,30,30,30] } }"#,
+        );
+        w.reload_from_dir(&dir).unwrap();
+        assert_eq!(w.clock.tick, 100, "tick だけ引き継ぐ");
+        assert_eq!(w.clock().start_year, 2000);
+        assert_eq!(w.clock().calendar.days_in_year(), 360);
+        assert_eq!(w.format_datetime(), "2000-03-05 04:00");
+
+        // scenario.json を消すと既定暦へ戻る (tick は同じ)。
+        std::fs::remove_file(dir.join(SCENARIO_FILE)).unwrap();
+        w.reload_from_dir(&dir).unwrap();
+        assert_eq!(w.clock.tick, 100);
+        assert_eq!(w.clock().calendar.days_in_year(), 365);
+        assert_eq!(w.format_datetime(), "1936-01-05 04:00");
+    }
+
+    #[test]
+    fn data_hash_is_stable_across_json_formatting_and_changes_with_values() {
+        let dir_a = Fixture::default().write();
+        write_scenario(&dir_a, THIRTY_DAY_CALENDAR);
+        let wa = load_from_dir(&dir_a).unwrap();
+
+        // 改行コード・空白・キー順だけを変えた同じデータ。
+        let mut b = Fixture::default();
+        b.realms = b.realms.replace(',', " ,\r\n");
+        b.states = b.states.replace(',', " ,\r\n");
+        b.provinces = b.provinces.replace(',', " ,\r\n");
+        let dir_b = b.write();
+        write_scenario(
+            &dir_b,
+            "{\r\n  \"labels\" : {\r\n    \"province\" : \"郡\", \"state\" : \"州\", \"realm\" : \"国\"\r\n  },\r\n  \"calendar\" : {\r\n    \"month_names\" : null,\r\n    \"month_days\" : [ 30,30,30,30,30,30,30,30,30,30,30,30 ]\r\n  },\r\n  \"tick_unit\" : \"hour\",\r\n  \"start\" : { \"hour\" : 0, \"day\" : 1, \"month\" : 1, \"year\" : 1936 }\r\n}\r\n",
+        );
+        let wb = load_from_dir(&dir_b).unwrap();
+        assert_eq!(
+            wa.data_hash(),
+            wb.data_hash(),
+            "空白・CRLF・キー順ではハッシュが変わらない"
+        );
+
+        // tick・dirty フラグは対象外。
+        let mut wc = wa.clone();
+        wc.step_n(7).unwrap();
+        wc.lookup_dirty = false;
+        wc.id_texture_dirty = false;
+        assert_eq!(wa.data_hash(), wc.data_hash());
+
+        // 値が 1 つ違えば不一致 (ステートの色)。
+        let mut c = Fixture::default();
+        c.states = c.states.replace("[10,10,10]", "[11,10,10]");
+        let dir_c = c.write();
+        write_scenario(&dir_c, THIRTY_DAY_CALENDAR);
+        let wd = load_from_dir(&dir_c).unwrap();
+        assert_ne!(wa.data_hash(), wd.data_hash());
+
+        // scenario の値 (ラベル) でも不一致。
+        write_scenario(&dir_b, &THIRTY_DAY_CALENDAR.replace("\"国\"", "\"王国\""));
+        let we = load_from_dir(&dir_b).unwrap();
+        assert_ne!(wa.data_hash(), we.data_hash());
+
+        // 暦の違いも不一致。
+        write_scenario(
+            &dir_b,
+            &THIRTY_DAY_CALENDAR.replace(
+                "[30,30,30,30,30,30,30,30,30,30,30,30]",
+                "[31,28,31,30,31,30,31,31,30,31,30,31]",
+            ),
+        );
+        let wf = load_from_dir(&dir_b).unwrap();
+        assert_ne!(wa.data_hash(), wf.data_hash());
+
+        // 同じデータを 2 回ロードしても同じ (決定論的)。
+        assert_eq!(wa.data_hash(), load_from_dir(&dir_a).unwrap().data_hash());
     }
 }

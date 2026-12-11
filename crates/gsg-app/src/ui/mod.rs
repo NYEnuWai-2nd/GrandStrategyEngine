@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eframe::egui;
-use gsg_core::{format_rgb_hex, CountryId, EdgeKind, ProvinceId, World};
+use gsg_core::{format_rgb_hex, EdgeKind, ProvinceId, ProvinceKind, RealmId, World};
 
 /// 日本語グリフを持つシステムフォント候補 (優先順)。`.ttc` は先頭フェイス (index 0) を使う。
 const JAPANESE_FONT_CANDIDATES: &[&str] = &[
@@ -45,18 +45,58 @@ pub fn install_japanese_fonts(ctx: &egui::Context) -> Option<PathBuf> {
     Some(path)
 }
 
+/// エラーとその原因連鎖 (`source()`) を 1 つの文字列にする (重複する文言は省く)。
+pub fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut msg = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        let s_text = s.to_string();
+        if !msg.contains(&s_text) {
+            msg.push_str(&format!("\n  原因: {s_text}"));
+        }
+        source = s.source();
+    }
+    msg
+}
+
 /// 国の表示名 `名前 (TAG)`。
-pub fn country_label(world: &World, id: CountryId) -> String {
+pub fn realm_label(world: &World, id: RealmId) -> String {
     world
-        .country(id)
+        .realm(id)
         .map_or_else(|| format!("国 {id}"), |c| format!("{} ({})", c.name, c.tag))
 }
 
 /// 国の表示色。
-pub fn country_color(world: &World, id: CountryId) -> egui::Color32 {
-    world.country(id).map_or(egui::Color32::GRAY, |c| {
+pub fn realm_color(world: &World, id: RealmId) -> egui::Color32 {
+    world.realm(id).map_or(egui::Color32::GRAY, |c| {
         egui::Color32::from_rgb(c.color[0], c.color[1], c.color[2])
     })
+}
+
+/// 国家モードの占領斜線と同じ判定: 陸地で `top_realm(controller) != top_realm(owner)`。
+///
+/// 宗主国による傀儡国領の駐留 (同じ最上位) は占領扱いにしない。
+pub fn is_occupied(world: &World, prov: &gsg_core::Province) -> bool {
+    prov.kind == ProvinceKind::Land
+        && prov
+            .controller
+            .is_some_and(|c| !world.same_top_realm(world.province_owner(prov.id), c))
+}
+
+/// プロヴィンス種別の表示名。
+pub fn province_kind_label(kind: ProvinceKind) -> &'static str {
+    match kind {
+        ProvinceKind::Land => "陸地",
+        ProvinceKind::Sea => "海域",
+        ProvinceKind::Lake => "湖沼",
+        ProvinceKind::Impassable => "通行不可",
+    }
+}
+
+/// 直接の所有者と最上位 Realm が異なるときだけ、最上位 Realm を返す (同じなら `None`)。
+pub fn suzerain_of(world: &World, owner: RealmId) -> Option<RealmId> {
+    let top = world.top_realm(owner);
+    (top != owner).then_some(top)
 }
 
 /// プロヴィンス詳細 (コンソール `info` 用のテキスト行)。存在しなければ `None`。
@@ -65,21 +105,35 @@ pub fn province_info_lines(world: &World, id: ProvinceId) -> Option<Vec<String>>
     if id.0 == 0 {
         return Some(vec![format!("プロヴィンス 0: {} (海域)", p.name)]);
     }
-    let owner = world.province_owner(id);
-    let state = world.state(p.state_id);
-    let mut lines = vec![
-        format!("プロヴィンス {}: {}", p.id, p.name),
-        format!(
-            "  ステート: {} ({})",
-            state.map_or("?", |s| s.name.as_str()),
-            p.state_id
-        ),
-        format!("  所有国: {}", country_label(world, owner)),
-    ];
-    if p.controller != owner {
-        lines.push(format!("  占領国: {} [占領中]", country_label(world, p.controller)));
-    } else {
-        lines.push(format!("  占領国: {}", country_label(world, p.controller)));
+    let mut lines = vec![format!(
+        "プロヴィンス {}: {} ({})",
+        p.id,
+        p.name,
+        province_kind_label(p.kind)
+    )];
+    if !p.kind.is_water() {
+        if let Some(sid) = p.state_id {
+            let state = world.state(sid);
+            lines.push(format!(
+                "  ステート: {} ({})",
+                state.map_or("?", |s| s.name.as_str()),
+                sid
+            ));
+        }
+        let owner = world.province_owner(id);
+        if p.kind == ProvinceKind::Land || owner.0 != 0 {
+            lines.push(format!("  所有国: {}", realm_label(world, owner)));
+            if let Some(top) = suzerain_of(world, owner) {
+                lines.push(format!("  宗主国: {} (最上位)", realm_label(world, top)));
+            }
+        }
+        if let Some(controller) = p.controller {
+            if is_occupied(world, p) {
+                lines.push(format!("  占領国: {} [占領中]", realm_label(world, controller)));
+            } else {
+                lines.push(format!("  占領国: {}", realm_label(world, controller)));
+            }
+        }
     }
     lines.push(format!("  RGB: {} {:?}", format_rgb_hex(&p.rgb), p.rgb));
     Some(lines)

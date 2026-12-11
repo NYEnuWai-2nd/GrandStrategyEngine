@@ -2,12 +2,15 @@
 //!
 //! - `F1` (JIS 配列・IME でも安全) / `` ` `` (US 互換) で開閉。開いた瞬間に入力欄へフォーカス。
 //! - `Enter` で実行、`↑`/`↓` で履歴、`Tab` で補完 (共通接頭辞 + 候補ヒント)。
-//! - 実行は [`gsg_core::parse_console_line`] → [`gsg_core::World::apply_command`]。失敗してもクラッシュせず赤ログ。
-
-use std::path::Path;
+//! - 実行は 2 段パース ([`crate::app_command::parse_input`]): まず `AppCommand` / `help` / `clear`、
+//!   一致しなければ `gsg_core` の `SimCommand` / `Query`。`SimCommand` はここで
+//!   [`gsg_core::World::apply_command`] に適用し、`AppCommand` と経路問い合わせは
+//!   [`SubmitOutcome`] で `GsgApp` へ委譲する。失敗してもクラッシュせず赤ログ。
 
 use eframe::egui::{self, Color32, Key, Modifiers, RichText};
-use gsg_core::{autocomplete_candidates, help_text, parse_console_line, ConsoleAction, ProvinceId, World};
+use gsg_core::{ProvinceId, Query, World};
+
+use crate::app_command::{autocomplete_candidates, help_text, parse_input, AppCommand, ConsoleInput};
 
 /// ログ行の種類 (表示色)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,14 +61,14 @@ pub enum PathOverlayCmd {
 /// [`Console::submit`] の結果。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SubmitOutcome {
-    /// ワールドが変更された (コマンド成功)。
+    /// `SimCommand` が成功してワールドが変更された。
     pub world_changed: bool,
-    /// ワールドが再読み込みされた (選択 ID などの再検証が必要)。
-    pub reloaded: bool,
     /// 領土 (所有国・占領国) が変わった可能性がある (保持中の経路の再計算が必要)。
     pub territory_changed: bool,
     /// アプリ側で実行すべき経路操作。
     pub path_cmd: Option<PathOverlayCmd>,
+    /// アプリ側で実行すべき `AppCommand` (マップモード・再生制御・リロード・ティック進行)。
+    pub app_cmd: Option<AppCommand>,
 }
 
 const MAX_LOG_LINES: usize = 1000;
@@ -185,14 +188,8 @@ impl Console {
         }
     }
 
-    /// 1 行を実行する。
-    pub fn submit(
-        &mut self,
-        line: &str,
-        world: &mut World,
-        assets_dir: Option<&Path>,
-        selected: ProvinceId,
-    ) -> SubmitOutcome {
+    /// 1 行を実行する。`SimCommand` はここで適用し、`AppCommand` / 経路問い合わせは結果に載せて返す。
+    pub fn submit(&mut self, line: &str, world: &mut World, selected: ProvinceId) -> SubmitOutcome {
         let line = line.trim();
         if line.is_empty() {
             return SubmitOutcome::default();
@@ -207,20 +204,24 @@ impl Console {
         self.hint = None;
         self.push(LogKind::Input, format!("> {line}"));
 
-        match parse_console_line(world, line) {
+        match parse_input(world, line) {
             Err(e) => {
                 self.push(LogKind::Error, e.to_string());
                 SubmitOutcome::default()
             }
-            Ok(ConsoleAction::Help) => {
+            Ok(ConsoleInput::Help) => {
                 self.push(LogKind::Help, help_text());
                 SubmitOutcome::default()
             }
-            Ok(ConsoleAction::Clear) => {
+            Ok(ConsoleInput::Clear) => {
                 self.log.clear();
                 SubmitOutcome::default()
             }
-            Ok(ConsoleAction::Info(prov)) => {
+            Ok(ConsoleInput::App(cmd)) => SubmitOutcome {
+                app_cmd: Some(cmd),
+                ..SubmitOutcome::default()
+            },
+            Ok(ConsoleInput::Query(Query::Info(prov))) => {
                 let target = prov.unwrap_or(selected);
                 if prov.is_none() && target.0 == 0 {
                     self.push(
@@ -235,7 +236,7 @@ impl Console {
                 }
                 SubmitOutcome::default()
             }
-            Ok(ConsoleAction::Adj(prov)) => {
+            Ok(ConsoleInput::Query(Query::Adj(prov))) => {
                 let target = prov.unwrap_or(selected);
                 if prov.is_none() && target.0 == 0 {
                     self.push(
@@ -250,47 +251,28 @@ impl Console {
                 }
                 SubmitOutcome::default()
             }
-            Ok(ConsoleAction::Path { from, to, same_owner }) => SubmitOutcome {
+            Ok(ConsoleInput::Query(Query::Path { from, to, same_owner })) => SubmitOutcome {
                 path_cmd: Some(PathOverlayCmd::Find { from, to, same_owner }),
                 ..SubmitOutcome::default()
             },
-            Ok(ConsoleAction::PathClear) => SubmitOutcome {
+            Ok(ConsoleInput::Query(Query::PathClear)) => SubmitOutcome {
                 path_cmd: Some(PathOverlayCmd::Clear),
                 ..SubmitOutcome::default()
             },
-            Ok(ConsoleAction::Command(cmd)) => {
-                use gsg_core::Command as C;
-                let is_reload = matches!(cmd, C::ReloadData);
-                let territory = matches!(
-                    cmd,
-                    C::SetOwner { .. } | C::SetController { .. } | C::Annex { .. } | C::ReloadData
-                );
-                match world.apply_command(cmd, assets_dir) {
-                    Ok(result) => {
-                        self.push(LogKind::Success, result.message);
-                        SubmitOutcome {
-                            world_changed: true,
-                            reloaded: is_reload,
-                            territory_changed: territory,
-                            path_cmd: None,
-                        }
-                    }
-                    Err(e) => {
-                        // reload 失敗時は World は無変更 (Staging 方式)。詳細なエラー連鎖を表示する。
-                        let mut msg = e.to_string();
-                        let mut source = std::error::Error::source(&e);
-                        while let Some(s) = source {
-                            let s_text = s.to_string();
-                            if !msg.contains(&s_text) {
-                                msg.push_str(&format!("\n  原因: {s_text}"));
-                            }
-                            source = s.source();
-                        }
-                        self.push(LogKind::Error, msg);
-                        SubmitOutcome::default()
+            Ok(ConsoleInput::Sim(cmd)) => match world.apply_command(cmd) {
+                Ok(result) => {
+                    self.push(LogKind::Success, result.message);
+                    SubmitOutcome {
+                        world_changed: true,
+                        territory_changed: true,
+                        ..SubmitOutcome::default()
                     }
                 }
-            }
+                Err(e) => {
+                    self.push(LogKind::Error, crate::ui::error_chain(&e));
+                    SubmitOutcome::default()
+                }
+            },
         }
     }
 
@@ -348,13 +330,7 @@ impl Console {
     }
 
     /// コンソールウィンドウを描く。コマンドを実行した場合はその結果を返す。
-    pub fn show(
-        &mut self,
-        ctx: &egui::Context,
-        world: &mut World,
-        assets_dir: Option<&Path>,
-        selected: ProvinceId,
-    ) -> SubmitOutcome {
+    pub fn show(&mut self, ctx: &egui::Context, world: &mut World, selected: ProvinceId) -> SubmitOutcome {
         let mut outcome = SubmitOutcome::default();
         if !self.open {
             return outcome;
@@ -434,7 +410,7 @@ impl Console {
                 let entered = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 if entered {
                     let line = std::mem::take(&mut self.input);
-                    outcome = self.submit(&line, world, assets_dir, selected);
+                    outcome = self.submit(&line, world, selected);
                     self.request_focus = true;
                 }
                 if self.request_focus {
@@ -469,20 +445,22 @@ mod tests {
 
     fn world() -> World {
         let mut w = World::empty([0, 0, 255]);
-        w.countries.push(gsg_core::Country {
-            id: gsg_core::CountryId(1),
+        w.realms.push(gsg_core::Realm {
+            id: gsg_core::RealmId(1),
             tag: "EJP".into(),
             name: "東".into(),
             color: [1, 2, 3],
+            parent: None,
         });
-        w.tag_to_country.insert("EJP".into(), gsg_core::CountryId(1));
-        w.countries.push(gsg_core::Country {
-            id: gsg_core::CountryId(2),
+        w.tag_to_realm.insert("EJP".into(), gsg_core::RealmId(1));
+        w.realms.push(gsg_core::Realm {
+            id: gsg_core::RealmId(2),
             tag: "EXX".into(),
             name: "x".into(),
             color: [1, 2, 3],
+            parent: None,
         });
-        w.tag_to_country.insert("EXX".into(), gsg_core::CountryId(2));
+        w.tag_to_realm.insert("EXX".into(), gsg_core::RealmId(2));
         w
     }
 
@@ -490,8 +468,8 @@ mod tests {
     fn history_navigation() {
         let mut c = Console::default();
         let mut w = world();
-        c.submit("help", &mut w, None, ProvinceId(0));
-        c.submit("clear", &mut w, None, ProvinceId(0));
+        c.submit("help", &mut w, ProvinceId(0));
+        c.submit("clear", &mut w, ProvinceId(0));
         c.input = "dra".into();
         c.navigate_history(true);
         assert_eq!(c.input, "clear");
@@ -509,14 +487,14 @@ mod tests {
     fn submit_logs_errors_without_panicking() {
         let mut c = Console::default();
         let mut w = world();
-        let out = c.submit("no_such_command 1 2", &mut w, None, ProvinceId(0));
+        let out = c.submit("no_such_command 1 2", &mut w, ProvinceId(0));
         assert!(!out.world_changed);
         assert_eq!(c.log.last().unwrap().kind, LogKind::Error);
-        // reload は assets ディレクトリ無しでも赤ログで失敗するだけ。
-        let out = c.submit("reload", &mut w, None, ProvinceId(0));
+        // `reload` は AppCommand として委譲されるだけで、コンソールは World に触れない。
+        let out = c.submit("reload", &mut w, ProvinceId(0));
         assert!(!out.world_changed);
-        assert_eq!(c.log.last().unwrap().kind, LogKind::Error);
-        c.submit("clear", &mut w, None, ProvinceId(0));
+        assert_eq!(out.app_cmd, Some(AppCommand::ReloadData));
+        c.submit("clear", &mut w, ProvinceId(0));
         assert!(c.log.is_empty());
     }
 

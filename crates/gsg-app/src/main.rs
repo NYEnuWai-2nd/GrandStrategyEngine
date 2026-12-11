@@ -3,6 +3,7 @@
 //! eframe (wgpu バックエンド) 上で、CentralPanel にカスタム WGSL パイプラインでマップを描き、
 //! その上に egui の HUD / コンソールを重ねる。
 
+mod app_command;
 mod camera;
 mod render;
 mod ui;
@@ -11,9 +12,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use gsg_core::clock::{MAX_SPEED, MIN_SPEED};
-use gsg_core::{Command, MapMode, PathResult, Pathfinder, ProvinceId, TickUnit, World};
+use gsg_core::{MapMode, PathResult, Pathfinder, ProvinceId, TickUnit, World};
 
+use app_command::{AppCommand, DEFAULT_SPEED, MAX_SPEED, MIN_SPEED};
 use camera::Camera2D;
 use render::GpuStats;
 use ui::console::{Console, LogKind, PathOverlayCmd, SubmitOutcome};
@@ -38,21 +39,43 @@ fn ticks_per_sec(unit: TickUnit, speed: u8) -> f64 {
     }
 }
 
-/// 実時間 → ゲームティック変換。`gsg-core` は `Instant` を持たないのでアプリ側で保持する。
-#[derive(Clone, Debug, Default)]
+/// 実時間 → ゲームティック変換と再生状態 (`speed` / `paused`)。
+///
+/// `gsg-core` の `World` / `GameClock` は再生状態を持たない。`Instant` も持たないのでアプリ側で保持する。
+#[derive(Clone, Debug)]
 struct TickDriver {
     last: Option<Instant>,
     /// 未消化ティック (小数含む)。
     accumulator: f64,
+    /// 再生速度 `MIN_SPEED..=MAX_SPEED`。
+    speed: u8,
+    /// 一時停止中か (起動直後は停止中)。
+    paused: bool,
+}
+
+impl Default for TickDriver {
+    fn default() -> Self {
+        Self {
+            last: None,
+            accumulator: 0.0,
+            speed: DEFAULT_SPEED,
+            paused: true,
+        }
+    }
 }
 
 impl TickDriver {
-    /// このフレームで進めるべきティック数を返す。
+    /// このフレームで進めるべきティック数を返す (現在の `speed` / `paused` と時間単位から算出)。
+    fn step(&mut self, now: Instant, unit: TickUnit) -> u32 {
+        self.accumulate(now, self.paused, ticks_per_sec(unit, self.speed))
+    }
+
+    /// `step` の本体 (`paused` / `rate` を明示)。
     ///
     /// - 一時停止中は状態をリセットして 0。
     /// - 再生開始直後のフレームは基準時刻の記録のみ (停止中の待ち時間を加算しない)。
     /// - `MAX_TICKS_PER_FRAME` を超える分は破棄する (端数も捨てる)。
-    fn step(&mut self, now: Instant, paused: bool, rate: f64) -> u32 {
+    fn accumulate(&mut self, now: Instant, paused: bool, rate: f64) -> u32 {
         if paused {
             self.last = None;
             self.accumulator = 0.0;
@@ -90,7 +113,7 @@ struct ActivePathOverlay {
     result: Option<PathResult>,
 }
 
-/// 経路探索を実行する。`same_owner` は始点の実効支配国 (`controller`) 一致のみ通行可。
+/// 経路探索を実行する (陸の経路: `Land` のみ進入可)。`same_owner` は始点の実効支配国 (`controller`) 一致のみ通行可。
 fn compute_path(
     pathfinder: &mut Pathfinder,
     world: &World,
@@ -101,30 +124,52 @@ fn compute_path(
     let started = Instant::now();
     let graph = world.adjacency();
     let result = if same_owner {
-        let start_controller = world.province(from).map(|p| p.controller);
+        let start_controller = world.province(from).and_then(|p| p.controller);
         pathfinder.find_path(graph, from, to, |p| {
-            world.province(p).is_some_and(|q| Some(q.controller) == start_controller)
+            world.province(p).is_some_and(|q| {
+                q.kind == gsg_core::ProvinceKind::Land
+                    && start_controller.is_some()
+                    && q.controller == start_controller
+            })
         })
     } else {
-        pathfinder.find_path(graph, from, to, |_| true)
+        pathfinder.find_path(graph, from, to, |p| {
+            world
+                .province(p)
+                .is_some_and(|q| q.kind == gsg_core::ProvinceKind::Land)
+        })
     };
     (result, started.elapsed())
 }
 
 /// アセットディレクトリとして妥当か (必須データファイルの存在で判定)。
+/// `realms.json` の旧名 `countries.json` (互換) も受け付ける。
 fn looks_like_assets_dir(dir: &Path) -> bool {
-    dir.join("data").join("countries.json").is_file()
+    let data = dir.join("data");
+    data.join("realms.json").is_file() || data.join("countries.json").is_file()
 }
 
 /// CLI 引数から `--assets <dir>` / `--assets=<dir>` を取り出す。
 fn parse_assets_arg(args: &[String]) -> Option<PathBuf> {
+    parse_flag_value(args, "--assets").map(PathBuf::from)
+}
+
+/// CLI 引数から `--select <province_id>` / `--select=<province_id>` を取り出す。
+fn parse_select_arg(args: &[String]) -> Option<ProvinceId> {
+    parse_flag_value(args, "--select")
+        .and_then(|v| v.parse::<u16>().ok())
+        .map(ProvinceId)
+}
+
+fn parse_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let eq_prefix = format!("{flag}=");
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        if a == "--assets" {
-            return it.next().map(PathBuf::from);
+        if a == flag {
+            return it.next().map(String::as_str);
         }
-        if let Some(v) = a.strip_prefix("--assets=") {
-            return Some(PathBuf::from(v));
+        if let Some(v) = a.strip_prefix(&eq_prefix) {
+            return Some(v);
         }
     }
     None
@@ -140,7 +185,7 @@ fn find_assets_dir(cli: Option<&Path>, cwd: &Path, exe: Option<&Path>) -> Result
             Ok(dir.to_path_buf())
         } else {
             Err(format!(
-                "--assets で指定されたディレクトリ `{}` に data/countries.json がありません",
+                "--assets で指定されたディレクトリ `{}` に data/realms.json (または旧名 countries.json) がありません",
                 dir.display()
             ))
         };
@@ -175,10 +220,16 @@ struct GsgApp {
     pathfinder: Pathfinder,
     show_adjacency_overlay: bool,
     active_path: Option<ActivePathOverlay>,
+    /// 現在のマップモード (表示状態。`World` には持たせない)。
+    map_mode: MapMode,
 }
 
 impl GsgApp {
-    fn new(cc: &eframe::CreationContext<'_>, assets: Result<PathBuf, String>) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        assets: Result<PathBuf, String>,
+        initial_selected: Option<ProvinceId>,
+    ) -> Self {
         // ホワイトベースのライトテーマを適用 (OS のダークモード設定に左右されない)。
         cc.egui_ctx.set_theme(egui::Theme::Light);
         let mut visuals = egui::Visuals::light();
@@ -213,8 +264,11 @@ impl GsgApp {
         };
 
         let (world, assets_dir) = match assets {
-            Ok(dir) => match gsg_core::load_from_dir(&dir) {
-                Ok(w) => {
+            Ok(dir) => match gsg_core::load_from_dir_with_warnings(&dir) {
+                Ok((w, warnings)) => {
+                    for warning in warnings {
+                        console.push(LogKind::Info, format!("警告: {warning}"));
+                    }
                     console.push(
                         LogKind::Success,
                         format!(
@@ -222,7 +276,7 @@ impl GsgApp {
                             dir.display(),
                             w.map_width,
                             w.map_height,
-                            w.countries.len() - 1,
+                            w.realms.len() - 1,
                             w.states.len() - 1,
                             w.provinces.len() - 1
                         ),
@@ -245,6 +299,9 @@ impl GsgApp {
 
         let mut camera = Camera2D::default();
         camera.set_wrap(world.wrap_x, world.wrap_y);
+        let selected = initial_selected
+            .filter(|&id| id.0 != 0 && world.province(id).is_some())
+            .unwrap_or(ProvinceId(0));
 
         Self {
             world,
@@ -252,13 +309,14 @@ impl GsgApp {
             camera,
             console,
             hovered: ProvinceId(0),
-            selected: ProvinceId(0),
+            selected,
             gpu_stats: GpuStats::default(),
             gpu_ready,
             tick_driver: TickDriver::default(),
             pathfinder: Pathfinder::new(),
             show_adjacency_overlay: false,
             active_path: None,
+            map_mode: MapMode::default(),
         }
     }
 
@@ -268,16 +326,15 @@ impl GsgApp {
 
     /// コマンド実行 (HUD ボタン / ショートカット共通)。結果はコンソールへログ。
     fn run_line(&mut self, line: &str) {
-        let outcome = self
-            .console
-            .submit(line, &mut self.world, self.assets_dir.as_deref(), self.selected);
+        let outcome = self.console.submit(line, &mut self.world, self.selected);
         self.handle_submit_outcome(outcome);
     }
 
-    /// コンソール実行結果の後処理 (ID 再検証・経路探索・経路の自動再計算)。
+    /// コンソール実行結果の後処理 (`AppCommand` の実行・経路探索・経路の自動再計算)。
     fn handle_submit_outcome(&mut self, outcome: SubmitOutcome) {
-        if outcome.reloaded {
-            self.validate_ids();
+        if let Some(cmd) = outcome.app_cmd {
+            // コンソール経由は成功メッセージも表示する。
+            self.run_app_command(cmd, true);
         }
         match outcome.path_cmd {
             Some(PathOverlayCmd::Find { from, to, same_owner }) => {
@@ -348,39 +405,107 @@ impl GsgApp {
         self.console.push(LogKind::Info, msg);
     }
 
-    /// 時間系コマンド (HUD ボタン / ショートカット)。成功時はログを出さない。
-    fn apply_clock_command(&mut self, cmd: Command) {
-        if let Err(e) = self.world.apply_command(cmd, None) {
-            self.console.push(LogKind::Error, e.to_string());
+    /// `AppCommand` を実行する。成功メッセージは `log_success` のときだけコンソールへ出し、
+    /// 失敗は常に赤ログにする (HUD ボタン / ショートカットの時間系は成功時に何も出さない)。
+    fn run_app_command(&mut self, cmd: AppCommand, log_success: bool) {
+        match self.execute_app_command(cmd) {
+            Ok(msg) if log_success => self.console.push(LogKind::Success, msg),
+            Ok(_) => {}
+            Err(e) => self.console.push(LogKind::Error, e),
+        }
+    }
+
+    /// `AppCommand` の実体。成功時はユーザー向けメッセージを返す。
+    fn execute_app_command(&mut self, cmd: AppCommand) -> Result<String, String> {
+        match cmd {
+            AppCommand::SetMapMode(mode) => {
+                self.map_mode = mode;
+                Ok(format!("マップモードを {} に変更しました", mode.as_str()))
+            }
+            AppCommand::SetPaused(paused) => Ok(self.set_paused(paused)),
+            AppCommand::TogglePause => {
+                let paused = !self.tick_driver.paused;
+                Ok(self.set_paused(paused))
+            }
+            AppCommand::SetSpeed(speed) => self.set_speed(speed),
+            AppCommand::Tick(n) => {
+                if n == 0 {
+                    return Ok("0 ティック (変更なし)".to_string());
+                }
+                let _events = self.world.step_n(n).map_err(|e| e.to_string())?;
+                Ok(format!(
+                    "{} ティック進めました → {}",
+                    n,
+                    self.world.format_datetime()
+                ))
+            }
+            AppCommand::ReloadData => self.reload_data(),
+        }
+    }
+
+    fn set_paused(&mut self, paused: bool) -> String {
+        if self.tick_driver.paused == paused {
+            return format!(
+                "既に{}です (変更なし)",
+                if paused { "一時停止中" } else { "再生中" }
+            );
+        }
+        self.tick_driver.paused = paused;
+        if paused { "一時停止しました" } else { "再生を開始しました" }.to_string()
+    }
+
+    fn set_speed(&mut self, speed: u8) -> Result<String, String> {
+        if !(MIN_SPEED..=MAX_SPEED).contains(&speed) {
+            return Err(format!("速度 {speed} は範囲外です ({MIN_SPEED}..={MAX_SPEED}) / invalid speed"));
+        }
+        if self.tick_driver.speed == speed {
+            return Ok(format!("速度は既に {speed} です (変更なし)"));
+        }
+        self.tick_driver.speed = speed;
+        Ok(format!("速度を {speed} に変更しました"))
+    }
+
+    /// `assets/` を再読み込みする (Staging: 失敗時は `World` を一切変更しない)。tick は引き継がれる。
+    fn reload_data(&mut self) -> Result<String, String> {
+        let dir = self
+            .assets_dir
+            .clone()
+            .ok_or("再読み込みには assets ディレクトリが必要です / assets directory is required for reload")?;
+        match self.world.reload_from_dir_with_warnings(&dir) {
+            Ok((_events, warnings)) => {
+                for warning in warnings {
+                    self.console.push(LogKind::Info, format!("警告: {warning}"));
+                }
+                self.validate_ids();
+                self.recompute_active_path();
+                Ok("データを再読み込みしました".to_string())
+            }
+            Err(e) => Err(format!("再読み込みに失敗しました / reload failed: {}", ui::error_chain(&e))),
         }
     }
 
     fn change_speed(&mut self, delta: i8) {
-        let current = self.world.clock().speed;
+        let current = self.tick_driver.speed;
         let next = current.saturating_add_signed(delta).clamp(MIN_SPEED, MAX_SPEED);
         if next != current {
-            self.apply_clock_command(Command::SetSpeed(next));
+            self.run_app_command(AppCommand::SetSpeed(next), false);
         }
     }
 
     /// 実時間に応じてティックを進める (自動進行はコンソールへログしない)。
     fn step_clock(&mut self, now: Instant) {
-        let clock = self.world.clock();
-        let rate = ticks_per_sec(clock.tick_unit, clock.speed);
-        let ticks = self.tick_driver.step(now, clock.paused, rate);
+        let unit = self.world.clock().tick_unit;
+        let ticks = self.tick_driver.step(now, unit);
         if ticks > 0 {
-            self.apply_clock_command(Command::AdvanceTicks(ticks));
+            self.run_app_command(AppCommand::Tick(ticks), false);
         }
     }
 
     fn set_map_mode(&mut self, mode: MapMode) {
-        if self.world.map_mode == mode {
+        if self.map_mode == mode {
             return;
         }
-        match self.world.apply_command(Command::SetMapMode(mode), None) {
-            Ok(r) => self.console.push(LogKind::Success, r.message),
-            Err(e) => self.console.push(LogKind::Error, e.to_string()),
-        }
+        self.run_app_command(AppCommand::SetMapMode(mode), true);
     }
 
     /// reload 後に存在しなくなった ID を解除し、マップのラップ設定も同期する。
@@ -419,7 +544,7 @@ impl GsgApp {
             )
         });
         if space {
-            self.apply_clock_command(Command::TogglePause);
+            self.run_app_command(AppCommand::TogglePause, false);
         }
         if plus && !minus {
             self.change_speed(1);
@@ -547,16 +672,16 @@ impl GsgApp {
     }
 
     fn top_bar_state(&self) -> TopBarState {
-        let clock = self.world.clock();
         TopBarState {
-            map_mode: self.world.map_mode,
+            map_mode: self.map_mode,
             console_open: self.console.open,
             zoom: self.camera.zoom,
             stats: self.gpu_stats,
-            datetime_text: clock.format_datetime(),
-            paused: clock.paused,
-            speed: clock.speed,
+            datetime_text: self.world.format_datetime(),
+            paused: self.tick_driver.paused,
+            speed: self.tick_driver.speed,
             show_adjacency: self.show_adjacency_overlay,
+            labels: self.world.scenario().labels.clone(),
         }
     }
 
@@ -575,8 +700,8 @@ impl GsgApp {
                 HudAction::ToggleConsole => self.console.toggle(&ctx),
                 HudAction::Reload => self.run_line("reload"),
                 HudAction::ResetCamera => self.camera.reset(),
-                HudAction::TogglePause => self.apply_clock_command(Command::TogglePause),
-                HudAction::SetSpeed(speed) => self.apply_clock_command(Command::SetSpeed(speed)),
+                HudAction::TogglePause => self.run_app_command(AppCommand::TogglePause, false),
+                HudAction::SetSpeed(speed) => self.run_app_command(AppCommand::SetSpeed(speed), false),
                 HudAction::ToggleAdjacencyOverlay => {
                     self.show_adjacency_overlay = !self.show_adjacency_overlay;
                 }
@@ -585,12 +710,7 @@ impl GsgApp {
 
         // 3. オーバーレイ (コンソール・選択パネル)。CentralPanel より先に登録しても
         //    レイヤー順で手前に描かれ、ヒットテストでもマップより優先される。
-        let outcome = self.console.show(
-            &ctx,
-            &mut self.world,
-            self.assets_dir.as_deref(),
-            self.selected,
-        );
+        let outcome = self.console.show(&ctx, &mut self.world, self.selected);
         self.handle_submit_outcome(outcome);
         if hud::selection_panel(&ctx, &self.world, self.selected) {
             self.selected = ProvinceId(0);
@@ -606,7 +726,7 @@ impl GsgApp {
         self.map_panel(ui);
 
         // 7. 再生中のみ連続再描画。一時停止中は入力イベントが来るまでアイドル。
-        if !self.world.clock().paused {
+        if !self.tick_driver.paused {
             ctx.request_repaint();
         }
     }
@@ -619,7 +739,7 @@ impl eframe::App for GsgApp {
         // このフレームで発生した変更を GPU へ (dirty のときのみ)。
         // write_texture はこのフレームの egui 描画 submit より前に反映される。
         if let Some(rs) = frame.wgpu_render_state() {
-            self.gpu_stats = render::sync_world(rs, &mut self.world);
+            self.gpu_stats = render::sync_world(rs, &mut self.world, self.map_mode);
         }
     }
 }
@@ -629,6 +749,7 @@ fn main() -> eframe::Result {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let exe = std::env::current_exe().ok();
     let assets = find_assets_dir(parse_assets_arg(&args).as_deref(), &cwd, exe.as_deref());
+    let initial_selected = parse_select_arg(&args);
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -643,7 +764,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "GrandStrategyEngine",
         options,
-        Box::new(move |cc| Ok(Box::new(GsgApp::new(cc, assets)))),
+        Box::new(move |cc| Ok(Box::new(GsgApp::new(cc, assets, initial_selected)))),
     )
 }
 
@@ -652,12 +773,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_assets_flag() {
+    fn parses_assets_and_select_flags() {
         let a = |v: &[&str]| parse_assets_arg(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert_eq!(a(&["--assets", "x/y"]), Some(PathBuf::from("x/y")));
         assert_eq!(a(&["--foo", "--assets=z"]), Some(PathBuf::from("z")));
         assert_eq!(a(&["--assets"]), None);
         assert_eq!(a(&[]), None);
+
+        let s = |v: &[&str]| parse_select_arg(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(s(&["--select", "42"]), Some(ProvinceId(42)));
+        assert_eq!(s(&["--select=7"]), Some(ProvinceId(7)));
+        assert_eq!(s(&["--select", "abc"]), None);
+        assert_eq!(s(&[]), None);
     }
 
     #[test]
@@ -667,7 +794,7 @@ mod tests {
         let nested = root.join("crates").join("gsg-app");
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::create_dir_all(root.join("assets").join("data")).unwrap();
-        std::fs::write(root.join("assets").join("data").join("countries.json"), "[]").unwrap();
+        std::fs::write(root.join("assets").join("data").join("realms.json"), "[]").unwrap();
 
         // ../../assets からの発見
         let found = find_assets_dir(None, &nested, None).unwrap();
@@ -694,8 +821,9 @@ mod tests {
             id: ProvinceId(1),
             name: "テスト県".into(),
             rgb: [200, 100, 50],
-            state_id: gsg_core::StateId(0),
-            controller: gsg_core::CountryId(0),
+            kind: gsg_core::ProvinceKind::Land,
+            state_id: None,
+            controller: None,
         });
         GsgApp {
             world,
@@ -710,6 +838,7 @@ mod tests {
             pathfinder: Pathfinder::new(),
             show_adjacency_overlay: false,
             active_path: None,
+            map_mode: MapMode::default(),
         }
     }
 
@@ -764,41 +893,41 @@ mod tests {
         let ms = |n: u64| t0 + Duration::from_millis(n);
         let mut d = TickDriver::default();
         // 一時停止中は常に 0。
-        assert_eq!(d.step(ms(0), true, 24.0), 0);
+        assert_eq!(d.accumulate(ms(0), true, 24.0), 0);
         // 再生開始フレームは基準記録のみ。
-        assert_eq!(d.step(ms(1000), false, 24.0), 0);
+        assert_eq!(d.accumulate(ms(1000), false, 24.0), 0);
         // 100ms × 24/s = 2.4 → 2 ティック、端数 0.4 を保持。
-        assert_eq!(d.step(ms(1100), false, 24.0), 2);
-        assert_eq!(d.step(ms(1200), false, 24.0), 2); // 0.4 + 2.4 = 2.8
-        assert_eq!(d.step(ms(1300), false, 24.0), 3); // 0.8 + 2.4 = 3.2
+        assert_eq!(d.accumulate(ms(1100), false, 24.0), 2);
+        assert_eq!(d.accumulate(ms(1200), false, 24.0), 2); // 0.4 + 2.4 = 2.8
+        assert_eq!(d.accumulate(ms(1300), false, 24.0), 3); // 0.8 + 2.4 = 3.2
         // 一時停止 → 長時間待機 → 再開しても待機時間は加算されない。
-        assert_eq!(d.step(ms(1400), true, 24.0), 0);
-        assert_eq!(d.step(ms(60_000), false, 24.0), 0);
-        assert_eq!(d.step(ms(60_100), false, 24.0), 2);
+        assert_eq!(d.accumulate(ms(1400), true, 24.0), 0);
+        assert_eq!(d.accumulate(ms(60_000), false, 24.0), 0);
+        assert_eq!(d.accumulate(ms(60_100), false, 24.0), 2);
     }
 
     #[test]
     fn tick_driver_caps_ticks_per_frame_and_discards_excess() {
         let t0 = Instant::now();
         let mut d = TickDriver::default();
-        d.step(t0, false, 240.0);
+        d.accumulate(t0, false, 240.0);
         // dt は 0.25 秒にクランプ: 0.25 × 240 = 60 > 上限 → 上限のみ進めて残りは破棄。
-        assert_eq!(d.step(t0 + Duration::from_secs(5), false, 240.0), MAX_TICKS_PER_FRAME);
+        assert_eq!(d.accumulate(t0 + Duration::from_secs(5), false, 240.0), MAX_TICKS_PER_FRAME);
         assert_eq!(d.accumulator, 0.0);
         // 60fps 相当なら上限内 (16.7ms × 240 = 4 ティック)。
         let t1 = t0 + Duration::from_secs(5);
-        assert_eq!(d.step(t1 + Duration::from_micros(16_667), false, 240.0), 4);
+        assert_eq!(d.accumulate(t1 + Duration::from_micros(16_667), false, 240.0), 4);
         // 低速 (1速) でスパイクしても 0.25 秒分しか進まない。
         let mut slow = TickDriver::default();
-        slow.step(t0, false, 4.0);
-        assert_eq!(slow.step(t0 + Duration::from_secs(30), false, 4.0), 1);
+        slow.accumulate(t0, false, 4.0);
+        assert_eq!(slow.accumulate(t0 + Duration::from_secs(30), false, 4.0), 1);
     }
 
     #[test]
     fn running_clock_advances_world_ticks_via_frames() {
         let ctx = egui::Context::default();
         let mut app = make_test_app();
-        app.world.apply_command(Command::SetPaused(false), None).unwrap();
+        app.tick_driver.paused = false;
         let t0 = Instant::now();
         run_frame_at(&ctx, &mut app, vec![], t0);
         assert_eq!(app.world.clock().tick, 0, "再生開始フレームは進まない");
@@ -806,9 +935,224 @@ mod tests {
         // 3速 (24 ティック/秒) × 0.25 秒 = 6 ティック。
         assert_eq!(app.world.clock().tick, 6);
         // 一時停止中はフレームが回っても進まない。
-        app.world.apply_command(Command::SetPaused(true), None).unwrap();
+        app.tick_driver.paused = true;
         run_frame_at(&ctx, &mut app, vec![], t0 + Duration::from_millis(500));
         assert_eq!(app.world.clock().tick, 6);
+    }
+
+    #[test]
+    fn tick_driver_step_uses_own_speed_and_paused_state() {
+        let t0 = Instant::now();
+        let mut d = TickDriver::default();
+        assert!(d.paused, "起動直後は一時停止");
+        assert_eq!(d.speed, DEFAULT_SPEED);
+        assert_eq!(d.step(t0, TickUnit::Hour), 0);
+        d.paused = false;
+        assert_eq!(d.step(t0, TickUnit::Hour), 0, "再生開始フレームは基準記録のみ");
+        // 3 速 (24 ティック/秒) × 0.1 秒 = 2.4 → 2。
+        assert_eq!(d.step(t0 + Duration::from_millis(100), TickUnit::Hour), 2);
+        // 5 速 (240 ティック/秒) × 0.05 秒 = 12 (端数 0.4 を含めて 12.4 → 12)。
+        d.speed = 5;
+        assert_eq!(d.step(t0 + Duration::from_millis(150), TickUnit::Hour), 12);
+        // 時間単位が Day なら 5 速は 30 ティック/秒。
+        let mut day = TickDriver { paused: false, speed: 5, ..TickDriver::default() };
+        day.step(t0, TickUnit::Day);
+        assert_eq!(day.step(t0 + Duration::from_millis(100), TickUnit::Day), 3);
+    }
+
+    // ---- AppCommand / 2 段パース (コンソール経由) ----
+
+    #[test]
+    fn console_app_commands_change_app_state_not_world() {
+        let mut app = japan_app();
+        let before = format!("{:?}", app.world);
+        assert!(!before.contains("map_mode") && !before.contains("paused") && !before.contains("speed"));
+
+        app.run_line("mapmode state");
+        assert_eq!(app.map_mode, MapMode::State);
+        app.run_line("map_mode province");
+        assert_eq!(app.map_mode, MapMode::Province);
+        app.run_line("speed 5");
+        assert_eq!(app.tick_driver.speed, 5);
+        app.run_line("pause");
+        assert!(!app.tick_driver.paused);
+        app.run_line("pause");
+        assert!(app.tick_driver.paused);
+        assert_eq!(
+            format!("{:?}", app.world),
+            before,
+            "マップモード・速度・一時停止を変えても World は変化しない"
+        );
+        assert_eq!(app.top_bar_state().map_mode, MapMode::Province);
+        assert_eq!(app.top_bar_state().speed, 5);
+        assert!(app.top_bar_state().paused);
+
+        // 時間進行は World の tick だけを動かす。
+        app.run_line("tick 48");
+        assert_eq!(app.world.clock().tick, 48);
+        assert!(app.console.last_log().unwrap().text.contains("1936-01-03 00:00"));
+        app.run_line("tick 1000001");
+        assert_eq!(app.console.last_log().unwrap().kind, LogKind::Error);
+        assert_eq!(app.world.clock().tick, 48);
+    }
+
+    #[test]
+    fn console_sim_commands_fall_through_to_core() {
+        let mut app = japan_app();
+        let kyu = app.world.realm_by_tag("KYU").unwrap();
+        app.run_line("setowner 6 KYU");
+        assert_eq!(app.world.state_owner(gsg_core::StateId(6)), kyu);
+        assert_eq!(app.console.last_log().unwrap().kind, LogKind::Success);
+        // 失敗 (未知のステート) は赤ログで World は無変更。
+        let before = format!("{:?}", app.world);
+        app.run_line("setowner 99 KYU");
+        assert_eq!(app.console.last_log().unwrap().kind, LogKind::Error);
+        assert_eq!(format!("{:?}", app.world), before);
+        // help は app 側 + コア側のコマンドを結合して表示する (末尾はコア側の例)。
+        let len = app.console.log_len();
+        app.run_line("help");
+        assert!(app.console.log_len() > len + 10);
+        assert_eq!(app.console.last_log().unwrap().kind, LogKind::Help);
+        assert!(app.console.last_log().unwrap().text.contains("path 1 47"));
+    }
+
+    #[test]
+    fn app_reload_carries_tick_and_keeps_app_state() {
+        let mut app = japan_app();
+        app.run_line("mapmode state");
+        app.run_line("speed 4");
+        app.run_line("tick 100");
+        app.run_line("setcontroller 34 EJP");
+        assert_eq!(app.world.provinces[34].controller, Some(app.world.realm_by_tag("EJP").unwrap()));
+        app.selected = ProvinceId(34);
+
+        app.run_line("reload");
+        assert_eq!(app.console.last_log().unwrap().kind, LogKind::Success);
+        assert_eq!(app.world.clock().tick, 100, "reload は tick を引き継ぐ");
+        assert_eq!(app.map_mode, MapMode::State, "map_mode はアプリ側で保持");
+        assert_eq!(app.tick_driver.speed, 4);
+        let wjp = app.world.realm_by_tag("WJP").unwrap();
+        assert_eq!(app.world.provinces[34].controller, Some(wjp), "占領はリロードで破棄");
+        assert_eq!(app.selected, ProvinceId(34), "存在する選択 ID は維持");
+    }
+
+    #[test]
+    fn app_reload_failure_keeps_world_and_logs_error() {
+        // assets_dir が無い場合。
+        let mut app = make_test_app();
+        let before = format!("{:?}", app.world);
+        app.run_line("reload");
+        assert_eq!(app.console.last_log().unwrap().kind, LogKind::Error);
+        assert_eq!(format!("{:?}", app.world), before);
+
+        // データが壊れている場合は Staging でロールバックされる。
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let dir = std::env::temp_dir().join(format!("gsg_app_reload_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for sub in ["data", "map"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+            for e in std::fs::read_dir(src.join(sub)).unwrap() {
+                let e = e.unwrap();
+                std::fs::copy(e.path(), dir.join(sub).join(e.file_name())).unwrap();
+            }
+        }
+        let mut app = make_test_app();
+        app.world = gsg_core::load_from_dir(&dir).unwrap();
+        app.assets_dir = Some(dir.clone());
+        app.run_line("tick 5");
+        std::fs::write(dir.join("data/states.json"), "[]garbage").unwrap();
+        let before = format!("{:?}", app.world);
+        app.run_line("reload");
+        assert_eq!(app.console.last_log().unwrap().kind, LogKind::Error);
+        assert_eq!(format!("{:?}", app.world), before, "失敗時は World 無変更");
+        assert_eq!(app.world.clock().tick, 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hud_and_shortcut_map_mode_do_not_touch_world() {
+        let ctx = egui::Context::default();
+        let mut app = japan_app();
+        let before = format!("{:?}", app.world);
+        run_frame(&ctx, &mut app, vec![]);
+        run_frame(&ctx, &mut app, vec![key(egui::Key::Num2)]);
+        assert_eq!(app.map_mode, MapMode::State);
+        run_frame(&ctx, &mut app, vec![key(egui::Key::Num3)]);
+        assert_eq!(app.map_mode, MapMode::Province);
+        run_frame(&ctx, &mut app, vec![key(egui::Key::Num1)]);
+        assert_eq!(app.map_mode, MapMode::Country);
+        assert_eq!(format!("{:?}", app.world), before);
+    }
+
+    // ---- Realm ツリー (HUD / コンソール) ----
+
+    #[test]
+    fn assets_dir_detection_accepts_legacy_countries_json() {
+        let root = std::env::temp_dir().join(format!("gsg_app_legacy_assets_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        assert!(!looks_like_assets_dir(&root));
+        std::fs::write(root.join("data").join("countries.json"), "[]").unwrap();
+        assert!(looks_like_assets_dir(&root), "旧名 countries.json でも assets と判定する");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn setparent_command_shows_suzerain_in_info_and_rejects_cycles() {
+        let mut app = japan_app();
+        app.run_line("setparent KYU WJP");
+        assert_eq!(app.console.last_log().unwrap().kind, LogKind::Success);
+        let (wjp, kyu) = (app.world.realm_by_tag("WJP").unwrap(), app.world.realm_by_tag("KYU").unwrap());
+        assert_eq!(app.world.top_realm(kyu), wjp);
+
+        // `info`: 直接の所有国と宗主国 (最上位) を併記。占領斜線と同じ判定で「占領中」を出す。
+        app.run_line("info 43");
+        let lines = ui::province_info_lines(&app.world, ProvinceId(43)).unwrap();
+        assert!(lines.iter().any(|l| l.contains("所有国") && l.contains("KYU")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("宗主国") && l.contains("WJP")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("[占領中]")));
+        // 独立した国の県には宗主国行が出ない (同じなら 1 つだけ表示)。
+        let lines = ui::province_info_lines(&app.world, ProvinceId(13)).unwrap();
+        assert!(!lines.iter().any(|l| l.contains("宗主国")), "{lines:?}");
+
+        // 宗主 WJP の駐留は占領扱いにならない。EJP の駐留は占領中。
+        app.run_line("setcontroller 43 WJP");
+        let p = app.world.province(ProvinceId(43)).unwrap();
+        assert!(!ui::is_occupied(&app.world, p));
+        app.run_line("setcontroller 43 EJP");
+        let p = app.world.province(ProvinceId(43)).unwrap();
+        assert!(ui::is_occupied(&app.world, p));
+        let lines = ui::province_info_lines(&app.world, ProvinceId(43)).unwrap();
+        assert!(lines.iter().any(|l| l.contains("[占領中]")), "{lines:?}");
+
+        // 循環・自己参照はエラーログで World は無変更。
+        let before = format!("{:?}", app.world);
+        for line in ["setparent WJP KYU", "setparent KYU KYU", "setparent ZZZ WJP"] {
+            app.run_line(line);
+            assert_eq!(app.console.last_log().unwrap().kind, LogKind::Error, "{line}");
+        }
+        assert_eq!(format!("{:?}", app.world), before);
+        app.run_line("setparent KYU none");
+        assert_eq!(app.world.top_realm(kyu), kyu);
+    }
+
+    #[test]
+    fn same_owner_path_ignores_suzerainty_and_hud_renders_for_puppet_province() {
+        let ctx = egui::Context::default();
+        let mut app = japan_app();
+        app.run_line("setparent KYU WJP");
+        // 福岡 (40, KYU) から本州の大阪 (27, WJP) への same_owner 経路は、直接の controller が違うので
+        // 宗主・傀儡の関係があっても通れない (M2 の確定仕様)。
+        app.run_line("path 40 27 same_owner");
+        assert!(path_of(&app).is_none(), "same_owner は直接の controller 一致のまま");
+        app.run_line("path 40 27");
+        assert!(path_of(&app).is_some());
+
+        // 傀儡国領を選択した状態で HUD (選択パネル・ホバー) を描画しても落ちない。
+        app.selected = ProvinceId(43);
+        run_frame(&ctx, &mut app, vec![]);
+        run_frame(&ctx, &mut app, vec![]);
+        assert!(ctx.memory(|m| m.area_rect(hud::selection_panel_id())).is_some());
     }
 
     // ---- ショートカット ----
@@ -818,29 +1162,29 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = make_test_app();
         run_frame(&ctx, &mut app, vec![]);
-        assert!(app.world.clock().paused);
-        assert_eq!(app.world.clock().speed, 3);
+        assert!(app.tick_driver.paused);
+        assert_eq!(app.tick_driver.speed, 3);
 
         run_frame(&ctx, &mut app, vec![key(egui::Key::Space)]);
-        assert!(!app.world.clock().paused, "Space で再生");
+        assert!(!app.tick_driver.paused, "Space で再生");
         run_frame(&ctx, &mut app, vec![key(egui::Key::Space)]);
-        assert!(app.world.clock().paused, "Space で一時停止");
+        assert!(app.tick_driver.paused, "Space で一時停止");
 
         // テンキー / US: Key::Plus + Text("+") が同時に来ても 1 段階だけ。
         run_frame(&ctx, &mut app, vec![key(egui::Key::Plus), text("+")]);
-        assert_eq!(app.world.clock().speed, 4);
+        assert_eq!(app.tick_driver.speed, 4);
         // JIS (Shift + ;): Text("+") のみ。
         run_frame(&ctx, &mut app, vec![text("+")]);
-        assert_eq!(app.world.clock().speed, 5);
+        assert_eq!(app.tick_driver.speed, 5);
         // 上限でクランプ (エラーログも出さない)。
         let log_len = app.console.log_len();
         run_frame(&ctx, &mut app, vec![key(egui::Key::Equals)]);
-        assert_eq!(app.world.clock().speed, 5);
+        assert_eq!(app.tick_driver.speed, 5);
         assert_eq!(app.console.log_len(), log_len);
 
         for expected in [4, 3, 2, 1, 1] {
             run_frame(&ctx, &mut app, vec![key(egui::Key::Minus), text("-")]);
-            assert_eq!(app.world.clock().speed, expected);
+            assert_eq!(app.tick_driver.speed, expected);
         }
     }
 
@@ -856,15 +1200,15 @@ mod tests {
         run_frame(&ctx, &mut app, vec![key(egui::Key::Space), text(" ")]);
         run_frame(&ctx, &mut app, vec![key(egui::Key::Plus), text("+")]);
         run_frame(&ctx, &mut app, vec![key(egui::Key::Minus), text("-")]);
-        assert!(app.world.clock().paused, "入力中の Space で一時停止解除してはいけない");
-        assert_eq!(app.world.clock().speed, 3, "入力中の +/- で速度を変えてはいけない");
+        assert!(app.tick_driver.paused, "入力中の Space で一時停止解除してはいけない");
+        assert_eq!(app.tick_driver.speed, 3, "入力中の +/- で速度を変えてはいけない");
         assert_eq!(app.console.input, " +-", "文字はコンソールへ入力される");
 
         // コンソールを閉じれば再び効く。
         app.console.set_open(&ctx, false);
         run_frame(&ctx, &mut app, vec![]);
         run_frame(&ctx, &mut app, vec![key(egui::Key::Space)]);
-        assert!(!app.world.clock().paused);
+        assert!(!app.tick_driver.paused);
     }
 
     // ---- HUD ----
@@ -903,9 +1247,11 @@ mod tests {
         let mut app = japan_app();
         app.run_line("path 1 47");
         let r = path_of(&app).expect("海峡経由で北海道→沖縄へ到達");
-        assert_eq!(r.provinces.first(), Some(&ProvinceId(1)));
-        assert_eq!(r.provinces.last(), Some(&ProvinceId(47)));
-        assert!(r.total_cost > 0);
+        assert_eq!(
+            r.provinces.iter().map(|p| p.0).collect::<Vec<_>>(),
+            vec![1, 2, 5, 6, 15, 16, 17, 18, 26, 28, 33, 34, 35, 40, 43, 46, 47]
+        );
+        assert_eq!(r.total_cost, 12371);
         let last = app.console.last_log().unwrap();
         assert!(last.text.contains("µs") && last.text.contains("総コスト"), "{last:?}");
 
@@ -919,16 +1265,16 @@ mod tests {
         // 鹿児島(46) を別の国に占領させると、same_owner 経路はその県を通れない。
         app.run_line("path 40 47 same_owner");
         let before = path_of(&app).cloned();
-        let kyu = app.world.province(ProvinceId(47)).unwrap().controller;
+        let kyu = app.world.province(ProvinceId(47)).unwrap().controller.unwrap();
         let other = app
             .world
-            .countries
+            .realms
             .iter()
             .map(|c| c.id)
             .find(|&c| c.0 != 0 && c != kyu)
             .unwrap();
-        let other_tag = app.world.country(other).unwrap().tag.clone();
-        let kyu_tag = app.world.country(kyu).unwrap().tag.clone();
+        let other_tag = app.world.realm(other).unwrap().tag.clone();
+        let kyu_tag = app.world.realm(kyu).unwrap().tag.clone();
         assert!(before.is_some(), "九州→沖縄は同一支配国で到達可能");
 
         app.run_line(&format!("setcontroller 46 {other_tag}"));
@@ -1078,5 +1424,55 @@ mod tests {
             ProvinceId(0),
             "コンソール上では背後マップがホバーされてはいけない"
         );
+    }
+
+    #[test]
+    fn sea_province_selection_shows_kind_without_owner_and_blocks_land_path() {
+        let ctx = egui::Context::default();
+        let mut app = make_test_app();
+        app.world.provinces[1].state_id = Some(gsg_core::StateId(1));
+        app.world.provinces[1].controller = Some(gsg_core::RealmId(1));
+        app.world.provinces.push(gsg_core::Province {
+            id: ProvinceId(2),
+            name: "日本海".into(),
+            rgb: [10, 20, 30],
+            kind: gsg_core::ProvinceKind::Sea,
+            state_id: None,
+            controller: None,
+        });
+        app.world.provinces.push(gsg_core::Province {
+            id: ProvinceId(3),
+            name: "離れ島".into(),
+            rgb: [40, 50, 60],
+            kind: gsg_core::ProvinceKind::Land,
+            state_id: Some(gsg_core::StateId(1)),
+            controller: Some(gsg_core::RealmId(1)),
+        });
+        app.world.adjacency = gsg_core::AdjacencyGraph::build(
+            4,
+            3,
+            1,
+            false,
+            false,
+            &[1, 2, 3],
+            &[],
+        )
+        .unwrap();
+
+        // P1 - P2(Sea) - P3 の隣接があるが、陸の経路探索は海を通らない。
+        assert!(!app.world.adjacency().neighbors(ProvinceId(1)).is_empty());
+        let (res, _) = compute_path(&mut app.pathfinder, &app.world, ProvinceId(1), ProvinceId(3), false);
+        assert!(res.is_none());
+
+        // 海プロヴィンスを選択しても HUD が描画でき、info に所有者行が出ない。
+        app.selected = ProvinceId(2);
+        run_frame(&ctx, &mut app, vec![]);
+        run_frame(&ctx, &mut app, vec![]);
+        assert!(ctx.memory(|m| m.area_rect(hud::selection_panel_id())).is_some());
+
+        let lines = ui::province_info_lines(&app.world, ProvinceId(2)).unwrap();
+        assert!(lines.iter().any(|l| l.contains("海域")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("所有国")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("ステート")), "{lines:?}");
     }
 }

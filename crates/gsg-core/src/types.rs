@@ -28,8 +28,8 @@ define_id!(
     StateId
 );
 define_id!(
-    /// 国 ID。`0` は無所属(`NONE`)として予約。
-    CountryId
+    /// 政治主体 (Realm: 国家・傀儡国・属国・封臣など) の ID。`0` は無所属(`NONE`)として予約。
+    RealmId
 );
 
 /// マップ表示モード。
@@ -55,32 +55,70 @@ impl MapMode {
     }
 }
 
+/// プロヴィンスの地理種別。
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProvinceKind {
+    #[default]
+    Land,
+    Sea,
+    Lake,
+    Impassable,
+}
+
+impl ProvinceKind {
+    /// データ・コンソール表示用の小文字名。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProvinceKind::Land => "land",
+            ProvinceKind::Sea => "sea",
+            ProvinceKind::Lake => "lake",
+            ProvinceKind::Impassable => "impassable",
+        }
+    }
+
+    /// 海域・湖沼 (海色描画・所有者なし・陸軍通行不可) か。
+    pub fn is_water(self) -> bool {
+        matches!(self, ProvinceKind::Sea | ProvinceKind::Lake)
+    }
+
+    /// 陸軍ユニットが進入可能か (`Land` のみ)。
+    pub fn is_land_passable(self) -> bool {
+        self == ProvinceKind::Land
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Province {
     pub id: ProvinceId,
     pub name: String,
     pub rgb: [u8; 3],
-    pub state_id: StateId,
-    /// 現在の占領国(未占領時は所有国と同じ)。
-    pub controller: CountryId,
+    #[serde(default)]
+    pub kind: ProvinceKind,
+    pub state_id: Option<StateId>,
+    /// 現在の占領国 (未占領時は所有国と同じ。陸地以外は常に `None`)。
+    pub controller: Option<RealmId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
     pub id: StateId,
     pub name: String,
-    pub owner: CountryId,
+    pub owner: RealmId,
     pub color: [u8; 3],
     /// このステートに属するプロヴィンス(`provinces.json` の `state_id` から自動構築)。
     pub provinces: Vec<ProvinceId>,
 }
 
+/// 政治主体。`parent` で宗主・属国・封臣などの従属関係だけを表す (地理区画の State / Province とは別)。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Country {
-    pub id: CountryId,
+pub struct Realm {
+    pub id: RealmId,
     pub tag: String,
     pub name: String,
     pub color: [u8; 3],
+    /// 宗主 Realm (`None` = 独立)。ロード時と `SetParent` で自己参照・循環・未定義を排除する。
+    pub parent: Option<RealmId>,
 }
 
 /// ワールド状態の変化通知。
@@ -88,25 +126,28 @@ pub struct Country {
 pub enum WorldEvent {
     StateOwnerChanged {
         state: StateId,
-        old_owner: CountryId,
-        new_owner: CountryId,
+        old_owner: RealmId,
+        new_owner: RealmId,
     },
     ProvinceControllerChanged {
         province: ProvinceId,
-        old_controller: CountryId,
-        new_controller: CountryId,
+        old_controller: RealmId,
+        new_controller: RealmId,
     },
-    CountryAnnexed {
-        target: CountryId,
-        by: CountryId,
+    /// `SetParent` による宗主の変更。
+    RealmParentChanged {
+        realm: RealmId,
+        old_parent: Option<RealmId>,
+        new_parent: Option<RealmId>,
+    },
+    RealmAnnexed {
+        target: RealmId,
+        by: RealmId,
         states_transferred: usize,
         provinces_transferred: usize,
     },
-    MapModeChanged {
-        mode: MapMode,
-    },
     WorldReloaded,
-    /// `AdvanceTicks` 適用後の現在ティック。
+    /// `World::step` / `World::step_n` 適用後の現在ティック。
     TickAdvanced {
         tick: u64,
     },
@@ -120,12 +161,6 @@ pub enum WorldEvent {
     MonthChanged {
         year: i32,
         month: u8,
-    },
-    SpeedChanged {
-        speed: u8,
-    },
-    PauseChanged {
-        paused: bool,
     },
 }
 
@@ -167,12 +202,21 @@ pub enum LoadError {
     #[error("{kind} の数が多すぎます / too many {kind}: {count} (最大 max 65535)")]
     TooManyEntries { kind: &'static str, count: usize },
 
-    #[error("countries.json: #{index} のタグが空です / empty country tag")]
-    EmptyCountryTag { index: usize },
-    #[error("countries.json: タグ `NONE` は予約済みです / tag `NONE` is reserved")]
-    ReservedCountryTag,
-    #[error("countries.json: タグ `{tag}` が重複しています / duplicate country tag")]
-    DuplicateCountryTag { tag: String },
+    #[error("realms.json: #{index} のタグが空です / empty realm tag")]
+    EmptyRealmTag { index: usize },
+    #[error("realms.json: タグ `NONE` は予約済みです / tag `NONE` is reserved")]
+    ReservedRealmTag,
+    #[error("realms.json: タグ `{tag}` が重複しています / duplicate realm tag")]
+    DuplicateRealmTag { tag: String },
+    #[error("realms.json: `{tag}` の parent `{parent}` は realms.json に未定義です / unknown parent tag")]
+    UnknownRealmParent { tag: String, parent: String },
+    #[error("realms.json: `{tag}` が自分自身を parent にしています / realm is its own parent")]
+    SelfParent { tag: String },
+    #[error("realms.json: parent が循環しています ({cycle}) / parent cycle")]
+    RealmParentCycle { cycle: String },
+
+    #[error("scenario.json: 暦・開始日時が不正です / invalid calendar: {reason}")]
+    InvalidScenarioCalendar { reason: String },
 
     #[error("states.json: id 0 は海域用に予約されています / state id 0 is reserved")]
     ZeroStateId,
@@ -180,7 +224,7 @@ pub enum LoadError {
     DuplicateStateId(u16),
     #[error("states.json: id {0} が欠番です (1..=N の連番が必要) / missing state id")]
     MissingStateId(u16),
-    #[error("states.json: ステート {state} の owner `{tag}` は countries.json に未定義です / unknown owner tag")]
+    #[error("states.json: ステート {state} の owner `{tag}` は realms.json に未定義です / unknown owner tag")]
     UnknownStateOwner { state: u16, tag: String },
 
     #[error("provinces.json: id 0 は海域用に予約されています / province id 0 is reserved")]
@@ -189,9 +233,15 @@ pub enum LoadError {
     DuplicateProvinceId(u16),
     #[error("provinces.json: id {0} が欠番です (1..=M の連番が必要) / missing province id")]
     MissingProvinceId(u16),
+    #[error("provinces.json: 陸地プロヴィンス {province} に state_id がありません / land province requires state_id")]
+    MissingProvinceState { province: u16 },
+    #[error("provinces.json: 種別 `{kind}` のプロヴィンス {province} に state_id は指定できません / non-land province cannot have state_id", kind = .kind.as_str())]
+    UnexpectedProvinceState { province: u16, kind: ProvinceKind },
+    #[error("provinces.json: 種別 `{kind}` のプロヴィンス {province} に controller は指定できません / non-land province cannot have controller", kind = .kind.as_str())]
+    UnexpectedProvinceController { province: u16, kind: ProvinceKind },
     #[error("provinces.json: プロヴィンス {province} の state_id {state_id} は states.json に未定義です / unknown state_id")]
     UnknownProvinceState { province: u16, state_id: u16 },
-    #[error("provinces.json: プロヴィンス {province} の controller `{tag}` は countries.json に未定義です / unknown controller tag")]
+    #[error("provinces.json: プロヴィンス {province} の controller `{tag}` は realms.json に未定義です / unknown controller tag")]
     UnknownProvinceController { province: u16, tag: String },
     #[error("provinces.json: プロヴィンス {first} と {second} の rgb {} が重複しています / duplicate province rgb", format_rgb_hex(.rgb))]
     DuplicateProvinceRgb {
@@ -222,22 +272,27 @@ pub enum CommandError {
     ReservedState,
     #[error("ProvinceId(0) は海域のため指定できません / province 0 is reserved")]
     ReservedProvince,
-    #[error("CountryId(0) (NONE) は指定できません / country 0 (NONE) is not allowed here")]
-    ReservedCountry,
+    #[error("RealmId(0) (NONE) は指定できません / realm 0 (NONE) is not allowed here")]
+    ReservedRealm,
     #[error("ステート {0} は存在しません / unknown state")]
     UnknownState(StateId),
     #[error("プロヴィンス {0} は存在しません / unknown province")]
     UnknownProvince(ProvinceId),
-    #[error("国 {0} は存在しません / unknown country")]
-    UnknownCountry(CountryId),
-    #[error("併合対象と併合国が同じです (国 {0}) / target and annexer are the same country")]
-    SameCountry(CountryId),
-    #[error("ReloadData には assets ディレクトリが必要です / assets directory is required for ReloadData")]
-    AssetsDirRequired,
-    #[error("再読み込みに失敗しました / reload failed: {0}")]
-    Reload(#[from] LoadError),
-    #[error("速度 {0} は範囲外です (1..=5) / invalid speed")]
-    InvalidSpeed(u8),
+    #[error("プロヴィンス {province} は種別 `{kind}` のため占領国を変更できません / non-land province", kind = .kind.as_str())]
+    NonLandProvince {
+        province: ProvinceId,
+        kind: ProvinceKind,
+    },
+    #[error("ステート {0} に陸地プロヴィンスがないため所有国を変更できません / state has no land provinces")]
+    NonLandState(StateId),
+    #[error("国 {0} は存在しません / unknown realm")]
+    UnknownRealm(RealmId),
+    #[error("併合対象と併合国が同じです (国 {0}) / target and annexer are the same realm")]
+    SameRealm(RealmId),
+    #[error("国 {0} を自分自身の parent にはできません / realm cannot be its own parent")]
+    SelfParent(RealmId),
+    #[error("国 {parent} を国 {realm} の parent にすると循環します / parent cycle")]
+    ParentCycle { realm: RealmId, parent: RealmId },
     #[error("ティック数 {requested} が大きすぎます (最大 {max}) / tick count too large")]
     TickCountTooLarge { requested: u32, max: u32 },
 }
@@ -266,14 +321,8 @@ pub enum ParseError {
     UnknownState(StateId),
     #[error("プロヴィンス {0} は存在しません / unknown province")]
     UnknownProvince(ProvinceId),
-    #[error("国タグ `{0}` は存在しません / unknown country tag")]
-    UnknownCountryTag(String),
-    #[error("マップモード `{0}` は存在しません (country / state / province) / unknown map mode")]
-    UnknownMapMode(String),
-    #[error("速度 {0} は範囲外です (1..=5) / invalid speed")]
-    InvalidSpeed(u8),
-    #[error("ティック数 {requested} が大きすぎます (最大 {max}) / tick count too large")]
-    TickCountTooLarge { requested: u32, max: u32 },
+    #[error("国タグ `{0}` は存在しません / unknown realm tag")]
+    UnknownRealmTag(String),
     #[error("`{command}`: 不明なオプション `{option}` です / unknown option")]
     UnknownOption { command: String, option: String },
 }
