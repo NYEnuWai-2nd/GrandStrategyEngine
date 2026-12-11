@@ -1,0 +1,576 @@
+//! CLI 引数の手書きパーサー、`--cmd` 解決・安定ソート、`--assets` 探索。
+
+use std::path::{Path, PathBuf};
+
+/// ヘルプ表示の対象。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelpTarget {
+    General,
+    Run,
+    Replay,
+    Validate,
+}
+
+/// パース済みの CLI サブコマンド。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CliCommand {
+    Help(HelpTarget),
+    Run(RunArgs),
+    Replay(ReplayArgs),
+    Validate(ValidateArgs),
+}
+
+/// `--cmd` 1 件分の生表現 (`@tick` は省略可)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CmdSpec {
+    pub tick: Option<u64>,
+    pub line: String,
+}
+
+/// 開始 tick と範囲の検証を終え、適用順に並んだコマンド。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScheduledCmd {
+    pub tick: u64,
+    pub line: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunArgs {
+    pub assets: Option<PathBuf>,
+    pub seed: Option<u64>,
+    pub ticks: u64,
+    pub cmds: Vec<CmdSpec>,
+    pub checksum_every: Option<u64>,
+    pub replay_out: Option<PathBuf>,
+    pub strict: bool,
+    pub json: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplayArgs {
+    pub assets: Option<PathBuf>,
+    pub replay: PathBuf,
+    pub json: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidateArgs {
+    pub assets: Option<PathBuf>,
+    pub json: bool,
+}
+
+pub fn usage_text(target: HelpTarget) -> &'static str {
+    match target {
+        HelpTarget::General => {
+            "使い方 / Usage:\n\
+             \x20 gsg-cli run [--assets <dir>] [--seed <u64>] --ticks <N>\n\
+             \x20             [--cmd \"@<tick> <コンソール行>\"]...\n\
+             \x20             [--checksum-every <K>] [--replay-out <file>] [--strict] [--json]\n\
+             \x20 gsg-cli replay [--assets <dir>] --replay <file> [--json]\n\
+             \x20 gsg-cli validate [--assets <dir>] [--json]"
+        }
+        HelpTarget::Run => {
+            "使い方 / Usage:\n\
+             \x20 gsg-cli run [--assets <dir>] [--seed <u64>] --ticks <N>\n\
+             \x20             [--cmd \"@<tick> <コンソール行>\"]...\n\
+             \x20             [--checksum-every <K>] [--replay-out <file>] [--strict] [--json]\n\n\
+             オプション:\n\
+             \x20 --assets <dir>        アセットディレクトリ (既定: assets/ 自動探索)\n\
+             \x20 --seed <u64>          PRNG シードを上書き (既定: scenario.json の seed)\n\
+             \x20 --ticks <N>           進めるティック数 (必須)\n\
+             \x20 --cmd <spec>          実行コマンド (`@<tick> <行>`。`@tick` 省略時は開始 tick)\n\
+             \x20 --checksum-every <K>  K ティックごと (と最終 tick) の state_hash を出力\n\
+             \x20 --replay-out <file>   リプレイログ JSON を保存\n\
+             \x20 --strict              コマンド拒否時に即終了 (終了コード 2)\n\
+             \x20 --json                JSON 形式で出力"
+        }
+        HelpTarget::Replay => {
+            "使い方 / Usage:\n\
+             \x20 gsg-cli replay [--assets <dir>] --replay <file> [--json]\n\n\
+             オプション:\n\
+             \x20 --assets <dir>   アセットディレクトリ (既定: assets/ 自動探索)\n\
+             \x20 --replay <file>  再生・検証するリプレイログ JSON (必須)\n\
+             \x20 --json           JSON 形式で出力"
+        }
+        HelpTarget::Validate => {
+            "使い方 / Usage:\n\
+             \x20 gsg-cli validate [--assets <dir>] [--json]\n\n\
+             オプション:\n\
+             \x20 --assets <dir>  アセットディレクトリ (既定: assets/ 自動探索)\n\
+             \x20 --json          JSON 形式で出力"
+        }
+    }
+}
+
+/// CLI 引数 (`argv[1..]`) をパースする。
+pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
+    let Some((sub, rest)) = args.split_first() else {
+        return Err(format!(
+            "サブコマンドを指定してください (`run` / `replay` / `validate`)\n\n{}",
+            usage_text(HelpTarget::General)
+        ));
+    };
+
+    match sub.as_str() {
+        "-h" | "--help" | "help" => Ok(CliCommand::Help(HelpTarget::General)),
+        "run" => parse_run_args(rest),
+        "replay" => parse_replay_args(rest),
+        "validate" => parse_validate_args(rest),
+        other => Err(format!(
+            "不明なサブコマンドです: `{other}` (`run` / `replay` / `validate` を指定してください)"
+        )),
+    }
+}
+
+/// `--flag value` と `--flag=value` の両方を受け付ける値取り出し補助。
+fn take_flag_value<'a>(
+    arg: &'a str,
+    flag: &str,
+    rest: &mut std::slice::Iter<'a, String>,
+) -> Result<Option<&'a str>, String> {
+    if arg == flag {
+        let val = rest
+            .next()
+            .ok_or_else(|| format!("オプション `{flag}` の値がありません"))?;
+        return Ok(Some(val.as_str()));
+    }
+    if let Some(eq_rest) = arg.strip_prefix(flag).and_then(|s| s.strip_prefix('=')) {
+        return Ok(Some(eq_rest));
+    }
+    Ok(None)
+}
+
+fn parse_u64_opt(flag: &str, value: &str) -> Result<u64, String> {
+    value
+        .parse::<u64>()
+        .map_err(|_| format!("オプション `{flag}` の値が不正な非負整数です: `{value}`"))
+}
+
+fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut assets: Option<PathBuf> = None;
+    let mut seed: Option<u64> = None;
+    let mut ticks: Option<u64> = None;
+    let mut cmds: Vec<CmdSpec> = Vec::new();
+    let mut checksum_every: Option<u64> = None;
+    let mut replay_out: Option<PathBuf> = None;
+    let mut strict = false;
+    let mut json = false;
+
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let s = arg.as_str();
+        if s == "-h" || s == "--help" {
+            return Ok(CliCommand::Help(HelpTarget::Run));
+        } else if s == "--strict" {
+            strict = true;
+        } else if s == "--json" {
+            json = true;
+        } else if let Some(val) = take_flag_value(s, "--assets", &mut it)? {
+            if val.is_empty() {
+                return Err("オプション `--assets` に空のパスは指定できません".to_string());
+            }
+            assets = Some(PathBuf::from(val));
+        } else if let Some(val) = take_flag_value(s, "--seed", &mut it)? {
+            seed = Some(parse_u64_opt("--seed", val)?);
+        } else if let Some(val) = take_flag_value(s, "--ticks", &mut it)? {
+            ticks = Some(parse_u64_opt("--ticks", val)?);
+        } else if let Some(val) = take_flag_value(s, "--cmd", &mut it)? {
+            cmds.push(parse_cmd_spec(val)?);
+        } else if let Some(val) = take_flag_value(s, "--checksum-every", &mut it)? {
+            let k = parse_u64_opt("--checksum-every", val)?;
+            if k == 0 {
+                return Err("オプション `--checksum-every` には 1 以上を指定してください".to_string());
+            }
+            checksum_every = Some(k);
+        } else if let Some(val) = take_flag_value(s, "--replay-out", &mut it)? {
+            if val.is_empty() {
+                return Err("オプション `--replay-out` に空のパスは指定できません".to_string());
+            }
+            replay_out = Some(PathBuf::from(val));
+        } else {
+            return Err(format!("`run` の不明なオプションまたは引数です: `{s}`"));
+        }
+    }
+
+    let ticks = ticks.ok_or_else(|| "`run` には `--ticks <N>` が必須です".to_string())?;
+    Ok(CliCommand::Run(RunArgs {
+        assets,
+        seed,
+        ticks,
+        cmds,
+        checksum_every,
+        replay_out,
+        strict,
+        json,
+    }))
+}
+
+fn parse_replay_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut assets: Option<PathBuf> = None;
+    let mut replay: Option<PathBuf> = None;
+    let mut json = false;
+
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let s = arg.as_str();
+        if s == "-h" || s == "--help" {
+            return Ok(CliCommand::Help(HelpTarget::Replay));
+        } else if s == "--json" {
+            json = true;
+        } else if let Some(val) = take_flag_value(s, "--assets", &mut it)? {
+            if val.is_empty() {
+                return Err("オプション `--assets` に空のパスは指定できません".to_string());
+            }
+            assets = Some(PathBuf::from(val));
+        } else if let Some(val) = take_flag_value(s, "--replay", &mut it)? {
+            if val.is_empty() {
+                return Err("オプション `--replay` に空のパスは指定できません".to_string());
+            }
+            replay = Some(PathBuf::from(val));
+        } else {
+            return Err(format!("`replay` の不明なオプションまたは引数です: `{s}`"));
+        }
+    }
+
+    let replay = replay.ok_or_else(|| "`replay` には `--replay <file>` が必須です".to_string())?;
+    Ok(CliCommand::Replay(ReplayArgs {
+        assets,
+        replay,
+        json,
+    }))
+}
+
+fn parse_validate_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut assets: Option<PathBuf> = None;
+    let mut json = false;
+
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let s = arg.as_str();
+        if s == "-h" || s == "--help" {
+            return Ok(CliCommand::Help(HelpTarget::Validate));
+        } else if s == "--json" {
+            json = true;
+        } else if let Some(val) = take_flag_value(s, "--assets", &mut it)? {
+            if val.is_empty() {
+                return Err("オプション `--assets` に空のパスは指定できません".to_string());
+            }
+            assets = Some(PathBuf::from(val));
+        } else {
+            return Err(format!("`validate` の不明なオプションまたは引数です: `{s}`"));
+        }
+    }
+
+    Ok(CliCommand::Validate(ValidateArgs { assets, json }))
+}
+
+/// `--cmd` の 1 引数 (`"@<tick> <コンソール行>"` または `"<コンソール行>"`) を解析する。
+pub fn parse_cmd_spec(raw: &str) -> Result<CmdSpec, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("`--cmd` に空のコマンドは指定できません".to_string());
+    }
+    if let Some(after_at) = trimmed.strip_prefix('@') {
+        let Some((tick_str, rest)) = after_at.split_once(char::is_whitespace) else {
+            return if after_at.is_empty() {
+                Err("`--cmd` の `@` の後に tick とコマンド行を指定してください".to_string())
+            } else if after_at.parse::<u64>().is_ok() {
+                Err(format!(
+                    "`--cmd \"{raw}\"` の `@{after_at}` の後にコンソール行がありません"
+                ))
+            } else {
+                Err(format!(
+                    "`--cmd \"{raw}\"` の tick 指定 `@{after_at}` が不正です (`@<tick> <行>` 形式で指定してください)"
+                ))
+            };
+        };
+        if tick_str.is_empty() {
+            return Err(format!(
+                "`--cmd \"{raw}\"` の `@` の後に tick がありません"
+            ));
+        }
+        let tick = tick_str.parse::<u64>().map_err(|_| {
+            format!("`--cmd \"{raw}\"` の tick 指定 `@{tick_str}` が不正な非負整数です")
+        })?;
+        let line = rest.trim().to_string();
+        if line.is_empty() {
+            return Err(format!(
+                "`--cmd \"{raw}\"` の `@{tick_str}` の後にコンソール行がありません"
+            ));
+        }
+        Ok(CmdSpec {
+            tick: Some(tick),
+            line,
+        })
+    } else {
+        Ok(CmdSpec {
+            tick: None,
+            line: trimmed.to_string(),
+        })
+    }
+}
+
+/// 省略された tick を `start_tick` で補い、`[start_tick, start_tick + ticks]` の範囲を検証した上で
+/// `(tick, 指定順)` で安定ソートする。
+pub fn resolve_cmds(
+    specs: &[CmdSpec],
+    start_tick: u64,
+    ticks: u64,
+) -> Result<Vec<ScheduledCmd>, String> {
+    let end_tick = start_tick
+        .checked_add(ticks)
+        .ok_or_else(|| format!("tick 範囲が u64 上限を超えています ({start_tick} + {ticks})"))?;
+
+    let mut out = Vec::with_capacity(specs.len());
+    for (idx, spec) in specs.iter().enumerate() {
+        let tick = spec.tick.unwrap_or(start_tick);
+        if tick < start_tick || tick > end_tick {
+            return Err(format!(
+                "--cmd #{} (`{}`) の tick {tick} が実行範囲 [{start_tick}, {end_tick}] の外です",
+                idx + 1,
+                spec.line
+            ));
+        }
+        out.push(ScheduledCmd {
+            tick,
+            line: spec.line.clone(),
+        });
+    }
+    // Rust 標準の sort_by_key は安定ソートなので、同 tick 内の指定順が保たれる。
+    out.sort_by_key(|c| c.tick);
+    Ok(out)
+}
+
+/// アセットディレクトリとして妥当か (`gsg-app` と同じ判定)。
+fn looks_like_assets_dir(dir: &Path) -> bool {
+    let data = dir.join("data");
+    data.join("realms.json").is_file() || data.join("countries.json").is_file()
+}
+
+/// アセットディレクトリを探索する (`gsg-app` と同一の解決規則)。
+///
+/// 優先順: CLI `--assets` → `<cwd>/assets` → `<cwd>/../../assets`
+/// → 実行ファイルの祖先ディレクトリの `assets`。
+pub fn find_assets_dir(
+    cli: Option<&Path>,
+    cwd: &Path,
+    exe: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(dir) = cli {
+        return if looks_like_assets_dir(dir) {
+            Ok(dir.to_path_buf())
+        } else {
+            Err(format!(
+                "--assets で指定されたディレクトリ `{}` に data/realms.json (または旧名 countries.json) がありません",
+                dir.display()
+            ))
+        };
+    }
+    let mut candidates = vec![cwd.join("assets"), cwd.join("..").join("..").join("assets")];
+    if let Some(exe) = exe {
+        candidates.extend(exe.ancestors().skip(1).take(5).map(|d| d.join("assets")));
+    }
+    candidates
+        .iter()
+        .find(|d| looks_like_assets_dir(d))
+        .cloned()
+        .ok_or_else(|| {
+            let tried: Vec<String> = candidates.iter().map(|d| d.display().to_string()).collect();
+            format!(
+                "assets ディレクトリが見つかりません (--assets <dir> で指定可能)。探索先: {}",
+                tried.join(", ")
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn svec(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn parses_run_and_replay_options() {
+        let cmd = parse_cli(&svec(&[
+            "run",
+            "--assets",
+            "custom_assets",
+            "--seed=42",
+            "--ticks",
+            "48",
+            "--cmd",
+            "setowner 6 EJP",
+            "--cmd=@24 annex WJP EJP",
+            "--checksum-every",
+            "24",
+            "--replay-out",
+            "out.json",
+            "--strict",
+            "--json",
+        ]))
+        .unwrap();
+
+        assert_eq!(
+            cmd,
+            CliCommand::Run(RunArgs {
+                assets: Some(PathBuf::from("custom_assets")),
+                seed: Some(42),
+                ticks: 48,
+                cmds: vec![
+                    CmdSpec {
+                        tick: None,
+                        line: "setowner 6 EJP".into(),
+                    },
+                    CmdSpec {
+                        tick: Some(24),
+                        line: "annex WJP EJP".into(),
+                    },
+                ],
+                checksum_every: Some(24),
+                replay_out: Some(PathBuf::from("out.json")),
+                strict: true,
+                json: true,
+            })
+        );
+
+        let replay = parse_cli(&svec(&[
+            "replay",
+            "--assets=my_assets",
+            "--replay",
+            "log.json",
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(
+            replay,
+            CliCommand::Replay(ReplayArgs {
+                assets: Some(PathBuf::from("my_assets")),
+                replay: PathBuf::from("log.json"),
+                json: true,
+            })
+        );
+
+        let validate = parse_cli(&svec(&["validate", "--assets=custom_assets", "--json"])).unwrap();
+        assert_eq!(
+            validate,
+            CliCommand::Validate(ValidateArgs {
+                assets: Some(PathBuf::from("custom_assets")),
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_cli(&svec(&["validate"])).unwrap(),
+            CliCommand::Validate(ValidateArgs {
+                assets: None,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_cli(&svec(&["validate", "--help"])).unwrap(),
+            CliCommand::Help(HelpTarget::Validate)
+        );
+    }
+
+    #[test]
+    fn cmd_spec_handles_omitted_tick_and_rejects_bad_ticks() {
+        assert_eq!(
+            parse_cmd_spec("  setowner 6 EJP  ").unwrap(),
+            CmdSpec {
+                tick: None,
+                line: "setowner 6 EJP".into(),
+            }
+        );
+        assert_eq!(
+            parse_cmd_spec("@0   setowner 6 EJP").unwrap(),
+            CmdSpec {
+                tick: Some(0),
+                line: "setowner 6 EJP".into(),
+            }
+        );
+
+        for bad in ["", "   ", "@", "@10", "@10   ", "@abc setowner 6 EJP", "@-1 setowner 6 EJP", "@ setowner 6 EJP"] {
+            assert!(parse_cmd_spec(bad).is_err(), "`{bad}` はエラーになるべき");
+        }
+    }
+
+    #[test]
+    fn resolve_cmds_validates_range_and_sorts_stably_by_tick_and_order() {
+        let specs = vec![
+            parse_cmd_spec("@24 third_tick_first").unwrap(),
+            parse_cmd_spec("omitted_first").unwrap(),
+            parse_cmd_spec("@24 third_tick_second").unwrap(),
+            parse_cmd_spec("@10 middle").unwrap(),
+            parse_cmd_spec("@10 second_at_ten").unwrap(),
+            parse_cmd_spec("omitted_second").unwrap(),
+        ];
+
+        // start_tick = 10, ticks = 20 => 範囲は [10, 30]
+        let sorted = resolve_cmds(&specs, 10, 20).unwrap();
+        let expected = vec![
+            ScheduledCmd { tick: 10, line: "omitted_first".into() },
+            ScheduledCmd { tick: 10, line: "middle".into() },
+            ScheduledCmd { tick: 10, line: "second_at_ten".into() },
+            ScheduledCmd { tick: 10, line: "omitted_second".into() },
+            ScheduledCmd { tick: 24, line: "third_tick_first".into() },
+            ScheduledCmd { tick: 24, line: "third_tick_second".into() },
+        ];
+        assert_eq!(sorted, expected);
+
+        // 範囲外 (start_tick 未満、および end_tick 超過)
+        let too_early = vec![parse_cmd_spec("@9 setowner 1 EJP").unwrap()];
+        assert!(resolve_cmds(&too_early, 10, 20).is_err());
+
+        let too_late = vec![parse_cmd_spec("@31 setowner 1 EJP").unwrap()];
+        assert!(resolve_cmds(&too_late, 10, 20).is_err());
+
+        // end_tick ちょうど (T == start_tick + ticks) は許可される
+        let at_end = vec![parse_cmd_spec("@30 setowner 1 EJP").unwrap()];
+        assert_eq!(
+            resolve_cmds(&at_end, 10, 20).unwrap(),
+            vec![ScheduledCmd { tick: 30, line: "setowner 1 EJP".into() }]
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_options_missing_required_and_bad_values() {
+        for bad_args in [
+            &["run"][..],                                      // --ticks 欠落
+            &["run", "--ticks", "10", "--unknown"][..],        // 未知オプション
+            &["run", "--ticks", "10", "extra_pos"][..],        // 余分な位置引数
+            &["run", "--ticks", "abc"][..],                    // 不正な --ticks
+            &["run", "--ticks", "10", "--seed", "-1"][..],     // 不正な --seed
+            &["run", "--ticks", "10", "--checksum-every", "0"][..],
+            &["run", "--ticks", "10", "--assets"][..],         // 値なし
+            &["run", "--ticks", "10", "--cmd", "@abc x"][..],  // 不正な @tick
+            &["replay"][..],                                   // --replay 欠落
+            &["replay", "--replay", "a.json", "--strict"][..], // replay に無いオプション
+            &["unknown_sub"][..],
+            &["validate", "--strict"][..],                    // validate に無いオプション
+            &["validate", "--ticks", "10"][..],
+            &["validate", "--assets"][..],                    // 値なし
+            &[][..],
+        ] {
+            assert!(parse_cli(&svec(bad_args)).is_err(), "{bad_args:?}");
+        }
+    }
+
+    #[test]
+    fn finds_assets_dir_like_gsg_app() {
+        let root = std::env::temp_dir().join(format!("gsg_cli_assets_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let nested = root.join("crates").join("gsg-cli");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(root.join("assets").join("data")).unwrap();
+        std::fs::write(root.join("assets").join("data").join("realms.json"), "[]").unwrap();
+
+        let found = find_assets_dir(None, &nested, None).unwrap();
+        assert_eq!(found, nested.join("..").join("..").join("assets"));
+
+        let missing = root.join("nonexistent");
+        assert!(find_assets_dir(Some(&missing), &root, None).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

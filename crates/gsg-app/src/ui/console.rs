@@ -259,6 +259,18 @@ impl Console {
                 path_cmd: Some(PathOverlayCmd::Clear),
                 ..SubmitOutcome::default()
             },
+            Ok(ConsoleInput::Query(Query::Hash)) => {
+                self.push(
+                    LogKind::Info,
+                    format!(
+                        "data_hash  = {}\nstate_hash = {} (tick {})",
+                        gsg_core::format_hash(world.data_hash()),
+                        gsg_core::format_hash(world.state_hash()),
+                        world.clock().tick
+                    ),
+                );
+                SubmitOutcome::default()
+            }
             Ok(ConsoleInput::Sim(cmd)) => match world.apply_command(cmd) {
                 Ok(result) => {
                     self.push(LogKind::Success, result.message);

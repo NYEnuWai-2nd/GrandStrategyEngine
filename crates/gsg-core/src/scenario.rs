@@ -1,4 +1,4 @@
-//! `scenario.json` (任意ファイル): 開始日時・ティック単位・暦・UI ラベル。
+//! `scenario.json` (任意ファイル): 開始日時・ティック単位・暦・UI ラベル・既定の乱数シード。
 //!
 //! ファイルが無ければ [`Scenario::default`] (1936-01-01 00:00 / hour / 標準の月日数 /
 //! `国家`・`地方`・`県`) を使う。不正な暦は [`LoadError::InvalidScenarioCalendar`] になり、
@@ -9,9 +9,13 @@
 //!   "start": { "year": 1936, "month": 1, "day": 1, "hour": 0 },
 //!   "tick_unit": "hour",
 //!   "calendar": { "month_days": [31,28,31,30,31,30,31,31,30,31,30,31], "month_names": null },
-//!   "labels": { "realm": "国家", "state": "地方", "province": "県" }
+//!   "labels": { "realm": "国家", "state": "地方", "province": "県" },
+//!   "seed": 0
 //! }
 //! ```
+//!
+//! `seed` (任意。既定 `0`) は **実行パラメータ** 扱いで `data_hash` に含めない
+//! (リプレイログ側に記録する)。`World::reseed` / CLI の `--seed` で上書きできる。
 
 use serde::{Deserialize, Serialize};
 
@@ -51,6 +55,8 @@ pub struct Scenario {
     /// 月名 (`month_days` と同じ長さ)。`None` なら日付表示は数字。
     pub month_names: Option<Vec<String>>,
     pub labels: Labels,
+    /// 既定の乱数シード (ロード時に `World` の PRNG をこれで初期化する)。`data_hash` の対象外。
+    pub seed: u64,
 }
 
 impl Scenario {
@@ -83,6 +89,7 @@ pub struct ScenarioFile {
     tick_unit: TickUnit,
     calendar: CalendarFile,
     labels: Labels,
+    seed: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -155,6 +162,7 @@ impl ScenarioFile {
             calendar,
             month_names: self.calendar.month_names,
             labels: self.labels,
+            seed: self.seed,
         })
     }
 }
@@ -224,6 +232,17 @@ mod tests {
         assert_eq!(clock.current_date().hour, 0);
         clock.tick_unit = crate::clock::TickUnit::Hour;
         assert_eq!(clock.current_date(), s.start);
+    }
+
+    #[test]
+    fn seed_is_optional_and_parsed_as_u64() {
+        assert_eq!(parse("{}").unwrap().seed, 0);
+        assert_eq!(parse(r#"{ "seed": 42 }"#).unwrap().seed, 42);
+        assert_eq!(
+            parse(r#"{ "seed": 18446744073709551615 }"#).unwrap().seed,
+            u64::MAX
+        );
+        assert!(serde_json::from_str::<ScenarioFile>(r#"{ "seed": -1 }"#).is_err());
     }
 
     #[test]

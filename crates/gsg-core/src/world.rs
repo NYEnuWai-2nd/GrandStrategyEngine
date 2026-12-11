@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use crate::adjacency::AdjacencyGraph;
 use crate::clock::{GameClock, MAX_ADVANCE_TICKS};
+use crate::rng::SimRng;
 use crate::scenario::Scenario;
 use crate::types::{
     CommandError, MapMode, Province, ProvinceId, ProvinceKind, Realm, RealmId, State, StateId,
@@ -68,6 +69,9 @@ pub struct World {
     pub scenario: Scenario,
     /// 陸路 + `adjacencies.json` の CSR 隣接グラフ (ロード時に構築)。
     pub adjacency: AdjacencyGraph,
+    /// 決定論 PRNG。ロード時に `scenario.seed` で初期化し、`reload` では tick と同様に引き継ぐ。
+    /// 読み取りは [`World::rng`]、書き込みはシミュレーション処理から `rng_mut()` (crate 内) のみ。
+    rng: SimRng,
 }
 
 impl World {
@@ -113,7 +117,35 @@ impl World {
             clock: GameClock::default(),
             scenario: Scenario::default(),
             adjacency: AdjacencyGraph::empty(),
+            rng: SimRng::from_seed(0),
         }
+    }
+
+    /// 決定論 PRNG (読み取り専用。状態の確認・ハッシュ用)。
+    pub fn rng(&self) -> &SimRng {
+        &self.rng
+    }
+
+    /// 決定論 PRNG (書き込み)。シミュレーション処理 (と reload の状態引き継ぎ) からのみ使う。
+    pub(crate) fn rng_mut(&mut self) -> &mut SimRng {
+        &mut self.rng
+    }
+
+    /// PRNG を `SimRng::from_seed(seed)` で初期化し直す (CLI の `--seed`・リプレイ再生用)。
+    /// tick やその他の状態は変えない。
+    pub fn reseed(&mut self, seed: u64) {
+        self.rng = SimRng::from_seed(seed);
+    }
+
+    /// 動的状態ハッシュ (FNV-1a 64bit)。毎 tick 変わりうる状態だけを対象にする。
+    ///
+    /// 対象 ([`STATE_HASH_VERSION`](crate::STATE_HASH_VERSION) = 1): `clock.tick` / `rng.state()` /
+    /// `states[].owner` / `provinces[].controller` (`None` を区別) / `realms[].parent`。
+    /// 静的データ (名前・色・暦・隣接・`id_grid`) は [`World::data_hash`] 側、
+    /// dirty フラグ・LUT・経路探索キャッシュなどの派生状態はどちらにも含まない。
+    /// 呼ばれたときだけ計算する (毎 tick 自動では計算しない)。
+    pub fn state_hash(&self) -> u64 {
+        crate::data_hash::compute_state(self)
     }
 
     /// ゲーム内時計 (読み取り専用)。
@@ -142,7 +174,7 @@ impl World {
     ///
     /// JSON の生バイトではなく構造体から計算するため、空白・改行コード・キー順では変わらない。
     /// `realms` / `states` / `provinces` / `scenario` / 隣接グラフ / `id_grid` が対象で、
-    /// `lookup_dirty` / `id_texture_dirty` / `clock.tick` は含まない。
+    /// `lookup_dirty` / `id_texture_dirty` / `clock.tick` / PRNG 状態・`scenario.seed` は含まない。
     pub fn data_hash(&self) -> u64 {
         crate::data_hash::compute(self)
     }

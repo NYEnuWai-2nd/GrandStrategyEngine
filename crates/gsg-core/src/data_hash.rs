@@ -11,6 +11,10 @@
 //!
 //! **Province のフィールドを増やすときは [`hash_province`] だけを直せばよい**
 //! (Step 3 の `kind` 追加など)。
+//!
+//! 同じ FNV-1a で動的状態ハッシュ [`compute_state`] (`World::state_hash`) も計算する。
+//! `data_hash` は静的データ、`state_hash` は毎 tick 変わりうる状態で、対象は重ならない。
+//! `scenario.seed` / PRNG 状態は `data_hash` に含めない (実行パラメータ・動的状態)。
 
 use crate::adjacency::AdjacencyGraph;
 use crate::scenario::Scenario;
@@ -202,6 +206,49 @@ pub(crate) fn compute(world: &World) -> u64 {
     h.u64(world.id_grid.len() as u64);
     for &id in &world.id_grid {
         h.u16(id);
+    }
+
+    h.0
+}
+
+/// `World::state_hash` の対象のバージョン。**対象を増やしたら上げる** (M3b のユニットなど)。
+///
+/// v1: `clock.tick` / `rng.state()` / `states[].owner` / `provinces[].controller` / `realms[].parent`。
+pub const STATE_HASH_VERSION: u32 = 1;
+
+fn opt_id(h: &mut Fnv1a, id: Option<u16>) {
+    match id {
+        Some(id) => {
+            h.u8(1);
+            h.u16(id);
+        }
+        None => h.u8(0),
+    }
+}
+
+/// `World::state_hash` の実体。対象は [`STATE_HASH_VERSION`] の説明を参照。
+/// 各列は件数を先に書くので、要素数が変わっても区切りは曖昧にならない。
+pub(crate) fn compute_state(world: &World) -> u64 {
+    let mut h = Fnv1a::new();
+    h.u32(STATE_HASH_VERSION);
+    h.u64(world.clock.tick);
+    for word in world.rng().state() {
+        h.u64(word);
+    }
+
+    h.u64(world.states.len() as u64);
+    for state in &world.states {
+        h.u16(state.owner.0);
+    }
+
+    h.u64(world.provinces.len() as u64);
+    for province in &world.provinces {
+        opt_id(&mut h, province.controller.map(|c| c.0));
+    }
+
+    h.u64(world.realms.len() as u64);
+    for realm in &world.realms {
+        opt_id(&mut h, realm.parent.map(|p| p.0));
     }
 
     h.0

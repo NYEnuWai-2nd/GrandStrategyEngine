@@ -596,6 +596,7 @@ fn autocomplete_first_token_offers_canonical_commands_only() {
     let all = vec![
         "adj",
         "annex",
+        "hash",
         "info",
         "path",
         "setcontroller",
@@ -1494,5 +1495,95 @@ fn local_hoi4_mod_reconverted_with_sea_and_lake_loads_and_builds_luts() {
     assert_eq!(
         lut.hierarchy[first_lake.id.0 as usize * 4 + 3] & HIERARCHY_FLAG_SEA,
         HIERARCHY_FLAG_SEA
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 3a Step 2: data_hash 互換・state_hash・リプレイ
+// ---------------------------------------------------------------------------
+
+/// `seed` 追加 (M3a) の前後で既存アセットの `data_hash` が変わらないこと。
+/// 値は M3a 着手前 (`d0916bd`) のコードで `assets/` を読んで得たもの。
+#[test]
+fn assets_data_hash_is_unchanged_by_seed_support() {
+    let world = load_real();
+    assert_eq!(world.scenario().seed, 0);
+    assert_eq!(gsg_core::format_hash(world.data_hash()), "0x4e7d9a76b6f04eea");
+
+    // scenario.json に seed を足しても data_hash は同じ (PRNG 状態だけが変わる)。
+    let temp = TempAssets::new();
+    let path = temp.path().join("data/scenario.json");
+    let text = fs::read_to_string(&path).unwrap();
+    let mut v: Value = serde_json::from_str(&text).unwrap();
+    v["seed"] = json!(987_654_321u64);
+    fs::write(&path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    let seeded = World::load_from_dir(temp.path()).unwrap();
+    assert_eq!(seeded.scenario().seed, 987_654_321);
+    assert_eq!(seeded.data_hash(), world.data_hash());
+    assert_ne!(seeded.rng().state(), world.rng().state());
+}
+
+#[test]
+fn replay_on_real_assets_round_trips_and_detects_data_changes() {
+    let mut world = load_real();
+    let mut rec = gsg_core::ReplayRecorder::start(&mut world, 2024);
+    for (tick, line) in [(0, "setowner 6 EJP"), (5, "annex WJP EJP"), (30, "setcontroller 34 EJP")] {
+        while world.clock().tick < tick {
+            world.step();
+        }
+        let ConsoleAction::Sim(cmd) = parse_console_line(&world, line).unwrap() else {
+            panic!("{line} は SimCommand");
+        };
+        rec.apply(&mut world, cmd).unwrap();
+    }
+    world.step_n(18).unwrap();
+    let log = rec.finish(&world);
+    assert_eq!((log.end_tick, log.commands.len()), (48, 3));
+
+    let json = log.to_json_pretty();
+    let loaded = gsg_core::ReplayLog::from_json(&json).unwrap();
+    let mut fresh = load_real();
+    let out = gsg_core::ReplayLog::run(&mut fresh, &loaded).unwrap();
+    assert_eq!(out.end_state_hash, log.end_state_hash);
+    assert_eq!(fresh.state_hash(), world.state_hash());
+
+    // アセットを 1 か所変えると DataHashMismatch。
+    let temp = TempAssets::new();
+    let path = temp.path().join("data/states.json");
+    let mut v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let name = v[0]["name"].as_str().unwrap().to_string();
+    v[0]["name"] = json!(format!("{name}改"));
+    fs::write(&path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    let mut changed = World::load_from_dir(temp.path()).unwrap();
+    assert!(matches!(
+        gsg_core::ReplayLog::run(&mut changed, &loaded),
+        Err(gsg_core::ReplayError::DataHashMismatch { .. })
+    ));
+}
+
+/// HoI4 マップ (ローカル・git 管理外) があれば state_hash の所要時間を表示する。
+/// 自動テストでは検証しない (`cargo test -p gsg-core --release --test integration_tests hoi4_state_hash_timing -- --ignored --nocapture`)。
+#[test]
+#[ignore]
+fn hoi4_state_hash_timing() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local_maps/hoi4_mod");
+    let Ok(world) = World::load_from_dir(&dir) else {
+        eprintln!("local_maps/hoi4_mod が無いのでスキップ");
+        return;
+    };
+    let n = 1000;
+    let start = std::time::Instant::now();
+    let mut acc = 0u64;
+    for _ in 0..n {
+        acc = acc.wrapping_add(std::hint::black_box(&world).state_hash());
+    }
+    let per = start.elapsed() / n;
+    println!(
+        "HoI4: provinces={} states={} realms={} data_hash={} state_hash={} (sum {acc:x}) per call = {per:?}",
+        world.provinces.len(),
+        world.states.len(),
+        world.realms.len(),
+        gsg_core::format_hash(world.data_hash()),
+        gsg_core::format_hash(world.state_hash()),
     );
 }

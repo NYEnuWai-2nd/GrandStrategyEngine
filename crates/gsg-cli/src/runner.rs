@@ -1,0 +1,413 @@
+//! `run` / `replay` サブコマンドの実行ロジックと JSON / 人間向け出力整形。
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::Path;
+
+use gsg_core::{
+    format_hash, load_from_dir, parse_console_line, CommandResult, ConsoleAction, ReplayError,
+    ReplayLog, ReplayRecorder, World, WorldEvent,
+};
+use serde::Serialize;
+
+use crate::args::{resolve_cmds, ReplayArgs, RunArgs};
+
+pub mod exit_code {
+    pub const SUCCESS: i32 = 0;
+    pub const ARG_OR_LOAD_ERROR: i32 = 1;
+    pub const COMMAND_REJECTED: i32 = 2;
+    pub const REPLAY_MISMATCH: i32 = 3;
+}
+
+/// CLI 実行結果 (出力先と終了コードをテストからも検査できるよう構造化する)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CliOutput {
+    pub exit_code: i32,
+    pub stdout: Option<String>,
+    pub stderr: Option<String>,
+}
+
+impl CliOutput {
+    pub(crate) fn ok(stdout: String) -> Self {
+        Self {
+            exit_code: exit_code::SUCCESS,
+            stdout: Some(stdout),
+            stderr: None,
+        }
+    }
+
+    pub fn err(exit_code: i32, stderr: impl Into<String>) -> Self {
+        Self {
+            exit_code,
+            stdout: None,
+            stderr: Some(stderr.into()),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RunReport {
+    data_hash: String,
+    seed: u64,
+    start: StartInfo,
+    end: EndInfo,
+    checksums: Vec<ChecksumEntry>,
+    applied: Vec<AppliedEntry>,
+    rejected: Vec<RejectedEntry>,
+    events: BTreeMap<String, u64>,
+}
+
+#[derive(Serialize)]
+struct StartInfo {
+    tick: u64,
+    date: String,
+}
+
+#[derive(Serialize)]
+struct EndInfo {
+    tick: u64,
+    date: String,
+    state_hash: String,
+}
+
+#[derive(Serialize)]
+struct ChecksumEntry {
+    tick: u64,
+    state_hash: String,
+}
+
+#[derive(Serialize)]
+struct AppliedEntry {
+    tick: u64,
+    line: String,
+    message: String,
+}
+
+#[derive(Serialize)]
+struct RejectedEntry {
+    tick: u64,
+    line: String,
+    error: String,
+}
+
+#[derive(Serialize)]
+struct ReplayReport {
+    ok: bool,
+    data_hash: String,
+    expected_data_hash: String,
+    seed: u64,
+    start_tick: u64,
+    end_tick: u64,
+    expected_end_state_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actual_end_state_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    applied: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn event_kind_name(event: &WorldEvent) -> Option<&'static str> {
+    match event {
+        WorldEvent::StateOwnerChanged { .. } => Some("StateOwnerChanged"),
+        WorldEvent::ProvinceControllerChanged { .. } => Some("ProvinceControllerChanged"),
+        WorldEvent::RealmParentChanged { .. } => Some("RealmParentChanged"),
+        WorldEvent::RealmAnnexed { .. } => Some("RealmAnnexed"),
+        WorldEvent::WorldReloaded => Some("WorldReloaded"),
+        // TickAdvanced は毎 tick 発生するため集計から除外する。
+        WorldEvent::TickAdvanced { .. } => None,
+        WorldEvent::DayChanged { .. } => Some("DayChanged"),
+        WorldEvent::MonthChanged { .. } => Some("MonthChanged"),
+    }
+}
+
+fn record_events(counts: &mut BTreeMap<String, u64>, events: &[WorldEvent]) {
+    for ev in events {
+        if let Some(name) = event_kind_name(ev) {
+            *counts.entry(name.to_string()).or_insert(0) += 1;
+        }
+    }
+}
+
+fn execute_console_line(
+    world: &mut World,
+    recorder: &mut ReplayRecorder,
+    line: &str,
+) -> Result<CommandResult, String> {
+    let action = parse_console_line(world, line).map_err(|e| e.to_string())?;
+    match action {
+        ConsoleAction::Sim(cmd) => recorder.apply(world, cmd).map_err(|e| e.to_string()),
+        ConsoleAction::Query(_) => Err(format!(
+            "問い合わせコマンド `{line}` は `gsg-cli run` では拒否されます (M3a は状態変更コマンドのみ対応)"
+        )),
+    }
+}
+
+fn format_run_human(r: &RunReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "data_hash: {}", r.data_hash);
+    let _ = writeln!(out, "seed: {}", r.seed);
+    let _ = writeln!(out, "start: tick {} ({})", r.start.tick, r.start.date);
+    let _ = writeln!(
+        out,
+        "end:   tick {} ({}) state_hash={}",
+        r.end.tick, r.end.date, r.end.state_hash
+    );
+    if !r.checksums.is_empty() {
+        let _ = writeln!(out, "checksums ({}):", r.checksums.len());
+        for c in &r.checksums {
+            let _ = writeln!(out, "  tick {}: {}", c.tick, c.state_hash);
+        }
+    }
+    if !r.applied.is_empty() {
+        let _ = writeln!(out, "applied ({}):", r.applied.len());
+        for a in &r.applied {
+            let _ = writeln!(out, "  @{} `{}` -> {}", a.tick, a.line, a.message);
+        }
+    }
+    if !r.rejected.is_empty() {
+        let _ = writeln!(out, "rejected ({}):", r.rejected.len());
+        for rej in &r.rejected {
+            let _ = writeln!(out, "  @{} `{}` -> ERROR: {}", rej.tick, rej.line, rej.error);
+        }
+    }
+    if !r.events.is_empty() {
+        let summary: Vec<String> = r.events.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let _ = writeln!(out, "events: {}", summary.join(", "));
+    }
+    out.trim_end().to_string()
+}
+
+pub fn execute_run(args: &RunArgs, assets_dir: &Path) -> CliOutput {
+    let mut world = match load_from_dir(assets_dir) {
+        Ok(w) => w,
+        Err(e) => return CliOutput::err(exit_code::ARG_OR_LOAD_ERROR, format!("アセット読み込み失敗: {e}")),
+    };
+
+    let start_tick = world.clock().tick;
+    let scheduled = match resolve_cmds(&args.cmds, start_tick, args.ticks) {
+        Ok(cmds) => cmds,
+        Err(e) => return CliOutput::err(exit_code::ARG_OR_LOAD_ERROR, e),
+    };
+    let end_tick = start_tick + args.ticks;
+    let seed = args.seed.unwrap_or(world.scenario().seed);
+    let data_hash = world.data_hash();
+    let start_date = world.format_datetime();
+
+    let mut recorder = ReplayRecorder::start(&mut world, seed);
+    let mut cmd_idx = 0;
+    let mut checksums = Vec::new();
+    let mut applied = Vec::new();
+    let mut rejected = Vec::new();
+    let mut events = BTreeMap::new();
+    let mut strict_failed = false;
+
+    loop {
+        let tick = world.clock().tick;
+        while let Some(cmd) = scheduled.get(cmd_idx).filter(|c| c.tick == tick) {
+            cmd_idx += 1;
+            match execute_console_line(&mut world, &mut recorder, &cmd.line) {
+                Ok(res) => {
+                    record_events(&mut events, &res.events);
+                    applied.push(AppliedEntry {
+                        tick,
+                        line: cmd.line.clone(),
+                        message: res.message,
+                    });
+                }
+                Err(err) => {
+                    rejected.push(RejectedEntry {
+                        tick,
+                        line: cmd.line.clone(),
+                        error: err,
+                    });
+                    if args.strict {
+                        strict_failed = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if strict_failed {
+            break;
+        }
+
+        if tick >= end_tick {
+            if args.checksum_every.is_some() {
+                checksums.push(ChecksumEntry {
+                    tick,
+                    state_hash: format_hash(world.state_hash()),
+                });
+            }
+            break;
+        }
+
+        if let Some(every) = args.checksum_every {
+            let elapsed = tick - start_tick;
+            if elapsed > 0 && elapsed.is_multiple_of(every) {
+                checksums.push(ChecksumEntry {
+                    tick,
+                    state_hash: format_hash(world.state_hash()),
+                });
+            }
+        }
+
+        let step_events = world.step();
+        record_events(&mut events, &step_events);
+    }
+
+    let replay_log = recorder.finish(&world);
+    let report = RunReport {
+        data_hash: format_hash(data_hash),
+        seed,
+        start: StartInfo {
+            tick: start_tick,
+            date: start_date,
+        },
+        end: EndInfo {
+            tick: world.clock().tick,
+            date: world.format_datetime(),
+            state_hash: format_hash(replay_log.end_state_hash),
+        },
+        checksums,
+        applied,
+        rejected,
+        events,
+    };
+
+    if strict_failed {
+        let last = report.rejected.last().expect("strict_failed は 1 件以上拒否されたときのみ真");
+        let err_msg = format!(
+            "コマンド拒否 (--strict): tick {} `{}`: {}",
+            last.tick, last.line, last.error
+        );
+        return CliOutput {
+            exit_code: exit_code::COMMAND_REJECTED,
+            stdout: if args.json {
+                Some(serde_json::to_string_pretty(&report).expect("RunReport は常に JSON 化できる"))
+            } else {
+                None
+            },
+            stderr: Some(err_msg),
+        };
+    }
+
+    if let Some(out_path) = &args.replay_out {
+        if let Err(e) = std::fs::write(out_path, format!("{}\n", replay_log.to_json_pretty())) {
+            return CliOutput::err(
+                exit_code::ARG_OR_LOAD_ERROR,
+                format!("リプレイファイル `{}` の書き込みに失敗: {e}", out_path.display()),
+            );
+        }
+    }
+
+    let stdout = if args.json {
+        serde_json::to_string_pretty(&report).expect("RunReport は常に JSON 化できる")
+    } else {
+        format_run_human(&report)
+    };
+    CliOutput::ok(stdout)
+}
+
+pub fn execute_replay(args: &ReplayArgs, assets_dir: &Path) -> CliOutput {
+    let raw = match std::fs::read_to_string(&args.replay) {
+        Ok(s) => s,
+        Err(e) => {
+            return CliOutput::err(
+                exit_code::ARG_OR_LOAD_ERROR,
+                format!("リプレイファイル `{}` を読み込めません: {e}", args.replay.display()),
+            );
+        }
+    };
+    let log = match ReplayLog::from_json(&raw) {
+        Ok(l) => l,
+        Err(e) => {
+            return CliOutput::err(
+                exit_code::ARG_OR_LOAD_ERROR,
+                format!("リプレイファイル `{}` の JSON 解析に失敗: {e}", args.replay.display()),
+            );
+        }
+    };
+
+    let mut world = match load_from_dir(assets_dir) {
+        Ok(w) => w,
+        Err(e) => {
+            return CliOutput::err(
+                exit_code::ARG_OR_LOAD_ERROR,
+                format!("アセット読み込み失敗: {e}"),
+            );
+        }
+    };
+
+    let actual_data_hash = world.data_hash();
+    match ReplayLog::run(&mut world, &log) {
+        Ok(outcome) => {
+            let report = ReplayReport {
+                ok: true,
+                data_hash: format_hash(actual_data_hash),
+                expected_data_hash: format_hash(log.data_hash),
+                seed: log.seed,
+                start_tick: log.start_tick,
+                end_tick: outcome.end_tick,
+                expected_end_state_hash: format_hash(log.end_state_hash),
+                actual_end_state_hash: Some(format_hash(outcome.end_state_hash)),
+                applied: Some(outcome.applied),
+                error: None,
+            };
+            let stdout = if args.json {
+                serde_json::to_string_pretty(&report).expect("ReplayReport は常に JSON 化できる")
+            } else {
+                format!(
+                    "REPLAY OK: data_hash={} seed={} ticks={}..={} end_state_hash={} applied={}",
+                    report.data_hash,
+                    report.seed,
+                    report.start_tick,
+                    report.end_tick,
+                    format_hash(outcome.end_state_hash),
+                    outcome.applied
+                )
+            };
+            CliOutput::ok(stdout)
+        }
+        Err(err) => {
+            let code = match err {
+                ReplayError::UnsupportedFormatVersion { .. }
+                | ReplayError::InvalidTickRange { .. }
+                | ReplayError::MalformedLog { .. } => exit_code::ARG_OR_LOAD_ERROR,
+                ReplayError::DataHashMismatch { .. }
+                | ReplayError::StartTickMismatch { .. }
+                | ReplayError::CommandRejected { .. }
+                | ReplayError::StateHashMismatch { .. } => exit_code::REPLAY_MISMATCH,
+            };
+            let actual_state_hash = match &err {
+                ReplayError::StateHashMismatch { actual, .. } => Some(format_hash(*actual)),
+                _ => None,
+            };
+            let report = ReplayReport {
+                ok: false,
+                data_hash: format_hash(actual_data_hash),
+                expected_data_hash: format_hash(log.data_hash),
+                seed: log.seed,
+                start_tick: log.start_tick,
+                end_tick: log.end_tick,
+                expected_end_state_hash: format_hash(log.end_state_hash),
+                actual_end_state_hash: actual_state_hash,
+                applied: None,
+                error: Some(err.to_string()),
+            };
+            CliOutput {
+                exit_code: code,
+                stdout: if args.json {
+                    Some(
+                        serde_json::to_string_pretty(&report)
+                            .expect("ReplayReport は常に JSON 化できる"),
+                    )
+                } else {
+                    None
+                },
+                stderr: Some(format!("リプレイ失敗: {err}")),
+            }
+        }
+    }
+}

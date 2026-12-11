@@ -411,7 +411,7 @@ mod tests {
         assert_eq!(
             autocomplete_candidates(&w, ""),
             vec![
-                "adj", "annex", "clear", "help", "info", "mapmode", "path", "pause", "reload",
+                "adj", "annex", "clear", "hash", "help", "info", "mapmode", "path", "pause", "reload",
                 "setcontroller", "setowner", "setparent", "speed", "tick"
             ]
         );

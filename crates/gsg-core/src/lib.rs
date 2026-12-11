@@ -9,14 +9,19 @@
 //! - `adjacency`: CSR 隣接グラフ・海峡・UV 重心
 //! - `pathfind`: 世代カウンタ式 A* 経路探索
 //! - `console_parser`: コンソール入力のパーサ (SimCommand と問い合わせ [`Query`] のみ)
+//! - [`rng`]: 決定論 PRNG [`SimRng`] (xoshiro256** / SplitMix64)
+//! - [`replay`]: リプレイログ [`ReplayLog`] と再生・記録、動的状態ハッシュ [`World::state_hash`] の表示形式
 
 pub mod adjacency;
 pub mod clock;
 pub mod command;
 pub mod console_parser;
 mod data_hash;
+pub mod fixed;
 pub mod loader;
 pub mod pathfind;
+pub mod replay;
+pub mod rng;
 pub mod scenario;
 pub mod types;
 pub mod world;
@@ -34,8 +39,15 @@ pub use command::{CommandResult, SimCommand};
 pub use console_parser::{
     autocomplete_candidates, help_text, parse_console_line, ConsoleAction, Query,
 };
+pub use fixed::{Fixed, FixedError};
 pub use loader::{load_from_dir, load_from_dir_with_warnings, SCENARIO_FILE};
+pub use data_hash::STATE_HASH_VERSION;
 pub use pathfind::{PathResult, Pathfinder};
+pub use replay::{
+    format_hash, parse_hash, ReplayEntry, ReplayError, ReplayLog, ReplayOutcome, ReplayRecorder,
+    REPLAY_FORMAT_VERSION,
+};
+pub use rng::SimRng;
 pub use scenario::{Labels, Scenario};
 pub use types::{
     format_rgb_hex, CommandError, LoadError, MapMode, ParseError, Province, ProvinceId,

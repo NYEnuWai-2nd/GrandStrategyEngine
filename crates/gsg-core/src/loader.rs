@@ -447,6 +447,7 @@ pub fn load_from_dir_with_warnings(
     let provinces: ProvincesFile = read_json(&dir.join(PROVINCES_FILE))?;
     let mut world = build_world(realms, states, provinces)?;
     world.clock = scenario.new_clock();
+    world.reseed(scenario.seed);
     world.scenario = scenario;
     load_id_grid(&mut world, &dir.join(MAP_FILE))?;
     let extra: Vec<AdjacencyEntry> =
@@ -474,7 +475,8 @@ impl World {
     /// Staging 方式のホットリロード。
     ///
     /// 一時 `World` の構築・検証に成功したときのみ `self` と入れ替える。
-    /// `tick` だけを引き継ぎ、暦・開始日時・tick_unit は新しい `scenario.json` のものを使う。
+    /// `tick` と PRNG 状態だけを引き継ぎ、暦・開始日時・tick_unit・seed は新しい `scenario.json` のものを使う
+    /// (seed は次回のロード・`reseed` から効く)。
     /// マップモード等の表示状態は `World` が持たないので対象外。
     /// 失敗時は `self` を一切変更しない。
     /// `adjacencies.json` / `scenario.json` の検証失敗も同様にロールバックされる。
@@ -493,6 +495,8 @@ impl World {
     ) -> Result<(Vec<WorldEvent>, Vec<String>), LoadError> {
         let (mut staged, warnings) = load_from_dir_with_warnings(assets_dir)?;
         staged.clock.tick = self.clock.tick;
+        // PRNG 状態も tick と同様に引き継ぐ (新しい scenario.seed では初期化し直さない)。
+        *staged.rng_mut() = self.rng().clone();
         staged.id_texture_dirty = true;
         staged.lookup_dirty = true;
         *self = staged;
@@ -1310,5 +1314,67 @@ mod tests {
 
         // 同じデータを 2 回ロードしても同じ (決定論的)。
         assert_eq!(wa.data_hash(), load_from_dir(&dir_a).unwrap().data_hash());
+    }
+
+    // ---- seed / PRNG (Milestone 3a Step 2) ----
+
+    #[test]
+    fn scenario_seed_initializes_rng_but_not_data_hash() {
+        let without = Fixture::default().write();
+        write_scenario(&without, THIRTY_DAY_CALENDAR);
+        let w0 = load_from_dir(&without).unwrap();
+        assert_eq!(w0.scenario().seed, 0);
+        assert_eq!(w0.rng(), &crate::rng::SimRng::from_seed(0));
+
+        let with = Fixture::default().write();
+        write_scenario(
+            &with,
+            &THIRTY_DAY_CALENDAR.replace("\"labels\"", "\"seed\": 12345, \"labels\""),
+        );
+        let w1 = load_from_dir(&with).unwrap();
+        assert_eq!(w1.scenario().seed, 12345);
+        assert_eq!(w1.rng(), &crate::rng::SimRng::from_seed(12345));
+        assert_eq!(w0.data_hash(), w1.data_hash(), "seed は data_hash に含めない");
+        assert_ne!(w0.state_hash(), w1.state_hash(), "PRNG 状態は state_hash に含める");
+
+        // seed: 0 を明示しても省略と同じ。
+        write_scenario(
+            &with,
+            &THIRTY_DAY_CALENDAR.replace("\"labels\"", "\"seed\": 0, \"labels\""),
+        );
+        let w2 = load_from_dir(&with).unwrap();
+        assert_eq!(w0.data_hash(), w2.data_hash());
+        assert_eq!(w0.state_hash(), w2.state_hash());
+    }
+
+    #[test]
+    fn reseed_overrides_scenario_seed() {
+        let mut w = load_from_dir(Fixture::default().write()).unwrap();
+        let tick_before = w.clock.tick;
+        w.reseed(7);
+        assert_eq!(w.rng(), &crate::rng::SimRng::from_seed(7));
+        assert_eq!(w.clock.tick, tick_before);
+    }
+
+    #[test]
+    fn reload_carries_rng_state_like_tick() {
+        let dir = Fixture::default().write();
+        write_scenario(&dir, &THIRTY_DAY_CALENDAR.replace("\"labels\"", "\"seed\": 1, \"labels\""));
+        let mut w = load_from_dir(&dir).unwrap();
+        w.step_n(3).unwrap();
+        w.rng_mut().next_u64();
+        let carried = w.rng().clone();
+
+        // 新しい seed にしても reload では初期化し直さない。
+        write_scenario(&dir, &THIRTY_DAY_CALENDAR.replace("\"labels\"", "\"seed\": 2, \"labels\""));
+        w.reload_from_dir(&dir).unwrap();
+        assert_eq!(w.rng(), &carried);
+        assert_eq!(w.clock.tick, 3);
+        assert_eq!(w.scenario().seed, 2);
+
+        // reload 失敗時も PRNG は変わらない。
+        write_scenario(&dir, r#"{ "calendar": { "month_days": [] } }"#);
+        assert!(w.reload_from_dir(&dir).is_err());
+        assert_eq!(w.rng(), &carried);
     }
 }

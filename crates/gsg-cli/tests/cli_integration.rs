@@ -1,0 +1,345 @@
+//! `gsg-cli` の結合テスト (実バイナリ起動で終了コード・標準出力/エラー・リプレイ往復を検証)。
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use serde_json::Value;
+
+static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+fn cli_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_gsg-cli")
+}
+
+fn assets_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets")
+}
+
+fn run_cli(args: &[&str]) -> Output {
+    Command::new(cli_bin())
+        .args(args)
+        .output()
+        .expect("gsg-cli バイナリの起動に失敗")
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let target = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_all(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), n));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn assert_hex16(v: &Value, field: &str) {
+    let s = v.as_str().unwrap_or_else(|| panic!("{field} が文字列ではない: {v:?}"));
+    assert!(s.starts_with("0x"), "{field} が 0x で始まらない: {s}");
+    assert_eq!(s.len(), 18, "{field} が 0x+16 桁ではない: {s}");
+    assert!(
+        s[2..].bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "{field} に小文字 hex 以外が含まれる: {s}"
+    );
+}
+
+#[test]
+fn run_48_ticks_twice_produces_identical_json_and_replays_cleanly() {
+    let tmp = TempDir::new("gsg_cli_48");
+    let replay_file = tmp.path.join("replay_48.json");
+    let assets = assets_dir();
+    let assets_s = assets.to_str().unwrap();
+    let replay_s = replay_file.to_str().unwrap();
+
+    let out1 = run_cli(&[
+        "run",
+        "--assets",
+        assets_s,
+        "--ticks",
+        "48",
+        "--checksum-every",
+        "24",
+        "--json",
+    ]);
+    assert_eq!(out1.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out1.stderr));
+
+    let out2 = run_cli(&[
+        "run",
+        "--assets",
+        assets_s,
+        "--ticks",
+        "48",
+        "--checksum-every",
+        "24",
+        "--replay-out",
+        replay_s,
+        "--json",
+    ]);
+    assert_eq!(out2.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out2.stderr));
+    assert_eq!(out1.stdout, out2.stdout, "2 回の実行結果が完全一致すること");
+
+    let json: Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_hex16(&json["data_hash"], "data_hash");
+    assert_eq!(json["seed"], 0);
+    assert_eq!(json["start"]["tick"], 0);
+    assert_eq!(json["start"]["date"], "1936-01-01 00:00");
+    assert_eq!(json["end"]["tick"], 48);
+    assert_eq!(json["end"]["date"], "1936-01-03 00:00");
+    assert_hex16(&json["end"]["state_hash"], "end.state_hash");
+
+    let checksums = json["checksums"].as_array().unwrap();
+    assert_eq!(checksums.len(), 2);
+    assert_eq!(checksums[0]["tick"], 24);
+    assert_hex16(&checksums[0]["state_hash"], "checksums[0].state_hash");
+    assert_eq!(checksums[1]["tick"], 48);
+    assert_eq!(checksums[1]["state_hash"], json["end"]["state_hash"]);
+    assert_eq!(json["applied"].as_array().unwrap().len(), 0);
+    assert_eq!(json["rejected"].as_array().unwrap().len(), 0);
+    assert_eq!(json["events"]["DayChanged"], 2);
+
+    // replay-out したファイルを replay に渡して一致 (終了コード 0)。
+    let rep = run_cli(&["replay", "--assets", assets_s, "--replay", replay_s, "--json"]);
+    assert_eq!(rep.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&rep.stderr));
+    let rep_json: Value = serde_json::from_slice(&rep.stdout).unwrap();
+    assert_eq!(rep_json["ok"], true);
+    assert_eq!(rep_json["actual_end_state_hash"], json["end"]["state_hash"]);
+}
+
+#[test]
+fn ticks_zero_with_cmd_updates_end_state_hash_without_stepping() {
+    let tmp = TempDir::new("gsg_cli_t0");
+    let replay_file = tmp.path.join("t0.json");
+    let assets = assets_dir();
+    let assets_s = assets.to_str().unwrap();
+    let replay_s = replay_file.to_str().unwrap();
+
+    let base = run_cli(&["run", "--assets", assets_s, "--ticks", "0", "--json"]);
+    assert_eq!(base.status.code(), Some(0));
+    let base_json: Value = serde_json::from_slice(&base.stdout).unwrap();
+
+    let with_cmd = run_cli(&[
+        "run",
+        "--assets",
+        assets_s,
+        "--ticks",
+        "0",
+        "--cmd",
+        "setowner 6 EJP",
+        "--replay-out",
+        replay_s,
+        "--json",
+    ]);
+    assert_eq!(with_cmd.status.code(), Some(0));
+    let cmd_json: Value = serde_json::from_slice(&with_cmd.stdout).unwrap();
+
+    assert_eq!(cmd_json["end"]["tick"], 0);
+    assert_ne!(
+        cmd_json["end"]["state_hash"], base_json["end"]["state_hash"],
+        "--ticks 0 でもコマンド結果が end.state_hash に反映される"
+    );
+    assert_eq!(cmd_json["applied"].as_array().unwrap().len(), 1);
+    assert_eq!(cmd_json["applied"][0]["tick"], 0);
+    assert_eq!(cmd_json["applied"][0]["line"], "setowner 6 EJP");
+    assert_eq!(cmd_json["events"]["StateOwnerChanged"], 1);
+
+    let rep = run_cli(&["replay", "--assets", assets_s, "--replay", replay_s]);
+    assert_eq!(rep.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&rep.stderr));
+}
+
+#[test]
+fn cmd_sorting_preserves_tick_then_cli_order_and_replays() {
+    let tmp = TempDir::new("gsg_cli_order");
+    let replay_a = tmp.path.join("order_a.json");
+    let assets = assets_dir();
+    let assets_s = assets.to_str().unwrap();
+
+    // 順不同に指定。tick 10 では先に EJP、次に KYU の順に適用されるため最後は KYU 所有になる。
+    let out_a = run_cli(&[
+        "run",
+        "--assets",
+        assets_s,
+        "--ticks",
+        "10",
+        "--cmd",
+        "@10 setowner 6 EJP",
+        "--cmd",
+        "setowner 1 WJP",
+        "--cmd",
+        "@10 setowner 6 KYU",
+        "--replay-out",
+        replay_a.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(out_a.status.code(), Some(0));
+    let json_a: Value = serde_json::from_slice(&out_a.stdout).unwrap();
+    let applied_a = json_a["applied"].as_array().unwrap();
+    assert_eq!(applied_a[0]["tick"], 0);
+    assert_eq!(applied_a[0]["line"], "setowner 1 WJP");
+    assert_eq!(applied_a[1]["tick"], 10);
+    assert_eq!(applied_a[1]["line"], "setowner 6 EJP");
+    assert_eq!(applied_a[2]["tick"], 10);
+    assert_eq!(applied_a[2]["line"], "setowner 6 KYU");
+
+    // 同じ tick 10 の順序を入れ替えると最後は EJP 所有になり state_hash が変わる。
+    let out_b = run_cli(&[
+        "run",
+        "--assets",
+        assets_s,
+        "--ticks",
+        "10",
+        "--cmd",
+        "@10 setowner 6 KYU",
+        "--cmd",
+        "setowner 1 WJP",
+        "--cmd",
+        "@10 setowner 6 EJP",
+        "--json",
+    ]);
+    assert_eq!(out_b.status.code(), Some(0));
+    let json_b: Value = serde_json::from_slice(&out_b.stdout).unwrap();
+    assert_ne!(json_a["end"]["state_hash"], json_b["end"]["state_hash"]);
+
+    let rep = run_cli(&[
+        "replay",
+        "--assets",
+        assets_s,
+        "--replay",
+        replay_a.to_str().unwrap(),
+    ]);
+    assert_eq!(rep.status.code(), Some(0));
+}
+
+#[test]
+fn exit_codes_cover_arg_load_strict_reject_and_replay_mismatch() {
+    let tmp = TempDir::new("gsg_cli_codes");
+    let assets = assets_dir();
+    let assets_s = assets.to_str().unwrap();
+
+    // Exit 1: 引数エラー (範囲外 tick / 不正な @tick / 未知オプション) およびロードエラー
+    for bad in [
+        &["run", "--assets", assets_s, "--ticks", "5", "--cmd", "@6 setowner 6 EJP"][..],
+        &["run", "--assets", assets_s, "--ticks", "5", "--cmd", "@abc setowner 6 EJP"][..],
+        &["run", "--assets", assets_s, "--ticks", "5", "--unknown"][..],
+        &["run", "--assets", tmp.path.to_str().unwrap(), "--ticks", "5"][..],
+    ] {
+        let out = run_cli(bad);
+        assert_eq!(out.status.code(), Some(1), "{bad:?}");
+    }
+
+    // 非 strict: 失敗コマンドと Query は rejected に入り、成功分だけで継続・replay できる (終了 0)
+    let replay_mixed = tmp.path.join("mixed.json");
+    let non_strict = run_cli(&[
+        "run",
+        "--assets",
+        assets_s,
+        "--ticks",
+        "5",
+        "--cmd",
+        "@0 setowner 6 EJP",
+        "--cmd",
+        "@2 hash",
+        "--cmd",
+        "@3 setowner 999 EJP",
+        "--replay-out",
+        replay_mixed.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(non_strict.status.code(), Some(0));
+    let mixed_json: Value = serde_json::from_slice(&non_strict.stdout).unwrap();
+    assert_eq!(mixed_json["applied"].as_array().unwrap().len(), 1);
+    let rejected = mixed_json["rejected"].as_array().unwrap();
+    assert_eq!(rejected.len(), 2);
+    assert_eq!(rejected[0]["tick"], 2);
+    assert_eq!(rejected[0]["line"], "hash");
+    assert_eq!(rejected[1]["tick"], 3);
+    assert_eq!(rejected[1]["line"], "setowner 999 EJP");
+
+    let rep_ok = run_cli(&[
+        "replay",
+        "--assets",
+        assets_s,
+        "--replay",
+        replay_mixed.to_str().unwrap(),
+    ]);
+    assert_eq!(rep_ok.status.code(), Some(0));
+
+    // Exit 2: --strict 時に Query や無効コマンドが拒否される
+    for rejected_cmd in ["hash", "setowner 999 EJP"] {
+        let strict_out = run_cli(&[
+            "run",
+            "--assets",
+            assets_s,
+            "--ticks",
+            "5",
+            "--cmd",
+            rejected_cmd,
+            "--strict",
+            "--json",
+        ]);
+        assert_eq!(strict_out.status.code(), Some(2), "{rejected_cmd}");
+        let strict_json: Value = serde_json::from_slice(&strict_out.stdout).unwrap();
+        assert_eq!(strict_json["rejected"].as_array().unwrap().len(), 1);
+    }
+
+    // Exit 3: end_state_hash 改ざんによる不一致
+    let tampered_replay = tmp.path.join("tampered.json");
+    let raw = fs::read_to_string(&replay_mixed).unwrap();
+    let mut val: Value = serde_json::from_str(&raw).unwrap();
+    val["end_state_hash"] = Value::String("0x0000000000000000".to_string());
+    fs::write(&tampered_replay, serde_json::to_string_pretty(&val).unwrap()).unwrap();
+    let mismatch_hash = run_cli(&[
+        "replay",
+        "--assets",
+        assets_s,
+        "--replay",
+        tampered_replay.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(mismatch_hash.status.code(), Some(3));
+    let mismatch_json: Value = serde_json::from_slice(&mismatch_hash.stdout).unwrap();
+    assert_eq!(mismatch_json["ok"], false);
+
+    // Exit 3: アセットを一時コピーして 1 か所変えると data_hash 不一致を検出
+    let modified_assets = tmp.path.join("assets_copy");
+    copy_dir_all(&assets, &modified_assets).unwrap();
+    let states_path = modified_assets.join("data").join("states.json");
+    let states_text = fs::read_to_string(&states_path).unwrap();
+    let updated_states = states_text.replacen("\"北海道\"", "\"北海道・改\"", 1);
+    assert_ne!(states_text, updated_states);
+    fs::write(&states_path, updated_states).unwrap();
+
+    let mismatch_data = run_cli(&[
+        "replay",
+        "--assets",
+        modified_assets.to_str().unwrap(),
+        "--replay",
+        replay_mixed.to_str().unwrap(),
+    ]);
+    assert_eq!(mismatch_data.status.code(), Some(3));
+}

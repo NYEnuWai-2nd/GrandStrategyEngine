@@ -1475,6 +1475,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gsg-cli"
+version = "0.1.0"
+dependencies = [
+ "gsg-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "gsg-core"
 version = "0.1.0"
 dependencies = [

@@ -3,10 +3,17 @@
 //! 表示・再生制御 (マップモード・速度・一時停止・リロード) は含まない (`gsg-app` の `AppCommand`)。
 //! 時間進行も `SimCommand` ではなく [`World::step`] / [`World::step_n`] で行う。
 
+use serde::{Deserialize, Serialize};
+
 use crate::types::{CommandError, ProvinceId, ProvinceKind, RealmId, StateId, WorldEvent};
 use crate::world::World;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// シミュレーション状態を変えるコマンド。
+///
+/// リプレイログ用に serde 対応。JSON は内部タグ形式 (`kind` は snake_case、ID は数値):
+/// `{"kind":"set_owner","state":6,"realm":2}` / `{"kind":"set_parent","realm":3,"parent":null}`。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SimCommand {
     SetOwner {
         state: StateId,

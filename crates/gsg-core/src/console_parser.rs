@@ -12,6 +12,7 @@
 //! - `setparent <tag> <parent_tag|none>` / `set_parent` (宗主の設定。`none` で独立)
 //! - `adj [province_id]` (問い合わせ)
 //! - `path <from_id> <to_id> [same_owner]` / `path clear` (問い合わせ)
+//! - `hash` (問い合わせ: `data_hash` と `state_hash` を表示)
 //!
 //! コマンド名・国タグは大文字小文字を区別しない。
 
@@ -35,6 +36,8 @@ pub enum Query {
     },
     /// `path clear`: 保持中の経路表示を消去。
     PathClear,
+    /// `hash`: `data_hash` (静的データ) と `state_hash` (動的状態) を 16 進で表示。
+    Hash,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +52,7 @@ pub enum ConsoleAction {
 const COMMAND_NAMES: &[&str] = &[
     "adj",
     "annex",
+    "hash",
     "info",
     "path",
     "setcontroller",
@@ -71,6 +75,7 @@ fn canonical_command(name: &str) -> Option<&'static str> {
         "setparent" | "set_parent" => Some("setparent"),
         "adj" => Some("adj"),
         "path" => Some("path"),
+        "hash" => Some("hash"),
         _ => None,
     }
 }
@@ -108,6 +113,7 @@ pub fn help_text() -> &'static str {
      \x20 adj [province_id]                   隣接プロヴィンスを表示 / list adjacent provinces\n\
      \x20 path <from_id> <to_id> [same_owner] 経路探索 (same_owner: 同一占領国のみ通行) / find a path\n\
      \x20 path clear                          経路表示を消去 / clear the path overlay\n\
+     \x20 hash                                data_hash / state_hash を表示 / show data & state hashes\n\
      \n\
      例 / Examples:\n\
      \x20 setowner 6 EJP\n\
@@ -285,6 +291,10 @@ pub fn parse_console_line(world: &World, input: &str) -> Result<ConsoleAction, P
                 to,
                 same_owner,
             }))
+        }
+        "hash" => {
+            expect_max(command, &args, 0)?;
+            Ok(ConsoleAction::Query(Query::Hash))
         }
         _ => unreachable!("canonical_command returned an unknown command: {command}"),
     }
@@ -481,11 +491,30 @@ mod tests {
     }
 
     #[test]
+    fn parses_hash_query() {
+        let w = sample_world();
+        assert_eq!(
+            parse_console_line(&w, "hash").unwrap(),
+            ConsoleAction::Query(Query::Hash)
+        );
+        assert_eq!(
+            parse_console_line(&w, " HASH ").unwrap(),
+            ConsoleAction::Query(Query::Hash)
+        );
+        assert!(matches!(
+            parse_console_line(&w, "hash 1"),
+            Err(ParseError::TooManyArguments { extra: 1, .. })
+        ));
+        assert_eq!(autocomplete_candidates(&w, "h"), vec!["hash"]);
+        assert!(help_text().contains("hash"));
+    }
+
+    #[test]
     fn autocomplete() {
         let w = sample_world();
         assert_eq!(
             autocomplete_candidates(&w, ""),
-            vec!["adj", "annex", "info", "path", "setcontroller", "setowner", "setparent"]
+            vec!["adj", "annex", "hash", "info", "path", "setcontroller", "setowner", "setparent"]
         );
         assert_eq!(
             autocomplete_candidates(&w, "se"),
