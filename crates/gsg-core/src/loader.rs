@@ -1193,7 +1193,7 @@ mod tests {
         let bad_scenarios = [
             r#"{ "calendar": { "month_days": [] } }"#,
             r#"{ "calendar": { "month_days": [31,0,31] } }"#,
-            r#"{ "calendar": { "month_days": [1,2,3,4,5,6,7,8,9,10,11,12,13] } }"#,
+            r#"{ "calendar": { "month_days": [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17] } }"#,
             r#"{ "calendar": { "month_days": [30,30], "month_names": ["a"] } }"#,
             r#"{ "start": { "year": 1936, "month": 13, "day": 1, "hour": 0 } }"#,
             r#"{ "start": { "year": 1936, "month": 2, "day": 29, "hour": 0 } }"#,

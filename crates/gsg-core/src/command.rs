@@ -260,8 +260,29 @@ impl World {
             prov.controller = Some(by);
             provinces_transferred += 1;
         }
+        // 被併合国の直属傀儡 (併合した側自身を含む) と被併合国自身の宗主関係を解く。
+        // 引き継ぎ (`parent = Some(by)`) は 3 段階層で循環を生むため、独立に倒す。
+        let mut parent_events = Vec::new();
+        for r in self.realms.iter_mut() {
+            let detach = r.parent.is_some() && (r.parent == Some(target) || r.id == target);
+            if detach {
+                parent_events.push(WorldEvent::RealmParentChanged {
+                    realm: r.id,
+                    old_parent: r.parent,
+                    new_parent: None,
+                });
+                r.parent = None;
+            }
+        }
         self.lookup_dirty = true;
 
+        let mut events = vec![WorldEvent::RealmAnnexed {
+            target,
+            by,
+            states_transferred,
+            provinces_transferred,
+        }];
+        events.extend(parent_events);
         Ok(CommandResult {
             message: format!(
                 "{} が {} を併合しました (ステート {} / プロヴィンス {})",
@@ -270,12 +291,7 @@ impl World {
                 states_transferred,
                 provinces_transferred
             ),
-            events: vec![WorldEvent::RealmAnnexed {
-                target,
-                by,
-                states_transferred,
-                provinces_transferred,
-            }],
+            events,
         })
     }
 }
@@ -283,7 +299,7 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::sample_world;
+    use crate::test_support::{realm_tree_world, sample_world};
 
     #[test]
     fn set_owner_links_controller_but_keeps_third_party_occupation() {
@@ -565,5 +581,43 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, CommandError::NonLandState(StateId(3))), "{err}");
         assert_eq!(format!("{w:?}"), before);
+    }
+    #[test]
+    fn annex_detaches_puppets_of_target_and_target_itself() {
+        // AAA <- BBB <- CCC。最下位 CCC が中間 BBB を併合する。
+        let mut w = realm_tree_world();
+        let r = w
+            .apply_command(SimCommand::Annex {
+                target: RealmId(2),
+                by: RealmId(3),
+            })
+            .unwrap();
+        assert_eq!(w.realm(RealmId(3)).unwrap().parent, None);
+        assert_eq!(w.realm(RealmId(2)).unwrap().parent, None);
+        assert_eq!(w.realm(RealmId(1)).unwrap().parent, None);
+        assert!(r.events.contains(&WorldEvent::RealmParentChanged {
+            realm: RealmId(3),
+            old_parent: Some(RealmId(2)),
+            new_parent: None,
+        }));
+        assert!(r.events.contains(&WorldEvent::RealmParentChanged {
+            realm: RealmId(2),
+            old_parent: Some(RealmId(1)),
+            new_parent: None,
+        }));
+    }
+
+    #[test]
+    fn annex_of_top_realm_frees_direct_puppets_only() {
+        // CCC が最上位 AAA を併合: 直属の BBB だけ独立し、CCC -> BBB は残る (循環なし)。
+        let mut w = realm_tree_world();
+        w.apply_command(SimCommand::Annex {
+            target: RealmId(1),
+            by: RealmId(3),
+        })
+        .unwrap();
+        assert_eq!(w.realm(RealmId(2)).unwrap().parent, None);
+        assert_eq!(w.realm(RealmId(3)).unwrap().parent, Some(RealmId(2)));
+        assert_eq!(w.top_realm(RealmId(3)), RealmId(2));
     }
 }

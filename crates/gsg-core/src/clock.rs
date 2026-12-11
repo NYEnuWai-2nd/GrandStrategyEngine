@@ -16,7 +16,7 @@ pub const DEFAULT_START_MONTH: u8 = 1;
 pub const DEFAULT_START_DAY: u8 = 1;
 pub const DEFAULT_START_HOUR: u8 = 0;
 /// 暦定義が保持できる月数の上限。`CalendarDays` を `Copy` に保つための固定長配列の長さ。
-pub const MAX_MONTHS: usize = 12;
+pub const MAX_MONTHS: usize = 16;
 /// `World::step_n` が 1 回で受け付ける最大ティック数 (`TickUnit::Hour` で約 114 年分)。
 pub const MAX_ADVANCE_TICKS: u32 = 1_000_000;
 
@@ -356,6 +356,16 @@ mod tests {
         assert_eq!(d.total_days(), 31);
         assert_eq!(d.format_datetime(), "1936-02-01");
         assert_eq!(d.current_date().hour, 0);
+    }
+
+    #[test]
+    fn thirteen_month_calendar_is_accepted() {
+        let cal = CalendarDays::from_slice(&[28; 13]).unwrap();
+        assert_eq!(cal.month_count(), 13);
+        assert_eq!(cal.days_in_year(), 364);
+        assert_eq!(cal.month_len(13), Some(28));
+        assert_eq!(cal.month_len(14), None);
+        assert!(CalendarDays::from_slice(&[1; MAX_MONTHS + 1]).is_err());
     }
 
     #[test]

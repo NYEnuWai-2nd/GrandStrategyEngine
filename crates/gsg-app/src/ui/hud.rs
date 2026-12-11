@@ -250,7 +250,11 @@ pub fn selection_panel(ctx: &egui::Context, world: &World, selected: ProvinceId)
                         .num_columns(2)
                         .spacing([12.0, 4.0])
                         .show(ui, |ui| {
-                            ui.label(&labels.province);
+                            if p.kind.is_water() {
+                                ui.label("プロヴィンス");
+                            } else {
+                                ui.label(&labels.province);
+                            }
                             ui.horizontal(|ui| {
                                 color_swatch(ui, Color32::from_rgb(p.rgb[0], p.rgb[1], p.rgb[2]));
                                 ui.label(format!(
