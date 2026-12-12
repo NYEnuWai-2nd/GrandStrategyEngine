@@ -13,11 +13,11 @@ use eframe::egui::{self, Color32, Pos2, Shape, Stroke};
 use gsg_core::{Battle, BattleId, Fixed, ProvinceId, TickUnit, UnitId, World};
 
 use super::hud::OverlayView;
+use super::theme::{
+    self, BATTLE as BATTLE_RED, BATTLE_FILL, BATTLE_GUARD, GAUGE_HIGH, GAUGE_LOW, GAUGE_MID, HALO, MARKER_OUTLINE,
+};
 use super::units::marker_radius;
-
-/// 戦闘の強調色 (矢印・輪・バッジ)。
-pub const BATTLE_RED: Color32 = Color32::from_rgb(222, 32, 32);
-const HALO: Color32 = Color32::from_rgba_premultiplied(10, 20, 40, 170);
+use super::{province_display, realm_display, UiMode};
 
 /// 画面上の 1 つの戦場マーカー (1 戦闘の 1 周期コピー)。
 #[derive(Clone, Debug, PartialEq)]
@@ -59,11 +59,11 @@ pub fn strength_ratio(world: &World, strength: Fixed) -> f32 {
 pub fn strength_color(world: &World, ratio: f32) -> Color32 {
     let t = world.scenario().rules.retreat_threshold().raw() as f32 / Fixed::SCALE as f32;
     if ratio < t.max(0.05) {
-        Color32::from_rgb(220, 40, 40)
+        GAUGE_LOW
     } else if ratio < (t * 2.0).max(0.1) {
-        Color32::from_rgb(240, 170, 20)
+        GAUGE_MID
     } else {
-        Color32::from_rgb(60, 180, 75)
+        GAUGE_HIGH
     }
 }
 
@@ -90,10 +90,12 @@ fn centroid(world: &World, id: ProvinceId) -> Option<[f32; 2]> {
     world.adjacency().centroids.get(usize::from(id.0)).copied()
 }
 
-fn province_text(world: &World, id: ProvinceId) -> String {
-    world
-        .province(id)
-        .map_or_else(|| format!("プロヴィンス {id}"), |p| format!("{} ({})", p.name, id))
+/// 戦闘の呼び名。開発者モードは `戦闘 #ID`、プレイヤーモードは `戦闘`。
+pub fn battle_title(id: BattleId, mode: UiMode) -> String {
+    match mode {
+        UiMode::Developer => format!("戦闘 #{id}"),
+        UiMode::Player => "戦闘".to_string(),
+    }
 }
 
 /// 画面内に見える戦場マーカーを作る (描画とクリック判定で共用)。
@@ -135,7 +137,7 @@ pub fn hit_battle_badge(markers: &[BattleMarker], pos: Pos2) -> Option<&BattleMa
 pub fn draw_battle_rings(painter: &egui::Painter, markers: &[BattleMarker]) -> usize {
     for m in markers {
         let r = m.ring_radius();
-        painter.circle_filled(m.pos, r, Color32::from_rgba_unmultiplied(222, 32, 32, 70));
+        painter.circle_filled(m.pos, r, BATTLE_FILL);
         painter.circle_stroke(m.pos, r, Stroke::new(4.6, HALO));
         painter.circle_stroke(m.pos, r, Stroke::new(3.0, BATTLE_RED));
     }
@@ -147,13 +149,13 @@ pub fn draw_battle_badges(painter: &egui::Painter, markers: &[BattleMarker]) -> 
     for m in markers {
         let c = m.badge_center();
         let r = m.badge_radius();
-        painter.circle(c, r, BATTLE_RED, Stroke::new(1.4, Color32::WHITE));
+        painter.circle(c, r, BATTLE_RED, Stroke::new(1.4, MARKER_OUTLINE));
         let d = r * 0.5;
-        let blade = Stroke::new((r * 0.26).clamp(1.4, 2.4), Color32::WHITE);
+        let blade = Stroke::new((r * 0.26).clamp(1.4, 2.4), MARKER_OUTLINE);
         painter.line_segment([c + egui::vec2(-d, -d), c + egui::vec2(d, d)], blade);
         painter.line_segment([c + egui::vec2(d, -d), c + egui::vec2(-d, d)], blade);
         // 柄 (十字鍔) を刃の端に付ける。
-        let guard = Stroke::new(blade.width, Color32::from_rgb(255, 214, 120));
+        let guard = Stroke::new(blade.width, BATTLE_GUARD);
         for s in [-1.0_f32, 1.0] {
             let tip = c + egui::vec2(s * d, s * d);
             painter.line_segment([tip + egui::vec2(-s * 1.8, s * 1.8), tip + egui::vec2(s * 1.8, -s * 1.8)], guard);
@@ -207,7 +209,7 @@ pub fn draw_battle_arrows(painter: &egui::Painter, view: &OverlayView<'_>, world
                 let normal = egui::vec2(-dir.y, dir.x);
                 let half = head_len * 0.5;
                 let head = vec![tip, base + normal * half, base - normal * half];
-                painter.add(Shape::convex_polygon(head, BATTLE_RED, Stroke::new(1.4, Color32::WHITE)));
+                painter.add(Shape::convex_polygon(head, BATTLE_RED, Stroke::new(1.4, MARKER_OUTLINE)));
                 drawn += 1;
             }
         }
@@ -216,62 +218,62 @@ pub fn draw_battle_arrows(painter: &egui::Painter, view: &OverlayView<'_>, world
 }
 
 /// 選択パネルのユニット情報に足す戦闘の行 (ラベル, 値)。
-pub fn unit_battle_rows(world: &World, id: UnitId) -> Vec<(String, String)> {
+pub fn unit_battle_rows(world: &World, id: UnitId, mode: UiMode) -> Vec<(String, String)> {
     let now = world.clock().tick;
     let mut rows = Vec::new();
-    if let Some(b) = world.attacking_battle(id) {
+    let mut push = |role: &str, b: &Battle| {
         rows.push((
             "戦闘".to_string(),
             format!(
-                "攻撃中: {} (戦闘 {}, 開始から {})",
-                province_text(world, b.province),
-                b.id,
+                "{role}: {} ({}開始から {})",
+                province_display(world, b.province, mode),
+                match mode {
+                    UiMode::Developer => format!("{}, ", battle_title(b.id, mode)),
+                    UiMode::Player => String::new(),
+                },
                 format_elapsed(world, now.saturating_sub(b.start_tick))
             ),
         ));
+    };
+    if let Some(b) = world.attacking_battle(id) {
+        push("攻撃中", b);
     }
     if let Some(b) = world.defending_battle(id) {
-        rows.push((
-            "戦闘".to_string(),
-            format!(
-                "防御中: {} (戦闘 {}, 開始から {})",
-                province_text(world, b.province),
-                b.id,
-                format_elapsed(world, now.saturating_sub(b.start_tick))
-            ),
-        ));
+        push("防御中", b);
     }
     rows
 }
 
 /// 戦場プロヴィンスを選択したときの戦闘パネル (選択パネルの下段)。
-pub fn battle_section(ui: &mut egui::Ui, world: &World, battle: &Battle) {
+pub fn battle_section(ui: &mut egui::Ui, world: &World, battle: &Battle, mode: UiMode) {
     let now = world.clock().tick;
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(format!("戦闘 {}", battle.id)).heading().strong().color(BATTLE_RED));
         ui.label(
-            egui::RichText::new(format!(
-                "開始から {} (tick {} 〜)",
-                format_elapsed(world, now.saturating_sub(battle.start_tick)),
-                battle.start_tick
-            ))
-            .small()
-            .color(Color32::from_gray(90)),
+            egui::RichText::new(battle_title(battle.id, mode))
+                .heading()
+                .strong()
+                .color(BATTLE_RED),
         );
+        let elapsed = format_elapsed(world, now.saturating_sub(battle.start_tick));
+        let text = match mode {
+            UiMode::Developer => format!("開始から {elapsed} (tick {} 〜)", battle.start_tick),
+            UiMode::Player => format!("開始から {elapsed}"),
+        };
+        ui.label(egui::RichText::new(text).small().color(theme::TEXT_SECONDARY));
     });
-    side_list(ui, world, "攻撃側", &battle.attackers);
-    ui.add_space(4.0);
-    side_list(ui, world, "防御側", &battle.defenders);
+    side_list(ui, world, "攻撃側", &battle.attackers, mode);
+    ui.add_space(theme::SPACE_SM);
+    side_list(ui, world, "防御側", &battle.defenders, mode);
 }
 
-fn side_list(ui: &mut egui::Ui, world: &World, title: &str, ids: &[UnitId]) {
+fn side_list(ui: &mut egui::Ui, world: &World, title: &str, ids: &[UnitId], mode: UiMode) {
     let total = total_strength(world, ids);
     ui.label(
         egui::RichText::new(format!("{title} — {} 体 / 総兵力 {}", ids.len(), format_strength(total))).strong(),
     );
     egui::Grid::new(format!("gsg_battle_grid_{title}"))
         .num_columns(3)
-        .spacing([10.0, 3.0])
+        .spacing(theme::GRID_SPACING)
         .show(ui, |ui| {
             for &id in ids {
                 let Some(u) = world.unit(id) else {
@@ -279,8 +281,15 @@ fn side_list(ui: &mut egui::Ui, world: &World, title: &str, ids: &[UnitId]) {
                 };
                 ui.horizontal(|ui| {
                     super::color_swatch(ui, super::realm_color(world, u.owner));
-                    let tag = world.realm(u.owner).map_or_else(|| u.owner.to_string(), |r| r.tag.clone());
-                    ui.label(format!("#{id} {tag}"));
+                    match mode {
+                        UiMode::Developer => {
+                            let tag = world.realm(u.owner).map_or_else(|| u.owner.to_string(), |r| r.tag.clone());
+                            ui.label(format!("#{id} {tag}"));
+                        }
+                        UiMode::Player => {
+                            ui.label(realm_display(world, u.owner, mode));
+                        }
+                    }
                 });
                 let ratio = strength_ratio(world, u.strength);
                 ui.add(

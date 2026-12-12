@@ -6,7 +6,7 @@ use std::path::Path;
 
 use gsg_core::{
     format_hash, load_from_dir, parse_console_line, CommandResult, ConsoleAction, ReplayError,
-    ReplayLog, ReplayRecorder, World, WorldEvent,
+    ReplayLog, ReplayRecorder, World, WorldEvent, WorldSave,
 };
 use serde::Serialize;
 
@@ -48,7 +48,8 @@ impl CliOutput {
 #[derive(Serialize)]
 struct RunReport {
     data_hash: String,
-    seed: u64,
+    /// `--load` 時は `null` (PRNG の状態はセーブデータから復元し、reseed しない)。
+    seed: Option<u64>,
     start: StartInfo,
     end: EndInfo,
     checksums: Vec<ChecksumEntry>,
@@ -223,7 +224,14 @@ fn execute_console_line(
 fn format_run_human(r: &RunReport) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "data_hash: {}", r.data_hash);
-    let _ = writeln!(out, "seed: {}", r.seed);
+    match r.seed {
+        Some(seed) => {
+            let _ = writeln!(out, "seed: {seed}");
+        }
+        None => {
+            let _ = writeln!(out, "seed: (セーブデータの PRNG 状態から継続)");
+        }
+    }
     let _ = writeln!(out, "start: tick {} ({})", r.start.tick, r.start.date);
     let _ = writeln!(
         out,
@@ -287,17 +295,29 @@ pub fn execute_run(args: &RunArgs, assets_dir: &Path) -> CliOutput {
         Err(e) => return CliOutput::err(exit_code::ARG_OR_LOAD_ERROR, format!("アセット読み込み失敗: {e}")),
     };
 
+    if let Some(load_path) = &args.load {
+        if let Err(e) = load_save_file(&mut world, load_path) {
+            return CliOutput::err(exit_code::ARG_OR_LOAD_ERROR, e);
+        }
+    }
+
     let start_tick = world.clock().tick;
     let scheduled = match resolve_cmds(&args.cmds, start_tick, args.ticks) {
         Ok(cmds) => cmds,
         Err(e) => return CliOutput::err(exit_code::ARG_OR_LOAD_ERROR, e),
     };
     let end_tick = start_tick + args.ticks;
-    let seed = args.seed.unwrap_or(world.scenario().seed);
     let data_hash = world.data_hash();
     let start_date = world.format_datetime();
 
-    let mut recorder = ReplayRecorder::start(&mut world, seed);
+    // `--load` 時は PRNG をセーブの状態から続ける (reseed すると止めずに実行した場合と食い違う)。
+    // リプレイの start_tick はセーブの tick になる。
+    let (mut recorder, report_seed) = if args.load.is_some() {
+        (ReplayRecorder::resume(&world, world.scenario().seed), None)
+    } else {
+        let seed = args.seed.unwrap_or(world.scenario().seed);
+        (ReplayRecorder::start(&mut world, seed), Some(seed))
+    };
     let mut cmd_idx = 0;
     let mut checksums = Vec::new();
     let mut applied = Vec::new();
@@ -363,7 +383,7 @@ pub fn execute_run(args: &RunArgs, assets_dir: &Path) -> CliOutput {
     let replay_log = recorder.finish(&world);
     let report = RunReport {
         data_hash: format_hash(data_hash),
-        seed,
+        seed: report_seed,
         start: StartInfo {
             tick: start_tick,
             date: start_date,
@@ -407,12 +427,33 @@ pub fn execute_run(args: &RunArgs, assets_dir: &Path) -> CliOutput {
         }
     }
 
+    if let Some(out_path) = &args.save_out {
+        let save = world.to_save();
+        if let Err(e) = std::fs::write(out_path, format!("{}\n", save.to_json_pretty())) {
+            return CliOutput::err(
+                exit_code::ARG_OR_LOAD_ERROR,
+                format!("セーブファイル `{}` の書き込みに失敗: {e}", out_path.display()),
+            );
+        }
+    }
+
     let stdout = if args.json {
         serde_json::to_string_pretty(&report).expect("RunReport は常に JSON 化できる")
     } else {
         format_run_human(&report)
     };
     CliOutput::ok(stdout)
+}
+
+/// `--load`: セーブデータ JSON を読み、`world` に復元する (失敗時は `world` を変えない)。
+fn load_save_file(world: &mut World, path: &Path) -> Result<(), String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("セーブファイル `{}` を読み込めません: {e}", path.display()))?;
+    let save = WorldSave::from_json(&raw)
+        .map_err(|e| format!("セーブファイル `{}` の JSON 解析に失敗: {e}", path.display()))?;
+    world
+        .apply_save(&save)
+        .map_err(|e| format!("セーブファイル `{}` を復元できません: {e}", path.display()))
 }
 
 pub fn execute_replay(args: &ReplayArgs, assets_dir: &Path) -> CliOutput {

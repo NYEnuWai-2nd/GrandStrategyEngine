@@ -3,6 +3,7 @@
 pub mod battles;
 pub mod console;
 pub mod hud;
+pub mod theme;
 pub mod units;
 
 use std::path::{Path, PathBuf};
@@ -10,6 +11,46 @@ use std::sync::Arc;
 
 use eframe::egui;
 use gsg_core::{format_rgb_hex, EdgeKind, ProvinceId, ProvinceKind, RealmId, World};
+
+/// UI の表示モード。アプリ層の表示状態で、`World` には持たせない (`state_hash` にも入らない)。
+///
+/// - `Player` (既定): 内部 ID (`ProvinceId` / `StateId` / `UnitId`)・RGB・国タグ・開発用ボタン・GPU 統計を隠す。
+///   コンソール (F1) も開かない。
+/// - `Developer`: 従来どおりすべて表示し、上部バーに `state_hash` の短縮表示を足す。
+///
+/// `--dev` 引数・`F12`・`AppCommand::ToggleDevMode` で切り替える。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UiMode {
+    #[default]
+    Player,
+    Developer,
+}
+
+impl UiMode {
+    pub fn is_developer(self) -> bool {
+        self == UiMode::Developer
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            UiMode::Player => UiMode::Developer,
+            UiMode::Developer => UiMode::Player,
+        }
+    }
+
+    /// 表示名。
+    pub fn label(self) -> &'static str {
+        match self {
+            UiMode::Player => "プレイヤーモード",
+            UiMode::Developer => "開発者モード",
+        }
+    }
+}
+
+/// `state_hash` の短縮表示 (上位 32 bit を 8 桁の 16 進数で)。
+pub fn short_hash(hash: u64) -> String {
+    format!("{:08x}", hash >> 32)
+}
 
 /// 日本語グリフを持つシステムフォント候補 (優先順)。`.ttc` は先頭フェイス (index 0) を使う。
 const JAPANESE_FONT_CANDIDATES: &[&str] = &[
@@ -66,6 +107,26 @@ pub fn realm_label(world: &World, id: RealmId) -> String {
     world
         .realm(id)
         .map_or_else(|| format!("国 {id}"), |c| format!("{} ({})", c.name, c.tag))
+}
+
+/// モードに応じた国の表示名。開発者モードは `名前 (TAG)`、プレイヤーモードは名前だけ。
+pub fn realm_display(world: &World, id: RealmId, mode: UiMode) -> String {
+    match mode {
+        UiMode::Developer => realm_label(world, id),
+        UiMode::Player => world
+            .realm(id)
+            .map_or_else(|| "不明な国".to_string(), |c| c.name.clone()),
+    }
+}
+
+/// モードに応じたプロヴィンスの表示名。開発者モードは `名前 (ID)`、プレイヤーモードは名前だけ。
+pub fn province_display(world: &World, id: ProvinceId, mode: UiMode) -> String {
+    match (world.province(id), mode) {
+        (Some(p), UiMode::Developer) => format!("{} ({})", p.name, id),
+        (Some(p), UiMode::Player) => p.name.clone(),
+        (None, UiMode::Developer) => format!("プロヴィンス {id}"),
+        (None, UiMode::Player) => "不明な地点".to_string(),
+    }
 }
 
 /// 国の表示色。
@@ -165,13 +226,13 @@ pub fn adjacency_lines(world: &World, id: ProvinceId) -> Option<Vec<String>> {
     Some(lines)
 }
 
-/// 色見本付きのラベルを 1 行描く。
+/// 色見本 (小さな角丸の四角) を 1 つ描く。
 pub fn color_swatch(ui: &mut egui::Ui, color: egui::Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-    ui.painter().rect_filled(rect, 2.0, color);
+    ui.painter().rect_filled(rect, theme::CORNER_SMALL, color);
     ui.painter().rect_stroke(
         rect,
-        2.0,
+        theme::CORNER_SMALL,
         egui::Stroke::new(1.0, egui::Color32::from_black_alpha(160)),
         egui::StrokeKind::Inside,
     );
@@ -180,10 +241,30 @@ pub fn color_swatch(ui: &mut egui::Ui, color: egui::Color32) {
 /// 「占領中」バッジ。
 pub fn occupied_badge(ui: &mut egui::Ui) {
     egui::Frame::new()
-        .fill(egui::Color32::from_rgb(150, 30, 30))
-        .corner_radius(3.0)
+        .fill(theme::BADGE_DANGER_BG)
+        .corner_radius(theme::CORNER)
         .inner_margin(egui::Margin::symmetric(4, 0))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new("占領中").color(egui::Color32::WHITE).small().strong());
+            ui.label(egui::RichText::new("占領中").color(theme::BADGE_TEXT).small().strong());
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_mode_defaults_to_player_and_toggles() {
+        assert_eq!(UiMode::default(), UiMode::Player);
+        assert_eq!(UiMode::Player.toggled(), UiMode::Developer);
+        assert_eq!(UiMode::Developer.toggled(), UiMode::Player);
+        assert!(!UiMode::Player.is_developer() && UiMode::Developer.is_developer());
+    }
+
+    #[test]
+    fn short_hash_is_eight_hex_digits_of_the_high_bits() {
+        assert_eq!(short_hash(0x1234_5678_9abc_def0), "12345678");
+        assert_eq!(short_hash(1), "00000000");
+        assert_eq!(short_hash(u64::MAX).len(), 8);
+    }
 }

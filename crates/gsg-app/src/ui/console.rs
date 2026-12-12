@@ -8,6 +8,8 @@
 //!   [`SubmitOutcome`] で `GsgApp` へ委譲する。失敗してもクラッシュせず赤ログ。
 
 use eframe::egui::{self, Color32, Key, Modifiers, RichText};
+
+use super::theme;
 use gsg_core::{ProvinceId, Query, RealmId, World};
 
 use crate::app_command::{autocomplete_candidates, help_text, parse_input, AppCommand, ConsoleInput};
@@ -30,11 +32,11 @@ pub enum LogKind {
 impl LogKind {
     fn color(self) -> Color32 {
         match self {
-            LogKind::Input => Color32::from_rgb(95, 102, 115),
-            LogKind::Success => Color32::from_rgb(22, 130, 58),
-            LogKind::Error => Color32::from_rgb(200, 38, 38),
-            LogKind::Help => Color32::from_rgb(14, 110, 150),
-            LogKind::Info => Color32::from_rgb(30, 35, 45),
+            LogKind::Input => theme::TEXT_SECONDARY,
+            LogKind::Success => theme::SUCCESS,
+            LogKind::Error => theme::DANGER,
+            LogKind::Help => theme::ACCENT,
+            LogKind::Info => theme::TEXT_PRIMARY,
         }
     }
 }
@@ -391,14 +393,17 @@ impl Console {
         egui::Window::new("コンソール (F1)")
             .id(egui::Id::unique("gsg_console_window"))
             .open(&mut open)
-            .default_pos(egui::pos2(screen.left() + 12.0, screen.bottom() - 340.0))
+            .default_pos(egui::pos2(
+                screen.left() + theme::SCREEN_MARGIN,
+                screen.bottom() - 300.0 - 40.0,
+            ))
             .default_size([680.0, 300.0])
             .resizable(true)
             .collapsible(false)
             .frame(
                 egui::Frame::window(&ctx.global_style())
-                    .fill(Color32::from_rgba_unmultiplied(252, 253, 255, 244))
-                    .stroke(egui::Stroke::new(1.0, Color32::from_gray(200))),
+                    .fill(theme::CONSOLE_BG)
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER)),
             )
             .show(ctx, |ui| {
                 let input_height = ui.text_style_height(&egui::TextStyle::Monospace) + 28.0;
@@ -413,7 +418,7 @@ impl Console {
                     });
                 ui.separator();
                 if let Some(hint) = &self.hint {
-                    ui.label(RichText::new(hint).small().color(Color32::from_rgb(135, 92, 10)));
+                    ui.label(RichText::new(hint).small().color(theme::WARNING));
                 }
                 let output = egui::TextEdit::singleline(&mut self.input)
                     .id(input_id)

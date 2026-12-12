@@ -485,3 +485,130 @@ fn japan_battle_runs_deterministically_and_replays() {
     assert!(rep.status.success(), "{}", String::from_utf8_lossy(&rep.stderr));
     assert!(String::from_utf8_lossy(&rep.stdout).starts_with("REPLAY OK"));
 }
+
+/// M4a Step 1: 日本地図の戦闘中 (tick 60) に `--save-out` → `--load` で続きを実行すると、
+/// 止めずに 200 tick 実行した場合と `end_state_hash` が一致する (戦闘の決着 tick 124 と日付境界をまたぐ)。
+#[test]
+fn save_out_then_load_continues_like_an_uninterrupted_run() {
+    let tmp = TempDir::new("gsg_cli_save");
+    let assets = assets_dir();
+    let assets = assets.to_str().unwrap();
+    let save1 = tmp.path.join("s60.json");
+    let save2 = tmp.path.join("s60_again.json");
+    let replay = tmp.path.join("after_load.json");
+    let (save1_s, save2_s, replay_s) = (
+        save1.to_str().unwrap(),
+        save2.to_str().unwrap(),
+        replay.to_str().unwrap(),
+    );
+    let cmds = ["--cmd", "@0 war EJP WJP", "--cmd", "@0 move 1 27"];
+    let json_of = |args: &[&str]| -> Value {
+        let out = run_cli(args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let mut straight_args = vec!["run", "--assets", assets, "--ticks", "200", "--json"];
+    straight_args.extend(cmds);
+    let straight = json_of(&straight_args);
+
+    let mut first_args = vec!["run", "--assets", assets, "--ticks", "60", "--json", "--save-out", save1_s];
+    first_args.extend(cmds);
+    let first = json_of(&first_args);
+    assert_eq!(first["end"]["tick"], 60);
+
+    let save: Value = serde_json::from_slice(&fs::read(&save1).unwrap()).unwrap();
+    assert_eq!(save["tick"], 60);
+    assert_eq!(save["battles"].as_array().unwrap().len(), 1, "戦闘中にセーブしている");
+    assert_hex16(&save["data_hash"], "data_hash");
+    assert_hex16(&save["expected_state_hash"], "expected_state_hash");
+    assert_eq!(save["expected_state_hash"], first["end"]["state_hash"]);
+
+    let resumed = json_of(&[
+        "run", "--assets", assets, "--load", save1_s, "--ticks", "140", "--json", "--dump-battles",
+        "--replay-out", replay_s,
+    ]);
+    assert_eq!(resumed["seed"], Value::Null, "--load 時は reseed しない");
+    assert_eq!(resumed["start"]["tick"], 60);
+    assert_eq!(resumed["end"]["tick"], 200);
+    assert_eq!(resumed["end"]["state_hash"], straight["end"]["state_hash"]);
+    assert!(resumed["end"]["battles"].as_array().unwrap().is_empty(), "戦闘はロード後に決着した");
+    assert_eq!(resumed["events"]["BattleEnded"], 1);
+    let log: Value = serde_json::from_slice(&fs::read(&replay).unwrap()).unwrap();
+    assert_eq!(log["start_tick"], 60, "--load 時のリプレイの start_tick はセーブの tick");
+    assert_eq!(log["end_tick"], 200);
+
+    // ロードして 0 tick でセーブし直すと同じファイルになる。
+    json_of(&["run", "--assets", assets, "--load", save1_s, "--ticks", "0", "--json", "--save-out", save2_s]);
+    assert_eq!(fs::read(&save1).unwrap(), fs::read(&save2).unwrap());
+
+    // --cmd の tick はセーブの tick 以降でなければならない。
+    let early = run_cli(&["run", "--assets", assets, "--load", save1_s, "--ticks", "10", "--cmd", "@0 war EJP WJP"]);
+    assert_eq!(early.status.code(), Some(1));
+
+    // 人間向け出力でも seed がセーブ由来であることを示す。
+    let human = run_cli(&["run", "--assets", assets, "--load", save1_s, "--ticks", "1"]);
+    assert!(human.status.success());
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(stdout.contains("seed: (セーブデータ"), "{stdout}");
+    assert!(stdout.contains("start: tick 60"), "{stdout}");
+}
+
+#[test]
+fn load_rejects_missing_tampered_and_foreign_saves() {
+    let tmp = TempDir::new("gsg_cli_save_err");
+    let assets = assets_dir();
+    let assets_s = assets.to_str().unwrap();
+    let save = tmp.path.join("s.json");
+    let save_s = save.to_str().unwrap();
+    let out = run_cli(&[
+        "run", "--assets", assets_s, "--ticks", "30", "--cmd", "@0 war EJP WJP", "--cmd",
+        "@0 move 1 27", "--save-out", save_s,
+    ]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let stderr_of = |args: &[&str]| -> String {
+        let out = run_cli(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+
+    // ファイルが無い。
+    let missing = tmp.path.join("nope.json");
+    let err = stderr_of(&["run", "--assets", assets_s, "--load", missing.to_str().unwrap(), "--ticks", "1"]);
+    assert!(err.contains("読み込めません"), "{err}");
+
+    // --load と --seed は併用できない。
+    let err = stderr_of(&["run", "--assets", assets_s, "--load", save_s, "--seed", "1", "--ticks", "1"]);
+    assert!(err.contains("--seed"), "{err}");
+
+    // 改ざん: ユニットの兵力を書き換えると state_hash 不一致。
+    let mut value: Value = serde_json::from_slice(&fs::read(&save).unwrap()).unwrap();
+    value["units"][0]["strength"] = "1".into();
+    let tampered = tmp.path.join("tampered.json");
+    fs::write(&tampered, value.to_string()).unwrap();
+    let err = stderr_of(&["run", "--assets", assets_s, "--load", tampered.to_str().unwrap(), "--ticks", "1"]);
+    assert!(err.contains("state hash mismatch"), "{err}");
+
+    // 未知のフィールドは JSON 解析で拒否。
+    let mut value: Value = serde_json::from_slice(&fs::read(&save).unwrap()).unwrap();
+    value["map"] = "japan".into();
+    let unknown = tmp.path.join("unknown.json");
+    fs::write(&unknown, value.to_string()).unwrap();
+    let err = stderr_of(&["run", "--assets", assets_s, "--load", unknown.to_str().unwrap(), "--ticks", "1"]);
+    assert!(err.contains("JSON 解析に失敗"), "{err}");
+
+    // アセットを 1 か所変えると data_hash 不一致。
+    let modified_assets = tmp.path.join("assets_copy");
+    copy_dir_all(&assets, &modified_assets).unwrap();
+    let states_path = modified_assets.join("data").join("states.json");
+    let states_text = fs::read_to_string(&states_path).unwrap();
+    let updated_states = states_text.replacen("\"北海道\"", "\"北海道・改\"", 1);
+    assert_ne!(states_text, updated_states);
+    fs::write(&states_path, updated_states).unwrap();
+    let err = stderr_of(&[
+        "run", "--assets", modified_assets.to_str().unwrap(), "--load", save_s, "--ticks", "1",
+    ]);
+    assert!(err.contains("data hash mismatch"), "{err}");
+}

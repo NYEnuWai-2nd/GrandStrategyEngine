@@ -48,6 +48,10 @@ pub struct RunArgs {
     pub dump_units: bool,
     /// `--dump-battles`: 出力の `end` に進行中の戦闘の一覧を足す。
     pub dump_battles: bool,
+    /// `--load <file>`: 開始前にセーブデータ (`WorldSave` JSON) を復元する。開始 tick はセーブの tick。
+    pub load: Option<PathBuf>,
+    /// `--save-out <file>`: 終了時の状態をセーブデータとして保存する。
+    pub save_out: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,7 +74,7 @@ pub fn usage_text(target: HelpTarget) -> &'static str {
              \x20 gsg-cli run [--assets <dir>] [--seed <u64>] --ticks <N>\n\
              \x20             [--cmd \"@<tick> <コンソール行>\"]...\n\
              \x20             [--checksum-every <K>] [--replay-out <file>] [--strict] [--json]\n\
-             \x20             [--dump-units] [--dump-battles]\n\
+             \x20             [--dump-units] [--dump-battles] [--load <file>] [--save-out <file>]\n\
              \x20 gsg-cli replay [--assets <dir>] --replay <file> [--json]\n\
              \x20 gsg-cli validate [--assets <dir>] [--json]"
         }
@@ -79,18 +83,21 @@ pub fn usage_text(target: HelpTarget) -> &'static str {
              \x20 gsg-cli run [--assets <dir>] [--seed <u64>] --ticks <N>\n\
              \x20             [--cmd \"@<tick> <コンソール行>\"]...\n\
              \x20             [--checksum-every <K>] [--replay-out <file>] [--strict] [--json]\n\
-             \x20             [--dump-units] [--dump-battles]\n\n\
+             \x20             [--dump-units] [--dump-battles] [--load <file>] [--save-out <file>]\n\n\
              オプション:\n\
              \x20 --assets <dir>        アセットディレクトリ (既定: assets/ 自動探索)\n\
              \x20 --seed <u64>          PRNG シードを上書き (既定: scenario.json の seed)\n\
              \x20 --ticks <N>           進めるティック数 (必須)\n\
              \x20 --cmd <spec>          実行コマンド (`@<tick> <行>`。`@tick` 省略時は開始 tick)\n\
              \x20 --checksum-every <K>  K ティックごと (と最終 tick) の state_hash を出力\n\
-             \x20 --replay-out <file>   リプレイログ JSON を保存\n\
+             \x20 --replay-out <file>   リプレイログ JSON を保存 (--load 時の start_tick はセーブの tick)\n\
              \x20 --strict              コマンド拒否時に即終了 (終了コード 2)\n\
              \x20 --json                JSON 形式で出力\n\
              \x20 --dump-units          終了時のユニット一覧 (id / owner / location / moving_to / strength) を出力\n\
-             \x20 --dump-battles        終了時に進行中の戦闘 (id / province / attackers / defenders / start_tick) を出力"
+             \x20 --dump-battles        終了時に進行中の戦闘 (id / province / attackers / defenders / start_tick) を出力\n\
+             \x20 --load <file>         開始前にセーブデータを復元 (開始 tick はセーブの tick。\n\
+             \x20                       PRNG もセーブから復元するので --seed とは併用不可)\n\
+             \x20 --save-out <file>     終了時の状態をセーブデータ JSON に保存"
         }
         HelpTarget::Replay => {
             "使い方 / Usage:\n\
@@ -165,6 +172,8 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
     let mut json = false;
     let mut dump_units = false;
     let mut dump_battles = false;
+    let mut load: Option<PathBuf> = None;
+    let mut save_out: Option<PathBuf> = None;
 
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -201,12 +210,28 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
                 return Err("オプション `--replay-out` に空のパスは指定できません".to_string());
             }
             replay_out = Some(PathBuf::from(val));
+        } else if let Some(val) = take_flag_value(s, "--load", &mut it)? {
+            if val.is_empty() {
+                return Err("オプション `--load` に空のパスは指定できません".to_string());
+            }
+            load = Some(PathBuf::from(val));
+        } else if let Some(val) = take_flag_value(s, "--save-out", &mut it)? {
+            if val.is_empty() {
+                return Err("オプション `--save-out` に空のパスは指定できません".to_string());
+            }
+            save_out = Some(PathBuf::from(val));
         } else {
             return Err(format!("`run` の不明なオプションまたは引数です: `{s}`"));
         }
     }
 
     let ticks = ticks.ok_or_else(|| "`run` には `--ticks <N>` が必須です".to_string())?;
+    if load.is_some() && seed.is_some() {
+        return Err(
+            "`--load` と `--seed` は同時に指定できません (PRNG の状態はセーブデータから復元されます)"
+                .to_string(),
+        );
+    }
     Ok(CliCommand::Run(RunArgs {
         assets,
         seed,
@@ -218,6 +243,8 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
         json,
         dump_units,
         dump_battles,
+        load,
+        save_out,
     }))
 }
 
@@ -425,6 +452,7 @@ mod tests {
             "out.json",
             "--strict",
             "--json",
+            "--save-out=end.json",
         ]))
         .unwrap();
 
@@ -450,8 +478,17 @@ mod tests {
                 json: true,
                 dump_units: false,
                 dump_battles: false,
+                load: None,
+                save_out: Some(PathBuf::from("end.json")),
             })
         );
+
+        let loaded = parse_cli(&svec(&["run", "--load", "s.json", "--ticks", "5"])).unwrap();
+        let CliCommand::Run(loaded) = loaded else {
+            panic!("run になるはず");
+        };
+        assert_eq!(loaded.load, Some(PathBuf::from("s.json")));
+        assert_eq!((loaded.seed, loaded.save_out), (None, None));
 
         let replay = parse_cli(&svec(&[
             "replay",
@@ -562,6 +599,9 @@ mod tests {
             &["run", "--ticks", "10", "--checksum-every", "0"][..],
             &["run", "--ticks", "10", "--assets"][..],         // 値なし
             &["run", "--ticks", "10", "--cmd", "@abc x"][..],  // 不正な @tick
+            &["run", "--ticks", "10", "--load"][..],           // 値なし
+            &["run", "--ticks", "10", "--save-out="][..],      // 空のパス
+            &["run", "--ticks", "10", "--load", "s.json", "--seed", "1"][..], // --load と --seed
             &["replay"][..],                                   // --replay 欠落
             &["replay", "--replay", "a.json", "--strict"][..], // replay に無いオプション
             &["unknown_sub"][..],

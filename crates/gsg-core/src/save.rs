@@ -1,0 +1,616 @@
+//! セーブデータ [`WorldSave`] (serde JSON) と [`World::to_save`] / [`World::apply_save`]。
+//!
+//! # 保存する範囲
+//! **動的状態だけ** を保存する: `tick`・PRNG の内部状態・`states[].owner`・`provinces[].controller`・
+//! `realms[].parent`・ユニット (兵力・移動を含む)・`next_unit_id`・戦争・戦闘・`next_battle_id`。
+//! マップ・画素・名前・色・ルールなどの静的データは含めず、ロード先の `World` (同じアセットから
+//! 読み込んだもの) のものを使う。アセットが同じであることは `data_hash` で照合する
+//! (`World::data_hash` は所有・占領・宗主も含みプレイ中に変わるので、ロード時に控えた
+//! [`World::asset_data_hash`] を使う)。
+//!
+//! 対象は `World::state_hash` ([`STATE_HASH_VERSION`]) と同じ。**動的状態を足したら
+//! `state_hash` と `WorldSave` の両方に入れる** (`test_support::assert_save_load_trajectory_eq`
+//! の継続軌跡テストで入れ忘れを検出する)。
+//!
+//! # JSON
+//! `u64` のハッシュと PRNG の状態語はリプレイと同じく `"0x"` + 16 桁の 16 進文字列で書く
+//! (JSON の数値精度で壊れないように)。tick は数値のまま。兵力・移動の進捗は `Fixed` の文字列表現。
+//!
+//! ```json
+//! {
+//!   "save_format_version": 1,
+//!   "state_hash_version": 3,
+//!   "data_hash": "0x1234abcd5678ef90",
+//!   "expected_state_hash": "0x0fedcba987654321",
+//!   "tick": 60,
+//!   "rng": ["0x...", "0x...", "0x...", "0x..."],
+//!   "states": [{ "id": 0, "owner": 0 }, { "id": 1, "owner": 1 }],
+//!   "provinces": [{ "id": 0, "controller": null }, { "id": 1, "controller": 1 }],
+//!   "realms": [{ "id": 0, "parent": null }, { "id": 1, "parent": null }],
+//!   "units": [{ "id": 1, "owner": 1, "location": 29, "strength": "87.5",
+//!               "movement": { "path": [27], "progress": "1250" } }],
+//!   "next_unit_id": 7,
+//!   "wars": [[1, 2]],
+//!   "battles": [{ "id": 1, "province": 27, "attackers": [1], "defenders": [4], "start_tick": 47 }],
+//!   "next_battle_id": 2
+//! }
+//! ```
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::data_hash::STATE_HASH_VERSION;
+use crate::fixed::Fixed;
+use crate::replay::{format_hash, hex_u64};
+use crate::rng::SimRng;
+use crate::types::{
+    Battle, BattleId, Movement, ProvinceId, ProvinceKind, RealmId, StateId, Unit, UnitId,
+};
+use crate::world::World;
+
+/// 現行のセーブ形式。
+pub const SAVE_FORMAT_VERSION: u32 = 1;
+
+/// `[u64; 4]` (PRNG の状態語) を `"0x..."` 文字列 4 個の配列で (de)serialize する serde 補助。
+mod hex_u64_array4 {
+    use serde::{de, ser::SerializeSeq, Deserialize, Deserializer, Serializer};
+
+    use crate::replay::{format_hash, parse_hash};
+
+    pub fn serialize<S: Serializer>(value: &[u64; 4], s: S) -> Result<S::Ok, S::Error> {
+        let mut seq = s.serialize_seq(Some(value.len()))?;
+        for word in value {
+            seq.serialize_element(&format_hash(*word))?;
+        }
+        seq.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u64; 4], D::Error> {
+        let texts = Vec::<String>::deserialize(d)?;
+        if texts.len() != 4 {
+            return Err(de::Error::custom(format!(
+                "rng は 16 進文字列 4 個の配列で書いてください / expected 4 hex strings, got {}",
+                texts.len()
+            )));
+        }
+        let mut out = [0u64; 4];
+        for (slot, text) in out.iter_mut().zip(&texts) {
+            *slot = parse_hash(text).ok_or_else(|| {
+                de::Error::custom(format!(
+                    "rng の要素は \"0x\" + 1〜16 桁の 16 進文字列で書いてください / expected a hex string, got {text:?}"
+                ))
+            })?;
+        }
+        Ok(out)
+    }
+}
+
+/// ステートの動的状態 (`owner`)。`id` は `World::states` の添字と一致する。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedState {
+    pub id: StateId,
+    pub owner: RealmId,
+}
+
+/// プロヴィンスの動的状態 (`controller`。`null` を区別する)。`id` は `World::provinces` の添字と一致する。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedProvince {
+    pub id: ProvinceId,
+    pub controller: Option<RealmId>,
+}
+
+/// Realm の動的状態 (`parent`)。`id` は `World::realms` の添字と一致する。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedRealm {
+    pub id: RealmId,
+    pub parent: Option<RealmId>,
+}
+
+/// ユニットの移動状態 ([`Movement`] と同じ)。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedMovement {
+    pub path: Vec<ProvinceId>,
+    pub progress: Fixed,
+}
+
+/// ユニット ([`Unit`] と同じ)。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedUnit {
+    pub id: UnitId,
+    pub owner: RealmId,
+    pub location: ProvinceId,
+    pub strength: Fixed,
+    pub movement: Option<SavedMovement>,
+}
+
+/// 戦闘 ([`Battle`] と同じ)。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedBattle {
+    pub id: BattleId,
+    pub province: ProvinceId,
+    pub attackers: Vec<UnitId>,
+    pub defenders: Vec<UnitId>,
+    pub start_tick: u64,
+}
+
+/// セーブデータ。`World` の動的状態だけを持つ (モジュール説明を参照)。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorldSave {
+    /// 形式バージョン ([`SAVE_FORMAT_VERSION`])。
+    pub save_format_version: u32,
+    /// 保存時の [`STATE_HASH_VERSION`]。`expected_state_hash` の計算方法が同じことを保証する。
+    pub state_hash_version: u32,
+    /// 保存した World のアセットの `data_hash` ([`World::asset_data_hash`]。JSON では `"0x..."`)。
+    #[serde(with = "hex_u64")]
+    pub data_hash: u64,
+    /// 保存時の `World::state_hash` (JSON では `"0x..."`)。ロード後の状態と一致しなければ拒否する。
+    #[serde(with = "hex_u64")]
+    pub expected_state_hash: u64,
+    pub tick: u64,
+    /// PRNG の内部状態 ([`SimRng::state`]。JSON では `"0x..."` 4 個)。
+    #[serde(with = "hex_u64_array4")]
+    pub rng: [u64; 4],
+    /// 全ステート (ID 0 の海域ダミーを含む、ID 順)。
+    pub states: Vec<SavedState>,
+    /// 全プロヴィンス (ID 0 を含む、ID 順)。
+    pub provinces: Vec<SavedProvince>,
+    /// 全 Realm (ID 0 の無所属を含む、ID 順)。
+    pub realms: Vec<SavedRealm>,
+    /// ユニット (`UnitId` 昇順)。
+    pub units: Vec<SavedUnit>,
+    pub next_unit_id: u32,
+    /// 戦争中の最上位 Realm のペア (`[小さい ID, 大きい ID]`、昇順)。
+    pub wars: Vec<(RealmId, RealmId)>,
+    /// 進行中の戦闘 (`BattleId` 昇順)。
+    pub battles: Vec<SavedBattle>,
+    pub next_battle_id: u32,
+}
+
+/// [`World::apply_save`] の失敗。どの失敗でも `World` は変更されない。
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum SaveError {
+    #[error("未対応のセーブ形式 {found} です (対応: {supported}) / unsupported save format version")]
+    UnsupportedVersion { found: u32, supported: u32 },
+    #[error(
+        "セーブの state_hash 版 {found} が現在の版 {supported} と一致しません / state hash version mismatch"
+    )]
+    StateHashVersionMismatch { found: u32, supported: u32 },
+    #[error(
+        "data_hash が一致しません: セーブ {} / 現在 {} (アセットが保存時と異なります) / data hash mismatch",
+        format_hash(*expected),
+        format_hash(*actual)
+    )]
+    DataHashMismatch { expected: u64, actual: u64 },
+    #[error("セーブデータが不正です: {reason} / invalid save data")]
+    Invalid { reason: String },
+    #[error(
+        "state_hash が一致しません: 期待 {} / ロード結果 {} (セーブデータが改変されています) / state hash mismatch",
+        format_hash(*expected),
+        format_hash(*actual)
+    )]
+    StateHashMismatch { expected: u64, actual: u64 },
+}
+
+impl WorldSave {
+    /// 整形済み JSON 文字列。
+    pub fn to_json_pretty(&self) -> String {
+        serde_json::to_string_pretty(self).expect("WorldSave は常に JSON 化できる")
+    }
+
+    /// JSON 文字列から読む (BOM は無視)。内容の検査は [`World::apply_save`] で行う。
+    pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(text.trim_start_matches('\u{feff}'))
+    }
+}
+
+/// 検査失敗の理由 (文字列) を返す補助。
+fn invalid<T>(reason: impl Into<String>) -> Result<T, String> {
+    Err(reason.into())
+}
+
+impl World {
+    /// 現在の動的状態をセーブデータにする (アセットの `data_hash` と現在の `state_hash` を添える)。
+    pub fn to_save(&self) -> WorldSave {
+        WorldSave {
+            save_format_version: SAVE_FORMAT_VERSION,
+            state_hash_version: STATE_HASH_VERSION,
+            data_hash: self.asset_data_hash(),
+            expected_state_hash: self.state_hash(),
+            tick: self.clock.tick,
+            rng: self.rng().state(),
+            states: self
+                .states
+                .iter()
+                .map(|s| SavedState {
+                    id: s.id,
+                    owner: s.owner,
+                })
+                .collect(),
+            provinces: self
+                .provinces
+                .iter()
+                .map(|p| SavedProvince {
+                    id: p.id,
+                    controller: p.controller,
+                })
+                .collect(),
+            realms: self
+                .realms
+                .iter()
+                .map(|r| SavedRealm {
+                    id: r.id,
+                    parent: r.parent,
+                })
+                .collect(),
+            units: self
+                .units
+                .iter()
+                .map(|u| SavedUnit {
+                    id: u.id,
+                    owner: u.owner,
+                    location: u.location,
+                    strength: u.strength,
+                    movement: u.movement.as_ref().map(|mv| SavedMovement {
+                        path: mv.path.clone(),
+                        progress: mv.progress,
+                    }),
+                })
+                .collect(),
+            next_unit_id: self.next_unit_id,
+            wars: self.wars.iter().copied().collect(),
+            battles: self
+                .battles
+                .iter()
+                .map(|b| SavedBattle {
+                    id: b.id,
+                    province: b.province,
+                    attackers: b.attackers.clone(),
+                    defenders: b.defenders.clone(),
+                    start_tick: b.start_tick,
+                })
+                .collect(),
+            next_battle_id: self.next_battle_id,
+        }
+    }
+
+    /// セーブデータの動的状態を反映する。
+    ///
+    /// 手順: 形式バージョン → `state_hash` 版 → `data_hash` 照合 ([`World::asset_data_hash`] どうし。
+    /// 所有・占領が変わった後の World にもロードできる) → **一時コピー上で** 状態を反映して
+    /// 不変条件 (ID 範囲・昇順・戦闘参加ユニットの存在など) を検査 → `state_hash` が
+    /// `expected_state_hash` と一致することを確認 → 成功したら `self` と入れ替えて LUT の dirty を立てる。
+    /// **どこで失敗しても `self` は変更しない**。
+    ///
+    /// 静的データ (暦・ルールなど) と `id_grid` は `self` のものを使う (`data_hash` で同一性を保証)。
+    pub fn apply_save(&mut self, save: &WorldSave) -> Result<(), SaveError> {
+        if save.save_format_version != SAVE_FORMAT_VERSION {
+            return Err(SaveError::UnsupportedVersion {
+                found: save.save_format_version,
+                supported: SAVE_FORMAT_VERSION,
+            });
+        }
+        if save.state_hash_version != STATE_HASH_VERSION {
+            return Err(SaveError::StateHashVersionMismatch {
+                found: save.state_hash_version,
+                supported: STATE_HASH_VERSION,
+            });
+        }
+        let actual = self.asset_data_hash();
+        if actual != save.data_hash {
+            return Err(SaveError::DataHashMismatch {
+                expected: save.data_hash,
+                actual,
+            });
+        }
+
+        let mut staged = self.clone();
+        staged
+            .restore_dynamic(save)
+            .and_then(|()| staged.check_save_invariants())
+            .map_err(|reason| SaveError::Invalid { reason })?;
+        let actual = staged.state_hash();
+        if actual != save.expected_state_hash {
+            return Err(SaveError::StateHashMismatch {
+                expected: save.expected_state_hash,
+                actual,
+            });
+        }
+        staged.lookup_dirty = true;
+        *self = staged;
+        Ok(())
+    }
+
+    /// 一時コピー (`self`) にセーブの動的状態を書き込む。件数・ID の対応と、ロード後に変わりえない
+    /// 要素 (海域ダミーステートの所有者・無所属 Realm の宗主・陸地以外の `controller`) を検査する。
+    fn restore_dynamic(&mut self, save: &WorldSave) -> Result<(), String> {
+        let realm_count = self.realms.len();
+        let realm_ok = |id: RealmId| usize::from(id.0) < realm_count;
+
+        if save.states.len() != self.states.len() {
+            return invalid(format!(
+                "states の件数 {} がアセットの {} と一致しません",
+                save.states.len(),
+                self.states.len()
+            ));
+        }
+        for (i, (st, saved)) in self.states.iter_mut().zip(&save.states).enumerate() {
+            if usize::from(saved.id.0) != i {
+                return invalid(format!("states[{i}].id が {} です (期待 {i})", saved.id));
+            }
+            if !realm_ok(saved.owner) {
+                return invalid(format!("states[{i}].owner {} は存在しない Realm です", saved.owner));
+            }
+            if i == 0 && saved.owner != st.owner {
+                return invalid("海域ダミーステート (ID 0) の owner は変更できません");
+            }
+            st.owner = saved.owner;
+        }
+
+        if save.provinces.len() != self.provinces.len() {
+            return invalid(format!(
+                "provinces の件数 {} がアセットの {} と一致しません",
+                save.provinces.len(),
+                self.provinces.len()
+            ));
+        }
+        for (i, (prov, saved)) in self.provinces.iter_mut().zip(&save.provinces).enumerate() {
+            if usize::from(saved.id.0) != i {
+                return invalid(format!("provinces[{i}].id が {} です (期待 {i})", saved.id));
+            }
+            if let Some(c) = saved.controller {
+                if !realm_ok(c) {
+                    return invalid(format!(
+                        "provinces[{i}].controller {c} は存在しない Realm です"
+                    ));
+                }
+            }
+            // controller の有無はアセットで決まり、陸地以外の controller はコマンド・tick 処理で変わらない。
+            let fixed = prov.kind != ProvinceKind::Land || i == 0;
+            if saved.controller.is_some() != prov.controller.is_some()
+                || (fixed && saved.controller != prov.controller)
+            {
+                return invalid(format!(
+                    "provinces[{i}].controller {:?} はこのプロヴィンスに設定できません (アセット上 {:?})",
+                    saved.controller.map(|c| c.0),
+                    prov.controller.map(|c| c.0)
+                ));
+            }
+            prov.controller = saved.controller;
+        }
+
+        if save.realms.len() != self.realms.len() {
+            return invalid(format!(
+                "realms の件数 {} がアセットの {} と一致しません",
+                save.realms.len(),
+                self.realms.len()
+            ));
+        }
+        for (i, (realm, saved)) in self.realms.iter_mut().zip(&save.realms).enumerate() {
+            if usize::from(saved.id.0) != i {
+                return invalid(format!("realms[{i}].id が {} です (期待 {i})", saved.id));
+            }
+            if let Some(parent) = saved.parent {
+                if !realm_ok(parent) {
+                    return invalid(format!("realms[{i}].parent {parent} は存在しない Realm です"));
+                }
+                if usize::from(parent.0) == i {
+                    return invalid(format!("realms[{i}].parent が自分自身です"));
+                }
+            }
+            if i == 0 && saved.parent.is_some() {
+                return invalid("無所属 (Realm 0) に宗主は設定できません");
+            }
+            realm.parent = saved.parent;
+        }
+
+        let rng = SimRng::from_state(save.rng)
+            .ok_or_else(|| "rng の内部状態が全 0 です (xoshiro256** の禁止状態)".to_string())?;
+        *self.rng_mut() = rng;
+        self.clock.tick = save.tick;
+
+        self.units = save
+            .units
+            .iter()
+            .map(|u| Unit {
+                id: u.id,
+                owner: u.owner,
+                location: u.location,
+                movement: u.movement.as_ref().map(|mv| Movement {
+                    path: mv.path.clone(),
+                    progress: mv.progress,
+                }),
+                strength: u.strength,
+            })
+            .collect();
+        self.next_unit_id = save.next_unit_id;
+
+        let mut wars = BTreeSet::new();
+        let mut prev: Option<(RealmId, RealmId)> = None;
+        for (i, &(a, b)) in save.wars.iter().enumerate() {
+            if !realm_ok(a) || !realm_ok(b) {
+                return invalid(format!("wars[{i}] ({a}, {b}) に存在しない Realm があります"));
+            }
+            if a >= b {
+                return invalid(format!("wars[{i}] ({a}, {b}) は [小さい ID, 大きい ID] の順で書いてください"));
+            }
+            if prev.is_some_and(|p| p >= (a, b)) {
+                return invalid(format!("wars[{i}] ({a}, {b}) が昇順でない (または重複している) です"));
+            }
+            prev = Some((a, b));
+            wars.insert((a, b));
+        }
+        self.wars = wars;
+
+        self.battles = save
+            .battles
+            .iter()
+            .map(|b| Battle {
+                id: b.id,
+                province: b.province,
+                attackers: b.attackers.clone(),
+                defenders: b.defenders.clone(),
+                start_tick: b.start_tick,
+            })
+            .collect();
+        self.next_battle_id = save.next_battle_id;
+        Ok(())
+    }
+
+    /// 反映後の状態の不変条件 (`restore_dynamic` の後に呼ぶ)。
+    ///
+    /// - Realm の宗主関係に循環がない
+    /// - ユニット: ID 昇順・`0 < id < next_unit_id`・所有者は実在 (無所属以外)・現在地と経路は陸地・
+    ///   `0 < strength <= rules.unit_max_strength`・経路は空でなく進捗は 0 以上
+    /// - 戦争: 両者とも最上位 Realm
+    /// - 戦闘: ID 昇順・`0 < id < next_battle_id`・戦場は陸地で 1 プロヴィンス 1 戦闘・両陣営とも空でなく
+    ///   ID 昇順・参加ユニットが実在し、防御側は戦場にいて、攻撃側の次の行き先が戦場・`start_tick <= tick`
+    ///
+    /// 「占領は戦争中の陣営間のみ」は検査しない: デバッグ用 `SetController` による平時の占領は
+    /// M3c の仕様上ありうる状態で (`manual_occupation_survives_...` テスト)、保存したものが読めなくなるため。
+    fn check_save_invariants(&self) -> Result<(), String> {
+        let realm_count = self.realms.len();
+        for (i, _) in self.realms.iter().enumerate() {
+            let mut cur = RealmId(i as u16);
+            let mut steps = 0;
+            while let Some(parent) = self.realm(cur).and_then(|r| r.parent) {
+                steps += 1;
+                if steps > realm_count {
+                    return invalid(format!("realms[{i}] の宗主関係が循環しています"));
+                }
+                cur = parent;
+            }
+        }
+
+        let land = |p: ProvinceId| {
+            p.0 != 0 && self.province(p).is_some_and(|prov| prov.kind.is_land_passable())
+        };
+
+        if self.next_unit_id == 0 {
+            return invalid("next_unit_id は 1 以上です");
+        }
+        let max_strength = self.scenario.rules.unit_max_strength();
+        let mut prev_unit: Option<UnitId> = None;
+        for (i, u) in self.units.iter().enumerate() {
+            if u.id.0 == 0 || u.id.0 >= self.next_unit_id {
+                return invalid(format!(
+                    "units[{i}].id {} が範囲 1..{} の外です",
+                    u.id, self.next_unit_id
+                ));
+            }
+            if prev_unit.is_some_and(|p| p >= u.id) {
+                return invalid(format!("units[{i}].id {} が昇順でない (または重複している) です", u.id));
+            }
+            prev_unit = Some(u.id);
+            if u.owner.0 == 0 || usize::from(u.owner.0) >= realm_count {
+                return invalid(format!("ユニット {} の owner {} は不正な Realm です", u.id, u.owner));
+            }
+            if !land(u.location) {
+                return invalid(format!(
+                    "ユニット {} の現在地 {} は存在しないか陸地ではありません",
+                    u.id, u.location
+                ));
+            }
+            if u.strength <= Fixed::ZERO || u.strength > max_strength {
+                return invalid(format!(
+                    "ユニット {} の兵力 {} が範囲 (0, {max_strength}] の外です",
+                    u.id, u.strength
+                ));
+            }
+            if let Some(mv) = &u.movement {
+                if mv.path.is_empty() {
+                    return invalid(format!("ユニット {} の移動経路が空です", u.id));
+                }
+                if let Some(&bad) = mv.path.iter().find(|&&p| !land(p)) {
+                    return invalid(format!(
+                        "ユニット {} の移動経路の {bad} は存在しないか陸地ではありません",
+                        u.id
+                    ));
+                }
+                if mv.progress < Fixed::ZERO {
+                    return invalid(format!("ユニット {} の移動の進捗が負です", u.id));
+                }
+            }
+        }
+
+        for &(a, b) in &self.wars {
+            for r in [a, b] {
+                if self.realm(r).is_some_and(|realm| realm.parent.is_some()) {
+                    return invalid(format!(
+                        "戦争 ({a}, {b}) の {r} は最上位 Realm ではありません (宗主がいます)"
+                    ));
+                }
+            }
+        }
+
+        if self.next_battle_id == 0 {
+            return invalid("next_battle_id は 1 以上です");
+        }
+        let mut prev_battle: Option<BattleId> = None;
+        let mut fields: BTreeSet<ProvinceId> = BTreeSet::new();
+        for (i, b) in self.battles.iter().enumerate() {
+            if b.id.0 == 0 || b.id.0 >= self.next_battle_id {
+                return invalid(format!(
+                    "battles[{i}].id {} が範囲 1..{} の外です",
+                    b.id, self.next_battle_id
+                ));
+            }
+            if prev_battle.is_some_and(|p| p >= b.id) {
+                return invalid(format!("battles[{i}].id {} が昇順でない (または重複している) です", b.id));
+            }
+            prev_battle = Some(b.id);
+            if !land(b.province) {
+                return invalid(format!(
+                    "戦闘 {} の戦場 {} は存在しないか陸地ではありません",
+                    b.id, b.province
+                ));
+            }
+            if !fields.insert(b.province) {
+                return invalid(format!("プロヴィンス {} に戦闘が複数あります", b.province));
+            }
+            if b.start_tick > self.clock.tick {
+                return invalid(format!(
+                    "戦闘 {} の start_tick {} が現在の tick {} より後です",
+                    b.id, b.start_tick, self.clock.tick
+                ));
+            }
+            for (side, list) in [("attackers", &b.attackers), ("defenders", &b.defenders)] {
+                if list.is_empty() {
+                    return invalid(format!("戦闘 {} の {side} が空です", b.id));
+                }
+                if list.windows(2).any(|w| w[0] >= w[1]) {
+                    return invalid(format!("戦闘 {} の {side} が ID 昇順でない (または重複している) です", b.id));
+                }
+                for &unit in list.iter() {
+                    let Some(u) = self.unit(unit) else {
+                        return invalid(format!("戦闘 {} の {side} のユニット {unit} が存在しません", b.id));
+                    };
+                    let ok = if side == "attackers" {
+                        u.movement.as_ref().and_then(|mv| mv.path.first()) == Some(&b.province)
+                    } else {
+                        u.location == b.province
+                    };
+                    if !ok {
+                        return invalid(format!(
+                            "戦闘 {} の {side} のユニット {unit} が戦場 {} と矛盾する位置・移動です",
+                            b.id, b.province
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "save_tests.rs"]
+mod tests;

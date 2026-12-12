@@ -13,6 +13,7 @@
 //! - `units`: ユニットの移動・占領と戦争状態 ([`World::units`] / [`World::at_war`] / [`World::can_enter`])
 //! - `combat`: 戦闘の開始・解決・退却・回復 ([`World::battles`])
 //! - [`replay`]: リプレイログ [`ReplayLog`] と再生・記録、動的状態ハッシュ [`World::state_hash`] の表示形式
+//! - [`save`]: セーブデータ [`WorldSave`] ([`World::to_save`] / [`World::apply_save`])
 
 pub mod adjacency;
 pub mod clock;
@@ -25,6 +26,7 @@ pub mod loader;
 pub mod pathfind;
 pub mod replay;
 pub mod rng;
+pub mod save;
 pub mod scenario;
 pub mod types;
 mod units;
@@ -52,6 +54,10 @@ pub use replay::{
     REPLAY_FORMAT_VERSION,
 };
 pub use rng::SimRng;
+pub use save::{
+    SaveError, SavedBattle, SavedMovement, SavedProvince, SavedRealm, SavedState, SavedUnit,
+    WorldSave, SAVE_FORMAT_VERSION,
+};
 pub use scenario::{
     Labels, Rules, Scenario, DEFAULT_COMBAT_DAMAGE_RATE, DEFAULT_COMBAT_SPREAD_PERMILLE,
     DEFAULT_DEFENDER_BONUS, DEFAULT_RECOVERY_PER_DAY, DEFAULT_RETREAT_THRESHOLD,

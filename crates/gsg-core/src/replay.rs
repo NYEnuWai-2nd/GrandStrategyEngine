@@ -51,7 +51,7 @@ pub fn parse_hash(text: &str) -> Option<u64> {
 }
 
 /// `u64` ハッシュを `"0x..."` 文字列で (de)serialize する serde 補助。
-mod hex_u64 {
+pub(crate) mod hex_u64 {
     use serde::{de, Deserialize, Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(value: &u64, s: S) -> Result<S::Ok, S::Error> {
@@ -276,6 +276,27 @@ impl ReplayRecorder {
     /// (再生時の `reseed(seed)` と同じ PRNG 状態から始まることを保証するため)。
     pub fn start(world: &mut World, seed: u64) -> Self {
         world.reseed(seed);
+        let start_tick = world.clock.tick;
+        Self {
+            log: ReplayLog {
+                format_version: REPLAY_FORMAT_VERSION,
+                data_hash: world.data_hash(),
+                seed,
+                start_tick,
+                commands: Vec::new(),
+                end_tick: start_tick,
+                end_state_hash: 0,
+            },
+        }
+    }
+
+    /// 記録を開始する。[`ReplayRecorder::start`] と違い **reseed しない** (PRNG を現在の状態から続ける)。
+    ///
+    /// セーブデータからロードした World の続きを記録するとき用 (`gsg-cli run --load --replay-out`)。
+    /// `start_tick` は現在の tick (セーブの tick)、`seed` は記録用の値でこの記録中の PRNG には使わない。
+    /// [`ReplayLog::run`] は `start_tick` の一致と `reseed(seed)` を前提にするので、こうして記録した
+    /// ログはそのままでは再生検証できない (セーブからの再生は今後の課題)。
+    pub fn resume(world: &World, seed: u64) -> Self {
         let start_tick = world.clock.tick;
         Self {
             log: ReplayLog {

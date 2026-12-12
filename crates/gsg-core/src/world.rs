@@ -94,6 +94,9 @@ pub struct World {
     pub(crate) next_battle_id: u32,
     /// `units.json` の初期配置 (静的データ。`None` = ファイルなし)。`data_hash` の対象。
     pub initial_units: Option<Vec<InitialUnit>>,
+    /// ロード直後 (アセットそのもの) の `data_hash`。`None` = ローダーを通していない World。
+    /// `data_hash` は所有・占領・宗主も対象にするのでプレイ中に変わる。セーブの照合にはこちらを使う。
+    pub(crate) asset_data_hash: Option<u64>,
 }
 
 impl World {
@@ -146,6 +149,7 @@ impl World {
             battles: Vec::new(),
             next_battle_id: 1,
             initial_units: None,
+            asset_data_hash: None,
         }
     }
 
@@ -288,6 +292,16 @@ impl World {
     /// `lookup_dirty` / `id_texture_dirty` / `clock.tick` / PRNG 状態・`scenario.seed` は含まない。
     pub fn data_hash(&self) -> u64 {
         crate::data_hash::compute(self)
+    }
+
+    /// 読み込んだアセットの `data_hash` (ロード・リロード直後の値)。
+    ///
+    /// [`World::data_hash`] は `states[].owner` / `provinces[].controller` / `realms[].parent` も
+    /// 対象にするため、コマンドや占領で値が変わる。こちらはロード時に控えた値で、プレイ中も変わらない
+    /// (セーブデータ [`WorldSave`](crate::WorldSave) のアセット照合に使う)。
+    /// ローダーを通していない World (`World::empty` から組み立てたもの) では現在の `data_hash`。
+    pub fn asset_data_hash(&self) -> u64 {
+        self.asset_data_hash.unwrap_or_else(|| self.data_hash())
     }
 
     /// CSR 隣接グラフ (読み取り専用)。

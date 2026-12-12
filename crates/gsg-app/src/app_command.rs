@@ -37,6 +37,9 @@ pub enum AppCommand {
     ReloadData,
     /// `n` ティック進める (`World::step_n`)。一時停止中でも実行できる。
     Tick(u32),
+    /// 表示モード (プレイヤー / 開発者) の切替。`F12` と開発者モードの上部バーから発行する
+    /// (表示状態なので `World` には触れない。コンソールからは使わない)。
+    ToggleDevMode,
 }
 
 /// コンソール 1 行のパース結果。
@@ -70,15 +73,15 @@ impl fmt::Display for ConsoleParseError {
             Self::Core(e) => write!(f, "{e}"),
             Self::UnknownMapMode(m) => write!(
                 f,
-                "マップモード `{m}` は存在しません (country / state / province) / unknown map mode"
+                "マップモード `{m}` は存在しません (country / state / province)"
             ),
             Self::InvalidSpeed(s) => write!(
                 f,
-                "速度 {s} は範囲外です ({MIN_SPEED}..={MAX_SPEED}) / invalid speed"
+                "速度 {s} は範囲外です ({MIN_SPEED}..={MAX_SPEED})"
             ),
             Self::TickCountTooLarge { requested, max } => write!(
                 f,
-                "ティック数 {requested} が大きすぎます (最大 {max}) / tick count too large"
+                "ティック数 {requested} が大きすぎます (最大 {max})"
             ),
         }
     }

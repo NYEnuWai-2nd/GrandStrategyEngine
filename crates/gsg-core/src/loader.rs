@@ -538,6 +538,7 @@ pub fn load_from_dir_with_warnings(
     )?;
     world.id_texture_dirty = true;
     world.lookup_dirty = true;
+    world.asset_data_hash = Some(world.data_hash());
     Ok((world, warnings))
 }
 

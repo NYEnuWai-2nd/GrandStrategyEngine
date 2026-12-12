@@ -9,20 +9,13 @@
 
 use std::collections::BTreeMap;
 
-use eframe::egui::{self, Color32, FontId, Pos2, Stroke};
+use eframe::egui::{self, FontId, Pos2, Stroke};
 use gsg_core::{ProvinceId, RealmId, UnitId, World};
 
 use super::battles::{format_strength, strength_color, strength_ratio, unit_battle_rows};
 use super::hud::OverlayView;
-use super::{realm_color, realm_label};
-
-/// 残り経路の色 (M2 の経路表示 = 金色 と区別する青)。
-pub const UNIT_PATH_COLOR: Color32 = Color32::from_rgb(40, 120, 245);
-/// 選択中ユニットの残り経路の色。
-pub const SELECTED_UNIT_PATH_COLOR: Color32 = Color32::from_rgb(0, 200, 255);
-const HALO: Color32 = Color32::from_rgba_premultiplied(10, 20, 40, 170);
-const SELECT_RING: Color32 = Color32::from_rgb(255, 205, 30);
-const BAR_BG: Color32 = Color32::from_rgb(30, 34, 44);
+use super::theme::{HALO, MARKER_DARK, MARKER_OUTLINE, SELECT_RING, UNIT_PATH, UNIT_PATH_SELECTED};
+use super::{province_display, realm_color, realm_display, UiMode};
 
 /// 画面上の 1 つのマーカー (1 プロヴィンスの 1 周期コピー)。
 #[derive(Clone, Debug, PartialEq)]
@@ -111,14 +104,14 @@ pub fn draw_unit_markers(painter: &egui::Painter, world: &World, markers: &[Unit
             painter.circle_stroke(m.pos, m.radius + 3.2, Stroke::new(2.0, SELECT_RING));
         }
         painter.circle_stroke(m.pos, m.radius + 1.2, Stroke::new(1.4, HALO));
-        painter.circle(m.pos, m.radius, fill, Stroke::new(1.6, Color32::WHITE));
+        painter.circle(m.pos, m.radius, fill, Stroke::new(1.6, MARKER_OUTLINE));
         if m.units.len() > 1 {
             let text = m.units.len().to_string();
             let size = (m.radius * 1.05).clamp(8.0, 12.0);
             let badge = m.pos + egui::vec2(m.radius * 0.85, -m.radius * 0.85);
             let br = size * 0.62 + if text.len() > 1 { 2.0 } else { 0.0 };
-            painter.circle(badge, br, Color32::from_rgb(30, 34, 44), Stroke::new(1.0, Color32::WHITE));
-            painter.text(badge, egui::Align2::CENTER_CENTER, text, FontId::proportional(size), Color32::WHITE);
+            painter.circle(badge, br, MARKER_DARK, Stroke::new(1.0, MARKER_OUTLINE));
+            painter.text(badge, egui::Align2::CENTER_CENTER, text, FontId::proportional(size), MARKER_OUTLINE);
         }
         // 兵力バー (マーカーの下、上限に対する割合)。
         let bar_w = (m.radius * 2.0).max(10.0);
@@ -126,7 +119,7 @@ pub fn draw_unit_markers(painter: &egui::Painter, world: &World, markers: &[Unit
             m.pos + egui::vec2(0.0, m.radius + 6.5),
             egui::vec2(bar_w, 4.0),
         );
-        painter.rect_filled(bar.expand(1.0), 1.5, BAR_BG);
+        painter.rect_filled(bar.expand(1.0), 1.5, MARKER_DARK);
         let fill = egui::Rect::from_min_size(bar.min, egui::vec2(bar_w * m.strength_ratio, bar.height()));
         painter.rect_filled(fill, 1.0, strength_color(world, m.strength_ratio));
     }
@@ -155,9 +148,9 @@ pub fn draw_unit_paths(
             .filter_map(|p| centroid(world, p))
             .collect();
         let (color, width) = if is_sel {
-            (SELECTED_UNIT_PATH_COLOR, 3.0)
+            (UNIT_PATH_SELECTED, 3.0)
         } else {
-            (UNIT_PATH_COLOR, 2.0)
+            (UNIT_PATH, 2.0)
         };
         let segs: Vec<(Pos2, Pos2)> = uvs
             .windows(2)
@@ -173,7 +166,7 @@ pub fn draw_unit_paths(
             for p in view.camera.project_uv_point(goal, view.rect, view.map_size) {
                 if clip.contains(p) {
                     let r = if is_sel { 4.5 } else { 3.0 };
-                    painter.circle(p, r, color, Stroke::new(1.4, Color32::WHITE));
+                    painter.circle(p, r, color, Stroke::new(1.4, MARKER_OUTLINE));
                 }
             }
         }
@@ -194,18 +187,27 @@ pub fn format_tick_datetime(world: &World, tick: u64) -> String {
     }
 }
 
-fn province_text(world: &World, id: ProvinceId) -> String {
-    world
-        .province(id)
-        .map_or_else(|| format!("プロヴィンス {id}"), |p| format!("{} ({})", p.name, id))
+/// 選択パネルのユニット見出し。開発者モードは `ユニット #ID`、プレイヤーモードは `<国名>のユニット`。
+pub fn unit_title(world: &World, id: UnitId, mode: UiMode) -> String {
+    match mode {
+        UiMode::Developer => format!("ユニット #{id}"),
+        UiMode::Player => world.unit(id).map_or_else(
+            || "ユニット".to_string(),
+            |u| format!("{}のユニット", realm_display(world, u.owner, mode)),
+        ),
+    }
 }
 
 /// 選択パネルに出すユニット情報の行 (ラベル, 値)。存在しなければ `None`。
-pub fn unit_info_rows(world: &World, id: UnitId) -> Option<Vec<(String, String)>> {
+///
+/// プレイヤーモードでは `ProvinceId` / `UnitId` / `BattleId` / 国タグを含めない。
+pub fn unit_info_rows(world: &World, id: UnitId, mode: UiMode) -> Option<Vec<(String, String)>> {
     let u = world.unit(id)?;
+    let labels = &world.scenario().labels;
+    let place = |p: ProvinceId| province_display(world, p, mode);
     let mut rows = vec![
-        ("所有国".to_string(), realm_label(world, u.owner)),
-        ("現在地".to_string(), province_text(world, u.location)),
+        (format!("所有{}", labels.realm), realm_display(world, u.owner, mode)),
+        ("現在地".to_string(), place(u.location)),
         (
             "兵力".to_string(),
             format!(
@@ -216,11 +218,14 @@ pub fn unit_info_rows(world: &World, id: UnitId) -> Option<Vec<(String, String)>
             ),
         ),
     ];
-    rows.extend(unit_battle_rows(world, id));
+    rows.extend(unit_battle_rows(world, id, mode));
     match &u.movement {
         Some(mv) => {
             let dest = mv.path.last().copied().unwrap_or(u.location);
-            rows.push(("行き先".into(), format!("{} (残り {} プロヴィンス)", province_text(world, dest), mv.path.len())));
+            rows.push((
+                "行き先".into(),
+                format!("{} (残り {} {})", place(dest), mv.path.len(), labels.province),
+            ));
             if let Some(&next) = mv.path.first() {
                 let cost = world
                     .adjacency()
@@ -232,7 +237,7 @@ pub fn unit_info_rows(world: &World, id: UnitId) -> Option<Vec<(String, String)>
                     Some(c) => format!("{} / {}", mv.progress, c),
                     None => mv.progress.to_string(),
                 };
-                rows.push(("次".into(), format!("{} (進捗 {progress})", province_text(world, next))));
+                rows.push(("次".into(), format!("{} (進捗 {progress})", place(next))));
             }
             let eta = match world.unit_eta_ticks(id) {
                 // 攻撃側として戦闘中は進行が凍結される (ETA は勝ったあとの見込み)。

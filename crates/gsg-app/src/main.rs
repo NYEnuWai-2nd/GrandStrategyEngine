@@ -19,7 +19,9 @@ use camera::Camera2D;
 use render::GpuStats;
 use ui::console::{Console, LogKind, PathOverlayCmd, SubmitOutcome};
 use ui::hud::{self, HudAction, OverlayView, TopBarState};
+use ui::theme;
 use ui::units::UnitMarker;
+use ui::UiMode;
 
 // ---------------------------------------------------------------------------
 // 時間駆動 (dt アキュムレータ)
@@ -162,6 +164,11 @@ fn parse_select_arg(args: &[String]) -> Option<ProvinceId> {
         .map(ProvinceId)
 }
 
+/// CLI 引数に `--dev` (開発者モードで起動) があるか。
+fn parse_dev_arg(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--dev")
+}
+
 fn parse_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     let eq_prefix = format!("{flag}=");
     let mut it = args.iter();
@@ -208,6 +215,65 @@ fn find_assets_dir(cli: Option<&Path>, cwd: &Path, exe: Option<&Path>) -> Result
         })
 }
 
+/// ワールドイベントの通知文 (コンソール・HUD 共通)。
+///
+/// 文末は「〜しました」「〜されました」に揃える。開発者モードは内部 ID (`ユニット #1` / `大阪 (27)` /
+/// `戦闘 #3`) を含め、プレイヤーモードは含めない (ユニット通知は選択中のものだけなので「選択中のユニット」)。
+fn event_note(world: &World, e: &gsg_core::WorldEvent, mode: UiMode) -> Option<String> {
+    use gsg_core::{BattleSide, MoveBlockReason, WorldEvent};
+    let place = |p: ProvinceId| ui::province_display(world, p, mode);
+    let unit = |id: UnitId| match mode {
+        UiMode::Developer => format!("ユニット #{id}"),
+        UiMode::Player => "選択中のユニット".to_string(),
+    };
+    let battle = |id| ui::battles::battle_title(id, mode);
+    Some(match *e {
+        WorldEvent::UnitMoveBlocked { unit: u, at, next, reason } => {
+            let why = match reason {
+                MoveBlockReason::CannotEnter => "進入できません",
+                MoveBlockReason::HostileUnit => "敵ユニットがいます",
+            };
+            format!("{}の移動が{}で止まりました ({}に{why})", unit(u), place(at), place(next))
+        }
+        WorldEvent::BattleStarted { battle: b, province } => {
+            format!("{}で{}が開始されました", place(province), battle(b))
+        }
+        WorldEvent::BattleEnded { battle: b, province, winner } => {
+            let result = match winner {
+                Some(BattleSide::Attacker) => "決着しました (攻撃側の勝利)",
+                Some(BattleSide::Defender) => "決着しました (防御側の勝利)",
+                None => "中断されました (講和など)",
+            };
+            format!("{}の{}が{result}", place(province), battle(b))
+        }
+        WorldEvent::UnitDestroyed { unit: u, battle: b } => {
+            format!("{}が{}で壊滅しました", unit(u), battle(b))
+        }
+        WorldEvent::UnitExpelled { unit: u, from, to } => {
+            format!("{}は{}に入れなくなったため{}へ移されました", unit(u), place(from), place(to))
+        }
+        WorldEvent::UnitRetreated { unit: u, from, to } if from == to => {
+            format!("{}が{}から退却しました (その場に留まります)", unit(u), place(from))
+        }
+        WorldEvent::UnitRetreated { unit: u, from, to } => {
+            format!("{}が{}から{}へ退却しました", unit(u), place(from), place(to))
+        }
+        _ => return None,
+    })
+}
+
+/// プレイヤーモードの移動命令エラー通知 (内部 ID や英文を含むコアのメッセージは使わない)。
+fn player_move_error_text(world: &World, e: &gsg_core::CommandError, to: ProvinceId) -> String {
+    use gsg_core::CommandError;
+    match e {
+        CommandError::NoPath { .. } => {
+            format!("{}へは移動できません (経路がありません)", ui::province_display(world, to, UiMode::Player))
+        }
+        CommandError::ReservedProvince | CommandError::UnknownProvince(_) => "そこへは移動できません".to_string(),
+        _ => "移動を指示できませんでした".to_string(),
+    }
+}
+
 /// HUD 上部中央に一定時間だけ出す通知 (右クリック移動の結果など)。
 #[derive(Clone, Debug, PartialEq)]
 struct HudToast {
@@ -241,6 +307,8 @@ struct GsgApp {
     toast: Option<HudToast>,
     /// 直近フレームのマップ描画矩形 (テストでスクリーン座標を求めるのに使う)。
     last_map_rect: egui::Rect,
+    /// 表示モード (プレイヤー / 開発者)。表示状態であり `World` には持たせない。
+    ui_mode: UiMode,
 }
 
 impl GsgApp {
@@ -248,14 +316,11 @@ impl GsgApp {
         cc: &eframe::CreationContext<'_>,
         assets: Result<PathBuf, String>,
         initial_selected: Option<ProvinceId>,
+        ui_mode: UiMode,
     ) -> Self {
-        // ホワイトベースのライトテーマを適用 (OS のダークモード設定に左右されない)。
-        cc.egui_ctx.set_theme(egui::Theme::Light);
-        let mut visuals = egui::Visuals::light();
-        visuals.panel_fill = egui::Color32::from_rgb(248, 250, 252);
-        visuals.window_fill = egui::Color32::from_rgb(255, 255, 255);
-        visuals.extreme_bg_color = egui::Color32::from_rgb(243, 246, 250);
-        cc.egui_ctx.set_visuals(visuals);
+        // ホワイトベースのライトテーマとデザイントークンを適用 (OS のダークモード設定に左右されない)。
+        theme::apply(&cc.egui_ctx);
+        let mut ui_mode = ui_mode;
 
         let mut console = Console::default();
         match ui::install_japanese_fonts(&cc.egui_ctx) {
@@ -305,12 +370,15 @@ impl GsgApp {
                 Err(e) => {
                     console.push(LogKind::Error, format!("読み込み失敗: {e}"));
                     console.push(LogKind::Info, "データを修正して `reload` を実行してください");
+                    // プレイヤーモードにはコンソールがなく原因が見えないので、開発者モードで起動する。
+                    ui_mode = UiMode::Developer;
                     console.set_open(&cc.egui_ctx, true);
                     (World::empty([24, 48, 84]), Some(dir))
                 }
             },
             Err(msg) => {
                 console.push(LogKind::Error, msg);
+                ui_mode = UiMode::Developer;
                 console.set_open(&cc.egui_ctx, true);
                 (World::empty([24, 48, 84]), None)
             }
@@ -339,6 +407,7 @@ impl GsgApp {
             selected_unit: None,
             toast: None,
             last_map_rect: egui::Rect::NOTHING,
+            ui_mode,
         }
     }
 
@@ -463,86 +532,40 @@ impl GsgApp {
                 ))
             }
             AppCommand::ReloadData => self.reload_data(),
+            AppCommand::ToggleDevMode => {
+                self.ui_mode = self.ui_mode.toggled();
+                let text = format!("{}に切り替えました", self.ui_mode.label());
+                self.show_toast(text.clone(), false);
+                Ok(text)
+            }
         }
     }
 
     /// tick 処理のイベントのうち、止められた移動と戦闘 (開始・決着・壊滅・退却) をコンソールへ出し、
     /// HUD にも通知する (移動停止・壊滅・退却は選択中ユニットのみ。戦闘の開始と決着は常に)。
     /// 同じ呼び出しで複数あれば 1 つの通知に最大 4 行まとめる (古い順に落とす)。
+    ///
+    /// コンソールは常に内部 ID つきの文面、HUD 通知は現在の表示モードの文面にする。
     fn report_tick_events(&mut self, events: &[gsg_core::WorldEvent]) {
-        use gsg_core::{BattleSide, WorldEvent};
+        use gsg_core::WorldEvent;
         let mut lines: Vec<(String, bool)> = Vec::new();
-        let name = |world: &World, p: ProvinceId| {
-            world
-                .province(p)
-                .map_or_else(|| p.to_string(), |q| format!("{} ({p})", q.name))
-        };
         for e in events {
-            match *e {
-                WorldEvent::UnitMoveBlocked { unit, at, next, reason } => {
-                    let why = match reason {
-                        gsg_core::MoveBlockReason::CannotEnter => "進入できません",
-                        gsg_core::MoveBlockReason::HostileUnit => "敵ユニットがいます",
-                    };
-                    let text = format!(
-                        "ユニット {unit} の移動が {} で止まりました: {} に{why}",
-                        name(&self.world, at),
-                        name(&self.world, next)
-                    );
-                    self.console.push(LogKind::Error, text.clone());
-                    if self.selected_unit == Some(unit) {
-                        lines.push((text, true));
-                    }
+            let (kind, error, unit) = match *e {
+                WorldEvent::UnitMoveBlocked { unit, .. } => (LogKind::Error, true, Some(unit)),
+                WorldEvent::BattleStarted { .. } => (LogKind::Error, true, None),
+                WorldEvent::BattleEnded { .. } => (LogKind::Success, false, None),
+                WorldEvent::UnitDestroyed { unit, .. } => (LogKind::Error, true, Some(unit)),
+                WorldEvent::UnitExpelled { unit, .. } => (LogKind::Info, false, Some(unit)),
+                WorldEvent::UnitRetreated { unit, .. } => (LogKind::Error, true, Some(unit)),
+                _ => continue,
+            };
+            if let Some(text) = event_note(&self.world, e, UiMode::Developer) {
+                self.console.push(kind, text);
+            }
+            if unit.is_none_or(|u| self.selected_unit == Some(u)) {
+                if let Some(text) = event_note(&self.world, e, self.ui_mode) {
+                    lines.push((text, error));
                 }
-                WorldEvent::BattleStarted { battle, province } => {
-                    let text = format!("戦闘 {battle} 開始: {}", name(&self.world, province));
-                    self.console.push(LogKind::Error, text.clone());
-                    lines.push((text, true));
-                }
-                WorldEvent::BattleEnded { battle, province, winner } => {
-                    let result = match winner {
-                        Some(BattleSide::Attacker) => "攻撃側の勝利",
-                        Some(BattleSide::Defender) => "防御側の勝利",
-                        None => "中断 (講和など)",
-                    };
-                    let text = format!("戦闘 {battle} 決着: {} — {result}", name(&self.world, province));
-                    self.console.push(LogKind::Success, text.clone());
-                    lines.push((text, false));
-                }
-                WorldEvent::UnitDestroyed { unit, battle } => {
-                    let text = format!("ユニット {unit} が戦闘 {battle} で壊滅しました");
-                    self.console.push(LogKind::Error, text.clone());
-                    if self.selected_unit == Some(unit) {
-                        lines.push((text, true));
-                    }
-                }
-                WorldEvent::UnitExpelled { unit, from, to } => {
-                    let text = format!(
-                        "ユニット {unit} は {} に入れなくなったため {} へ移されました",
-                        name(&self.world, from),
-                        name(&self.world, to)
-                    );
-                    self.console.push(LogKind::Info, text.clone());
-                    if self.selected_unit == Some(unit) {
-                        lines.push((text, false));
-                    }
-                }
-                WorldEvent::UnitRetreated { unit, from, to } => {
-                    let text = if from == to {
-                        format!("ユニット {unit} が {} から退却しました (その場に留まります)", name(&self.world, from))
-                    } else {
-                        format!(
-                            "ユニット {unit} が {} から {} へ退却しました",
-                            name(&self.world, from),
-                            name(&self.world, to)
-                        )
-                    };
-                    self.console.push(LogKind::Error, text.clone());
-                    if self.selected_unit == Some(unit) {
-                        lines.push((text, true));
-                    }
-                }
-                _ => {}
             }
         }
         if lines.is_empty() {
@@ -567,7 +590,7 @@ impl GsgApp {
 
     fn set_speed(&mut self, speed: u8) -> Result<String, String> {
         if !(MIN_SPEED..=MAX_SPEED).contains(&speed) {
-            return Err(format!("速度 {speed} は範囲外です ({MIN_SPEED}..={MAX_SPEED}) / invalid speed"));
+            return Err(format!("速度 {speed} は範囲外です ({MIN_SPEED}..={MAX_SPEED})"));
         }
         if self.tick_driver.speed == speed {
             return Ok(format!("速度は既に {speed} です (変更なし)"));
@@ -581,7 +604,7 @@ impl GsgApp {
         let dir = self
             .assets_dir
             .clone()
-            .ok_or("再読み込みには assets ディレクトリが必要です / assets directory is required for reload")?;
+            .ok_or("再読み込みには assets ディレクトリが必要です")?;
         match self.world.reload_from_dir_with_warnings(&dir) {
             Ok((_events, warnings)) => {
                 for warning in warnings {
@@ -591,7 +614,7 @@ impl GsgApp {
                 self.recompute_active_path();
                 Ok("データを再読み込みしました".to_string())
             }
-            Err(e) => Err(format!("再読み込みに失敗しました / reload failed: {}", ui::error_chain(&e))),
+            Err(e) => Err(format!("再読み込みに失敗しました: {}", ui::error_chain(&e))),
         }
     }
 
@@ -609,6 +632,13 @@ impl GsgApp {
         let ticks = self.tick_driver.step(now, unit);
         if ticks > 0 {
             self.run_app_command(AppCommand::Tick(ticks), false);
+        }
+    }
+
+    /// プレイヤーモードに切り替わったらコンソールを閉じる (コンソールは開発者モード専用)。
+    fn close_console_unless_developer(&mut self, ctx: &egui::Context) {
+        if !self.ui_mode.is_developer() && self.console.open {
+            self.console.set_open(ctx, false);
         }
     }
 
@@ -657,10 +687,13 @@ impl GsgApp {
     }
 
     /// ユニット選択中の右クリック: `SimCommand::MoveUnit` を送る (結果は HUD 通知とコンソール)。
+    ///
+    /// コンソールにはコアのメッセージ (内部 ID つき) を、HUD 通知は表示モードに合わせた文面を出す。
     fn order_selected_unit_move(&mut self, to: ProvinceId) {
         let Some(unit) = self.selected_unit else {
             return;
         };
+        let developer = self.ui_mode.is_developer();
         match self.world.apply_command(SimCommand::MoveUnit { unit, to }) {
             Ok(result) => {
                 let eta = self
@@ -668,14 +701,26 @@ impl GsgApp {
                     .unit_eta_ticks(unit)
                     .map(|n| format!(" — 到着見込み あと {n} tick"))
                     .unwrap_or_default();
-                let text = format!("{}{eta}", result.message);
-                self.console.push(LogKind::Success, text.clone());
-                self.show_toast(text, false);
+                let log_text = format!("{}{eta}", result.message);
+                let toast_text = if developer {
+                    log_text.clone()
+                } else if self.world.unit(unit).is_some_and(|u| u.movement.is_some()) {
+                    format!("{}へ移動を開始しました{eta}", ui::province_display(&self.world, to, self.ui_mode))
+                } else {
+                    "移動を中止しました".to_string()
+                };
+                self.console.push(LogKind::Success, log_text);
+                self.show_toast(toast_text, false);
             }
             Err(e) => {
-                let text = ui::error_chain(&e);
-                self.console.push(LogKind::Error, text.clone());
-                self.show_toast(text, true);
+                let log_text = ui::error_chain(&e);
+                let toast_text = if developer {
+                    log_text.clone()
+                } else {
+                    player_move_error_text(&self.world, &e, to)
+                };
+                self.console.push(LogKind::Error, log_text);
+                self.show_toast(toast_text, true);
             }
         }
     }
@@ -736,7 +781,7 @@ impl GsgApp {
 
     /// CentralPanel: マップ描画と、マップに対するポインタ操作。
     fn map_panel(&mut self, ui: &mut egui::Ui) {
-        let frame = egui::Frame::NONE.fill(egui::Color32::from_rgb(236, 241, 246));
+        let frame = egui::Frame::NONE.fill(theme::MAP_BG);
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             let rect = ui.max_rect();
             self.last_map_rect = rect;
@@ -849,9 +894,9 @@ impl GsgApp {
                 ui.painter().text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
-                    "マップが読み込まれていません — コンソール (F1) を確認してください",
-                    egui::FontId::proportional(18.0),
-                    egui::Color32::from_gray(70),
+                    "マップが読み込まれていません。assets ディレクトリを確認してください",
+                    egui::FontId::proportional(theme::TEXT_HEADING),
+                    theme::TEXT_SECONDARY,
                 );
             }
 
@@ -861,7 +906,7 @@ impl GsgApp {
             }
 
             if let Some(pos) = hover_pos {
-                hud::hover_tooltip(&ctx, &self.world, self.hovered, pos);
+                hud::hover_tooltip(&ctx, &self.world, self.hovered, pos, self.ui_mode);
             }
         });
     }
@@ -882,7 +927,8 @@ impl GsgApp {
             rect,
             map_size,
         };
-        if self.show_adjacency_overlay {
+        // 隣接線は開発用の表示 (プレイヤーモードでは出さない)。
+        if self.show_adjacency_overlay && self.ui_mode.is_developer() {
             hud::draw_adjacency_overlay(painter, &view, &self.world, self.selected);
         }
         if let Some(result) = self.active_path.as_ref().and_then(|a| a.result.as_ref()) {
@@ -910,9 +956,9 @@ impl GsgApp {
         }
         ctx.request_repaint_after(TOAST_DURATION - elapsed);
         let (fill, text_color) = if toast.error {
-            (egui::Color32::from_rgb(255, 236, 236), egui::Color32::from_rgb(170, 20, 20))
+            (theme::DANGER_BG, theme::DANGER)
         } else {
-            (egui::Color32::from_rgb(234, 248, 238), egui::Color32::from_rgb(20, 110, 50))
+            (theme::SUCCESS_BG, theme::SUCCESS)
         };
         egui::Area::new(hud_toast_id())
             .order(egui::Order::Foreground)
@@ -937,6 +983,9 @@ impl GsgApp {
             speed: self.tick_driver.speed,
             show_adjacency: self.show_adjacency_overlay,
             labels: self.world.scenario().labels.clone(),
+            mode: self.ui_mode,
+            // `state_hash` は全状態を走査するので、表示する開発者モードのときだけ計算する。
+            state_hash: self.ui_mode.is_developer().then(|| self.world.state_hash()),
         }
     }
 
@@ -944,8 +993,15 @@ impl GsgApp {
     fn update_frame(&mut self, ui: &mut egui::Ui, now: Instant) {
         let ctx = ui.ctx().clone();
 
-        // 1. コンソール開閉キー (TextEdit がキーを読む前に処理)。
-        self.console.handle_toggle_keys(&ctx);
+        // 1. 表示モード切替 (F12) とコンソール開閉キー (TextEdit がキーを読む前に処理)。
+        //    コンソールは開発者モードでのみ開く。
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F12)) {
+            self.run_app_command(AppCommand::ToggleDevMode, false);
+            self.close_console_unless_developer(&ctx);
+        }
+        if self.ui_mode.is_developer() {
+            self.console.handle_toggle_keys(&ctx);
+        }
 
         // 2. 上部バー。
         let actions = hud::top_bar(ui, &self.top_bar_state());
@@ -960,6 +1016,10 @@ impl GsgApp {
                 HudAction::ToggleAdjacencyOverlay => {
                     self.show_adjacency_overlay = !self.show_adjacency_overlay;
                 }
+                HudAction::ToggleDevMode => {
+                    self.run_app_command(AppCommand::ToggleDevMode, false);
+                    self.close_console_unless_developer(&ctx);
+                }
             }
         }
 
@@ -968,7 +1028,7 @@ impl GsgApp {
         let outcome = self.console.show(&ctx, &mut self.world, self.selected);
         self.handle_submit_outcome(outcome);
         self.validate_selected_unit();
-        let panel = hud::selection_panel(&ctx, &self.world, self.selected, self.selected_unit);
+        let panel = hud::selection_panel(&ctx, &self.world, self.selected, self.selected_unit, self.ui_mode);
         if panel.close_province {
             self.selected = ProvinceId(0);
         }
@@ -1016,6 +1076,7 @@ fn main() -> eframe::Result {
     let exe = std::env::current_exe().ok();
     let assets = find_assets_dir(parse_assets_arg(&args).as_deref(), &cwd, exe.as_deref());
     let initial_selected = parse_select_arg(&args);
+    let ui_mode = if parse_dev_arg(&args) { UiMode::Developer } else { UiMode::Player };
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -1030,7 +1091,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "GrandStrategyEngine",
         options,
-        Box::new(move |cc| Ok(Box::new(GsgApp::new(cc, assets, initial_selected)))),
+        Box::new(move |cc| Ok(Box::new(GsgApp::new(cc, assets, initial_selected, ui_mode)))),
     )
 }
 
@@ -1108,6 +1169,7 @@ mod tests {
             selected_unit: None,
             toast: None,
             last_map_rect: egui::Rect::NOTHING,
+            ui_mode: UiMode::default(),
         }
     }
 
@@ -1889,7 +1951,7 @@ mod tests {
         let mv = app.world.unit(UnitId(1)).unwrap().movement.clone().expect("移動中");
         assert_eq!(mv.path.last(), Some(&ProvinceId(24)));
         let eta = app.world.unit_eta_ticks(UnitId(1)).unwrap();
-        let rows = ui::units::unit_info_rows(&app.world, UnitId(1)).unwrap();
+        let rows = ui::units::unit_info_rows(&app.world, UnitId(1), app.ui_mode).unwrap();
         assert!(rows.iter().any(|(k, v)| k == "到着見込み" && v.contains(&format!("あと {eta} tick"))), "{rows:?}");
 
         // 到着すると占領 (斜線) が付き、講和で戻る。
@@ -1999,7 +2061,7 @@ mod tests {
 
         // 選択パネルの情報行 (兵力・戦闘) と、戦場バッジのクリックでの選択。
         if let Some(b) = app.world.battles().first().cloned() {
-            let rows = ui::units::unit_info_rows(&app.world, b.attackers[0]).unwrap();
+            let rows = ui::units::unit_info_rows(&app.world, b.attackers[0], app.ui_mode).unwrap();
             assert!(rows.iter().any(|(k, _)| k == "兵力"), "{rows:?}");
             assert!(rows.iter().any(|(k, v)| k == "戦闘" && v.contains("攻撃中")), "{rows:?}");
             run_frame(&ctx, &mut app, vec![]);
@@ -2025,5 +2087,197 @@ mod tests {
         assert!(ended, "戦闘が決着すること");
         let toast = app.toast.clone().expect("決着は HUD に出る");
         assert!(toast.text.contains("決着"), "{toast:?}");
+    }
+
+    // ---- 表示モード (M4a Step 2) ----
+
+    /// 1 フレーム回し、描かれたすべてのテキストを改行区切りで返す。
+    fn frame_text(ctx: &egui::Context, app: &mut GsgApp, events: Vec<egui::Event>) -> String {
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.update_frame(ui, Instant::now()));
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        out.shapes.iter().for_each(|cs| collect(&cs.shape, &mut texts));
+        texts.join("\n")
+    }
+
+    /// 選択パネル・ホバーツールチップが出る状態にして、3 フレーム目のテキストを返す。
+    fn panel_text(mode: UiMode) -> (GsgApp, String) {
+        let ctx = egui::Context::default();
+        let mut app = japan_app();
+        app.ui_mode = mode;
+        app.run_line("spawn EJP 23");
+        app.selected = ProvinceId(13);
+        app.selected_unit = Some(UnitId(1));
+        run_frame(&ctx, &mut app, vec![]);
+        let hover = screen_of(&app, 27);
+        let moved = || vec![egui::Event::PointerMoved(hover)];
+        run_frame(&ctx, &mut app, moved());
+        let text = frame_text(&ctx, &mut app, moved());
+        assert_eq!(app.hovered, ProvinceId(27), "ツールチップが出る位置にポインタがあること");
+        (app, text)
+    }
+
+    #[test]
+    fn parses_dev_flag() {
+        let a = |v: &[&str]| parse_dev_arg(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(a(&["--dev"]));
+        assert!(a(&["--assets", "x", "--dev"]));
+        assert!(!a(&["--assets", "x"]));
+        assert!(!a(&[]));
+    }
+
+    #[test]
+    fn ui_mode_defaults_to_player_and_f12_toggles_it_without_touching_the_world() {
+        let ctx = egui::Context::default();
+        let mut app = japan_app();
+        assert_eq!(app.ui_mode, UiMode::Player);
+        app.run_line("tick 30");
+        let (hash, before) = (app.world.state_hash(), format!("{:?}", app.world));
+
+        run_frame(&ctx, &mut app, vec![]);
+        run_frame(&ctx, &mut app, vec![key(egui::Key::F12)]);
+        assert_eq!(app.ui_mode, UiMode::Developer);
+        run_frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.world.state_hash(), hash, "開発者モードへの切替で state_hash は変わらない");
+        run_frame(&ctx, &mut app, vec![key(egui::Key::F12)]);
+        assert_eq!(app.ui_mode, UiMode::Player);
+        // AppCommand 経由 (上部バーのチップと同じ経路)。
+        app.run_app_command(AppCommand::ToggleDevMode, false);
+        assert_eq!(app.ui_mode, UiMode::Developer);
+        app.run_app_command(AppCommand::ToggleDevMode, false);
+        assert_eq!(app.ui_mode, UiMode::Player);
+        assert_eq!(app.world.state_hash(), hash, "何度切り替えても state_hash は変わらない");
+        assert_eq!(format!("{:?}", app.world), before, "World そのものも変わらない");
+        assert!(app.world.clock().tick == 30);
+    }
+
+    #[test]
+    fn console_opens_only_in_developer_mode() {
+        let ctx = egui::Context::default();
+        let mut app = make_test_app();
+        run_frame(&ctx, &mut app, vec![key(egui::Key::F1)]);
+        assert!(!app.console.open, "プレイヤーモードでは F1 でコンソールを開かない");
+
+        run_frame(&ctx, &mut app, vec![key(egui::Key::F12)]);
+        run_frame(&ctx, &mut app, vec![key(egui::Key::F1)]);
+        assert!(app.console.open, "開発者モードでは F1 で開く");
+        // プレイヤーモードに戻すとコンソールも閉じる。
+        run_frame(&ctx, &mut app, vec![key(egui::Key::F12)]);
+        assert_eq!(app.ui_mode, UiMode::Player);
+        assert!(!app.console.open);
+    }
+
+    #[test]
+    fn top_bar_hides_developer_controls_in_player_mode() {
+        let ctx = egui::Context::default();
+        let mut app = japan_app();
+        let player = {
+            run_frame(&ctx, &mut app, vec![]);
+            frame_text(&ctx, &mut app, vec![])
+        };
+        for hidden in ["リロード", "隣接線", "LUT転送", "ID転送", "コンソール", "状態ハッシュ", "開発者モード"] {
+            assert!(!player.contains(hidden), "プレイヤーモードに `{hidden}` が出ている:\n{player}");
+        }
+        for shown in ["カメラリセット", "マップモード", "ズーム"] {
+            assert!(player.contains(shown), "`{shown}` がない:\n{player}");
+        }
+        // 日英併記をやめ、scenario.labels の日本語だけ。
+        let labels = app.world.scenario().labels.clone();
+        for label in [&labels.realm, &labels.state, &labels.province] {
+            assert!(player.contains(label.as_str()), "{label}\n{player}");
+        }
+        assert!(!player.contains("(Country)") && !player.contains("(State)") && !player.contains("(Province)"), "{player}");
+
+        app.ui_mode = UiMode::Developer;
+        run_frame(&ctx, &mut app, vec![]);
+        let dev = frame_text(&ctx, &mut app, vec![]);
+        for shown in ["リロード", "隣接線", "LUT転送", "ID転送", "コンソール", "開発者モード"] {
+            assert!(dev.contains(shown), "開発者モードに `{shown}` がない:\n{dev}");
+        }
+        let short = ui::short_hash(app.world.state_hash());
+        assert!(dev.contains(&format!("状態ハッシュ {short}")), "state_hash の短縮表示:\n{dev}");
+    }
+
+    #[test]
+    fn player_mode_does_not_display_internal_ids() {
+        let (app, player) = panel_text(UiMode::Player);
+        let (_, dev) = panel_text(UiMode::Developer);
+
+        // 内部 ID (Province / State / Unit)・RGB・国タグ・戦闘 ID のいずれも出さない。
+        let p13 = app.world.province(ProvinceId(13)).unwrap();
+        let hex = gsg_core::format_rgb_hex(&p13.rgb);
+        let state = app.world.state(p13.state_id.unwrap()).unwrap();
+        let tag = app.world.realm(app.world.unit(UnitId(1)).unwrap().owner).unwrap().tag.clone();
+        for hidden in [
+            "ID ".to_string(),
+            "#".to_string(),
+            "RGB".to_string(),
+            hex.clone(),
+            tag.clone(),
+            format!("({})", p13.id),
+            format!("{} (ID", state.name),
+        ] {
+            assert!(!player.contains(&hidden), "プレイヤーモードに `{hidden}` が出ている:\n{player}");
+        }
+        // 表示そのものは出ている (空振りの検査にならないこと)。
+        for shown in [p13.name.as_str(), state.name.as_str(), "のユニット", "兵力", "現在地", "愛知県"] {
+            assert!(player.contains(shown), "プレイヤーモードに `{shown}` がない:\n{player}");
+        }
+        // 開発者モードでは従来どおり出る。
+        for shown in ["ID ", hex.as_str(), tag.as_str(), "ユニット #1", "愛知県 (23)"] {
+            assert!(dev.contains(shown), "開発者モードに `{shown}` がない:\n{dev}");
+        }
+    }
+
+    #[test]
+    fn player_mode_notices_do_not_contain_internal_ids() {
+        let mut app = japan_app();
+        app.run_line("war EJP WJP");
+        app.selected_unit = Some(UnitId(1));
+        app.order_selected_unit_move(ProvinceId(27));
+        let toast = app.toast.clone().unwrap();
+        assert!(!toast.error && toast.text.contains("大阪府へ移動を開始しました"), "{toast:?}");
+        assert!(!toast.text.contains("(27)"), "{toast:?}");
+        assert!(app.console.last_log().unwrap().text.contains("ユニット 1"), "コンソールは内部 ID つきのまま");
+
+        // 経路なし (中立国の領土)。
+        app.run_line("peace EJP WJP");
+        app.order_selected_unit_move(ProvinceId(27));
+        let toast = app.toast.clone().unwrap();
+        assert!(toast.error && toast.text.contains("大阪府へは移動できません"), "{toast:?}");
+        assert!(!toast.text.contains("ユニット 1") && !toast.text.contains("/ no path"), "{toast:?}");
+
+        // 戦闘の開始・決着通知。
+        app.run_line("war EJP WJP");
+        app.order_selected_unit_move(ProvinceId(27));
+        app.toast = None;
+        for _ in 0..200 {
+            app.run_line("tick 1");
+            if !app.world.battles().is_empty() {
+                break;
+            }
+        }
+        let toast = app.toast.clone().expect("戦闘開始の通知");
+        assert_eq!(toast.text, "大阪府で戦闘が開始されました", "{toast:?}");
+        let battle = app.world.battles()[0].id;
+        let dev_text = event_note(
+            &app.world,
+            &gsg_core::WorldEvent::BattleStarted { battle, province: ProvinceId(27) },
+            UiMode::Developer,
+        )
+        .unwrap();
+        assert_eq!(dev_text, format!("大阪府 (27)で戦闘 #{battle}が開始されました"));
     }
 }

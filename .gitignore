@@ -2,3 +2,4 @@
 /local_maps/
 **/*.rs.bk
 *.pdb
+/saves/

@@ -92,3 +92,77 @@ pub fn realm_tree_fixture() -> Fixture {
 pub fn realm_tree_world() -> World {
     load_from_dir(realm_tree_fixture().write()).unwrap()
 }
+
+/// 継続軌跡テスト: 「`setup` を適用して `t` tick 進めてセーブ → JSON を経由して別の `World` に
+/// ロード → さらに `n` tick 進めた状態」と「止めずに `t + n` tick 進めた状態」が一致することを検査する。
+///
+/// - `world` は初期状態 (変更しない。各実行はそのクローンから始める)。
+/// - `setup` は tick 0 で行う準備 (宣戦・移動命令など)。2 回呼ばれる。
+/// - ロード直後の `state_hash`、その後の **毎 tick** の `state_hash` とイベント列を比較する
+///   (食い違った最初の tick が分かる)。
+/// - `n` は日付境界と戦闘解決をまたぐ長さにすること。日付境界 (`DayChanged`) はここで検査する。
+///   戦闘などの検査は、戻り値 (継続区間 `n` tick のイベント列) で呼び出し側が行う。
+///
+/// 動的状態を `state_hash` には入れたが `WorldSave` に入れ忘れると、ロード直後の
+/// `StateHashMismatch` で検出される。逆に、どちらにも入れ忘れた状態は継続区間の食い違いで検出される。
+pub fn assert_save_load_trajectory_eq(
+    world: &World,
+    setup: impl Fn(&mut World),
+    t: u64,
+    n: u64,
+) -> Vec<crate::types::WorldEvent> {
+    use crate::save::WorldSave;
+    use crate::types::WorldEvent;
+
+    // 途中で止めてセーブする側。
+    let mut paused = world.clone();
+    setup(&mut paused);
+    for _ in 0..t {
+        paused.step();
+    }
+    let save = paused.to_save();
+    let json = save.to_json_pretty();
+    let parsed = WorldSave::from_json(&json).expect("セーブ JSON を読み戻せる");
+    assert_eq!(parsed, save, "セーブ JSON の往復で内容が変わった");
+
+    // 別の World (初期状態のクローンを 1 tick 進めて、ロード先の状態を変えておく) にロードする。
+    let mut loaded = world.clone();
+    loaded.step();
+    loaded.lookup_dirty = false;
+    loaded
+        .apply_save(&parsed)
+        .unwrap_or_else(|e| panic!("tick {t} のセーブをロードできない: {e}"));
+    assert!(loaded.lookup_dirty, "ロード後は LUT の dirty が立つ");
+    assert_eq!(
+        loaded.state_hash(),
+        paused.state_hash(),
+        "ロード直後の state_hash が一致しない (tick {t})"
+    );
+
+    // 止めずに進める側。
+    let mut straight = world.clone();
+    setup(&mut straight);
+    for _ in 0..t {
+        straight.step();
+    }
+    assert_eq!(straight.state_hash(), loaded.state_hash(), "tick {t} の時点で一致しない");
+
+    let mut events = Vec::new();
+    for i in 1..=n {
+        let expected = straight.step();
+        let actual = loaded.step();
+        assert_eq!(actual, expected, "ロード後 {i} tick 目 (tick {}) のイベントが一致しない", t + i);
+        assert_eq!(
+            loaded.state_hash(),
+            straight.state_hash(),
+            "ロード後 {i} tick 目 (tick {}) の state_hash が一致しない",
+            t + i
+        );
+        events.extend(expected);
+    }
+    assert!(
+        events.iter().any(|e| matches!(e, WorldEvent::DayChanged { .. })),
+        "継続区間 n = {n} が日付境界をまたいでいない"
+    );
+    events
+}
