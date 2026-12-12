@@ -1,0 +1,151 @@
+# GrandStrategyEngine
+
+完全決定論・AI エージェント連携を前提にした、Rust 製の 2D グランドストラテジーエンジンです。現在は v0.1（最小開発リリース基盤）の段階で、まだ遊べるゲームではありません。
+
+## プロジェクト概要
+
+設計は 3 層に分かれています。詳細は [docs/architecture.md](docs/architecture.md) を参照してください。
+
+- **データ層** (`assets/`): シナリオ・暦・マップ・ユニットなどの JSON と画像。
+- **シミュレーションコア** (`crates/gsg-core`): UI と GPU に依存しない純 Rust の世界モデル。コマンド・時間・経路探索・決定論ハッシュを持つ。
+- **フロントエンド / ツール**: デスクトップ GUI (`crates/gsg-app`、eframe + wgpu + egui)、ヘッドレス CLI (`crates/gsg-cli`)、マップ生成ツール (`crates/gsg-mapgen`)。いずれもコアの薄いクライアント。
+
+同梱の `assets/` は 47 プロヴィンス・8 ステート・3 国の小さなサンプルです。
+
+## 必要環境
+
+- **Rust 1.95 以上**。`crates/gsg-app/Cargo.toml` の `rust-version = "1.95"` に合わせています。`rustup` で stable を入れてください。
+- GPU が wgpu のバックエンド（Windows は DirectX 12 / Vulkan など）に対応していること。
+- Linux でビルドする場合は、eframe の公式 README で案内されている apt パッケージが必要です（CI の `.github/workflows/ci.yml` と同じ内容）。
+
+  ```sh
+  sudo apt-get install -y pkg-config libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev
+  ```
+
+## ビルドと起動
+
+リポジトリのルートで実行します。
+
+```sh
+# GUI の起動（assets/ は自動探索されます）
+cargo run --release -p gsg-app
+
+# アセットディレクトリを明示する
+cargo run --release -p gsg-app -- --assets assets
+
+# 起動時に指定プロヴィンスを選択しておく
+cargo run --release -p gsg-app -- --assets assets --select 13
+```
+
+`--assets <dir>` を省略した場合、次の順に `data/realms.json`（旧名 `countries.json` も可）がある `assets` を探します。
+
+1. カレントディレクトリの `assets/`
+2. カレントディレクトリから `../../assets/`（`crates/gsg-app` から実行した場合）
+3. 実行ファイルの親フォルダ（以降、祖先を 4 段まで）の `assets/`
+
+`--assets` で指定したディレクトリが妥当でない場合は探索せず、GUI は空の地図で起動してコンソール（F1）にエラーを表示します。見つからない場合も同様です。
+
+## GUI の基本操作
+
+| 操作 | 内容 |
+| :--- | :--- |
+| 左クリック | プロヴィンスを選択。ユニットのマーカーをクリックするとユニットを選択。戦闘のバッジをクリックするとその戦場を選択。 |
+| 右クリック | ユニットを選択中に、地図上の行き先へ移動命令を出す。 |
+| ドラッグ | 地図をパン（移動）する。 |
+| マウスホイール / ピンチ | カーソル位置を中心にズームする。 |
+| `Esc` | ユニットの選択を解除。ユニットが選ばれていなければプロヴィンスの選択を解除。 |
+| `Space` | 一時停止 / 再生を切り替える。 |
+| `+` / `-` | ゲーム速度を 1〜5 で上げ下げする。 |
+| `1` / `2` / `3` | マップモードを 国 / 地方 / 県 に切り替える。 |
+| `Home` / `R` | カメラを初期位置に戻す。 |
+| `F1`（または `` ` ``） | コンソールを開閉する。 |
+
+## コンソール（F1）の主なコマンド
+
+コマンド名と国タグ（`EJP` など）は大文字小文字を区別しません。`help` で全一覧を表示できます。
+
+| コマンド | 例 | 内容 |
+| :--- | :--- | :--- |
+| `war <TAG> <TAG>` | `war EJP WJP` | 宣戦する |
+| `peace <TAG> <TAG>` | `peace EJP WJP` | 講和する（占領を解除） |
+| `spawn <TAG> <province_id>` | `spawn EJP 1` | ユニットを配置する |
+| `move <unit_id> <province_id>` | `move 1 13` | ユニットを移動させる |
+| `stop <unit_id>` / `disband <unit_id>` | `stop 1` | 移動を止める / ユニットを解散する |
+| `setowner <state_id> <TAG>` | `setowner 6 EJP` | ステートの所有国を変える |
+| `setcontroller <province_id> <TAG>` | `setcontroller 34 EJP` | プロヴィンスの占領国を変える |
+| `annex <TARGET_TAG> <BY_TAG>` | `annex WJP EJP` | 国を併合する |
+| `path <from_id> <to_id> [same_owner]` | `path 23 13` | 経路を地図に表示する（`path clear` で消去） |
+| `units [TAG]` | `units EJP` | ユニット一覧（兵力つき） |
+| `battles` | `battles` | 進行中の戦闘の一覧 |
+| `hash` | `hash` | `data_hash` と `state_hash` を表示 |
+| `info [province_id]` / `adj [province_id]` | `info 13` | プロヴィンス情報 / 隣接プロヴィンス |
+| `mapmode <country\|state\|province>` | `mapmode state` | マップモードを切り替える |
+| `pause` / `speed <1..5>` / `tick <N>` | `tick 24` | 一時停止 / 速度 / N ティック進める |
+| `reload` | `reload` | `assets/` を再読み込みする（失敗時は状態を変えない） |
+
+`setstrength` はデバッグ用に兵力を直接設定します。
+
+## gsg-cli（ヘッドレス CLI）
+
+`gsg-cli` は GUI なしでシミュレーションを進めたり、データを検査したりします。`--assets` の扱いは `gsg-app` と同じです。
+
+```sh
+# データの整合性を検証する
+cargo run --release -p gsg-cli -- validate --assets assets
+
+# 48 ティック進めて結果を JSON で出力する
+cargo run --release -p gsg-cli -- run --ticks 48 --json
+
+# コマンドを時刻つきで実行し、24 ティックごとのハッシュとリプレイログを保存する
+cargo run --release -p gsg-cli -- run --ticks 48 --cmd "war EJP WJP" --cmd "@24 peace EJP WJP" --checksum-every 24 --replay-out replay.json
+
+# 保存したリプレイを再生して検証する（ハッシュが一致すれば REPLAY OK）
+cargo run --release -p gsg-cli -- replay --replay replay.json
+```
+
+主なオプション:
+
+- `run`: `--ticks <N>`（必須）、`--cmd "[@<tick> ]<コンソール行>"`（繰り返し指定可）、`--seed <u64>`、`--checksum-every <K>`、`--replay-out <file>`、`--strict`（コマンド拒否時に終了コード 2 で止まる）、`--dump-units`、`--dump-battles`、`--json`。
+- `replay`: `--replay <file>`（必須）、`--json`。
+- `validate`: `--json`。
+
+`--cmd` には状態を変えるコマンドだけを指定できます。`hash` / `units` / `path` などの問い合わせは GUI のコンソールで使います。CLI で一覧を見たい場合は `run --dump-units` / `--dump-battles` を使ってください。
+
+## テストと clippy
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+GitHub Actions では、push（`main`）と pull_request で上の 2 つを Linux ランナー（`ubuntu-latest`）で実行します（`.github/workflows/ci.yml`）。
+
+## 配布パッケージ（Windows）
+
+`v*` タグの push、または GitHub の Actions 画面からの手動実行（`workflow_dispatch`）で、Windows 向けの zip を作ります（`.github/workflows/release.yml`）。タグ push の場合はドラフトの GitHub Release に添付されます。zip の中身は次のとおりです。
+
+```text
+GrandStrategyEngine-<ref>-windows-x64/
+  gsg-app.exe
+  gsg-cli.exe
+  assets/
+```
+
+展開後、フォルダ内で引数なしに `gsg-app.exe` を起動すれば、隣の `assets/` が使われます。
+
+## ローカル専用データ
+
+`local_maps/` はローカル専用で、git の管理対象外です（`.gitignore` で除外）。リポジトリにも配布パッケージにも含まれません。
+
+## ドキュメント
+
+- [docs/architecture.md](docs/architecture.md): 全体アーキテクチャ・開発ロードマップ・将来の方針
+- [docs/roadmap_proposal.md](docs/roadmap_proposal.md): ロードマップの改訂提案
+- [docs/milestone2_plan.md](docs/milestone2_plan.md): M2 の計画
+- [docs/milestone2_5_instructions.md](docs/milestone2_5_instructions.md): M2.5 の実装指示
+- [docs/milestone3a_instructions.md](docs/milestone3a_instructions.md) / [docs/milestone3b_instructions.md](docs/milestone3b_instructions.md) / [docs/milestone3c_instructions.md](docs/milestone3c_instructions.md): M3a〜M3c の実装指示
+- [docs/milestone4a_instructions.md](docs/milestone4a_instructions.md): M4a の実装指示
+
+## ライセンス
+
+未定（現在は非公開）。
