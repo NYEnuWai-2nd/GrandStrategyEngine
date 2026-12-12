@@ -604,6 +604,7 @@ fn autocomplete_first_token_offers_canonical_commands_only() {
     let all = vec![
         "adj",
         "annex",
+        "battles",
         "disband",
         "hash",
         "info",
@@ -613,6 +614,7 @@ fn autocomplete_first_token_offers_canonical_commands_only() {
         "setcontroller",
         "setowner",
         "setparent",
+        "setstrength",
         "spawn",
         "stop",
         "units",
@@ -622,7 +624,7 @@ fn autocomplete_first_token_offers_canonical_commands_only() {
     assert_eq!(autocomplete_candidates(&world, "   "), all);
     assert_eq!(
         autocomplete_candidates(&world, "se"),
-        vec!["setcontroller", "setowner", "setparent"]
+        vec!["setcontroller", "setowner", "setparent", "setstrength"]
     );
     assert_eq!(
         autocomplete_candidates(&world, "setc"),
@@ -630,7 +632,7 @@ fn autocomplete_first_token_offers_canonical_commands_only() {
     );
     assert_eq!(
         autocomplete_candidates(&world, "s"),
-        vec!["setcontroller", "setowner", "setparent", "spawn", "stop"]
+        vec!["setcontroller", "setowner", "setparent", "setstrength", "spawn", "stop"]
     );
     assert_eq!(autocomplete_candidates(&world, "m"), vec!["move"]);
     assert!(autocomplete_candidates(&world, "zzz").is_empty());
@@ -1387,6 +1389,75 @@ fn local_hoi4_mod_map_loads_through_legacy_countries_json() {
 // ---------------------------------------------------------------------------
 // 7. Milestone 2.5 Step 3: ProvinceKind (海・湖・通行不可)
 // ---------------------------------------------------------------------------
+
+/// 始点から全頂点への最短コスト (Dijkstra、到達不可は `u32::MAX`)。
+fn dijkstra_all(graph: &AdjacencyGraph, start: ProvinceId) -> Vec<u32> {
+    let mut dist = vec![u32::MAX; graph.num_provinces()];
+    let mut heap = BinaryHeap::new();
+    dist[usize::from(start.0)] = 0;
+    heap.push(Reverse((0u32, start.0)));
+    while let Some(Reverse((cost, id))) = heap.pop() {
+        if cost > dist[usize::from(id)] {
+            continue;
+        }
+        for edge in graph.neighbors(ProvinceId(id)) {
+            let next = cost.saturating_add(edge.cost);
+            let slot = usize::from(edge.to.0);
+            if next < dist[slot] {
+                dist[slot] = next;
+                heap.push(Reverse((next, edge.to.0)));
+            }
+        }
+    }
+    dist
+}
+
+#[test]
+fn japan_heuristic_is_admissible_and_consistent_for_all_province_pairs() {
+    let world = load_real();
+    let graph = world.adjacency();
+    let n = graph.num_provinces() as u16;
+    let mut pathfinder = Pathfinder::new();
+    let mut tight = 0usize;
+    for goal in 1..n {
+        let goal = ProvinceId(goal);
+        // 一貫性: 全エッジで h(u) <= cost(u, v) + h(v)、h(goal) = 0。
+        assert_eq!(graph.heuristic(goal, goal), 0);
+        for u in 1..n {
+            let hu = graph.heuristic(ProvinceId(u), goal);
+            for e in graph.neighbors(ProvinceId(u)) {
+                assert!(
+                    hu <= e.cost + graph.heuristic(e.to, goal),
+                    "inconsistent: u={u} v={} goal={}",
+                    e.to.0,
+                    goal.0
+                );
+            }
+        }
+    }
+    for start in 1..n {
+        let dist = dijkstra_all(graph, ProvinceId(start));
+        for goal in 1..n {
+            let h = graph.heuristic(ProvinceId(start), ProvinceId(goal));
+            // 許容性: 実際の最短コストを超えない。
+            assert!(
+                h <= dist[usize::from(goal)],
+                "h({start},{goal}) = {h} > shortest {}",
+                dist[usize::from(goal)]
+            );
+            if h * 10 >= dist[usize::from(goal)] * 9 {
+                tight += 1;
+            }
+            // A* の総コストは Dijkstra と一致する (最適性)。
+            let r = pathfinder
+                .find_path(graph, ProvinceId(start), ProvinceId(goal), |_| true)
+                .unwrap();
+            assert_eq!(r.total_cost, dist[usize::from(goal)], "{start} -> {goal}");
+        }
+    }
+    // 緩すぎるヒューリスティック (常に 0 など) になっていない: 多くの組で最短コストの 9 割以上。
+    assert!(tight > 100, "heuristic is too weak: tight pairs = {tight}");
+}
 
 #[test]
 fn japan_path_1_to_47_matches_m2_exact_route_and_cost() {

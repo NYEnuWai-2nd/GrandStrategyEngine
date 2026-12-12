@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use eframe::egui::{self, Color32, FontId, Pos2, Stroke};
 use gsg_core::{ProvinceId, RealmId, UnitId, World};
 
+use super::battles::{format_strength, strength_color, strength_ratio, unit_battle_rows};
 use super::hud::OverlayView;
 use super::{realm_color, realm_label};
 
@@ -21,6 +22,7 @@ pub const UNIT_PATH_COLOR: Color32 = Color32::from_rgb(40, 120, 245);
 pub const SELECTED_UNIT_PATH_COLOR: Color32 = Color32::from_rgb(0, 200, 255);
 const HALO: Color32 = Color32::from_rgba_premultiplied(10, 20, 40, 170);
 const SELECT_RING: Color32 = Color32::from_rgb(255, 205, 30);
+const BAR_BG: Color32 = Color32::from_rgb(30, 34, 44);
 
 /// 画面上の 1 つのマーカー (1 プロヴィンスの 1 周期コピー)。
 #[derive(Clone, Debug, PartialEq)]
@@ -34,6 +36,8 @@ pub struct UnitMarker {
     pub owner: RealmId,
     /// 選択中ユニットがこのプロヴィンスにいる。
     pub selected: bool,
+    /// このプロヴィンスのユニットの平均兵力 (上限に対する割合 0.0..=1.0、兵力バー用)。
+    pub strength_ratio: f32,
 }
 
 /// ズームに応じたマーカー半径 (論理ポイント)。
@@ -70,6 +74,9 @@ pub fn build_unit_markers(view: &OverlayView<'_>, world: &World, selected: Optio
         let owner = owner_unit
             .and_then(|id| world.unit(id))
             .map_or(RealmId(0), |u| u.owner);
+        let total: gsg_core::Fixed = units.iter().filter_map(|&id| world.unit(id)).map(|u| u.strength).sum();
+        let max = world.scenario().rules.unit_max_strength().raw().saturating_mul(units.len() as i64);
+        let strength_ratio = if max > 0 { (total.raw() as f32 / max as f32).clamp(0.0, 1.0) } else { 0.0 };
         for pos in positions.into_iter().filter(|p| clip.contains(*p)) {
             out.push(UnitMarker {
                 province,
@@ -78,6 +85,7 @@ pub fn build_unit_markers(view: &OverlayView<'_>, world: &World, selected: Optio
                 units: units.clone(),
                 owner,
                 selected: is_selected,
+                strength_ratio,
             });
         }
     }
@@ -112,6 +120,15 @@ pub fn draw_unit_markers(painter: &egui::Painter, world: &World, markers: &[Unit
             painter.circle(badge, br, Color32::from_rgb(30, 34, 44), Stroke::new(1.0, Color32::WHITE));
             painter.text(badge, egui::Align2::CENTER_CENTER, text, FontId::proportional(size), Color32::WHITE);
         }
+        // 兵力バー (マーカーの下、上限に対する割合)。
+        let bar_w = (m.radius * 2.0).max(10.0);
+        let bar = egui::Rect::from_center_size(
+            m.pos + egui::vec2(0.0, m.radius + 6.5),
+            egui::vec2(bar_w, 4.0),
+        );
+        painter.rect_filled(bar.expand(1.0), 1.5, BAR_BG);
+        let fill = egui::Rect::from_min_size(bar.min, egui::vec2(bar_w * m.strength_ratio, bar.height()));
+        painter.rect_filled(fill, 1.0, strength_color(world, m.strength_ratio));
     }
     markers.len()
 }
@@ -189,7 +206,17 @@ pub fn unit_info_rows(world: &World, id: UnitId) -> Option<Vec<(String, String)>
     let mut rows = vec![
         ("所有国".to_string(), realm_label(world, u.owner)),
         ("現在地".to_string(), province_text(world, u.location)),
+        (
+            "兵力".to_string(),
+            format!(
+                "{} / {} ({}%)",
+                format_strength(u.strength),
+                format_strength(world.scenario().rules.unit_max_strength()),
+                (strength_ratio(world, u.strength) * 100.0).round()
+            ),
+        ),
     ];
+    rows.extend(unit_battle_rows(world, id));
     match &u.movement {
         Some(mv) => {
             let dest = mv.path.last().copied().unwrap_or(u.location);
@@ -208,6 +235,8 @@ pub fn unit_info_rows(world: &World, id: UnitId) -> Option<Vec<(String, String)>
                 rows.push(("次".into(), format!("{} (進捗 {progress})", province_text(world, next))));
             }
             let eta = match world.unit_eta_ticks(id) {
+                // 攻撃側として戦闘中は進行が凍結される (ETA は勝ったあとの見込み)。
+                Some(_) if world.attacking_battle(id).is_some() => "戦闘中のため停止 (勝てば進軍)".into(),
                 Some(n) => {
                     let at = world.clock().tick.saturating_add(n);
                     format!("tick {at} (あと {n} tick, {})", format_tick_datetime(world, at))

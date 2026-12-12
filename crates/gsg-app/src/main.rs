@@ -455,7 +455,7 @@ impl GsgApp {
                     return Ok("0 ティック (変更なし)".to_string());
                 }
                 let events = self.world.step_n(n).map_err(|e| e.to_string())?;
-                self.report_blocked_moves(&events);
+                self.report_tick_events(&events);
                 Ok(format!(
                     "{} ティック進めました → {}",
                     n,
@@ -466,27 +466,92 @@ impl GsgApp {
         }
     }
 
-    /// tick 処理で止められた移動をコンソールへ出し、選択中ユニットなら HUD にも出す。
-    fn report_blocked_moves(&mut self, events: &[gsg_core::WorldEvent]) {
+    /// tick 処理のイベントのうち、止められた移動と戦闘 (開始・決着・壊滅・退却) をコンソールへ出し、
+    /// HUD にも通知する (移動停止・壊滅・退却は選択中ユニットのみ。戦闘の開始と決着は常に)。
+    /// 同じ呼び出しで複数あれば 1 つの通知に最大 4 行まとめる (古い順に落とす)。
+    fn report_tick_events(&mut self, events: &[gsg_core::WorldEvent]) {
+        use gsg_core::{BattleSide, WorldEvent};
+        let mut lines: Vec<(String, bool)> = Vec::new();
+        let name = |world: &World, p: ProvinceId| {
+            world
+                .province(p)
+                .map_or_else(|| p.to_string(), |q| format!("{} ({p})", q.name))
+        };
         for e in events {
-            let gsg_core::WorldEvent::UnitMoveBlocked { unit, at, next, reason } = *e else {
-                continue;
-            };
-            let name = |p: ProvinceId| {
-                self.world
-                    .province(p)
-                    .map_or_else(|| p.to_string(), |q| format!("{} ({p})", q.name))
-            };
-            let why = match reason {
-                gsg_core::MoveBlockReason::CannotEnter => "進入できません",
-                gsg_core::MoveBlockReason::HostileUnit => "敵ユニットがいます",
-            };
-            let text = format!("ユニット {unit} の移動が {} で止まりました: {} に{why}", name(at), name(next));
-            self.console.push(LogKind::Error, text.clone());
-            if self.selected_unit == Some(unit) {
-                self.show_toast(text, true);
+            match *e {
+                WorldEvent::UnitMoveBlocked { unit, at, next, reason } => {
+                    let why = match reason {
+                        gsg_core::MoveBlockReason::CannotEnter => "進入できません",
+                        gsg_core::MoveBlockReason::HostileUnit => "敵ユニットがいます",
+                    };
+                    let text = format!(
+                        "ユニット {unit} の移動が {} で止まりました: {} に{why}",
+                        name(&self.world, at),
+                        name(&self.world, next)
+                    );
+                    self.console.push(LogKind::Error, text.clone());
+                    if self.selected_unit == Some(unit) {
+                        lines.push((text, true));
+                    }
+                }
+                WorldEvent::BattleStarted { battle, province } => {
+                    let text = format!("戦闘 {battle} 開始: {}", name(&self.world, province));
+                    self.console.push(LogKind::Error, text.clone());
+                    lines.push((text, true));
+                }
+                WorldEvent::BattleEnded { battle, province, winner } => {
+                    let result = match winner {
+                        Some(BattleSide::Attacker) => "攻撃側の勝利",
+                        Some(BattleSide::Defender) => "防御側の勝利",
+                        None => "中断 (講和など)",
+                    };
+                    let text = format!("戦闘 {battle} 決着: {} — {result}", name(&self.world, province));
+                    self.console.push(LogKind::Success, text.clone());
+                    lines.push((text, false));
+                }
+                WorldEvent::UnitDestroyed { unit, battle } => {
+                    let text = format!("ユニット {unit} が戦闘 {battle} で壊滅しました");
+                    self.console.push(LogKind::Error, text.clone());
+                    if self.selected_unit == Some(unit) {
+                        lines.push((text, true));
+                    }
+                }
+                WorldEvent::UnitExpelled { unit, from, to } => {
+                    let text = format!(
+                        "ユニット {unit} は {} に入れなくなったため {} へ移されました",
+                        name(&self.world, from),
+                        name(&self.world, to)
+                    );
+                    self.console.push(LogKind::Info, text.clone());
+                    if self.selected_unit == Some(unit) {
+                        lines.push((text, false));
+                    }
+                }
+                WorldEvent::UnitRetreated { unit, from, to } => {
+                    let text = if from == to {
+                        format!("ユニット {unit} が {} から退却しました (その場に留まります)", name(&self.world, from))
+                    } else {
+                        format!(
+                            "ユニット {unit} が {} から {} へ退却しました",
+                            name(&self.world, from),
+                            name(&self.world, to)
+                        )
+                    };
+                    self.console.push(LogKind::Error, text.clone());
+                    if self.selected_unit == Some(unit) {
+                        lines.push((text, true));
+                    }
+                }
+                _ => {}
             }
         }
+        if lines.is_empty() {
+            return;
+        }
+        let error = lines.iter().any(|(_, e)| *e);
+        let skip = lines.len().saturating_sub(4);
+        let text = lines.into_iter().skip(skip).map(|(t, _)| t).collect::<Vec<_>>().join("\n");
+        self.show_toast(text, error);
     }
 
     fn set_paused(&mut self, paused: bool) -> String {
@@ -733,11 +798,26 @@ impl GsgApp {
                 Vec::new()
             };
 
-            // 左クリック: マーカー上ならユニット選択 (プロヴィンス選択は変えない)。
+            // 戦場マーカー (剣のバッジのクリックでそのプロヴィンスを選択 = 戦闘パネル表示)。
+            let battle_markers = if has_map {
+                let view = OverlayView {
+                    camera: &self.camera,
+                    rect,
+                    map_size,
+                };
+                ui::battles::build_battle_markers(&view, &self.world)
+            } else {
+                Vec::new()
+            };
+
+            // 左クリック: 戦闘バッジ上ならその戦場を選択、マーカー上ならユニット選択 (プロヴィンス選択は変えない)。
             // それ以外はプロヴィンス選択 (海域クリックで解除) し、ユニット選択を解除する。
             if response.clicked() && has_map {
                 if let Some(pos) = response.interact_pointer_pos() {
-                    if let Some(m) = ui::units::hit_marker(&markers, pos) {
+                    if let Some(b) = ui::battles::hit_battle_badge(&battle_markers, pos) {
+                        self.selected = b.province;
+                        self.selected_unit = None;
+                    } else if let Some(m) = ui::units::hit_marker(&markers, pos) {
                         let units = m.units.clone();
                         self.click_unit_marker(&units);
                     } else {
@@ -777,7 +857,7 @@ impl GsgApp {
 
             // オーバーレイ線分: マップの上・ウィンドウ類の下。マップ矩形でクリップする。
             if has_map {
-                self.paint_overlays(&ui.painter().with_clip_rect(rect), rect, map_size, &markers);
+                self.paint_overlays(&ui.painter().with_clip_rect(rect), rect, map_size, &markers, &battle_markers);
             }
 
             if let Some(pos) = hover_pos {
@@ -795,6 +875,7 @@ impl GsgApp {
         rect: egui::Rect,
         map_size: (u32, u32),
         markers: &[UnitMarker],
+        battle_markers: &[ui::battles::BattleMarker],
     ) {
         let view = OverlayView {
             camera: &self.camera,
@@ -809,7 +890,11 @@ impl GsgApp {
         }
         // ユニット: 残り経路 → マーカーの順 (マーカーを経路の上に)。
         ui::units::draw_unit_paths(painter, &view, &self.world, self.selected_unit);
+        // 戦闘: 攻撃矢印 → 戦場の輪 → ユニットマーカー → 剣のバッジ (輪はマーカーの背面、バッジは前面)。
+        ui::battles::draw_battle_arrows(painter, &view, &self.world);
+        ui::battles::draw_battle_rings(painter, battle_markers);
         ui::units::draw_unit_markers(painter, &self.world, markers);
+        ui::battles::draw_battle_badges(painter, battle_markers);
     }
 
     /// HUD 通知 (上部中央)。表示時間を過ぎたら消す。
@@ -1840,18 +1925,105 @@ mod tests {
 
     #[test]
     fn blocked_move_during_ticks_is_reported_to_console_and_hud() {
-        // 愛知 (23) → 高知 (39) は大阪 (27, WJP のユニット 4 がいる) を通る経路。宣戦後に動かすと
-        // 大阪の手前で `UnitMoveBlocked { reason: HostileUnit }` になる。
+        // 愛知 (23) → 高知 (39) は WJP 領の大阪 (27) を通る経路。宣戦中に命令してから講和すると、
+        // WJP 領の手前で `UnitMoveBlocked { reason: CannotEnter }` になる
+        // (M3c 以降、敵ユニットのいるプロヴィンスへの進入は停止ではなく戦闘になる)。
         let mut app = japan_app();
         app.run_line("war EJP WJP");
         app.selected_unit = Some(UnitId(1));
         app.order_selected_unit_move(ProvinceId(39));
         let path = app.world.unit(UnitId(1)).unwrap().movement.clone().unwrap().path;
         assert!(path.contains(&ProvinceId(27)), "{path:?}");
+        app.run_line("peace EJP WJP");
         app.toast = None;
         app.run_line("tick 400");
         assert!(app.world.unit(UnitId(1)).unwrap().movement.is_none());
         let toast = app.toast.clone().expect("選択中ユニットの停止は HUD に出る");
-        assert!(toast.error && toast.text.contains("敵ユニット"), "{toast:?}");
+        assert!(toast.error && toast.text.contains("進入できません"), "{toast:?}");
+    }
+
+    #[test]
+    fn battle_is_drawn_selectable_and_reported_to_hud() {
+        let ctx = egui::Context::default();
+        let mut app = japan_app();
+        // 愛知 (23) の EJP ユニット 1 が、WJP ユニットのいる大阪 (27) へ攻め込む。
+        app.run_line("war EJP WJP");
+        app.selected_unit = Some(UnitId(1));
+        app.order_selected_unit_move(ProvinceId(27));
+        app.toast = None;
+        let mut started = false;
+        for _ in 0..200 {
+            app.run_line("tick 1");
+            if !app.world.battles().is_empty() {
+                started = true;
+                break;
+            }
+        }
+        assert!(started, "戦闘が始まること");
+        // 開始通知 (選択中ユニットかどうかによらず常に出る)。
+        let toast = app.toast.clone().expect("戦闘開始は HUD に出る");
+        assert!(toast.text.contains("開始") && toast.text.contains("大阪"), "{toast:?}");
+
+        // 戦闘マーカー・矢印・兵力バーを描いても落ちず、戦場ごとに 1 つ作られる。
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 30.0), egui::vec2(1280.0, 770.0));
+        let map_size = app.map_size();
+        let view = OverlayView { camera: &app.camera, rect, map_size };
+        let battle_markers = ui::battles::build_battle_markers(&view, &app.world);
+        assert_eq!(battle_markers.len(), 1);
+        assert_eq!(battle_markers[0].province, ProvinceId(27));
+        let markers = ui::units::build_unit_markers(&view, &app.world, app.selected_unit);
+        let mut arrows = 0;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter().with_clip_rect(rect);
+            arrows = ui::battles::draw_battle_arrows(&painter, &view, &app.world);
+            ui::battles::draw_battle_rings(&painter, &battle_markers);
+            ui::units::draw_unit_markers(&painter, &app.world, &markers);
+            ui::battles::draw_battle_badges(&painter, &battle_markers);
+        });
+        out.textures_delta.clear();
+        assert_eq!(arrows, 1, "攻撃側 (愛知) から大阪への矢印 1 本");
+
+        // 兵力バー: 戦闘が進むと平均兵力の割合が下がる。
+        let ratio_of = |app: &GsgApp, id: u16| {
+            let view = OverlayView { camera: &app.camera, rect, map_size };
+            ui::units::build_unit_markers(&view, &app.world, None)
+                .into_iter()
+                .find(|m| m.province == ProvinceId(id))
+                .map(|m| m.strength_ratio)
+        };
+        let before = ratio_of(&app, 27).unwrap();
+        app.run_line("tick 3");
+        if app.world.battle_at(ProvinceId(27)).is_some() {
+            assert!(ratio_of(&app, 27).unwrap() < before, "防御側の兵力バーが減る");
+        }
+
+        // 選択パネルの情報行 (兵力・戦闘) と、戦場バッジのクリックでの選択。
+        if let Some(b) = app.world.battles().first().cloned() {
+            let rows = ui::units::unit_info_rows(&app.world, b.attackers[0]).unwrap();
+            assert!(rows.iter().any(|(k, _)| k == "兵力"), "{rows:?}");
+            assert!(rows.iter().any(|(k, v)| k == "戦闘" && v.contains("攻撃中")), "{rows:?}");
+            run_frame(&ctx, &mut app, vec![]);
+            let view = OverlayView { camera: &app.camera, rect: app.last_map_rect, map_size };
+            let bm = ui::battles::build_battle_markers(&view, &app.world);
+            let badge = bm[0].pos + egui::vec2(-bm[0].radius * 0.9, -bm[0].radius * 0.9 - 2.0);
+            click_at(&ctx, &mut app, badge, egui::PointerButton::Primary);
+            assert_eq!(app.selected, ProvinceId(27));
+            assert_eq!(app.selected_unit, None);
+            run_frame(&ctx, &mut app, vec![]); // 戦闘パネルの描画
+        }
+
+        // 決着まで進める: 決着の通知が出る。
+        app.toast = None;
+        let mut ended = false;
+        for _ in 0..2000 {
+            app.run_line("tick 1");
+            if app.world.battles().is_empty() {
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended, "戦闘が決着すること");
+        let toast = app.toast.clone().expect("決着は HUD に出る");
+        assert!(toast.text.contains("決着"), "{toast:?}");
     }
 }

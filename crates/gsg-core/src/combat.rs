@@ -1,0 +1,522 @@
+//! 戦闘 (M3c)。
+//!
+//! ## 開始と参加
+//!
+//! - 移動中のユニットが次の行き先の辺コストに達したとき、行き先に敵対ユニットがいれば、
+//!   そのプロヴィンスで戦闘を始める (既にあれば攻撃側として合流する)。攻撃側は自分のプロヴィンスに
+//!   留まり `movement` を保持するが、参加中は移動処理で `progress` を加算しない (凍結)。参加時に
+//!   `progress` を `min(progress, 辺コスト)` に切り詰める。
+//! - 合流できるのは、現在の攻撃側のどのユニットとも戦争中でなく、防御側のいずれかと戦争中のユニットだけ
+//!   (三つ巴の禁止)。それ以外は M3b と同じ `UnitMoveBlocked { HostileUnit }` で止める。
+//! - 防御側は戦場にいる、攻撃側と戦争中の陣営のユニット。戦闘中に戦場へ入ってきた (移動・配置・退却)
+//!   ユニットも、攻撃側のいずれかと戦争中なら防御側に加わる。
+//! - 1 ユニットが「ある戦闘の攻撃側」と「自分のいるプロヴィンスの戦闘の防御側」を兼ねることはある。
+//!
+//! ## 解決 (毎 tick、`BattleId` 昇順)
+//!
+//! 総兵力 `S_att` / `S_def` から損害 `D_def = S_att × rate × (1 + r_att/1000)`、
+//! `D_att = S_def × rate × defender_bonus × (1 + r_def/1000)` を求め、各ユニットの兵力に比例して
+//! 配分する (0 方向切り捨て、端数は ID 昇順に 1 raw ずつ)。乱数は解決する戦闘ごとに攻撃側 → 防御側の
+//! 順に 1 回ずつ引く (戦況によらず 2 回)。その tick の解決前に終わった戦闘は乱数を引かない。
+//! その後、参加ユニットを ID 昇順に見て、兵力 0 以下は壊滅、退却閾値未満は退却させる。
+//! 壊滅・退却したユニットは参加中のすべての戦闘から外し、片側が空になった **他の** 戦闘はその場で
+//! 終了する。解決中の戦闘は参加ユニットを処理し終えてから終了判定する。
+
+use crate::fixed::Fixed;
+use crate::types::{
+    Battle, BattleId, BattleSide, CommandError, ProvinceId, ProvinceKind, UnitId, WorldEvent,
+};
+use crate::world::World;
+
+/// 昇順 Vec への挿入 (重複は入れない)。
+fn insert_sorted(list: &mut Vec<UnitId>, id: UnitId) -> bool {
+    match list.binary_search(&id) {
+        Ok(_) => false,
+        Err(pos) => {
+            list.insert(pos, id);
+            true
+        }
+    }
+}
+
+fn remove_sorted(list: &mut Vec<UnitId>, id: UnitId) -> bool {
+    match list.binary_search(&id) {
+        Ok(pos) => {
+            list.remove(pos);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+impl World {
+    // ---- 読み取り ----
+
+    pub(crate) fn battle_index(&self, id: BattleId) -> Option<usize> {
+        self.battles.binary_search_by_key(&id, |b| b.id).ok()
+    }
+
+    /// ID で戦闘を引く。
+    pub fn battle(&self, id: BattleId) -> Option<&Battle> {
+        self.battle_index(id).map(|i| &self.battles[i])
+    }
+
+    /// `unit` が攻撃側として参加している戦闘 (移動先は 1 つなので高々 1 つ)。
+    pub fn attacking_battle(&self, unit: UnitId) -> Option<&Battle> {
+        self.battles
+            .iter()
+            .find(|b| b.attackers.binary_search(&unit).is_ok())
+    }
+
+    /// `unit` が防御側として参加している戦闘 (所在地の戦闘なので高々 1 つ)。
+    pub fn defending_battle(&self, unit: UnitId) -> Option<&Battle> {
+        self.battles
+            .iter()
+            .find(|b| b.defenders.binary_search(&unit).is_ok())
+    }
+
+    /// `unit` がいずれかの戦闘に参加しているか。
+    pub fn in_battle(&self, unit: UnitId) -> bool {
+        self.battles.iter().any(|b| {
+            b.attackers.binary_search(&unit).is_ok() || b.defenders.binary_search(&unit).is_ok()
+        })
+    }
+
+    fn strength_of(&self, unit: UnitId) -> Fixed {
+        self.unit(unit).map_or(Fixed::ZERO, |u| u.strength)
+    }
+
+    /// `unit` の所有者と `others` のいずれかが戦争中か。
+    fn at_war_with_any(&self, owner: crate::types::RealmId, others: &[UnitId]) -> bool {
+        others
+            .iter()
+            .any(|&o| self.unit(o).is_some_and(|u| self.at_war(u.owner, owner)))
+    }
+
+    // ---- 開始・参加・離脱 ----
+
+    /// 移動処理から: `units[idx]` が `target` (辺コスト `cost`) へ入ろうとして敵対ユニットがいたとき。
+    /// 戦闘を始めるか合流して `true`。合流できない (三つ巴・採番切れ) なら `false` (呼び出し側が止める)。
+    pub(crate) fn engage(
+        &mut self,
+        idx: usize,
+        target: ProvinceId,
+        cost: Fixed,
+        events: &mut Vec<WorldEvent>,
+    ) -> bool {
+        let (id, owner) = (self.units[idx].id, self.units[idx].owner);
+        if let Some(bi) = self.battles.iter().position(|b| b.province == target) {
+            let b = &self.battles[bi];
+            if self.at_war_with_any(owner, &b.attackers)
+                || !self.at_war_with_any(owner, &b.defenders)
+            {
+                return false;
+            }
+            let battle = b.id;
+            insert_sorted(&mut self.battles[bi].attackers, id);
+            events.push(WorldEvent::UnitJoinedBattle {
+                battle,
+                unit: id,
+                side: BattleSide::Attacker,
+            });
+        } else {
+            let defenders: Vec<UnitId> = self
+                .units_at(target)
+                .filter(|u| self.at_war(u.owner, owner))
+                .map(|u| u.id)
+                .collect();
+            if defenders.is_empty() {
+                return false;
+            }
+            let Some(next) = self.next_battle_id.checked_add(1) else {
+                return false;
+            };
+            let battle = BattleId(self.next_battle_id);
+            self.next_battle_id = next;
+            // 採番は単調増加なので末尾に足すだけで ID 昇順が保たれる。
+            self.battles.push(Battle {
+                id: battle,
+                province: target,
+                attackers: vec![id],
+                defenders: defenders.clone(),
+                start_tick: self.clock.tick,
+            });
+            events.push(WorldEvent::BattleStarted {
+                battle,
+                province: target,
+            });
+            events.push(WorldEvent::UnitJoinedBattle {
+                battle,
+                unit: id,
+                side: BattleSide::Attacker,
+            });
+            for d in defenders {
+                events.push(WorldEvent::UnitJoinedBattle {
+                    battle,
+                    unit: d,
+                    side: BattleSide::Defender,
+                });
+            }
+        }
+        if let Some(mv) = self.units[idx].movement.as_mut() {
+            mv.progress = mv.progress.min(cost);
+        }
+        true
+    }
+
+    /// `unit` が今いるプロヴィンスで戦闘中なら、攻撃側のいずれかと戦争中のとき防御側に加える
+    /// (戦場へ入ってきた・配置された・退却してきたユニット)。
+    pub(crate) fn join_defender_on_arrival(&mut self, unit: UnitId, events: &mut Vec<WorldEvent>) {
+        let Some(u) = self.unit(unit) else {
+            return;
+        };
+        let (owner, location) = (u.owner, u.location);
+        let Some(bi) = self.battles.iter().position(|b| b.province == location) else {
+            return;
+        };
+        if !self.at_war_with_any(owner, &self.battles[bi].attackers) {
+            return;
+        }
+        if insert_sorted(&mut self.battles[bi].defenders, unit) {
+            events.push(WorldEvent::UnitJoinedBattle {
+                battle: self.battles[bi].id,
+                unit,
+                side: BattleSide::Defender,
+            });
+        }
+    }
+
+    /// 防御側の `unit` が戦場 `from` を離れた (移動処理から)。防御側が空になれば攻撃側の勝ち。
+    pub(crate) fn leave_defending(
+        &mut self,
+        unit: UnitId,
+        from: ProvinceId,
+        events: &mut Vec<WorldEvent>,
+    ) {
+        let Some(bi) = self.battles.iter().position(|b| b.province == from) else {
+            return;
+        };
+        if remove_sorted(&mut self.battles[bi].defenders, unit) {
+            events.push(WorldEvent::UnitLeftBattle {
+                battle: self.battles[bi].id,
+                unit,
+            });
+            self.end_battle_if_decided(bi, events);
+        }
+    }
+
+    /// 攻撃側の `unit` が命令 (`StopUnit` / 別の行き先への `MoveUnit`) で戦闘から抜ける。
+    /// 攻撃側が空になれば防御側の勝ち。
+    pub(crate) fn leave_attacking(&mut self, unit: UnitId, events: &mut Vec<WorldEvent>) {
+        let Some(bi) = self
+            .battles
+            .iter()
+            .position(|b| b.attackers.binary_search(&unit).is_ok())
+        else {
+            return;
+        };
+        remove_sorted(&mut self.battles[bi].attackers, unit);
+        events.push(WorldEvent::UnitLeftBattle {
+            battle: self.battles[bi].id,
+            unit,
+        });
+        self.end_battle_if_decided(bi, events);
+    }
+
+    /// `unit` を参加中のすべての戦闘から外す (壊滅・退却・解散。`UnitLeftBattle` は出さない)。
+    /// 片側が空になった戦闘は、`except` (解決中の戦闘) を除きその場で終了する。
+    pub(crate) fn remove_from_all_battles(
+        &mut self,
+        unit: UnitId,
+        except: Option<BattleId>,
+        events: &mut Vec<WorldEvent>,
+    ) {
+        let mut bi = 0;
+        while bi < self.battles.len() {
+            let b = &mut self.battles[bi];
+            let removed = remove_sorted(&mut b.attackers, unit) | remove_sorted(&mut b.defenders, unit);
+            if removed && Some(b.id) != except && self.end_battle_if_decided(bi, events) {
+                continue; // bi の位置に次の戦闘が詰まった
+            }
+            bi += 1;
+        }
+    }
+
+    /// 片側が空なら勝者を決めて終了する。終了したら `true`。
+    fn end_battle_if_decided(&mut self, bi: usize, events: &mut Vec<WorldEvent>) -> bool {
+        let b = &self.battles[bi];
+        let winner = match (b.attackers.is_empty(), b.defenders.is_empty()) {
+            (false, false) => return false,
+            (false, true) => Some(BattleSide::Attacker),
+            (true, false) => Some(BattleSide::Defender),
+            (true, true) => None,
+        };
+        self.end_battle(bi, winner, events);
+        true
+    }
+
+    fn end_battle(&mut self, bi: usize, winner: Option<BattleSide>, events: &mut Vec<WorldEvent>) {
+        let b = self.battles.remove(bi);
+        events.push(WorldEvent::BattleEnded {
+            battle: b.id,
+            province: b.province,
+            winner,
+        });
+    }
+
+    /// 戦争状態・陣営・移動の変化の後で、戦闘の参加条件を満たさなくなったユニットを外す
+    /// (講和・`SetParent`・`Annex`・移動の取り消しの後に呼ぶ)。
+    ///
+    /// 攻撃側: 存在し、移動の次の行き先が戦場で、防御側のいずれかと戦争中。
+    /// 防御側: 存在し、戦場にいて、(残った) 攻撃側のいずれかと戦争中。
+    /// どちらかが空になる戦闘は損害なしで `BattleEnded { winner: None }`。そうでなければ外れたユニットごとに
+    /// `UnitLeftBattle`。
+    pub(crate) fn prune_battles(&mut self, events: &mut Vec<WorldEvent>) {
+        let mut bi = 0;
+        while bi < self.battles.len() {
+            let b = &self.battles[bi];
+            let province = b.province;
+            let attackers: Vec<UnitId> = b
+                .attackers
+                .iter()
+                .copied()
+                .filter(|&a| {
+                    self.unit(a).is_some_and(|u| {
+                        u.movement.as_ref().and_then(|m| m.path.first()) == Some(&province)
+                            && self.at_war_with_any(u.owner, &b.defenders)
+                    })
+                })
+                .collect();
+            let defenders: Vec<UnitId> = b
+                .defenders
+                .iter()
+                .copied()
+                .filter(|&d| {
+                    self.unit(d).is_some_and(|u| {
+                        u.location == province && self.at_war_with_any(u.owner, &attackers)
+                    })
+                })
+                .collect();
+            if attackers.is_empty() || defenders.is_empty() {
+                self.end_battle(bi, None, events);
+                continue;
+            }
+            let battle = b.id;
+            let left: Vec<UnitId> = b
+                .attackers
+                .iter()
+                .chain(b.defenders.iter())
+                .copied()
+                .filter(|u| attackers.binary_search(u).is_err() && defenders.binary_search(u).is_err())
+                .collect();
+            let mut left = left;
+            left.sort_unstable();
+            for unit in left {
+                if self.unit(unit).is_some() {
+                    events.push(WorldEvent::UnitLeftBattle { battle, unit });
+                }
+            }
+            self.battles[bi].attackers = attackers;
+            self.battles[bi].defenders = defenders;
+            bi += 1;
+        }
+    }
+
+    // ---- tick 処理 ----
+
+    /// (2) 戦闘の解決 (`BattleId` 昇順)。
+    pub(crate) fn resolve_battles(&mut self, events: &mut Vec<WorldEvent>) {
+        if self.battles.is_empty() {
+            return;
+        }
+        let rules = &self.scenario.rules;
+        let rate = rules.combat_damage_rate();
+        let bonus = rules.defender_bonus();
+        let spread = i64::from(rules.combat_spread_permille());
+        let retreat_below = rules.retreat_strength();
+
+        let ids: Vec<BattleId> = self.battles.iter().map(|b| b.id).collect();
+        for id in ids {
+            // この tick の他の戦闘の退却・壊滅で既に終わっていれば解決しない (乱数も引かない)。
+            let Some(bi) = self.battle_index(id) else {
+                continue;
+            };
+            let province = self.battles[bi].province;
+            let attackers = self.battles[bi].attackers.clone();
+            let defenders = self.battles[bi].defenders.clone();
+            let total = |w: &World, list: &[UnitId]| -> Fixed {
+                list.iter().map(|&u| w.strength_of(u)).sum()
+            };
+            let s_att = total(self, &attackers);
+            let s_def = total(self, &defenders);
+
+            let r_att = self.rng_mut().range_inclusive(-spread, spread);
+            let r_def = self.rng_mut().range_inclusive(-spread, spread);
+            let d_def = s_att * rate * Fixed::from_milli(1000 + r_att);
+            let d_att = s_def * rate * bonus * Fixed::from_milli(1000 + r_def);
+            self.distribute_damage(&attackers, s_att, d_att);
+            self.distribute_damage(&defenders, s_def, d_def);
+
+            // 参加ユニットを ID 昇順に、壊滅 → 退却の判定。
+            let mut participants: Vec<(UnitId, BattleSide)> = attackers
+                .iter()
+                .map(|&u| (u, BattleSide::Attacker))
+                .chain(defenders.iter().map(|&u| (u, BattleSide::Defender)))
+                .collect();
+            participants.sort_unstable_by_key(|&(u, _)| u);
+            for (unit, side) in participants {
+                let Some(ui) = self.unit_index(unit) else {
+                    continue;
+                };
+                let strength = self.units[ui].strength;
+                if strength <= Fixed::ZERO {
+                    self.destroy_unit(unit, id, events);
+                } else if strength < retreat_below {
+                    match side {
+                        BattleSide::Attacker => {
+                            let at = self.units[ui].location;
+                            self.units[ui].movement = None;
+                            events.push(WorldEvent::UnitRetreated {
+                                unit,
+                                from: province,
+                                to: at,
+                            });
+                            self.remove_from_all_battles(unit, Some(id), events);
+                        }
+                        BattleSide::Defender => match self.retreat_target(unit, province) {
+                            Some(to) => {
+                                events.push(WorldEvent::UnitRetreated {
+                                    unit,
+                                    from: province,
+                                    to,
+                                });
+                                self.remove_from_all_battles(unit, Some(id), events);
+                                if let Some(ui) = self.unit_index(unit) {
+                                    self.units[ui].location = to;
+                                    self.units[ui].movement = None;
+                                }
+                                self.join_defender_on_arrival(unit, events);
+                            }
+                            None => self.destroy_unit(unit, id, events),
+                        },
+                    }
+                }
+            }
+            if let Some(bi) = self.battle_index(id) {
+                self.end_battle_if_decided(bi, events);
+            }
+        }
+    }
+
+    /// `damage` を `units` (ID 昇順) の兵力に比例して配分する (0 方向切り捨て。端数 `rem` raw は
+    /// ID 昇順に 1 raw ずつ `rem` 個のユニットへ)。`total` は `units` の兵力の合計。
+    fn distribute_damage(&mut self, units: &[UnitId], total: Fixed, damage: Fixed) {
+        if units.is_empty() || total <= Fixed::ZERO || damage <= Fixed::ZERO {
+            return;
+        }
+        let shares: Vec<i64> = units
+            .iter()
+            .map(|&u| {
+                let s = i128::from(self.strength_of(u).raw());
+                let share = i128::from(damage.raw()) * s / i128::from(total.raw());
+                i64::try_from(share).unwrap_or(i64::MAX)
+            })
+            .collect();
+        let assigned = shares.iter().fold(0i64, |acc, &s| acc.saturating_add(s));
+        // 各ユニットの切り捨ては 1 raw 未満なので、rem は必ずユニット数未満。
+        let rem = usize::try_from(damage.raw().saturating_sub(assigned)).unwrap_or(0);
+        for (k, (&u, share)) in units.iter().zip(shares).enumerate() {
+            let extra = i64::from(k < rem);
+            if let Some(ui) = self.unit_index(u) {
+                self.units[ui].strength -= Fixed::from_milli(share.saturating_add(extra));
+            }
+        }
+    }
+
+    /// 防御側の退却先: 戦場の隣接プロヴィンスのうち、自陣営が支配していて敵対ユニットのいない陸
+    /// プロヴィンス (`ProvinceId` 昇順の最初)。
+    fn retreat_target(&self, unit: UnitId, battlefield: ProvinceId) -> Option<ProvinceId> {
+        let owner = self.unit(unit)?.owner;
+        self.adjacency
+            .neighbors(battlefield)
+            .iter()
+            .map(|e| e.to)
+            .find(|&q| {
+                q != battlefield
+                    && self.province(q).is_some_and(|p| {
+                        p.kind == ProvinceKind::Land
+                            && p.controller.is_some_and(|c| self.same_top_realm(c, owner))
+                    })
+                    && !self.has_hostile_unit(owner, q)
+            })
+    }
+
+    /// 戦闘での壊滅: `UnitDestroyed` を出し、すべての戦闘から外してユニットを削除する。
+    fn destroy_unit(&mut self, unit: UnitId, battle: BattleId, events: &mut Vec<WorldEvent>) {
+        events.push(WorldEvent::UnitDestroyed { unit, battle });
+        self.remove_from_all_battles(unit, Some(battle), events);
+        if let Some(ui) = self.unit_index(unit) {
+            self.units.remove(ui);
+        }
+    }
+
+    /// (4) 兵力の回復: 戦闘に参加しておらず、自陣営が支配するプロヴィンスにいるユニットの兵力を
+    /// `recovery_per_day × days` だけ回復する (上限 `unit_max_strength`)。イベントは出さない。
+    pub(crate) fn recover_units(&mut self, days: u64) {
+        let rules = &self.scenario.rules;
+        let max = rules.unit_max_strength();
+        let amount = rules
+            .recovery_per_day()
+            .mul_int(i64::try_from(days).unwrap_or(i64::MAX));
+        if amount <= Fixed::ZERO {
+            return;
+        }
+        let mut fighting: Vec<UnitId> = self
+            .battles
+            .iter()
+            .flat_map(|b| b.attackers.iter().chain(b.defenders.iter()).copied())
+            .collect();
+        fighting.sort_unstable();
+        for i in 0..self.units.len() {
+            let u = &self.units[i];
+            if u.strength >= max || fighting.binary_search(&u.id).is_ok() {
+                continue;
+            }
+            let own = self
+                .province(u.location)
+                .and_then(|p| p.controller)
+                .is_some_and(|c| self.same_top_realm(c, u.owner));
+            if own {
+                let s = self.units[i].strength + amount;
+                self.units[i].strength = s.min(max);
+            }
+        }
+    }
+
+    // ---- コマンド ----
+
+    /// `SetStrength` (デバッグ用): `0 < value <= unit_max_strength`。退却・壊滅の判定は次の戦闘解決で行う。
+    pub(crate) fn cmd_set_strength(
+        &mut self,
+        unit: UnitId,
+        value: Fixed,
+    ) -> Result<(String, Vec<WorldEvent>), CommandError> {
+        let idx = self
+            .unit_index(unit)
+            .ok_or(CommandError::UnknownUnit(unit))?;
+        let max = self.scenario.rules.unit_max_strength();
+        if value <= Fixed::ZERO || value > max {
+            return Err(CommandError::InvalidStrength { value, max });
+        }
+        let old = self.units[idx].strength;
+        self.units[idx].strength = value;
+        Ok((
+            format!("ユニット {unit} の兵力を {old} → {value} に変更しました"),
+            Vec::new(),
+        ))
+    }
+}
+
+#[cfg(test)]
+#[path = "combat_tests.rs"]
+mod tests;

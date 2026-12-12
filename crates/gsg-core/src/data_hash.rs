@@ -7,7 +7,7 @@
 //!
 //! 対象: `realms` / `states` / `provinces` / `scenario` / 隣接グラフ / `id_grid` と
 //! マップ寸法・`sea_rgb`・wrap 設定。`units.json` の初期配置と `scenario.json` の
-//! `rules.unit_speed` は指定されているときだけ末尾に書く (無いアセットのハッシュは M3a と同じ)。
+//! `rules.*` (M3c の戦闘ルールと `units.json` の `strength` を含む) は指定されているときだけ末尾に書く (無いアセットのハッシュは M3a と同じ)。
 //! 対象外: `lookup_dirty` / `id_texture_dirty` / `clock.tick` (表示・進行状態)。
 //!
 //! **Province のフィールドを増やすときは [`hash_province`] だけを直せばよい**
@@ -244,6 +244,39 @@ pub(crate) fn compute(world: &World) -> u64 {
         h.string("rules.unit_speed");
         h.i64(speed.raw());
     }
+    // M3c: `units.json` の `strength` と戦闘ルールも、指定があるときだけ書く。
+    if let Some(units) = &world.initial_units {
+        if units.iter().any(|u| u.strength.is_some()) {
+            h.string("units.strength");
+            h.u64(units.len() as u64);
+            for unit in units {
+                match unit.strength {
+                    Some(s) => {
+                        h.u8(1);
+                        h.i64(s.raw());
+                    }
+                    None => h.u8(0),
+                }
+            }
+        }
+    }
+    let rules = &world.scenario.rules;
+    for (key, value) in [
+        ("rules.unit_max_strength", rules.unit_max_strength),
+        ("rules.combat_damage_rate", rules.combat_damage_rate),
+        ("rules.defender_bonus", rules.defender_bonus),
+        ("rules.retreat_threshold", rules.retreat_threshold),
+        ("rules.recovery_per_day", rules.recovery_per_day),
+    ] {
+        if let Some(v) = value {
+            h.string(key);
+            h.i64(v.raw());
+        }
+    }
+    if let Some(v) = rules.combat_spread_permille {
+        h.string("rules.combat_spread_permille");
+        h.u32(v);
+    }
 
     h.0
 }
@@ -253,7 +286,9 @@ pub(crate) fn compute(world: &World) -> u64 {
 /// v1: `clock.tick` / `rng.state()` / `states[].owner` / `provinces[].controller` / `realms[].parent`。
 /// v2 (M3b): v1 に続けて `units` (ID 昇順に id・owner・location・movement の有無・path・
 /// progress の raw `i64`) / `next_unit_id` / `wars` (昇順のペア) を追記。
-pub const STATE_HASH_VERSION: u32 = 2;
+/// v3 (M3c): v2 に続けて、各ユニット (ID 昇順) の id・`strength` の raw `i64`、`battles`
+/// (ID 昇順に id・province・attackers・defenders・start_tick)、`next_battle_id` を追記。
+pub const STATE_HASH_VERSION: u32 = 3;
 
 fn opt_id(h: &mut Fnv1a, id: Option<u16>) {
     match id {
@@ -314,6 +349,28 @@ pub(crate) fn compute_state(world: &World) -> u64 {
         h.u16(a.0);
         h.u16(b.0);
     }
+
+    // v3: 兵力・戦闘・戦闘の採番カウンタ。
+    h.u64(world.units().len() as u64);
+    for unit in world.units() {
+        h.u32(unit.id.0);
+        h.i64(unit.strength.raw());
+    }
+    h.u64(world.battles().len() as u64);
+    for battle in world.battles() {
+        h.u32(battle.id.0);
+        h.u16(battle.province.0);
+        h.u64(battle.attackers.len() as u64);
+        for u in &battle.attackers {
+            h.u32(u.0);
+        }
+        h.u64(battle.defenders.len() as u64);
+        for u in &battle.defenders {
+            h.u32(u.0);
+        }
+        h.u64(battle.start_tick);
+    }
+    h.u32(world.next_battle_id());
 
     h.0
 }

@@ -19,6 +19,10 @@
 //! 辺コスト量 ([`Fixed`])。省略時は [`DEFAULT_UNIT_SPEED`]。指定値は `data_hash` に含める
 //! (省略時は何も書かないので、`rules` を持たない既存アセットの `data_hash` は変わらない)。
 //!
+//! M3c の戦闘ルール (`unit_max_strength` / `combat_damage_rate` / `defender_bonus` /
+//! `combat_spread_permille` / `retreat_threshold` / `recovery_per_day`) も同じく任意で、
+//! 指定されたものだけ `data_hash` に書く。
+//!
 //! `seed` (任意。既定 `0`) は **実行パラメータ** 扱いで `data_hash` に含めない
 //! (リプレイログ側に記録する)。`World::reseed` / CLI の `--seed` で上書きできる。
 
@@ -34,6 +38,19 @@ use crate::types::LoadError;
 /// 18 なら中央値の辺を `ceil(421 / 18) = 24` tick (= 1 日、`tick_unit = hour`) で渡れる。
 pub const DEFAULT_UNIT_SPEED: Fixed = Fixed::from_int(18);
 
+/// `rules.unit_max_strength` の既定値 (兵力の上限・初期値)。
+pub const DEFAULT_UNIT_MAX_STRENGTH: Fixed = Fixed::from_int(100);
+/// `rules.combat_damage_rate` の既定値 (1 tick に与える損害 = 自軍総兵力 × この値)。
+pub const DEFAULT_COMBAT_DAMAGE_RATE: Fixed = Fixed::from_milli(10);
+/// `rules.defender_bonus` の既定値 (防御側の与える損害の倍率)。
+pub const DEFAULT_DEFENDER_BONUS: Fixed = Fixed::from_milli(1250);
+/// `rules.combat_spread_permille` の既定値 (損害のばらつき ±20%)。
+pub const DEFAULT_COMBAT_SPREAD_PERMILLE: u32 = 200;
+/// `rules.retreat_threshold` の既定値 (兵力が上限のこの割合を下回ると退却)。
+pub const DEFAULT_RETREAT_THRESHOLD: Fixed = Fixed::from_milli(300);
+/// `rules.recovery_per_day` の既定値 (1 日に回復する兵力)。
+pub const DEFAULT_RECOVERY_PER_DAY: Fixed = Fixed::from_int(5);
+
 /// シミュレーションのルール定数 (`scenario.json` の `rules`)。
 ///
 /// 各値は「ファイルで指定されたか」を保持する (`None` = 省略 = 既定値)。`data_hash` は
@@ -42,12 +59,97 @@ pub const DEFAULT_UNIT_SPEED: Fixed = Fixed::from_int(18);
 #[serde(default, deny_unknown_fields)]
 pub struct Rules {
     pub unit_speed: Option<Fixed>,
+    /// 兵力の上限・初期値 (正)。
+    pub unit_max_strength: Option<Fixed>,
+    /// 1 tick に与える損害 = 自軍総兵力 × この値 (0 以上)。
+    pub combat_damage_rate: Option<Fixed>,
+    /// 防御側の与える損害の倍率 (0 以上)。
+    pub defender_bonus: Option<Fixed>,
+    /// 損害のばらつき (1/1000 単位の整数、0..=1000)。損害に `1 + r/1000` (`r` は `±spread` の一様乱数) を掛ける。
+    pub combat_spread_permille: Option<u32>,
+    /// 兵力が `unit_max_strength × この値` を下回ったユニットは退却する (0..=1)。
+    pub retreat_threshold: Option<Fixed>,
+    /// 戦闘していない自陣営支配下のユニットが 1 日に回復する兵力 (0 以上)。
+    pub recovery_per_day: Option<Fixed>,
 }
 
 impl Rules {
     /// ユニットが 1 tick に進む辺コスト量 (省略時は [`DEFAULT_UNIT_SPEED`])。
     pub fn unit_speed(&self) -> Fixed {
         self.unit_speed.unwrap_or(DEFAULT_UNIT_SPEED)
+    }
+
+    pub fn unit_max_strength(&self) -> Fixed {
+        self.unit_max_strength.unwrap_or(DEFAULT_UNIT_MAX_STRENGTH)
+    }
+
+    pub fn combat_damage_rate(&self) -> Fixed {
+        self.combat_damage_rate.unwrap_or(DEFAULT_COMBAT_DAMAGE_RATE)
+    }
+
+    pub fn defender_bonus(&self) -> Fixed {
+        self.defender_bonus.unwrap_or(DEFAULT_DEFENDER_BONUS)
+    }
+
+    pub fn combat_spread_permille(&self) -> u32 {
+        self.combat_spread_permille
+            .unwrap_or(DEFAULT_COMBAT_SPREAD_PERMILLE)
+    }
+
+    pub fn retreat_threshold(&self) -> Fixed {
+        self.retreat_threshold.unwrap_or(DEFAULT_RETREAT_THRESHOLD)
+    }
+
+    pub fn recovery_per_day(&self) -> Fixed {
+        self.recovery_per_day.unwrap_or(DEFAULT_RECOVERY_PER_DAY)
+    }
+
+    /// 退却の閾値となる兵力 (`unit_max_strength × retreat_threshold`)。これを **下回る** と退却する。
+    pub fn retreat_strength(&self) -> Fixed {
+        self.unit_max_strength() * self.retreat_threshold()
+    }
+
+    /// 値域の検証 (ロード時)。
+    fn validate(&self) -> Result<(), LoadError> {
+        if let Some(speed) = self.unit_speed {
+            if speed <= Fixed::ZERO {
+                return Err(LoadError::InvalidUnitSpeed { value: speed });
+            }
+        }
+        let bad = |key: &'static str, value: String, expected: &'static str| {
+            Err(LoadError::InvalidRule {
+                key,
+                value,
+                expected,
+            })
+        };
+        if let Some(v) = self.unit_max_strength {
+            if v <= Fixed::ZERO {
+                return bad("unit_max_strength", v.to_string(), "正の値 / must be positive");
+            }
+        }
+        for (key, value) in [
+            ("combat_damage_rate", self.combat_damage_rate),
+            ("defender_bonus", self.defender_bonus),
+            ("recovery_per_day", self.recovery_per_day),
+        ] {
+            if let Some(v) = value {
+                if v < Fixed::ZERO {
+                    return bad(key, v.to_string(), "0 以上 / must be >= 0");
+                }
+            }
+        }
+        if let Some(v) = self.combat_spread_permille {
+            if v > 1000 {
+                return bad("combat_spread_permille", v.to_string(), "0..=1000");
+            }
+        }
+        if let Some(v) = self.retreat_threshold {
+            if v < Fixed::ZERO || v > Fixed::ONE {
+                return bad("retreat_threshold", v.to_string(), "0..=1");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -188,11 +290,7 @@ impl ScenarioFile {
             }
         }
 
-        if let Some(speed) = self.rules.unit_speed {
-            if speed <= Fixed::ZERO {
-                return Err(LoadError::InvalidUnitSpeed { value: speed });
-            }
-        }
+        self.rules.validate()?;
 
         Ok(Scenario {
             start: self.start,
@@ -307,6 +405,43 @@ mod tests {
         }
         assert!(serde_json::from_str::<ScenarioFile>(r#"{ "rules": { "unit_speed": 0.0001 } }"#).is_err());
         assert!(serde_json::from_str::<ScenarioFile>(r#"{ "rules": { "speed": 1 } }"#).is_err());
+    }
+
+    #[test]
+    fn combat_rules_have_defaults_and_are_validated() {
+        let s = parse("{}").unwrap();
+        let r = &s.rules;
+        assert_eq!(r.unit_max_strength(), Fixed::from_int(100));
+        assert_eq!(r.combat_damage_rate(), Fixed::from_milli(10));
+        assert_eq!(r.defender_bonus(), Fixed::from_milli(1250));
+        assert_eq!(r.combat_spread_permille(), 200);
+        assert_eq!(r.retreat_threshold(), Fixed::from_milli(300));
+        assert_eq!(r.recovery_per_day(), Fixed::from_int(5));
+        assert_eq!(r.retreat_strength(), Fixed::from_int(30));
+        let s = parse(
+            r#"{ "rules": { "unit_max_strength": 50, "combat_damage_rate": "0.02", "defender_bonus": 1,
+                 "combat_spread_permille": 0, "retreat_threshold": 0.5, "recovery_per_day": 0 } }"#,
+        )
+        .unwrap();
+        assert_eq!(s.rules.retreat_strength(), Fixed::from_int(25));
+        assert_eq!(s.rules.combat_spread_permille(), 0);
+        for bad in [
+            r#"{ "rules": { "unit_max_strength": 0 } }"#,
+            r#"{ "rules": { "combat_damage_rate": -0.1 } }"#,
+            r#"{ "rules": { "defender_bonus": -1 } }"#,
+            r#"{ "rules": { "combat_spread_permille": 1001 } }"#,
+            r#"{ "rules": { "retreat_threshold": 1.1 } }"#,
+            r#"{ "rules": { "recovery_per_day": -5 } }"#,
+        ] {
+            assert!(
+                matches!(
+                    serde_json::from_str::<ScenarioFile>(bad).unwrap().into_scenario(),
+                    Err(LoadError::InvalidRule { .. })
+                ),
+                "{bad}"
+            );
+        }
+        assert!(serde_json::from_str::<ScenarioFile>(r#"{ "rules": { "combat_spread_permille": 1.5 } }"#).is_err());
     }
 
     #[test]

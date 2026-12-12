@@ -29,7 +29,7 @@ pub const PROVINCES_FILE: &str = "data/provinces.json";
 pub const ADJACENCIES_FILE: &str = "data/adjacencies.json";
 /// 任意のシナリオ定義 (暦・開始日時・UI ラベル)。無ければ既定値。
 pub const SCENARIO_FILE: &str = "data/scenario.json";
-/// 任意の初期ユニット配置 `[{ "owner": "EJP", "province": 12 }, ...]`。
+/// 任意の初期ユニット配置 `[{ "owner": "EJP", "province": 12, "strength": 80 }, ...]` (`strength` は任意)。
 pub const UNITS_FILE: &str = "data/units.json";
 pub const MAP_FILE: &str = "map/japan_provinces.png";
 
@@ -38,6 +38,9 @@ pub const MAP_FILE: &str = "map/japan_provinces.png";
 struct UnitDef {
     owner: String,
     province: u16,
+    /// 初期兵力 (任意。省略時は `rules.unit_max_strength`。0 以下・上限超過はロードエラー)。
+    #[serde(default)]
+    strength: Option<crate::fixed::Fixed>,
 }
 
 /// `units.json` (任意) を読み、検証して `world.initial_units` と `world.units` を設定する。
@@ -75,11 +78,21 @@ fn load_units(world: &mut World, dir: &Path) -> Result<(), LoadError> {
                 kind,
             });
         }
-        initial.push(crate::world::InitialUnit { owner, province });
+        let max = world.scenario.rules.unit_max_strength();
+        if let Some(value) = def.strength {
+            if value <= crate::fixed::Fixed::ZERO || value > max {
+                return Err(LoadError::InvalidUnitStrength { index, value, max });
+            }
+        }
+        initial.push(crate::world::InitialUnit {
+            owner,
+            province,
+            strength: def.strength,
+        });
     }
     for unit in &initial {
         world
-            .push_unit(unit.owner, unit.province)
+            .push_unit(unit.owner, unit.province, unit.strength)
             .map_err(|_| LoadError::TooManyEntries {
                 kind: "units",
                 count: initial.len(),

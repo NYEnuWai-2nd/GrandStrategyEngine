@@ -428,3 +428,60 @@ fn war_and_move_occupy_enemy_province_deterministically_and_replay() {
         .collect();
     assert_eq!(kinds, vec!["declare_war", "move_unit", "set_controller"]);
 }
+
+/// M3c: 日本地図で `war EJP WJP` → EJP ユニット 1 (愛知) を WJP ユニット 4 のいる大阪 (27) へ。
+/// tick 47 に戦闘が始まり、既定ルール・seed 0 では tick 124 に防御側の勝ち (攻撃側が退却) で決着する。
+/// 2 回の実行で出力が一致し、`--replay-out` → `replay` が成功する。
+#[test]
+fn japan_battle_runs_deterministically_and_replays() {
+    let tmp = TempDir::new("gsg_cli_battle");
+    let assets = assets_dir();
+    let assets = assets.to_str().unwrap();
+    let run = |ticks: &str, replay: Option<&Path>| {
+        let mut args = vec![
+            "run", "--assets", assets, "--ticks", ticks, "--cmd", "@0 war EJP WJP", "--cmd",
+            "@0 move 1 27", "--dump-units", "--dump-battles", "--json",
+        ];
+        let path;
+        if let Some(p) = replay {
+            path = p.to_str().unwrap().to_string();
+            args.push("--replay-out");
+            args.push(&path);
+        }
+        let out = run_cli(&args);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+
+    // 戦闘中 (tick 60): 攻撃側は奈良 (29) に留まり、大阪へ向かう移動を保持している。
+    let mid: Value = serde_json::from_slice(&run("60", None)).unwrap();
+    let battles = mid["end"]["battles"].as_array().unwrap();
+    assert_eq!(battles.len(), 1, "{mid}");
+    assert_eq!(battles[0]["province"], 27);
+    assert_eq!(battles[0]["attackers"], serde_json::json!([1]));
+    assert_eq!(battles[0]["defenders"], serde_json::json!([4]));
+    assert_eq!(battles[0]["start_tick"], 47);
+    let unit1 = &mid["end"]["units"][0];
+    assert_eq!(unit1["moving_to"], 27);
+    assert_ne!(unit1["strength"], "100");
+
+    let before: Value = serde_json::from_slice(&run("123", None)).unwrap();
+    assert_eq!(before["end"]["battles"].as_array().unwrap().len(), 1);
+    let replay1 = tmp.path.join("battle1.json");
+    let replay2 = tmp.path.join("battle2.json");
+    let out1 = run("200", Some(&replay1));
+    let out2 = run("200", Some(&replay2));
+    assert_eq!(out1, out2);
+    assert_eq!(fs::read(&replay1).unwrap(), fs::read(&replay2).unwrap());
+    let end: Value = serde_json::from_slice(&out1).unwrap();
+    assert!(end["end"]["battles"].as_array().unwrap().is_empty());
+    assert_eq!(end["events"]["BattleStarted"], 1);
+    assert_eq!(end["events"]["BattleEnded"], 1);
+    assert_eq!(end["events"]["UnitRetreated"], 1);
+    assert_eq!(end["end"]["units"][0]["moving_to"], Value::Null);
+    assert_eq!(end["end"]["units"][0]["location"], 29);
+
+    let rep = run_cli(&["replay", "--assets", assets, "--replay", replay1.to_str().unwrap()]);
+    assert!(rep.status.success(), "{}", String::from_utf8_lossy(&rep.stderr));
+    assert!(String::from_utf8_lossy(&rep.stdout).starts_with("REPLAY OK"));
+}

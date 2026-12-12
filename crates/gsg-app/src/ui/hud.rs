@@ -257,6 +257,12 @@ pub fn selection_panel(
                         if province_section(ui, world, p) {
                             action.close_province = true;
                         }
+                        // 戦場プロヴィンスなら戦闘パネル (両陣営のユニット・総兵力・経過時間)。
+                        if let Some(battle) = world.battle_at(p.id) {
+                            ui.add_space(6.0);
+                            ui.separator();
+                            super::battles::battle_section(ui, world, battle);
+                        }
                     }
                 });
         });

@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::fixed::Fixed;
 use crate::types::{CommandError, ProvinceId, ProvinceKind, RealmId, StateId, UnitId, WorldEvent};
 use crate::world::World;
 
@@ -29,6 +30,7 @@ pub enum SimCommand {
         by: RealmId,
     },
     /// 宗主 (`parent`) の設定。`None` で独立。自己参照・循環はエラー。
+    /// 陣営が変わるので、適用後に戦争中でない陣営どうしの占領は所有国へ戻る。
     SetParent {
         realm: RealmId,
         parent: Option<RealmId>,
@@ -56,10 +58,17 @@ pub enum SimCommand {
         a: RealmId,
         b: RealmId,
     },
-    /// 講和する。双方の陣営間の占領を所有国へ戻す。戦争中でなければエラー。
+    /// 講和する。双方の陣営間の占領を所有国へ戻す (その後、戦争中でない陣営の占領も正規化)。戦争中でなければエラー。
+    /// 双方の陣営間の戦闘は損害なしで終了する。
     MakePeace {
         a: RealmId,
         b: RealmId,
+    },
+    /// デバッグ用: ユニットの兵力を設定する (`0 < strength <= rules.unit_max_strength`)。
+    /// JSON では `strength` は文字列の固定小数 (`{"kind":"set_strength","unit":1,"strength":"40"}`)。
+    SetStrength {
+        unit: UnitId,
+        strength: Fixed,
     },
 }
 
@@ -137,6 +146,9 @@ impl World {
             SimCommand::StopUnit { unit } => Self::wrap(self.cmd_stop_unit(unit)),
             SimCommand::DeclareWar { a, b } => Self::wrap(self.cmd_declare_war(a, b)),
             SimCommand::MakePeace { a, b } => Self::wrap(self.cmd_make_peace(a, b)),
+            SimCommand::SetStrength { unit, strength } => {
+                Self::wrap(self.cmd_set_strength(unit, strength))
+            }
         }
     }
 
@@ -152,6 +164,15 @@ impl World {
             String::new()
         } else {
             format!(" (戦争 {ended} 件が自動終了)")
+        }
+    }
+
+    /// 占領の正規化で戻した件数をメッセージに付け足す。
+    fn normalized_suffix(restored: usize, cancelled: usize) -> String {
+        if restored == 0 {
+            String::new()
+        } else {
+            format!(" (中立化した占領 {restored} / 移動取消 {cancelled})")
         }
     }
 
@@ -195,6 +216,13 @@ impl World {
         };
         self.realms[realm.0 as usize].parent = parent;
         self.lookup_dirty = true;
+        // 陣営が変わったので、戦争中でなくなった陣営どうしの占領を所有国へ戻す。
+        let mut norm_events = Vec::new();
+        let (norm_restored, norm_cancelled) = self.normalize_occupation(&mut norm_events);
+        // 陣営が変わったので、戦争中でなくなったユニットを戦闘から外す。
+        self.prune_battles(&mut norm_events);
+        // 入れなくなった土地に取り残されたユニットを追放する。
+        self.expel_stranded_units(&mut norm_events);
         let describe = |w: &World, p: Option<RealmId>| {
             p.map_or_else(|| "独立".to_string(), |p| w.realm_label(p))
         };
@@ -203,13 +231,15 @@ impl World {
             old_parent,
             new_parent: parent,
         });
+        events.extend(norm_events);
         Ok(CommandResult {
             message: format!(
-                "{} の宗主を {} → {} に変更しました{}",
+                "{} の宗主を {} → {} に変更しました{}{}",
                 self.realm_label(realm),
                 describe(self, old_parent),
                 describe(self, parent),
-                Self::wars_ended_suffix(ended)
+                Self::wars_ended_suffix(ended),
+                Self::normalized_suffix(norm_restored, norm_cancelled)
             ),
             events,
         })
@@ -349,14 +379,24 @@ impl World {
         }
         // 被併合国のユニットは解散する (戦争も終わっているので、残すと除去できなくなる)。
         // `units` は UnitId 昇順なので、イベントも ID 昇順になる。
-        let disband_events: Vec<WorldEvent> = self
+        let disbanded: Vec<UnitId> = self
             .units
             .iter()
             .filter(|u| u.owner == target)
-            .map(|u| WorldEvent::UnitDisbanded { unit: u.id })
+            .map(|u| u.id)
             .collect();
+        let mut disband_events = Vec::new();
+        for &unit in &disbanded {
+            disband_events.push(WorldEvent::UnitDisbanded { unit });
+            self.remove_from_all_battles(unit, None, &mut disband_events);
+        }
         self.units.retain(|u| u.owner != target);
         self.lookup_dirty = true;
+        // 切り離された傀儡などが残していた、戦争中でない陣営間の占領を所有国へ戻す。
+        let mut norm_events = Vec::new();
+        let (norm_restored, norm_cancelled) = self.normalize_occupation(&mut norm_events);
+        self.prune_battles(&mut norm_events);
+        self.expel_stranded_units(&mut norm_events);
 
         let mut events = war_events;
         events.push(WorldEvent::RealmAnnexed {
@@ -367,14 +407,16 @@ impl World {
         });
         events.extend(parent_events);
         events.extend(disband_events);
+        events.extend(norm_events);
         Ok(CommandResult {
             message: format!(
-                "{} が {} を併合しました (ステート {} / プロヴィンス {}){}",
+                "{} が {} を併合しました (ステート {} / プロヴィンス {}){}{}",
                 self.realm_label(by),
                 self.realm_label(target),
                 states_transferred,
                 provinces_transferred,
-                Self::wars_ended_suffix(ended)
+                Self::wars_ended_suffix(ended),
+                Self::normalized_suffix(norm_restored, norm_cancelled)
             ),
             events,
         })
@@ -474,7 +516,13 @@ mod tests {
     fn annex() {
         let mut w = sample_world();
         // P1 は AAA 所有だが BBB が占領、P3 は BBB 所有。BBB(2) を CCC(3) が併合。
+        // 併合後の占領 (CCC が AAA の P1 を占領) が正規化で戻らないよう、AAA と CCC は戦争中にする。
         w.provinces[1].controller = Some(RealmId(2));
+        w.apply_command(SimCommand::DeclareWar {
+            a: RealmId(1),
+            b: RealmId(3),
+        })
+        .unwrap();
         let r = w
             .apply_command(
                 SimCommand::Annex {

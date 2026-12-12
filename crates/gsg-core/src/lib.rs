@@ -11,10 +11,12 @@
 //! - `console_parser`: コンソール入力のパーサ (SimCommand と問い合わせ [`Query`] のみ)
 //! - [`rng`]: 決定論 PRNG [`SimRng`] (xoshiro256** / SplitMix64)
 //! - `units`: ユニットの移動・占領と戦争状態 ([`World::units`] / [`World::at_war`] / [`World::can_enter`])
+//! - `combat`: 戦闘の開始・解決・退却・回復 ([`World::battles`])
 //! - [`replay`]: リプレイログ [`ReplayLog`] と再生・記録、動的状態ハッシュ [`World::state_hash`] の表示形式
 
 pub mod adjacency;
 pub mod clock;
+mod combat;
 pub mod command;
 pub mod console_parser;
 mod data_hash;
@@ -50,9 +52,13 @@ pub use replay::{
     REPLAY_FORMAT_VERSION,
 };
 pub use rng::SimRng;
-pub use scenario::{Labels, Rules, Scenario, DEFAULT_UNIT_SPEED};
+pub use scenario::{
+    Labels, Rules, Scenario, DEFAULT_COMBAT_DAMAGE_RATE, DEFAULT_COMBAT_SPREAD_PERMILLE,
+    DEFAULT_DEFENDER_BONUS, DEFAULT_RECOVERY_PER_DAY, DEFAULT_RETREAT_THRESHOLD,
+    DEFAULT_UNIT_MAX_STRENGTH, DEFAULT_UNIT_SPEED,
+};
 pub use types::{
-    format_rgb_hex, CommandError, LoadError, MapMode, MoveBlockReason, MoveCancelReason, Movement,
+    format_rgb_hex, Battle, BattleId, BattleSide, CommandError, LoadError, MapMode, MoveBlockReason, MoveCancelReason, Movement,
     ParseError, Province, ProvinceId, ProvinceKind, Realm, RealmId, State, StateId, Unit, UnitId,
     WorldEvent,
 };

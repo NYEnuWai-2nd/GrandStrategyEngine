@@ -44,13 +44,58 @@ impl fmt::Display for UnitId {
     }
 }
 
-/// 陸軍ユニット (M3b: 戦闘力なし。移動と占領のみ)。
+/// 陸軍ユニット。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unit {
     pub id: UnitId,
     pub owner: RealmId,
     pub location: ProvinceId,
     pub movement: Option<Movement>,
+    /// 兵力 (`0 < strength <= rules.unit_max_strength`。0 以下になったら壊滅して削除される)。
+    pub strength: Fixed,
+}
+
+/// 戦闘 ID。`0` は欠番。採番は単調増加で、終了後も再利用しない。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct BattleId(pub u32);
+
+impl fmt::Display for BattleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// 進行中の戦闘 (1 プロヴィンスにつき最大 1 つ)。
+///
+/// 攻撃側は戦場の隣にいて戦場へ向かう移動中のユニット (移動は凍結され、自分のプロヴィンスに留まる)。
+/// 防御側は戦場にいる、攻撃側と戦争中の陣営のユニット。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Battle {
+    pub id: BattleId,
+    /// 戦場 (防御側のいるプロヴィンス)。
+    pub province: ProvinceId,
+    /// 攻撃側ユニット (`UnitId` 昇順)。
+    pub attackers: Vec<UnitId>,
+    /// 防御側ユニット (`UnitId` 昇順)。
+    pub defenders: Vec<UnitId>,
+    /// 開始した tick。
+    pub start_tick: u64,
+}
+
+/// 戦闘の陣営。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum BattleSide {
+    Attacker,
+    Defender,
+}
+
+impl BattleSide {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BattleSide::Attacker => "attacker",
+            BattleSide::Defender => "defender",
+        }
+    }
 }
 
 /// 移動中の状態。
@@ -87,6 +132,9 @@ pub enum MoveCancelReason {
     Ordered,
     /// 戦争終了時に相手陣営の領内にいた。
     WarEnded,
+    /// 宗主・併合による陣営の変化で、いた土地の占領が戦争中でない陣営間のものになり所有国へ戻った
+    /// (占領の正規化。[`World::normalize_occupation`] 参照)。
+    SideChanged,
 }
 
 impl MoveCancelReason {
@@ -94,6 +142,7 @@ impl MoveCancelReason {
         match self {
             MoveCancelReason::Ordered => "ordered",
             MoveCancelReason::WarEnded => "war_ended",
+            MoveCancelReason::SideChanged => "side_changed",
         }
     }
 }
@@ -236,6 +285,13 @@ pub enum WorldEvent {
     UnitDisbanded {
         unit: UnitId,
     },
+    /// 講和・陣営の変化で、入れない土地 (戦争中でない他陣営の支配地) に取り残されたため、
+    /// 最寄りの入れるプロヴィンスへ即座に移された (追放)。
+    UnitExpelled {
+        unit: UnitId,
+        from: ProvinceId,
+        to: ProvinceId,
+    },
     /// `MoveUnit` で経路が設定された (`steps` = 残り経路のプロヴィンス数)。
     UnitMoveOrdered {
         unit: UnitId,
@@ -273,6 +329,40 @@ pub enum WorldEvent {
     WarEnded {
         a: RealmId,
         b: RealmId,
+    },
+    /// 戦闘が始まった (直後に参加ユニットの `UnitJoinedBattle` が続く)。
+    BattleStarted {
+        battle: BattleId,
+        province: ProvinceId,
+    },
+    UnitJoinedBattle {
+        battle: BattleId,
+        unit: UnitId,
+        side: BattleSide,
+    },
+    /// 命令 (攻撃側の `StopUnit` / 別の行き先への `MoveUnit`、防御側の戦場からの移動) や、
+    /// 陣営・戦争状態の変化で戦闘から抜けた (壊滅・退却・解散では出さない)。
+    UnitLeftBattle {
+        battle: BattleId,
+        unit: UnitId,
+    },
+    /// 戦闘で兵力が 0 以下になった、または退却先が無かったユニットが壊滅した (ユニットは削除済み)。
+    UnitDestroyed {
+        unit: UnitId,
+        battle: BattleId,
+    },
+    /// 兵力が退却閾値を下回って戦闘から退却した。`from` は戦場。防御側は隣接プロヴィンス `to` へ移り、
+    /// 攻撃側は自分のプロヴィンス (`to`) に留まって移動を取り消す。どちらも `movement = None`。
+    UnitRetreated {
+        unit: UnitId,
+        from: ProvinceId,
+        to: ProvinceId,
+    },
+    /// 戦闘終了。`winner` が `None` なのは講和・陣営の変化による終了 (損害なし) か、両陣営が同時にいなくなったとき。
+    BattleEnded {
+        battle: BattleId,
+        province: ProvinceId,
+        winner: Option<BattleSide>,
     },
 }
 
@@ -390,6 +480,14 @@ pub enum LoadError {
     },
     #[error("scenario.json: rules.unit_speed {value} は正の値が必要です / unit_speed must be positive")]
     InvalidUnitSpeed { value: Fixed },
+    #[error("scenario.json: rules.{key} {value} は不正です ({expected}) / invalid rule value")]
+    InvalidRule {
+        key: &'static str,
+        value: String,
+        expected: &'static str,
+    },
+    #[error("units.json: #{index} の strength {value} は 0 より大きく unit_max_strength {max} 以下が必要です / invalid unit strength")]
+    InvalidUnitStrength { index: usize, value: Fixed, max: Fixed },
 }
 
 /// コマンド適用エラー。
@@ -434,6 +532,8 @@ pub enum CommandError {
     AlreadyAtWar { a: RealmId, b: RealmId },
     #[error("国 {a} と国 {b} は戦争中ではありません / not at war")]
     NotAtWar { a: RealmId, b: RealmId },
+    #[error("兵力 {value} は 0 より大きく {max} 以下が必要です / strength out of range")]
+    InvalidStrength { value: Fixed, max: Fixed },
 }
 
 /// コンソール入力のパースエラー。

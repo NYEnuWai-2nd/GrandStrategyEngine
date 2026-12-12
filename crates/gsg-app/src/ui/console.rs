@@ -275,6 +275,10 @@ impl Console {
                 self.push(LogKind::Info, unit_lines(world, realm).join("\n"));
                 SubmitOutcome::default()
             }
+            Ok(ConsoleInput::Query(Query::Battles)) => {
+                self.push(LogKind::Info, battle_lines(world).join("\n"));
+                SubmitOutcome::default()
+            }
             Ok(ConsoleInput::Sim(cmd)) => match world.apply_command(cmd) {
                 Ok(result) => {
                     self.push(LogKind::Success, result.message);
@@ -468,7 +472,14 @@ fn unit_lines(world: &World, realm: Option<RealmId>) -> Vec<String> {
             ),
             None => String::new(),
         };
-        lines.push(format!("  #{:<4} {:<5} {}{}", u.id, tag(u.owner), province(u.location), moving));
+        lines.push(format!(
+            "  #{:<4} {:<5} 兵力 {:>7} {}{}",
+            u.id,
+            tag(u.owner),
+            u.strength,
+            province(u.location),
+            moving
+        ));
     }
     let wars: Vec<String> = world
         .wars()
@@ -477,6 +488,44 @@ fn unit_lines(world: &World, realm: Option<RealmId>) -> Vec<String> {
         .collect();
     if !wars.is_empty() {
         lines.push(format!("戦争中: {}", wars.join(", ")));
+    }
+    lines
+}
+
+/// `battles` の表示行 (`BattleId` 昇順)。
+fn battle_lines(world: &World) -> Vec<String> {
+    let tag = |id: RealmId| world.realm(id).map_or_else(|| id.to_string(), |r| r.tag.clone());
+    let province = |id: ProvinceId| {
+        world
+            .province(id)
+            .map_or_else(|| id.to_string(), |p| format!("{} ({})", p.name, id))
+    };
+    let side = |ids: &[gsg_core::UnitId]| -> (String, gsg_core::Fixed) {
+        let mut total = gsg_core::Fixed::ZERO;
+        let list: Vec<String> = ids
+            .iter()
+            .filter_map(|&id| world.unit(id))
+            .map(|u| {
+                total += u.strength;
+                format!("#{} {} {}", u.id, tag(u.owner), u.strength)
+            })
+            .collect();
+        (list.join(", "), total)
+    };
+    let battles = world.battles();
+    let mut lines = vec![format!("戦闘: {} 件", battles.len())];
+    for b in battles {
+        let (att, s_att) = side(&b.attackers);
+        let (def, s_def) = side(&b.defenders);
+        lines.push(format!(
+            "  戦闘 {} @ {} (tick {} から {} tick)",
+            b.id,
+            province(b.province),
+            b.start_tick,
+            world.clock().tick.saturating_sub(b.start_tick)
+        ));
+        lines.push(format!("    攻撃側 (計 {s_att}): {att}"));
+        lines.push(format!("    防御側 (計 {s_def}): {def}"));
     }
     lines
 }

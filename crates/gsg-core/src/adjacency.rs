@@ -4,8 +4,9 @@
 //! 重心は先頭ピクセル基準のアンラップ (整数演算のみ) で、`wrap_x` / `wrap_y` を跨ぐ
 //! プロヴィンスでも破綻しない。
 //!
-//! コストは `ceil(S * m * d)` (最小 1)、A* ヒューリスティックは `floor(S * m_min * d)` とし、
-//! 許容的かつ一貫的になる (`floor(A + B) <= ceil(A) + floor(B)` による)。
+//! コストは `ceil(S * m * d)` (最小 1) をロード時に f64 で計算して `u32` で保持する。
+//! A* ヒューリスティックはシミュレーション中に浮動小数を使わない整数演算で、ロード時に求めた
+//! 整数座標・整数の傾きから計算する (詳細は [`AdjacencyGraph::heuristic`])。
 
 use std::collections::{HashMap, HashSet};
 
@@ -16,8 +17,18 @@ use crate::types::{LoadError, ProvinceId, ProvinceKind};
 /// UV 距離 `1.0` あたりの整数コストスケール。
 pub const DIST_SCALE: f64 = 10_000.0;
 
-/// ヒューリスティックの浮動小数誤差に対する安全マージン (整数コスト単位)。
-const HEURISTIC_EPS: f64 = 1e-6;
+/// ヒューリスティック用の整数座標の尺度 (UV `1.0` = `COORD_SCALE`)。
+///
+/// `DIST_SCALE` (コスト 1 単位 = UV 1e-4) の約 105 倍細かくして、重心を整数へ丸めたときの
+/// 誤差がコスト 1 単位に対して十分小さくなるようにしている。`wrap` の周期もこの値。
+const COORD_SCALE: i64 = 1 << 20;
+
+/// 距離を `2^-SQRT_FRAC_BITS` 座標単位まで求める (整数平方根の前に `d2 << 2*SQRT_FRAC_BITS`)。
+/// `d2 <= 2 * COORD_SCALE^2 = 2^41` なので、シフト後も `2^57` 以下で `u64` に収まる。
+const SQRT_FRAC_BITS: u32 = 8;
+
+/// ヒューリスティックの傾き (コスト / 座標単位) の固定小数点の小数部ビット数。
+const SLOPE_FRAC_BITS: u32 = 32;
 
 /// 隣接エッジの種別。
 #[repr(u8)]
@@ -80,8 +91,12 @@ pub struct AdjacencyGraph {
     pub centroids: Vec<[f32; 2]>,
     pub wrap_x: bool,
     pub wrap_y: bool,
-    /// ヒューリスティックの許容性を保つ最小エッジ係数 `min(1.0, min_e multiplier)`。
-    min_cost_multiplier: f64,
+    /// ロード時に `centroids` を `COORD_SCALE` 倍して丸めた整数座標 (ヒューリスティック専用)。
+    /// 長さは `centroids` と同じで、`wrap` 軸は `[0, COORD_SCALE]` に収まる。
+    int_coords: Vec<[i64; 2]>,
+    /// ヒューリスティックの傾き (コスト / 座標単位、小数部 `SLOPE_FRAC_BITS` ビット)。
+    /// 全エッジについて一貫性の条件を満たす最大値としてロード時に決める (`heuristic` 参照)。
+    heuristic_slope: u64,
     /// `through` が指定された無向ペア `(min, max, through)` の昇順リスト (M3b では保持のみ)。
     through_provinces: Vec<(ProvinceId, ProvinceId, ProvinceId)>,
     /// `Blocked` が指定された無向ペア `(min, max)` の昇順リスト (グラフ辺には含めない)。
@@ -118,7 +133,8 @@ impl AdjacencyGraph {
             centroids: vec![[0.0, 0.0]],
             wrap_x: false,
             wrap_y: false,
-            min_cost_multiplier: 1.0,
+            int_coords: vec![[0, 0]],
+            heuristic_slope: 0,
             through_provinces: Vec::new(),
             blocked_pairs: Vec::new(),
         }
@@ -341,10 +357,12 @@ impl AdjacencyGraph {
             }
         }
 
-        let mut min_mult: f64 = 1.0;
+        let int_coords: Vec<[i64; 2]> = centroids
+            .iter()
+            .map(|c| [to_coord(c[0]), to_coord(c[1])])
+            .collect();
         let mut directed: Vec<(u16, AdjacencyEdge)> = Vec::with_capacity(undirected.len() * 2);
         for &(a, b, kind, mult) in &undirected {
-            min_mult = min_mult.min(mult);
             let d = uv_distance(
                 centroids[usize::from(a)],
                 centroids[usize::from(b)],
@@ -379,6 +397,25 @@ impl AdjacencyGraph {
             offsets[i + 1] += offsets[i];
         }
         let edges: Vec<AdjacencyEdge> = directed.into_iter().map(|(_, e)| e).collect();
+        let heuristic_slope = {
+            let mut slope = max_heuristic_slope();
+            for from in 0..n {
+                for e in &edges[offsets[from] as usize..offsets[from + 1] as usize] {
+                    let dk = scaled_distance(
+                        int_coords[from],
+                        int_coords[usize::from(e.to.0)],
+                        wrap_x,
+                        wrap_y,
+                    );
+                    slope = slope.min(edge_slope_bound(e.cost, dk));
+                }
+            }
+            if edges.is_empty() {
+                0
+            } else {
+                slope
+            }
+        };
 
         Ok(Self {
             offsets,
@@ -386,7 +423,8 @@ impl AdjacencyGraph {
             centroids,
             wrap_x,
             wrap_y,
-            min_cost_multiplier: min_mult,
+            int_coords,
+            heuristic_slope,
             through_provinces,
             blocked_pairs,
         })
@@ -497,17 +535,77 @@ impl AdjacencyGraph {
         }
     }
 
-    /// A* 用の許容的・一貫的ヒューリスティック値。
+    /// A* 用の許容的・一貫的ヒューリスティック値 (整数演算のみ)。
+    ///
+    /// `floor(slope * D(from, goal))`。`D` はロード時に整数へ丸めた重心座標 (`COORD_SCALE`) 間の
+    /// ユークリッド距離 (`wrap` 軸は周期上の最短差分) を `2^-SQRT_FRAC_BITS` 単位で切り捨てたもの、
+    /// `slope` は [`edge_slope_bound`] を全エッジで最小化した傾き。
+    ///
+    /// ## 許容性・一貫性の根拠 (丸め誤差を「引く」のではなく傾きで吸収する)
+    ///
+    /// エッジコストは f32 重心から f64 で計算した `ceil(S * m * d)` で、整数座標の距離とは最大で
+    /// 約 `sqrt(2)` 座標単位 (両端点の丸め ±0.5 × 2 軸) ずれる。ヒューリスティックから定数
+    /// (丸め誤差の上限) を引いて 0 で下止めする方式は許容性は保てるが、閉集合を再展開しない
+    /// A* が最適性を保つのに必要な**一貫性** (`h(u) <= cost(u,v) + h(v)`) を最大 1〜2 単位破りうる。
+    /// そこで傾きを、全エッジについて `ceil(slope * (Dk_e + 1)) <= cost_e` (`Dk_e` は同じ単位の
+    /// エッジ端点間距離) を満たす最大値にロード時に下げている。三角不等式
+    /// (`Dk(u,g) <= Dk(u,v) + Dk(v,g) + 1`、切り捨て 1 回ぶん) と
+    /// `floor(a + b) <= ceil(a) + floor(b)` から、全エッジで `h(u) <= cost + h(v)` が導かれる。
+    /// 一貫的で `h(goal) = 0` なら、任意の経路の実コスト以下 (許容的) でもある。
+    /// 差し引き量は結局エッジごとの丸め誤差ぶん (長さ数百座標のエッジで 1% 未満の傾きの低下) で、
+    /// 全部ロード時に整数で検証済みの値なので、実行時に差し引く定数は無い。
     #[inline]
     pub fn heuristic(&self, from: ProvinceId, goal: ProvinceId) -> u32 {
-        let d = self.centroid_uv_distance(from, goal);
-        let v = DIST_SCALE * self.min_cost_multiplier * d - HEURISTIC_EPS;
-        if v <= 0.0 {
-            0
-        } else {
-            v.floor() as u32
+        match (
+            self.int_coords.get(usize::from(from.0)),
+            self.int_coords.get(usize::from(goal.0)),
+        ) {
+            (Some(&a), Some(&b)) => {
+                let dk = scaled_distance(a, b, self.wrap_x, self.wrap_y);
+                // slope <= 2^26、dk <= 2^29 なので積は u64 に収まる。
+                let h = (self.heuristic_slope * dk) >> (SLOPE_FRAC_BITS + SQRT_FRAC_BITS);
+                u32::try_from(h).unwrap_or(u32::MAX)
+            }
+            _ => 0,
         }
     }
+}
+
+/// `f32` の正規化 UV 座標を `COORD_SCALE` 倍した整数座標へ丸める (ロード時のみ)。
+fn to_coord(v: f32) -> i64 {
+    (f64::from(v) * COORD_SCALE as f64).round() as i64
+}
+
+/// 1 軸の整数差分の絶対値。`wrap` なら周期 `COORD_SCALE` 上の最短側。
+#[inline]
+fn axis_delta(a: i64, b: i64, wrap: bool) -> i64 {
+    let d = (a - b).abs();
+    if wrap {
+        d.min(COORD_SCALE - d).max(0)
+    } else {
+        d
+    }
+}
+
+/// 整数座標間のユークリッド距離を `2^-SQRT_FRAC_BITS` 座標単位で切り捨てた値 (整数のみ)。
+#[inline]
+fn scaled_distance(a: [i64; 2], b: [i64; 2], wrap_x: bool, wrap_y: bool) -> u64 {
+    let dx = axis_delta(a[0], b[0], wrap_x).unsigned_abs();
+    let dy = axis_delta(a[1], b[1], wrap_y).unsigned_abs();
+    ((dx * dx + dy * dy) << (2 * SQRT_FRAC_BITS)).isqrt()
+}
+
+/// 傾きの上限 (乗数 `1.0` 相当、`DIST_SCALE / COORD_SCALE` コスト / 座標単位)。
+/// 全エッジの乗数が 1.0 以上でも、ヒューリスティックは従来 (`min(1.0, m_min)`) より大きくしない。
+fn max_heuristic_slope() -> u64 {
+    (((DIST_SCALE as u128) << SLOPE_FRAC_BITS) / COORD_SCALE as u128) as u64
+}
+
+/// コスト `cost`、端点間距離 `dk` (`scaled_distance` の単位) のエッジが許す傾きの最大値:
+/// `slope * (dk + 1) <= cost * 2^(SLOPE_FRAC_BITS + SQRT_FRAC_BITS)` を満たす最大の `slope`。
+fn edge_slope_bound(cost: u32, dk: u64) -> u64 {
+    let num = u128::from(cost) << (SLOPE_FRAC_BITS + SQRT_FRAC_BITS);
+    u64::try_from(num / (u128::from(dk) + 1)).unwrap_or(u64::MAX)
 }
 
 /// 正規化 UV 重心間の最短距離。
@@ -671,12 +769,13 @@ mod tests {
         assert_eq!(e13.kind, EdgeKind::Strait);
         // 逆方向にも登録されている。
         assert_eq!(nb(&g, 3), vec![1]);
-        // min_cost_multiplier が 0.5 に下がる → ヒューリスティックは 0.5 倍。
+        // 乗数 0.5 のエッジがあるので、ヒューリスティックの傾きは 0.5 倍相当まで下がる。
+        // 許容的 (実コスト以下) で、乗数 1.0 のときの値 (DIST_SCALE * d) の半分程度である。
         let d = g.centroid_uv_distance(ProvinceId(1), ProvinceId(3));
-        assert_eq!(
-            g.heuristic(ProvinceId(1), ProvinceId(3)),
-            (DIST_SCALE * 0.5 * d - HEURISTIC_EPS).floor() as u32
-        );
+        let h = g.heuristic(ProvinceId(1), ProvinceId(3));
+        assert!(h <= e13.cost, "h = {h}, cost = {}", e13.cost);
+        assert!(h <= (DIST_SCALE * 0.5 * d) as u32 + 1, "h = {h}, d = {d}");
+        assert!(f64::from(h) >= DIST_SCALE * 0.5 * d * 0.9, "h = {h}, d = {d}");
     }
 
     #[test]
@@ -745,6 +844,107 @@ mod tests {
             }
             assert_eq!(g.heuristic(ProvinceId(goal), ProvinceId(goal)), 0);
         }
+    }
+
+    /// 始点から全頂点への最短コスト (Dijkstra、テスト用)。
+    fn shortest_costs(g: &AdjacencyGraph, start: u16) -> Vec<u32> {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        let mut dist = vec![u32::MAX; g.num_provinces()];
+        let mut heap = BinaryHeap::new();
+        dist[usize::from(start)] = 0;
+        heap.push(Reverse((0u32, start)));
+        while let Some(Reverse((d, u))) = heap.pop() {
+            if d > dist[usize::from(u)] {
+                continue;
+            }
+            for e in g.neighbors(ProvinceId(u)) {
+                let nd = d + e.cost;
+                if nd < dist[usize::from(e.to.0)] {
+                    dist[usize::from(e.to.0)] = nd;
+                    heap.push(Reverse((nd, e.to.0)));
+                }
+            }
+        }
+        dist
+    }
+
+    /// 全頂点組で `h <= 最短コスト` (許容性) と、全エッジ・全ゴールで一貫性を検証する。
+    fn assert_heuristic_admissible_and_consistent(g: &AdjacencyGraph) {
+        let n = g.num_provinces() as u16;
+        for goal in 1..n {
+            assert_eq!(g.heuristic(ProvinceId(goal), ProvinceId(goal)), 0);
+            for u in 1..n {
+                let hu = g.heuristic(ProvinceId(u), ProvinceId(goal));
+                for e in g.neighbors(ProvinceId(u)) {
+                    let hv = g.heuristic(e.to, ProvinceId(goal));
+                    assert!(hu <= e.cost + hv, "u={u} v={} goal={goal}", e.to.0);
+                }
+            }
+        }
+        for s in 1..n {
+            let dist = shortest_costs(g, s);
+            for t in 1..n {
+                let h = g.heuristic(ProvinceId(s), ProvinceId(t));
+                assert!(h <= dist[usize::from(t)], "h({s},{t}) = {h} > {}", dist[usize::from(t)]);
+            }
+        }
+    }
+
+    #[test]
+    fn heuristic_is_admissible_on_wrap_x_ring_and_cylinder() {
+        // 継ぎ目を跨ぐ最短差分が整数でも効く: 1 x 24 のリング (wrap_x のみ)。
+        let ring: Vec<u16> = (1..=24).collect();
+        let g = AdjacencyGraph::build(25, 24, 1, true, false, &ring, &[]).unwrap();
+        assert_heuristic_admissible_and_consistent(&g);
+        // 継ぎ目の反対側 (最も遠い 12 ホップ) でも、継ぎ目経由の近い側を過大評価しない。
+        let h_near = g.heuristic(ProvinceId(1), ProvinceId(24));
+        assert!(h_near <= g.neighbors(ProvinceId(1)).iter().find(|e| e.to.0 == 24).unwrap().cost);
+        assert!(g.heuristic(ProvinceId(1), ProvinceId(13)) > 10 * h_near.max(1));
+
+        // 不均一な形 (幅 1〜3 のプロヴィンスが混在する wrap_x の帯 6 x 3)。
+        let strip = [
+            1, 1, 2, 3, 3, 3, //
+            4, 5, 5, 6, 6, 6, //
+            7, 8, 9, 9, 10, 10,
+        ];
+        let g = AdjacencyGraph::build(11, 6, 3, true, false, &strip, &[]).unwrap();
+        assert_heuristic_admissible_and_consistent(&g);
+
+        // wrap_x + wrap_y (トーラス) と、海峡 (乗数 1.5) / 運河 (乗数 0.25) を含む場合。
+        let torus: Vec<u16> = (1..=48).collect();
+        let extra = [
+            entry(1, 30, EdgeKind::Strait),
+            AdjacencyEntry {
+                from: 5,
+                to: 44,
+                kind: EdgeKind::Canal,
+                cost_multiplier: Some(0.25),
+                through: None,
+            },
+        ];
+        let g = AdjacencyGraph::build(49, 8, 6, true, true, &torus, &extra).unwrap();
+        assert_heuristic_admissible_and_consistent(&g);
+    }
+
+    #[test]
+    fn heuristic_uses_only_integer_state_and_is_stable_across_builds() {
+        // 同じ入力なら傾きも座標も完全に同一 (決定論)。
+        let grid: Vec<u16> = (1..=60).collect();
+        let a = AdjacencyGraph::build(61, 10, 6, true, false, &grid, &[]).unwrap();
+        let b = AdjacencyGraph::build(61, 10, 6, true, false, &grid, &[]).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.int_coords.len(), a.centroids.len());
+        // 整数座標は重心を COORD_SCALE 倍して丸めた値で、wrap 軸は周期内に収まる。
+        for (c, q) in a.centroids.iter().zip(&a.int_coords).skip(1) {
+            assert!((f64::from(c[0]) * COORD_SCALE as f64 - q[0] as f64).abs() <= 0.5 + 1e-9);
+            assert!((0..=COORD_SCALE).contains(&q[0]));
+        }
+        // 傾きは乗数 1.0 の上限 (DIST_SCALE / COORD_SCALE) を超えない。
+        assert!(a.heuristic_slope > 0 && a.heuristic_slope <= max_heuristic_slope());
+        // エッジの無いグラフは常に 0。
+        let lone = AdjacencyGraph::build(3, 3, 1, false, false, &[1, 0, 2], &[]).unwrap();
+        assert_eq!(lone.heuristic(ProvinceId(1), ProvinceId(2)), 0);
     }
 
     #[test]

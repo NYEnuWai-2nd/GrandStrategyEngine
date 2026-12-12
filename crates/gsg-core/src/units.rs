@@ -1,4 +1,4 @@
-//! ユニット・戦争状態・移動・占領 (M3b)。
+//! ユニット・戦争状態・移動・占領 (M3b)。戦闘は `combat.rs` (M3c)。
 //!
 //! - ユニットの追加・解散・移動命令・停止と、宣戦・講和は [`SimCommand`](crate::SimCommand) から
 //!   (`command.rs` が検証後にここの関数を呼ぶ)。
@@ -7,21 +7,30 @@
 //! ## tick 処理の順序と性質
 //!
 //! 1. 時計を進める (日・月イベント)。
-//! 2. ユニットを **`UnitId` 昇順** に処理する。移動中なら `progress += rules.unit_speed`。
-//!    現在地→次の行き先の辺コストに達したら、その時点で進入可否 ([`World::can_enter`]) と
-//!    敵対ユニットの有無を再判定し、入れれば 1 プロヴィンス進む (余りの進捗は持ち越す)。
-//!    **1 tick に進めるのは最大 1 プロヴィンス**。入れなければ移動を中止する。
-//! 3. 進んだユニットについて、その場で占領判定をする (解放 / 占領)。
+//! 2. 戦闘を解決する (`combat.rs`)。
+//! 3. ユニットを **`UnitId` 昇順** に処理する (戦闘の攻撃側は飛ばす)。移動中なら
+//!    `progress += rules.unit_speed`。現在地→次の行き先の辺コストに達したら、その時点で進入可否
+//!    ([`World::can_enter`]) と敵対ユニットの有無を再判定し、入れれば 1 プロヴィンス進む
+//!    (余りの進捗は持ち越す)。**1 tick に進めるのは最大 1 プロヴィンス**。進入不可なら移動を中止し、
+//!    敵対ユニットがいれば戦闘を始める (合流できなければ中止)。進んだユニットについて、その場で
+//!    占領判定をする (解放 / 占領)。
+//! 4. 日付が変わった tick なら兵力を回復する (`combat.rs`)。
 //!
 //! 同じ tick の中では ID の小さいユニットが先に動き、その結果 (占領・位置) を ID の大きい
 //! ユニットの判定が見る。例えば敵どうしが同じプロヴィンスへ同じ tick に入ろうとすると、
-//! ID の小さい方が入り、大きい方は `UnitMoveBlocked { reason: HostileUnit }` になる。
+//! ID の小さい方が入り、大きい方はそこへ攻撃をかける (戦闘になる)。
 //!
 //! ## 戦争終了処理 (講和・自動終了で共通)
 //!
 //! 当事者の陣営 (最上位 Realm とその配下) どうしの占領を所有国へ戻し、相手陣営の領内にいる
 //! ユニットの移動を `UnitMoveCancelled { reason: WarEnded }` で取り消す。陣営は宗主・所有を
 //! 変える **前** の状態で判定する (`SetParent` / `Annex` は先にこの処理をしてから付け替える)。
+//!
+//! ## 占領の正規化
+//!
+//! 「占領は戦争中の陣営間にだけ存在する」を保つため、`SetParent` / `Annex` / `MakePeace` の後に
+//! [`World::normalize_occupation`] が、戦争中でない陣営による占領を所有国へ戻す。デバッグ・
+//! シナリオ用の `SetController` / `SetOwner` では呼ばない (手動で作った占領は残る)。
 
 use crate::fixed::Fixed;
 use crate::pathfind::Pathfinder;
@@ -70,17 +79,27 @@ impl World {
 
     // ---- tick 処理 ----
 
-    /// 1 tick 分のユニット移動と占領 (`UnitId` 昇順)。
+    /// (3) 1 tick 分のユニット移動と占領 (`UnitId` 昇順)。
+    ///
+    /// 戦闘の攻撃側として参加中のユニットは移動ステップ自体を飛ばす (進捗の凍結)。次の行き先に
+    /// 敵対ユニットがいれば戦闘を始めるか合流し ([`World::engage`])、合流できなければ
+    /// `UnitMoveBlocked { HostileUnit }` で止める。
     pub(crate) fn process_units(&mut self, events: &mut Vec<WorldEvent>) {
         let speed = self.scenario.rules.unit_speed();
         for i in 0..self.units.len() {
+            if self.units[i].movement.is_none() {
+                continue;
+            }
+            let id = self.units[i].id;
+            if !self.battles.is_empty() && self.attacking_battle(id).is_some() {
+                continue;
+            }
             let unit = &mut self.units[i];
             let Some(mv) = unit.movement.as_mut() else {
                 continue;
             };
             mv.progress += speed;
-            let (id, owner, from, next, progress) =
-                (unit.id, unit.owner, unit.location, mv.path[0], mv.progress);
+            let (owner, from, next, progress) = (unit.owner, unit.location, mv.path[0], mv.progress);
 
             let cost = self
                 .adjacency
@@ -97,6 +116,10 @@ impl World {
             let blocked = if cost.is_none() || !self.can_enter(owner, next) {
                 Some(MoveBlockReason::CannotEnter)
             } else if self.has_hostile_unit(owner, next) {
+                let edge = Fixed::from_int(i64::from(cost.unwrap_or(0)));
+                if self.engage(i, next, edge, events) {
+                    continue;
+                }
                 Some(MoveBlockReason::HostileUnit)
             } else {
                 None
@@ -131,7 +154,14 @@ impl World {
                 from,
                 to: next,
             });
+            if !self.battles.is_empty() {
+                // 防御側として戦場を離れたら戦闘から抜ける。
+                self.leave_defending(id, from, events);
+            }
             self.occupy(owner, next, events);
+            if !self.battles.is_empty() {
+                self.join_defender_on_arrival(id, events);
+            }
             if arrived {
                 events.push(WorldEvent::UnitArrived { unit: id, at: next });
             }
@@ -185,10 +215,12 @@ impl World {
     }
 
     /// 検証なしでユニットを末尾に追加して採番する (ロード時の初期配置と `SpawnUnit` から)。
+    /// `strength` が `None` なら `rules.unit_max_strength`。
     pub(crate) fn push_unit(
         &mut self,
         owner: RealmId,
         province: ProvinceId,
+        strength: Option<Fixed>,
     ) -> Result<UnitId, CommandError> {
         let id = UnitId(self.next_unit_id);
         self.next_unit_id = self
@@ -201,6 +233,7 @@ impl World {
             owner,
             location: province,
             movement: None,
+            strength: strength.unwrap_or_else(|| self.scenario.rules.unit_max_strength()),
         });
         Ok(id)
     }
@@ -213,18 +246,21 @@ impl World {
     ) -> Result<(String, Vec<WorldEvent>), CommandError> {
         self.check_realm(owner)?;
         self.check_province(province)?;
-        let id = self.push_unit(owner, province)?;
+        let id = self.push_unit(owner, province, None)?;
+        let mut events = vec![WorldEvent::UnitSpawned {
+            unit: id,
+            owner,
+            province,
+        }];
+        // 戦闘中のプロヴィンスに攻撃側の敵として配置されたら防御側に加わる。
+        self.join_defender_on_arrival(id, &mut events);
         Ok((
             format!(
                 "{} を {} に配置しました",
                 self.unit_label(id),
                 self.province_label(province)
             ),
-            vec![WorldEvent::UnitSpawned {
-                unit: id,
-                owner,
-                province,
-            }],
+            events,
         ))
     }
 
@@ -232,13 +268,14 @@ impl World {
         &mut self,
         unit: UnitId,
     ) -> Result<(String, Vec<WorldEvent>), CommandError> {
-        let idx = self.check_unit(unit)?;
+        self.check_unit(unit)?;
         let label = self.unit_label(unit);
-        self.units.remove(idx);
-        Ok((
-            format!("{label} を解散しました"),
-            vec![WorldEvent::UnitDisbanded { unit }],
-        ))
+        let mut events = vec![WorldEvent::UnitDisbanded { unit }];
+        self.remove_from_all_battles(unit, None, &mut events);
+        if let Some(idx) = self.unit_index(unit) {
+            self.units.remove(idx);
+        }
+        Ok((format!("{label} を解散しました"), events))
     }
 
     pub(crate) fn cmd_stop_unit(
@@ -247,12 +284,14 @@ impl World {
     ) -> Result<(String, Vec<WorldEvent>), CommandError> {
         let idx = self.check_unit(unit)?;
         if self.units[idx].movement.take().is_some() {
+            let mut events = vec![WorldEvent::UnitMoveCancelled {
+                unit,
+                reason: MoveCancelReason::Ordered,
+            }];
+            self.leave_attacking(unit, &mut events);
             Ok((
                 format!("{} の移動を中止しました", self.unit_label(unit)),
-                vec![WorldEvent::UnitMoveCancelled {
-                    unit,
-                    reason: MoveCancelReason::Ordered,
-                }],
+                events,
             ))
         } else {
             Ok((
@@ -296,10 +335,23 @@ impl World {
             _ => Fixed::ZERO,
         };
         let count = steps.len();
+        let first = steps.first().copied();
         self.units[idx].movement = Some(Movement {
             path: steps,
             progress,
         });
+        let mut events = vec![WorldEvent::UnitMoveOrdered {
+            unit,
+            to,
+            steps: count,
+        }];
+        // 攻撃側が別の行き先へ向かうよう命令されたら戦闘から抜ける。
+        if self
+            .attacking_battle(unit)
+            .is_some_and(|b| Some(b.province) != first)
+        {
+            self.leave_attacking(unit, &mut events);
+        }
         Ok((
             format!(
                 "{} を {} へ移動させます ({} プロヴィンス、経路コスト {})",
@@ -308,11 +360,7 @@ impl World {
                 count,
                 path.total_cost
             ),
-            vec![WorldEvent::UnitMoveOrdered {
-                unit,
-                to,
-                steps: count,
-            }],
+            events,
         ))
     }
 
@@ -356,14 +404,25 @@ impl World {
             return Err(CommandError::NotAtWar { a: key.0, b: key.1 });
         }
         let mut events = Vec::new();
-        let (restored, cancelled) = self.end_war(key, &mut events);
+        let (mut restored, mut cancelled) = self.end_war(key, &mut events);
+        let (norm_restored, norm_cancelled) = self.normalize_occupation(&mut events);
+        restored += norm_restored;
+        cancelled += norm_cancelled;
+        self.prune_battles(&mut events);
+        let (expelled, stranded_disbanded) = self.expel_stranded_units(&mut events);
         Ok((
             format!(
-                "{} と {} が講和しました (占領解除 {} / 移動取消 {})",
+                "{} と {} が講和しました (占領解除 {} / 移動取消 {} / 追放 {}{})",
                 self.realm_label(key.0),
                 self.realm_label(key.1),
                 restored,
-                cancelled
+                cancelled,
+                expelled,
+                if stranded_disbanded > 0 {
+                    format!(" / 行き場なく解散 {stranded_disbanded}")
+                } else {
+                    String::new()
+                }
             ),
             events,
         ))
@@ -386,6 +445,149 @@ impl World {
             self.end_war(key, events);
         }
         keys.len()
+    }
+
+    /// 占領の正規化: 陸プロヴィンスで `controller != owner` かつ controller の陣営と owner の陣営が
+    /// 戦争中でない (同じ陣営を含む) ものを `controller = owner` に戻し、`ProvinceControllerChanged`
+    /// を `ProvinceId` 昇順に積む。続けて、中立になった土地にいる、所有国と別の陣営のユニットの移動を
+    /// `UnitMoveCancelled { reason: SideChanged }` で取り消す (`UnitId` 昇順)。
+    /// 戻り値は (占領を戻したプロヴィンス数, 移動を取り消したユニット数)。
+    ///
+    /// 宗主・所有の変更 **後** に呼ぶ (陣営は現在の `top_realm` で判定する)。傀儡の独立化や併合で
+    /// 戦争をしていない陣営どうしの占領が残るのを防ぐ。`SetController` / `SetOwner` からは呼ばない。
+    ///
+    /// 取り消しの理由を `WarEnded` と分けるのは、`SetParent` / `Annex` では戦争が終わるのではなく
+    /// 陣営の側が変わったから。UI は「戦争終了」と区別して表示できる。
+    pub(crate) fn normalize_occupation(&mut self, events: &mut Vec<WorldEvent>) -> (usize, usize) {
+        let tops = self.top_realm_table();
+        let top = |id: RealmId| Self::top_of(&tops, id);
+        let mut neutralized: Vec<ProvinceId> = Vec::new();
+        for i in 0..self.provinces.len() {
+            let p = &self.provinces[i];
+            if p.kind != ProvinceKind::Land {
+                continue;
+            }
+            let Some(controller) = p.controller else {
+                continue;
+            };
+            let owner = self.province_owner(p.id);
+            if controller == owner {
+                continue;
+            }
+            let (tc, to) = (top(controller), top(owner));
+            let key = if tc <= to { (tc, to) } else { (to, tc) };
+            if tc != to && self.wars.contains(&key) {
+                continue;
+            }
+            let id = p.id;
+            self.provinces[i].controller = Some(owner);
+            neutralized.push(id);
+            events.push(WorldEvent::ProvinceControllerChanged {
+                province: id,
+                old_controller: controller,
+                new_controller: owner,
+            });
+        }
+        if neutralized.is_empty() {
+            return (0, 0);
+        }
+        self.lookup_dirty = true;
+
+        let mut cancelled = 0;
+        for i in 0..self.units.len() {
+            let u = &self.units[i];
+            if u.movement.is_none() || neutralized.binary_search(&u.location).is_err() {
+                continue;
+            }
+            if top(u.owner) == top(self.province_owner(u.location)) {
+                continue; // 自陣営の領内にいるので影響なし
+            }
+            let id = u.id;
+            self.units[i].movement = None;
+            cancelled += 1;
+            events.push(WorldEvent::UnitMoveCancelled {
+                unit: id,
+                reason: MoveCancelReason::SideChanged,
+            });
+        }
+        (neutralized.len(), cancelled)
+    }
+
+    /// 取り残されたユニットの追放: 現在地に入れない (戦争中でない他陣営が支配する) ユニットを、
+    /// 最寄りの「入れて敵対ユニットのいない」陸プロヴィンスへ即座に移す (`UnitExpelled`)。
+    /// 行き先が無ければ解散する (`UnitDisbanded`)。講和・`SetParent`・`Annex` の後処理の最後に呼ぶ。
+    ///
+    /// - ユニットは `UnitId` 昇順に処理する (先に移ったユニットは後の判定の敵対ユニットに数えられる)。
+    /// - 最寄りは辺コストの最短距離 (Dijkstra)。途中は所有・支配に関係なく通行可能な陸地を通ってよい
+    ///   (経路をたどるのではなく即時移動なので、通過する土地の陣営は問わない)。
+    /// - 同じ距離なら `ProvinceId` の小さい方。距離は整数、ヒープは `(距離, ID)` の最小順なので決定的。
+    ///
+    /// 戻り値は (追放したユニット数, 解散したユニット数)。
+    pub(crate) fn expel_stranded_units(&mut self, events: &mut Vec<WorldEvent>) -> (usize, usize) {
+        let stranded: Vec<(UnitId, RealmId, ProvinceId)> = self
+            .units
+            .iter()
+            .filter(|u| !self.can_enter(u.owner, u.location))
+            .map(|u| (u.id, u.owner, u.location))
+            .collect();
+        let (mut expelled, mut disbanded) = (0, 0);
+        for (id, owner, from) in stranded {
+            self.remove_from_all_battles(id, None, events);
+            match self.nearest_enterable(owner, from) {
+                Some(to) => {
+                    let idx = self.units.iter().position(|u| u.id == id).expect("unit exists");
+                    self.units[idx].location = to;
+                    self.units[idx].movement = None;
+                    expelled += 1;
+                    events.push(WorldEvent::UnitExpelled { unit: id, from, to });
+                }
+                None => {
+                    self.units.retain(|u| u.id != id);
+                    disbanded += 1;
+                    events.push(WorldEvent::UnitDisbanded { unit: id });
+                }
+            }
+        }
+        (expelled, disbanded)
+    }
+
+    /// `from` から最も近い、`owner` が入れて敵対ユニットのいない陸プロヴィンス (`from` 自身を除く)。
+    fn nearest_enterable(&self, owner: RealmId, from: ProvinceId) -> Option<ProvinceId> {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        let graph = self.adjacency();
+        let n = graph.num_provinces();
+        if usize::from(from.0) >= n {
+            return None;
+        }
+        let mut dist = vec![u64::MAX; n];
+        let mut heap = BinaryHeap::new();
+        dist[usize::from(from.0)] = 0;
+        heap.push(Reverse((0u64, from.0)));
+        while let Some(Reverse((d, u))) = heap.pop() {
+            if d > dist[usize::from(u)] {
+                continue;
+            }
+            let p = ProvinceId(u);
+            if p != from && self.can_enter(owner, p) && !self.has_hostile_unit(owner, p) {
+                return Some(p);
+            }
+            for e in graph.neighbors(p) {
+                let passable = self
+                    .province(e.to)
+                    .is_some_and(|q| q.kind.is_land_passable());
+                if !passable {
+                    continue;
+                }
+                let nd = d + u64::from(e.cost);
+                let slot = &mut dist[usize::from(e.to.0)];
+                if nd < *slot {
+                    *slot = nd;
+                    heap.push(Reverse((nd, e.to.0)));
+                }
+            }
+        }
+        None
     }
 
     /// 戦争終了処理 (講和・自動終了で共通)。戻り値は (占領を戻したプロヴィンス数, 移動を取り消したユニット数)。
@@ -458,10 +660,13 @@ impl World {
                 });
             }
         }
+
+        // 3. 戦争中でなくなった陣営どうしの戦闘を損害なしで終了する (攻撃側の移動は 2. のとおり)。
+        self.prune_battles(events);
         (restored, cancelled)
     }
 }
 
 #[cfg(test)]
 #[path = "units_tests.rs"]
-mod tests;
+pub(crate) mod tests;

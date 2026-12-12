@@ -17,6 +17,8 @@
 //! - `move <unit_id> <province_id>` / `stop <unit_id>` / `disband <unit_id>` (ユニット操作)
 //! - `war <tag> <tag>` / `peace <tag> <tag>` (宣戦・講和)
 //! - `units [realm_tag]` (問い合わせ: ユニット一覧)
+//! - `battles` (問い合わせ: 進行中の戦闘の一覧)
+//! - `setstrength <unit_id> <value>` / `set_strength` (デバッグ: 兵力の設定)
 //!
 //! コマンド名・国タグは大文字小文字を区別しない。
 
@@ -44,6 +46,8 @@ pub enum Query {
     Hash,
     /// `units [realm_tag]`: ユニット一覧 (省略時は全ユニット。指定時はその Realm が直接所有するもの)。
     Units(Option<RealmId>),
+    /// `battles`: 進行中の戦闘の一覧。
+    Battles,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +62,7 @@ pub enum ConsoleAction {
 const COMMAND_NAMES: &[&str] = &[
     "adj",
     "annex",
+    "battles",
     "disband",
     "hash",
     "info",
@@ -67,6 +72,7 @@ const COMMAND_NAMES: &[&str] = &[
     "setcontroller",
     "setowner",
     "setparent",
+    "setstrength",
     "spawn",
     "stop",
     "units",
@@ -96,6 +102,8 @@ fn canonical_command(name: &str) -> Option<&'static str> {
         "war" => Some("war"),
         "peace" => Some("peace"),
         "units" => Some("units"),
+        "battles" => Some("battles"),
+        "setstrength" | "set_strength" => Some("setstrength"),
         _ => None,
     }
 }
@@ -119,7 +127,7 @@ fn arg_kind(command: &str, idx: usize) -> Option<ArgKind> {
         ("setcontroller", 0) | ("info", 0) | ("adj", 0) | ("spawn" | "move", 1) => {
             Some(ArgKind::ProvinceId)
         }
-        ("move" | "stop" | "disband", 0) => Some(ArgKind::Unit),
+        ("move" | "stop" | "disband" | "setstrength", 0) => Some(ArgKind::Unit),
         _ => None,
     }
 }
@@ -145,7 +153,10 @@ pub fn help_text() -> &'static str {
      \x20 disband <unit_id>                   ユニットを解散 / disband a unit\n\
      \x20 war <TAG> <TAG>                     宣戦 (最上位陣営どうし) / declare war\n\
      \x20 peace <TAG> <TAG>                   講和 (占領を解除) / make peace\n\
-     \x20 units [TAG]                         ユニット一覧 / list units\n\
+     \x20 units [TAG]                         ユニット一覧 (兵力つき) / list units\n\
+     \x20 battles                             進行中の戦闘の一覧 / list ongoing battles\n\
+     \x20 setstrength <unit_id> <value>       兵力を設定 (デバッグ) / set unit strength\n\
+     \x20   (alias: set_strength)\n\
      \n\
      例 / Examples:\n\
      \x20 setowner 6 EJP\n\
@@ -384,6 +395,23 @@ pub fn parse_console_line(world: &World, input: &str) -> Result<ConsoleAction, P
                 )?)))),
             }
         }
+        "battles" => {
+            expect_max(command, &args, 0)?;
+            Ok(ConsoleAction::Query(Query::Battles))
+        }
+        "setstrength" => {
+            expect_max(command, &args, 2)?;
+            let unit = unit_arg(command, &args, world)?;
+            let value = arg(command, &args, 1, "value")?;
+            let strength = value
+                .parse::<crate::fixed::Fixed>()
+                .map_err(|_| ParseError::InvalidNumber {
+                    command: command.to_string(),
+                    argument: "value",
+                    value: value.to_string(),
+                })?;
+            Ok(ConsoleAction::Sim(SimCommand::SetStrength { unit, strength }))
+        }
         _ => unreachable!("canonical_command returned an unknown command: {command}"),
     }
 }
@@ -612,13 +640,14 @@ mod tests {
         assert_eq!(
             autocomplete_candidates(&w, ""),
             vec![
-                "adj", "annex", "disband", "hash", "info", "move", "path", "peace",
-                "setcontroller", "setowner", "setparent", "spawn", "stop", "units", "war"
+                "adj", "annex", "battles", "disband", "hash", "info", "move", "path", "peace",
+                "setcontroller", "setowner", "setparent", "setstrength", "spawn", "stop", "units",
+                "war"
             ]
         );
         assert_eq!(
             autocomplete_candidates(&w, "se"),
-            vec!["setcontroller", "setowner", "setparent"]
+            vec!["setcontroller", "setowner", "setparent", "setstrength"]
         );
         assert_eq!(
             autocomplete_candidates(&w, "set_owner 1 b"),
@@ -831,6 +860,42 @@ mod tests {
         assert!(matches!(err("disband 1 2"), ParseError::TooManyArguments { .. }));
         assert!(matches!(err("units AAA BBB"), ParseError::TooManyArguments { .. }));
         for c in ["spawn <TAG> <province_id>", "move <unit_id> <province_id>", "war <TAG> <TAG>", "units [TAG]"] {
+            assert!(help_text().contains(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn parses_battles_and_setstrength() {
+        let mut w = sample_world();
+        w.apply_command(SimCommand::SpawnUnit {
+            owner: RealmId(1),
+            province: ProvinceId(1),
+        })
+        .unwrap();
+        assert_eq!(parse_console_line(&w, "battles").unwrap(), ConsoleAction::Query(Query::Battles));
+        assert!(matches!(
+            parse_console_line(&w, "battles 1"),
+            Err(ParseError::TooManyArguments { .. })
+        ));
+        assert_eq!(
+            parse_console_line(&w, "setstrength 1 42.5").unwrap(),
+            sim(SimCommand::SetStrength { unit: UnitId(1), strength: crate::Fixed::from_milli(42_500) })
+        );
+        assert_eq!(
+            parse_console_line(&w, "set_strength 1 7").unwrap(),
+            sim(SimCommand::SetStrength { unit: UnitId(1), strength: crate::Fixed::from_int(7) })
+        );
+        assert!(matches!(
+            parse_console_line(&w, "setstrength 1 abc"),
+            Err(ParseError::InvalidNumber { argument: "value", .. })
+        ));
+        assert!(matches!(
+            parse_console_line(&w, "setstrength 1"),
+            Err(ParseError::MissingArgument { .. })
+        ));
+        assert_eq!(parse_console_line(&w, "setstrength 9 1").unwrap_err(), ParseError::UnknownUnit(UnitId(9)));
+        assert_eq!(autocomplete_candidates(&w, "setstrength "), vec!["setstrength 1"]);
+        for c in ["battles", "setstrength <unit_id> <value>"] {
             assert!(help_text().contains(c), "{c}");
         }
     }

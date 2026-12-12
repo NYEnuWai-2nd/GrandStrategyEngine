@@ -14,12 +14,12 @@ use crate::world::World;
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-const AAA: RealmId = RealmId(1);
-const BBB: RealmId = RealmId(2);
-const CCC: RealmId = RealmId(3);
-const DDD: RealmId = RealmId(4);
+pub(crate) const AAA: RealmId = RealmId(1);
+pub(crate) const BBB: RealmId = RealmId(2);
+pub(crate) const CCC: RealmId = RealmId(3);
+pub(crate) const DDD: RealmId = RealmId(4);
 
-fn p(id: u16) -> ProvinceId {
+pub(crate) fn p(id: u16) -> ProvinceId {
     ProvinceId(id)
 }
 
@@ -31,7 +31,7 @@ fn p(id: u16) -> ProvinceId {
 /// ```
 /// 横に隣り合う陸の辺コストは 1250 (UV 距離 1/8 × 10000)。
 /// 既定の `rules.unit_speed = 500` では 1 辺目は 3 tick (余り 250)、2 辺目は 2 tick で渡れる。
-fn write_strip(scenario: Option<&str>, units: Option<&str>) -> PathBuf {
+pub(crate) fn write_strip(scenario: Option<&str>, units: Option<&str>) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!("gsg_units_test_{}_{}", std::process::id(), n));
     let _ = std::fs::remove_dir_all(&dir);
@@ -83,49 +83,49 @@ fn write_strip(scenario: Option<&str>, units: Option<&str>) -> PathBuf {
     dir
 }
 
-fn strip() -> World {
+pub(crate) fn strip() -> World {
     World::load_from_dir(write_strip(None, None)).unwrap()
 }
 
-fn load(scenario: Option<&str>, units: Option<&str>) -> World {
+pub(crate) fn load(scenario: Option<&str>, units: Option<&str>) -> World {
     World::load_from_dir(write_strip(scenario, units)).unwrap()
 }
 
-fn apply(w: &mut World, cmd: SimCommand) -> Vec<WorldEvent> {
+pub(crate) fn apply(w: &mut World, cmd: SimCommand) -> Vec<WorldEvent> {
     w.apply_command(cmd).unwrap().events
 }
 
-fn spawn(w: &mut World, owner: RealmId, at: u16) -> UnitId {
+pub(crate) fn spawn(w: &mut World, owner: RealmId, at: u16) -> UnitId {
     apply(w, SimCommand::SpawnUnit { owner, province: p(at) });
     w.units().last().unwrap().id
 }
 
-fn mv(w: &mut World, unit: UnitId, to: u16) -> Result<Vec<WorldEvent>, CommandError> {
+pub(crate) fn mv(w: &mut World, unit: UnitId, to: u16) -> Result<Vec<WorldEvent>, CommandError> {
     w.apply_command(SimCommand::MoveUnit { unit, to: p(to) })
         .map(|r| r.events)
 }
 
-fn war(w: &mut World, a: RealmId, b: RealmId) {
+pub(crate) fn war(w: &mut World, a: RealmId, b: RealmId) {
     apply(w, SimCommand::DeclareWar { a, b });
 }
 
-fn set_parent(w: &mut World, realm: RealmId, parent: Option<RealmId>) -> Vec<WorldEvent> {
+pub(crate) fn set_parent(w: &mut World, realm: RealmId, parent: Option<RealmId>) -> Vec<WorldEvent> {
     apply(w, SimCommand::SetParent { realm, parent })
 }
 
-fn loc(w: &World, unit: UnitId) -> ProvinceId {
+pub(crate) fn loc(w: &World, unit: UnitId) -> ProvinceId {
     w.unit(unit).unwrap().location
 }
 
-fn moving(w: &World, unit: UnitId) -> bool {
+pub(crate) fn moving(w: &World, unit: UnitId) -> bool {
     w.unit(unit).unwrap().movement.is_some()
 }
 
-fn progress(w: &World, unit: UnitId) -> Fixed {
+pub(crate) fn progress(w: &World, unit: UnitId) -> Fixed {
     w.unit(unit).unwrap().movement.as_ref().unwrap().progress
 }
 
-fn controller(w: &World, id: u16) -> RealmId {
+pub(crate) fn controller(w: &World, id: u16) -> RealmId {
     w.provinces[usize::from(id)].controller.unwrap()
 }
 
@@ -139,7 +139,7 @@ fn hatched(w: &World) -> Vec<u16> {
         .collect()
 }
 
-fn step_until_idle(w: &mut World, max: u32) -> Vec<WorldEvent> {
+pub(crate) fn step_until_idle(w: &mut World, max: u32) -> Vec<WorldEvent> {
     let mut events = Vec::new();
     for _ in 0..max {
         if w.units().iter().all(|u| u.movement.is_none()) {
@@ -345,24 +345,26 @@ fn move_to_current_location_and_stop_cancel_movement() {
 }
 
 #[test]
-fn hostile_unit_blocks_entry_but_non_hostile_does_not() {
+fn hostile_unit_starts_battle_but_non_hostile_does_not() {
+    // M3c: 敵対ユニットのいるプロヴィンスへ進もうとすると (止まる代わりに) 戦闘になる。
     let mut w = strip();
     war(&mut w, AAA, BBB);
     let a = spawn(&mut w, AAA, 3);
     let b = spawn(&mut w, BBB, 4);
     spawn(&mut w, CCC, 2); // 中立 CCC のユニットが AAA 領 P2 にいる
     mv(&mut w, a, 5).unwrap();
-    let ev = step_until_idle(&mut w, 10);
-    assert!(ev.contains(&WorldEvent::UnitMoveBlocked {
-        unit: a,
-        at: p(3),
-        next: p(4),
-        reason: MoveBlockReason::HostileUnit,
-    }));
+    let mut ev = Vec::new();
+    for _ in 0..10 {
+        ev.extend(w.step());
+    }
+    assert!(ev.iter().any(|e| matches!(e, WorldEvent::BattleStarted { province, .. } if *province == p(4))));
+    assert!(!ev.iter().any(|e| matches!(e, WorldEvent::UnitMoveBlocked { .. })));
     assert_eq!(loc(&w, a), p(3));
-    assert!(!moving(&w, a));
-    // B が去れば入れる。中立・同陣営のユニットは妨げない。
+    assert!(moving(&w, a), "攻撃側は移動を保持したまま留まる");
+    // B が去れば (戦闘は攻撃側の勝ちで終わり) 入れる。中立・同陣営のユニットは妨げない。
     apply(&mut w, SimCommand::DisbandUnit { unit: b });
+    assert!(w.battles().is_empty());
+    apply(&mut w, SimCommand::StopUnit { unit: a });
     let d = spawn(&mut w, AAA, 3);
     mv(&mut w, d, 1).unwrap();
     mv(&mut w, a, 4).unwrap();
@@ -513,11 +515,17 @@ fn set_parent_ends_wars_of_the_new_puppet_and_restores_occupation() {
         ]
     );
     assert!(r.events.contains(&cancelled(a, MoveCancelReason::WarEnded)));
-    assert!(matches!(r.events.last(), Some(WorldEvent::RealmParentChanged { .. })));
+    assert!(r.events.iter().any(|e| matches!(e, WorldEvent::RealmParentChanged { .. })));
+    // BBB 領 P4 に取り残された AAA のユニットは、最寄りの AAA 領 P3 へ追放される。
+    assert_eq!(
+        r.events.last(),
+        Some(&WorldEvent::UnitExpelled { unit: a, from: p(4), to: p(3) })
+    );
+    assert_eq!(loc(&w, a), p(3));
     assert!(r.message.contains("自動終了"), "{}", r.message);
     assert!(w.wars().is_empty());
     assert!(hatched(&w).is_empty(), "占領斜線が残らない");
-    // 自国領へは戻れる。
+    // 自国領内は引き続き移動できる。
     mv(&mut w, a, 1).unwrap();
     step_until_idle(&mut w, 30);
     assert_eq!(loc(&w, a), p(1));
@@ -598,26 +606,31 @@ fn step_n_matches_repeated_step_with_units() {
     assert_eq!(one.state_hash(), bulk.state_hash());
     assert!(ev1
         .iter()
-        .any(|e| matches!(e, WorldEvent::UnitMoveBlocked { .. })));
+        .any(|e| matches!(e, WorldEvent::BattleStarted { .. })));
 }
 
 #[test]
 fn same_tick_moves_are_resolved_in_unit_id_order() {
-    // 敵どうしが同じ tick に同じ空きプロヴィンス P4 へ入ろうとする: ID の小さい方が入る。
+    // 敵どうしが同じ tick に同じ空きプロヴィンス P4 へ入ろうとする: ID の小さい方が入り、
+    // 大きい方はそこへ攻撃をかける (M3c: 戦闘になる)。
     let mut w = strip();
     war(&mut w, AAA, BBB);
     let a = spawn(&mut w, AAA, 3);
     let b = spawn(&mut w, BBB, 5);
     mv(&mut w, a, 4).unwrap();
     mv(&mut w, b, 4).unwrap();
-    let ev = step_until_idle(&mut w, 10);
+    let mut ev = Vec::new();
+    for _ in 0..3 {
+        ev.extend(w.step());
+    }
     assert_eq!(loc(&w, a), p(4));
     assert_eq!(loc(&w, b), p(5));
-    assert!(ev.contains(&WorldEvent::UnitMoveBlocked {
+    let battle = w.battle_at(p(4)).expect("b が a に攻撃をかける");
+    assert_eq!((battle.attackers.clone(), battle.defenders.clone()), (vec![b], vec![a]));
+    assert!(ev.contains(&WorldEvent::UnitJoinedBattle {
+        battle: battle.id,
         unit: b,
-        at: p(5),
-        next: p(4),
-        reason: MoveBlockReason::HostileUnit,
+        side: crate::types::BattleSide::Attacker,
     }));
 }
 
@@ -694,7 +707,7 @@ fn state_hash_covers_units_movement_and_wars() {
     apply(&mut w, SimCommand::MakePeace { a: AAA, b: BBB });
     apply(&mut w, SimCommand::DisbandUnit { unit: u });
     assert_ne!(w.state_hash(), h0);
-    assert_eq!(crate::STATE_HASH_VERSION, 2);
+    assert_eq!(crate::STATE_HASH_VERSION, 3);
 }
 
 #[test]
@@ -813,4 +826,198 @@ fn annex_disbands_only_the_target_units() {
             WorldEvent::UnitDisbanded { unit: b2 }
         ]
     );
+}
+
+// ---- 占領の正規化 (M3c Step 1) ----
+
+fn changed(province: u16, old: RealmId, new: RealmId) -> WorldEvent {
+    WorldEvent::ProvinceControllerChanged {
+        province: p(province),
+        old_controller: old,
+        new_controller: new,
+    }
+}
+
+#[test]
+fn independence_of_a_puppet_restores_occupation_it_held_for_its_old_camp() {
+    let mut w = strip();
+    set_parent(&mut w, CCC, Some(AAA)); // CCC は AAA の傀儡
+    war(&mut w, AAA, BBB);
+    // 傀儡 CCC のユニットが BBB 領 P6 を占領し、更に P4 へ向かって移動中。
+    let c = spawn(&mut w, CCC, 7);
+    mv(&mut w, c, 4).unwrap();
+    for _ in 0..3 {
+        w.step();
+    }
+    assert_eq!((loc(&w, c), controller(&w, 6)), (p(6), CCC));
+    assert!(moving(&w, c));
+    // AAA 自身の占領 (P4) は、独立後も AAA-BBB 戦争が続くので残る。
+    w.provinces[4].controller = Some(AAA);
+    assert_eq!(hatched(&w), vec![4, 6]);
+
+    w.lookup_dirty = false;
+    let r = w
+        .apply_command(SimCommand::SetParent { realm: CCC, parent: None })
+        .unwrap();
+    assert_eq!(controller(&w, 6), BBB, "戦争中でなくなった占領は所有国へ戻る");
+    assert_eq!(controller(&w, 4), AAA, "戦争中の陣営の占領は残る");
+    assert!(w.lookup_dirty);
+    assert_eq!(hatched(&w), vec![4]);
+    assert_eq!(
+        &r.events[r.events.len() - 3..],
+        &[
+            changed(6, CCC, BBB),
+            cancelled(c, MoveCancelReason::SideChanged),
+            WorldEvent::UnitExpelled { unit: c, from: p(6), to: p(7) },
+        ]
+    );
+    assert!(r.message.contains("中立化"), "{}", r.message);
+    assert!(!moving(&w, c));
+    // 中立になった BBB 領に取り残されたユニットは、最寄りの CCC 領 P7 へ追放される。
+    assert_eq!(w.top_realm(CCC), CCC);
+    assert_eq!(loc(&w, c), p(7));
+    assert_eq!(controller(&w, 6), BBB, "追放で占領し直さない");
+}
+
+#[test]
+fn annex_that_detaches_a_puppet_restores_its_occupation() {
+    // AAA <- BBB <- DDD、AAA は CCC と戦争中。DDD が CCC 領 P7 を占領している。
+    let mut w = strip();
+    set_parent(&mut w, BBB, Some(AAA));
+    set_parent(&mut w, DDD, Some(BBB));
+    war(&mut w, AAA, CCC);
+    let d = spawn(&mut w, DDD, 8);
+    mv(&mut w, d, 6).unwrap(); // P7 (CCC 領) を経て P6 (BBB 領) へ
+    for _ in 0..3 {
+        w.step();
+    }
+    assert_eq!((loc(&w, d), controller(&w, 7)), (p(7), DDD));
+    assert!(moving(&w, d));
+
+    // AAA が中間の BBB を併合: DDD と BBB は独立し、DDD と CCC の間に戦争は無い。
+    let r = w
+        .apply_command(SimCommand::Annex { target: BBB, by: AAA })
+        .unwrap();
+    assert_eq!(w.top_realm(DDD), DDD);
+    assert_eq!(controller(&w, 7), CCC, "切り離された傀儡の占領は所有国へ戻る");
+    assert!(hatched(&w).is_empty());
+    assert_eq!(
+        &r.events[r.events.len() - 3..],
+        &[
+            changed(7, DDD, CCC),
+            cancelled(d, MoveCancelReason::SideChanged),
+            WorldEvent::UnitExpelled { unit: d, from: p(7), to: p(8) },
+        ]
+    );
+    assert_eq!(loc(&w, d), p(8), "最寄りの DDD 領へ追放");
+    assert!(r.message.contains("中立化"), "{}", r.message);
+    assert!(!moving(&w, d));
+    assert_eq!(w.wars().len(), 1, "AAA-CCC 戦争は続く");
+}
+
+#[test]
+fn manual_occupation_survives_everything_except_set_parent_annex_and_peace() {
+    let mut w = strip();
+    // 戦争なしで BBB が AAA 領 P3 を占領 (SetController はデバッグ用なので許される)。
+    apply(&mut w, SimCommand::SetController { province: p(3), realm: BBB });
+    assert_eq!(controller(&w, 3), BBB);
+    // SetOwner・ユニット操作・宣戦は正規化しない。
+    apply(&mut w, SimCommand::SetOwner { state: crate::types::StateId(3), realm: DDD });
+    spawn(&mut w, AAA, 1);
+    war(&mut w, CCC, DDD);
+    apply(&mut w, SimCommand::SetController { province: p(2), realm: CCC });
+    assert_eq!((controller(&w, 3), controller(&w, 2)), (BBB, CCC));
+    assert_eq!(hatched(&w), vec![2, 3]);
+
+    // 無関係な陣営の SetParent でも、全体の正規化が走って戦争中でない占領は戻る (CCC-DDD は戦争中)。
+    let ev = set_parent(&mut w, BBB, Some(AAA));
+    assert_eq!(controller(&w, 3), AAA, "同じ陣営になった占領も戻る");
+    assert_eq!(controller(&w, 2), AAA, "戦争相手でない CCC の占領も戻る");
+    assert!(ev.contains(&changed(3, BBB, AAA)) && ev.contains(&changed(2, CCC, AAA)));
+    assert!(hatched(&w).is_empty());
+
+    // MakePeace でも、その戦争と無関係な (戦争中でない) 占領が戻る。
+    apply(&mut w, SimCommand::SetController { province: p(1), realm: DDD });
+    let ev = apply(&mut w, SimCommand::MakePeace { a: CCC, b: DDD });
+    assert_eq!(controller(&w, 1), AAA);
+    assert!(ev.contains(&changed(1, DDD, AAA)));
+    assert!(hatched(&w).is_empty());
+}
+
+#[test]
+fn normalization_leaves_units_of_the_owning_camp_and_valid_wartime_occupation_alone() {
+    let mut w = strip();
+    war(&mut w, AAA, BBB);
+    // 戦争中の占領 (AAA が P4 を、BBB が P3 を占領) は SetParent でも残る。
+    w.provinces[4].controller = Some(AAA);
+    w.provinces[3].controller = Some(BBB);
+    let a = spawn(&mut w, AAA, 1);
+    mv(&mut w, a, 2).unwrap();
+    let r = w
+        .apply_command(SimCommand::SetParent { realm: DDD, parent: Some(CCC) })
+        .unwrap();
+    assert_eq!((controller(&w, 4), controller(&w, 3)), (AAA, BBB));
+    assert_eq!(hatched(&w), vec![3, 4]);
+    assert!(moving(&w, a));
+    assert_eq!(r.events.len(), 1, "{:?}", r.events);
+    assert!(!r.message.contains("中立化"));
+}
+
+#[test]
+fn peace_expels_units_stranded_deep_in_former_enemy_land() {
+    // AAA のユニットが BBB 領の奥 P6 にいる状態で講和 → P6 から最寄りの AAA 領 P3 へ追放される。
+    let mut w = strip();
+    war(&mut w, AAA, BBB);
+    let a = spawn(&mut w, AAA, 3);
+    mv(&mut w, a, 6).unwrap();
+    step_until_idle(&mut w, 40);
+    assert_eq!(loc(&w, a), p(6));
+    let r = w
+        .apply_command(SimCommand::MakePeace { a: AAA, b: BBB })
+        .unwrap();
+    assert!(r.events.contains(&WorldEvent::UnitExpelled { unit: a, from: p(6), to: p(3) }));
+    assert_eq!(loc(&w, a), p(3));
+    assert!(!moving(&w, a));
+    assert!(r.message.contains("追放 1"), "{}", r.message);
+    // 追放後は自国領内を普通に動ける。
+    mv(&mut w, a, 1).unwrap();
+    step_until_idle(&mut w, 30);
+    assert_eq!(loc(&w, a), p(1));
+}
+
+#[test]
+fn stranded_unit_without_reachable_own_land_is_disbanded() {
+    // DDD の唯一の領土 P8 を BBB に渡してから講和すると、DDD のユニットは行き場がなく解散する。
+    let mut w = strip();
+    war(&mut w, DDD, CCC);
+    let d = spawn(&mut w, DDD, 8);
+    mv(&mut w, d, 7).unwrap();
+    step_until_idle(&mut w, 20);
+    assert_eq!(loc(&w, d), p(7));
+    apply(&mut w, SimCommand::SetOwner { state: crate::types::StateId(4), realm: BBB });
+    let r = w
+        .apply_command(SimCommand::MakePeace { a: DDD, b: CCC })
+        .unwrap();
+    assert!(r.events.contains(&WorldEvent::UnitDisbanded { unit: d }));
+    assert!(w.unit(d).is_none());
+    assert!(r.message.contains("行き場なく解散 1"), "{}", r.message);
+}
+
+#[test]
+fn units_in_enterable_land_are_not_expelled() {
+    // 自国領・戦争継続中の敵領にいるユニットは動かされない。
+    let mut w = strip();
+    war(&mut w, AAA, BBB);
+    war(&mut w, AAA, CCC);
+    let a1 = spawn(&mut w, AAA, 1);
+    let a2 = spawn(&mut w, AAA, 3);
+    mv(&mut w, a2, 4).unwrap();
+    step_until_idle(&mut w, 20);
+    assert_eq!(loc(&w, a2), p(4));
+    // AAA-CCC だけ講和。a2 は戦争中の BBB 領にいるので残る。
+    let r = w
+        .apply_command(SimCommand::MakePeace { a: AAA, b: CCC })
+        .unwrap();
+    assert!(!r.events.iter().any(|e| matches!(e, WorldEvent::UnitExpelled { .. })));
+    assert_eq!((loc(&w, a1), loc(&w, a2)), (p(1), p(4)));
 }

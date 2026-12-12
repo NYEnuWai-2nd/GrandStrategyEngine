@@ -71,6 +71,32 @@ struct EndInfo {
     /// `--dump-units` 指定時のみ。
     #[serde(skip_serializing_if = "Option::is_none")]
     units: Option<Vec<UnitDump>>,
+    /// `--dump-battles` 指定時のみ。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    battles: Option<Vec<BattleDump>>,
+}
+
+#[derive(Serialize)]
+struct BattleDump {
+    id: u32,
+    province: u16,
+    attackers: Vec<u32>,
+    defenders: Vec<u32>,
+    start_tick: u64,
+}
+
+fn dump_battles(world: &World) -> Vec<BattleDump> {
+    world
+        .battles()
+        .iter()
+        .map(|b| BattleDump {
+            id: b.id.0,
+            province: b.province.0,
+            attackers: b.attackers.iter().map(|u| u.0).collect(),
+            defenders: b.defenders.iter().map(|u| u.0).collect(),
+            start_tick: b.start_tick,
+        })
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -81,6 +107,8 @@ struct UnitDump {
     location: u16,
     /// 移動中なら最終目的地のプロヴィンス ID、停止中は `null`。
     moving_to: Option<u16>,
+    /// 兵力 (`Fixed` の文字列表現)。
+    strength: String,
 }
 
 fn dump_units(world: &World) -> Vec<UnitDump> {
@@ -98,6 +126,7 @@ fn dump_units(world: &World) -> Vec<UnitDump> {
                 .as_ref()
                 .and_then(|mv| mv.path.last())
                 .map(|p| p.0),
+            strength: u.strength.to_string(),
         })
         .collect()
 }
@@ -159,6 +188,13 @@ fn event_kind_name(event: &WorldEvent) -> Option<&'static str> {
         WorldEvent::UnitMoveBlocked { .. } => Some("UnitMoveBlocked"),
         WorldEvent::WarDeclared { .. } => Some("WarDeclared"),
         WorldEvent::WarEnded { .. } => Some("WarEnded"),
+        WorldEvent::BattleStarted { .. } => Some("BattleStarted"),
+        WorldEvent::UnitJoinedBattle { .. } => Some("UnitJoinedBattle"),
+        WorldEvent::UnitLeftBattle { .. } => Some("UnitLeftBattle"),
+        WorldEvent::UnitDestroyed { .. } => Some("UnitDestroyed"),
+        WorldEvent::UnitRetreated { .. } => Some("UnitRetreated"),
+        WorldEvent::UnitExpelled { .. } => Some("UnitExpelled"),
+        WorldEvent::BattleEnded { .. } => Some("BattleEnded"),
     }
 }
 
@@ -179,7 +215,7 @@ fn execute_console_line(
     match action {
         ConsoleAction::Sim(cmd) => recorder.apply(world, cmd).map_err(|e| e.to_string()),
         ConsoleAction::Query(_) => Err(format!(
-            "問い合わせコマンド `{line}` は `gsg-cli run` では拒否されます (状態変更コマンドのみ対応。ユニット一覧は `--dump-units`)"
+            "問い合わせコマンド `{line}` は `gsg-cli run` では拒否されます (状態変更コマンドのみ対応。ユニット一覧は `--dump-units`、戦闘は `--dump-battles`)"
         )),
     }
 }
@@ -198,7 +234,26 @@ fn format_run_human(r: &RunReport) -> String {
         let _ = writeln!(out, "units ({}):", units.len());
         for u in units {
             let moving = u.moving_to.map_or_else(String::new, |p| format!(" -> {p}"));
-            let _ = writeln!(out, "  #{} {} @{}{}", u.id, u.owner, u.location, moving);
+            let _ = writeln!(
+                out,
+                "  #{} {} @{} str={}{}",
+                u.id, u.owner, u.location, u.strength, moving
+            );
+        }
+    }
+    if let Some(battles) = &r.end.battles {
+        let _ = writeln!(out, "battles ({}):", battles.len());
+        for b in battles {
+            let ids = |v: &[u32]| v.iter().map(|u| format!("#{u}")).collect::<Vec<_>>().join(",");
+            let _ = writeln!(
+                out,
+                "  battle {} @{} attackers [{}] vs defenders [{}] since tick {}",
+                b.id,
+                b.province,
+                ids(&b.attackers),
+                ids(&b.defenders),
+                b.start_tick
+            );
         }
     }
     if !r.checksums.is_empty() {
@@ -318,6 +373,7 @@ pub fn execute_run(args: &RunArgs, assets_dir: &Path) -> CliOutput {
             date: world.format_datetime(),
             state_hash: format_hash(replay_log.end_state_hash),
             units: args.dump_units.then(|| dump_units(&world)),
+            battles: args.dump_battles.then(|| dump_battles(&world)),
         },
         checksums,
         applied,
