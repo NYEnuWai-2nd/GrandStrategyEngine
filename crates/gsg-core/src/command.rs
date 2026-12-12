@@ -347,6 +347,15 @@ impl World {
                 r.parent = None;
             }
         }
+        // 被併合国のユニットは解散する (戦争も終わっているので、残すと除去できなくなる)。
+        // `units` は UnitId 昇順なので、イベントも ID 昇順になる。
+        let disband_events: Vec<WorldEvent> = self
+            .units
+            .iter()
+            .filter(|u| u.owner == target)
+            .map(|u| WorldEvent::UnitDisbanded { unit: u.id })
+            .collect();
+        self.units.retain(|u| u.owner != target);
         self.lookup_dirty = true;
 
         let mut events = war_events;
@@ -357,6 +366,7 @@ impl World {
             provinces_transferred,
         });
         events.extend(parent_events);
+        events.extend(disband_events);
         Ok(CommandResult {
             message: format!(
                 "{} が {} を併合しました (ステート {} / プロヴィンス {}){}",

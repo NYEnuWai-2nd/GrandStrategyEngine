@@ -557,6 +557,12 @@ fn annex_ends_wars_of_the_target_before_transferring_territory() {
     assert_eq!(w.province_owner(p(4)), CCC);
     assert!(w.wars().is_empty());
     assert!(hatched(&w).is_empty(), "占領斜線が残らない");
+    assert!(w.unit(b).is_none(), "被併合国のユニットは解散される");
+    assert!(r.events.contains(&WorldEvent::UnitDisbanded { unit: b }));
+    assert!(
+        pos(|e| matches!(e, WorldEvent::RealmAnnexed { .. }))
+            < pos(|e| matches!(e, WorldEvent::UnitDisbanded { .. }))
+    );
 
     // 交戦相手そのものを併合する場合も、占領を戻してから全土を引き継ぐ。
     let mut w = strip();
@@ -781,4 +787,30 @@ fn eta_matches_actual_arrival_and_does_not_change_state() {
     let u = spawn(&mut fast, AAA, 1);
     mv(&mut fast, u, 3).unwrap();
     assert_eq!(fast.unit_eta_ticks(u), Some(2));
+}
+
+#[test]
+fn annex_disbands_only_the_target_units() {
+    let mut w = strip();
+    let a = spawn(&mut w, AAA, 1);
+    let b1 = spawn(&mut w, BBB, 6);
+    let b2 = spawn(&mut w, BBB, 5);
+    let r = w
+        .apply_command(SimCommand::Annex { target: BBB, by: CCC })
+        .unwrap();
+    assert!(w.unit(a).is_some());
+    assert!(w.unit(b1).is_none() && w.unit(b2).is_none());
+    let disbanded: Vec<_> = r
+        .events
+        .iter()
+        .filter(|e| matches!(e, WorldEvent::UnitDisbanded { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(
+        disbanded,
+        vec![
+            WorldEvent::UnitDisbanded { unit: b1 },
+            WorldEvent::UnitDisbanded { unit: b2 }
+        ]
+    );
 }

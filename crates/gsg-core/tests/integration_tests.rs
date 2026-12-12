@@ -252,16 +252,24 @@ fn annex_transfers_states_and_provinces() {
     let ejp = cid(&world, "EJP");
     let wjp = cid(&world, "WJP");
 
+    let wjp_units: Vec<_> = world
+        .units()
+        .iter()
+        .filter(|u| u.owner == wjp)
+        .map(|u| u.id)
+        .collect();
+    assert_eq!(wjp_units.len(), 3, "units.json の WJP 初期ユニット");
+
     let result = run(&mut world, "annex WJP EJP");
-    assert_eq!(
-        result.events,
-        vec![WorldEvent::RealmAnnexed {
-            target: wjp,
-            by: ejp,
-            states_transferred: 3,
-            provinces_transferred: 16,
-        }]
-    );
+    let mut expected = vec![WorldEvent::RealmAnnexed {
+        target: wjp,
+        by: ejp,
+        states_transferred: 3,
+        provinces_transferred: 16,
+    }];
+    expected.extend(wjp_units.iter().map(|&unit| WorldEvent::UnitDisbanded { unit }));
+    assert_eq!(result.events, expected);
+    assert!(world.units().iter().all(|u| u.owner != wjp), "WJP のユニットは解散済み");
 
     for state in world.states.iter().skip(1) {
         assert_ne!(state.owner, wjp, "ステート {} が WJP 所有のまま", state.id);
