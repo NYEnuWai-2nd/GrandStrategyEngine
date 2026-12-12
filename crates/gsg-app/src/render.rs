@@ -492,6 +492,61 @@ mod tests {
         }
     }
 
+    /// WGSL のモジュール定数 `name` の値 (u32 リテラル) を naga で読む。
+    fn wgsl_u32_const(module: &naga::Module, name: &str) -> u32 {
+        let (_, c) = module
+            .constants
+            .iter()
+            .find(|(_, c)| c.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("WGSL 定数 {name} が無い"));
+        match module.global_expressions[c.init] {
+            naga::Expression::Literal(naga::Literal::U32(v)) => v,
+            ref e => panic!("{name} は u32 リテラルではない: {e:?}"),
+        }
+    }
+
+    #[test]
+    fn shader_province_flags_match_core_flags_lut() {
+        let (module, _) = parse_and_validate();
+        assert_eq!(wgsl_u32_const(&module, "PROV_FLAG_SEA"), u32::from(gsg_core::PROVINCE_FLAG_SEA));
+        assert_eq!(wgsl_u32_const(&module, "PROV_FLAG_LAKE"), u32::from(gsg_core::PROVINCE_FLAG_LAKE));
+        assert_eq!(
+            wgsl_u32_const(&module, "PROV_FLAG_IMPASSABLE"),
+            u32::from(gsg_core::PROVINCE_FLAG_IMPASSABLE)
+        );
+
+        // flags_lut の中身: シェーダーの判定 (SEA ビットで水色、LAKE で湖色、IMPASSABLE で暗色+斜線) と
+        // 一致するビットが各種別に立つこと。湖は海岸線処理を海と共有するため SEA も立つ。
+        let mut world = World::empty([0, 0, 0]);
+        for (i, kind) in [
+            gsg_core::ProvinceKind::Land,
+            gsg_core::ProvinceKind::Sea,
+            gsg_core::ProvinceKind::Lake,
+            gsg_core::ProvinceKind::Impassable,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            world.provinces.push(gsg_core::Province {
+                id: gsg_core::ProvinceId(i as u16 + 1),
+                name: format!("p{}", i + 1),
+                rgb: [i as u8 + 1, 0, 0],
+                kind,
+                state_id: None,
+                controller: None,
+            });
+        }
+        let lut = world.build_flags_lut();
+        let sea = wgsl_u32_const(&module, "PROV_FLAG_SEA") as u8;
+        let lake = wgsl_u32_const(&module, "PROV_FLAG_LAKE") as u8;
+        let imp = wgsl_u32_const(&module, "PROV_FLAG_IMPASSABLE") as u8;
+        assert_eq!(lut[0], sea, "ID 0 は海");
+        assert_eq!(lut[1], 0, "陸");
+        assert_eq!(lut[2], sea, "海");
+        assert_eq!(lut[3], sea | lake, "湖");
+        assert_eq!(lut[4], imp, "通行不可 (海扱いしない = 海岸線を引かない)");
+    }
+
     #[test]
     fn uniforms_from_camera() {
         let cam = Camera2D::default();

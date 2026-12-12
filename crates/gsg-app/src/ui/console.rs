@@ -8,7 +8,7 @@
 //!   [`SubmitOutcome`] で `GsgApp` へ委譲する。失敗してもクラッシュせず赤ログ。
 
 use eframe::egui::{self, Color32, Key, Modifiers, RichText};
-use gsg_core::{ProvinceId, Query, World};
+use gsg_core::{ProvinceId, Query, RealmId, World};
 
 use crate::app_command::{autocomplete_candidates, help_text, parse_input, AppCommand, ConsoleInput};
 
@@ -271,6 +271,10 @@ impl Console {
                 );
                 SubmitOutcome::default()
             }
+            Ok(ConsoleInput::Query(Query::Units(realm))) => {
+                self.push(LogKind::Info, unit_lines(world, realm).join("\n"));
+                SubmitOutcome::default()
+            }
             Ok(ConsoleInput::Sim(cmd)) => match world.apply_command(cmd) {
                 Ok(result) => {
                     self.push(LogKind::Success, result.message);
@@ -435,6 +439,46 @@ impl Console {
         }
         outcome
     }
+}
+
+/// `units [TAG]` の表示行 (ID 昇順)。`realm` 指定時はその Realm が直接所有するユニットのみ。
+fn unit_lines(world: &World, realm: Option<RealmId>) -> Vec<String> {
+    let tag = |id: RealmId| world.realm(id).map_or_else(|| id.to_string(), |r| r.tag.clone());
+    let province = |id: ProvinceId| {
+        world
+            .province(id)
+            .map_or_else(|| id.to_string(), |p| format!("{} ({})", p.name, id))
+    };
+    let units: Vec<_> = world
+        .units()
+        .iter()
+        .filter(|u| realm.is_none_or(|r| u.owner == r))
+        .collect();
+    let mut lines = vec![match realm {
+        Some(r) => format!("ユニット ({}): {} 体", tag(r), units.len()),
+        None => format!("ユニット: {} 体", units.len()),
+    }];
+    for u in units {
+        let moving = match &u.movement {
+            Some(mv) => format!(
+                " → {} (残り {} / 進捗 {})",
+                mv.path.last().map_or_else(String::new, |&p| province(p)),
+                mv.path.len(),
+                mv.progress
+            ),
+            None => String::new(),
+        };
+        lines.push(format!("  #{:<4} {:<5} {}{}", u.id, tag(u.owner), province(u.location), moving));
+    }
+    let wars: Vec<String> = world
+        .wars()
+        .iter()
+        .map(|&(a, b)| format!("{}-{}", tag(a), tag(b)))
+        .collect();
+    if !wars.is_empty() {
+        lines.push(format!("戦争中: {}", wars.join(", ")));
+    }
+    lines
 }
 
 #[cfg(test)]

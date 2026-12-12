@@ -596,12 +596,19 @@ fn autocomplete_first_token_offers_canonical_commands_only() {
     let all = vec![
         "adj",
         "annex",
+        "disband",
         "hash",
         "info",
+        "move",
         "path",
+        "peace",
         "setcontroller",
         "setowner",
         "setparent",
+        "spawn",
+        "stop",
+        "units",
+        "war",
     ];
     assert_eq!(autocomplete_candidates(&world, ""), all);
     assert_eq!(autocomplete_candidates(&world, "   "), all);
@@ -615,9 +622,9 @@ fn autocomplete_first_token_offers_canonical_commands_only() {
     );
     assert_eq!(
         autocomplete_candidates(&world, "s"),
-        vec!["setcontroller", "setowner", "setparent"]
+        vec!["setcontroller", "setowner", "setparent", "spawn", "stop"]
     );
-    assert!(autocomplete_candidates(&world, "m").is_empty());
+    assert_eq!(autocomplete_candidates(&world, "m"), vec!["move"]);
     assert!(autocomplete_candidates(&world, "zzz").is_empty());
 
     // エイリアスは第一候補としては返さない。
@@ -1340,7 +1347,12 @@ fn local_hoi4_mod_map_loads_through_legacy_countries_json() {
     }
     let (world, warnings) = gsg_core::load_from_dir_with_warnings(&dir).expect("hoi4_mod を読み込めること");
     if dir.join("data/realms.json").exists() {
-        assert!(warnings.is_empty());
+        // HoI4 の adjacencies.csv には画素上で接していない impassable 指定が含まれ、
+        // それらは blocked の非隣接警告になる。それ以外の警告は出ないこと。
+        assert!(
+            warnings.iter().all(|w| w.contains("blocked pair is not pixel-adjacent")),
+            "{warnings:?}"
+        );
     } else {
         assert!(warnings.iter().any(|w| w.contains("countries.json")), "{warnings:?}");
     }
@@ -1426,6 +1438,7 @@ fn synthetic_sea_lake_impassable_keeps_sea_edges_but_land_pathfinder_uses_strait
     }
     img.save(dir.join("map/japan_provinces.png")).unwrap();
     let _ = fs::remove_file(dir.join("data/adjacencies.json"));
+    let _ = fs::remove_file(dir.join("data/units.json"));
 
     let world = World::load_from_dir(dir).unwrap();
     // 隣接グラフ自体には海 (P3) も含まれる (P1 - P3 - P2)。
@@ -1473,11 +1486,15 @@ fn local_hoi4_mod_reconverted_with_sea_and_lake_loads_and_builds_luts() {
         return;
     }
     let (world, warnings) = gsg_core::load_from_dir_with_warnings(&dir).expect("再変換済み hoi4_mod をロードできること");
-    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(
+        warnings.iter().all(|w| w.contains("blocked")),
+        "予期しない警告: {warnings:?}"
+    );
     let land = world.provinces.iter().filter(|p| p.id.0 != 0 && p.kind == ProvinceKind::Land).count();
     let sea = world.provinces.iter().filter(|p| p.id.0 != 0 && p.kind == ProvinceKind::Sea).count();
     let lake = world.provinces.iter().filter(|p| p.id.0 != 0 && p.kind == ProvinceKind::Lake).count();
-    assert_eq!(land, 10_197);
+    let impassable = world.provinces.iter().filter(|p| p.id.0 != 0 && p.kind == ProvinceKind::Impassable).count();
+    assert_eq!(land + impassable, 10_197);
     assert_eq!(sea, 3_133);
     assert_eq!(lake, 129);
     assert_eq!(world.realms.len() - 1, 100);
@@ -1488,6 +1505,9 @@ fn local_hoi4_mod_reconverted_with_sea_and_lake_loads_and_builds_luts() {
     let first_lake = world.provinces.iter().find(|p| p.id.0 != 0 && p.kind == ProvinceKind::Lake).unwrap();
     assert_eq!(lut.flags[first_sea.id.0 as usize], PROVINCE_FLAG_SEA);
     assert_eq!(lut.flags[first_lake.id.0 as usize], PROVINCE_FLAG_SEA | PROVINCE_FLAG_LAKE);
+    if let Some(first_imp) = world.provinces.iter().find(|p| p.id.0 != 0 && p.kind == ProvinceKind::Impassable) {
+        assert_eq!(lut.flags[first_imp.id.0 as usize], gsg_core::PROVINCE_FLAG_IMPASSABLE);
+    }
     assert_eq!(
         lut.hierarchy[first_sea.id.0 as usize * 4 + 3] & HIERARCHY_FLAG_SEA,
         HIERARCHY_FLAG_SEA
@@ -1504,10 +1524,22 @@ fn local_hoi4_mod_reconverted_with_sea_and_lake_loads_and_builds_luts() {
 
 /// `seed` 追加 (M3a) の前後で既存アセットの `data_hash` が変わらないこと。
 /// 値は M3a 着手前 (`d0916bd`) のコードで `assets/` を読んで得たもの。
+///
+/// M3b で `assets/data/units.json` (初期ユニット) を足したので、実アセットの値は変わった。
+/// `units.json` と `rules` を持たないアセットでは M3a 以前と同じ値になることを、
+/// 一時コピーから `units.json` を消して確かめる。
 #[test]
 fn assets_data_hash_is_unchanged_by_seed_support() {
-    let world = load_real();
+    let with_units = load_real();
+    assert!(with_units.initial_units.is_some());
+    assert_eq!(gsg_core::format_hash(with_units.data_hash()), "0x412409b7a4d549b9");
+
+    let base = TempAssets::new();
+    fs::remove_file(base.path().join("data/units.json")).unwrap();
+    let world = World::load_from_dir(base.path()).unwrap();
+    assert!(world.initial_units.is_none() && world.units().is_empty());
     assert_eq!(world.scenario().seed, 0);
+    assert_eq!(world.scenario().rules, gsg_core::Rules::default());
     assert_eq!(gsg_core::format_hash(world.data_hash()), "0x4e7d9a76b6f04eea");
 
     // scenario.json に seed を足しても data_hash は同じ (PRNG 状態だけが変わる)。
@@ -1519,8 +1551,8 @@ fn assets_data_hash_is_unchanged_by_seed_support() {
     fs::write(&path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
     let seeded = World::load_from_dir(temp.path()).unwrap();
     assert_eq!(seeded.scenario().seed, 987_654_321);
-    assert_eq!(seeded.data_hash(), world.data_hash());
-    assert_ne!(seeded.rng().state(), world.rng().state());
+    assert_eq!(seeded.data_hash(), with_units.data_hash());
+    assert_ne!(seeded.rng().state(), with_units.rng().state());
 }
 
 #[test]

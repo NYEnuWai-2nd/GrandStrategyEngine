@@ -5,6 +5,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::fixed::Fixed;
+
 macro_rules! define_id {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
@@ -31,6 +33,70 @@ define_id!(
     /// 政治主体 (Realm: 国家・傀儡国・属国・封臣など) の ID。`0` は無所属(`NONE`)として予約。
     RealmId
 );
+
+/// ユニット ID。`0` は欠番。採番は単調増加で、解散後も再利用しない。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct UnitId(pub u32);
+
+impl fmt::Display for UnitId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// 陸軍ユニット (M3b: 戦闘力なし。移動と占領のみ)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unit {
+    pub id: UnitId,
+    pub owner: RealmId,
+    pub location: ProvinceId,
+    pub movement: Option<Movement>,
+}
+
+/// 移動中の状態。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Movement {
+    /// 残りの経路 (現在地は含まない。先頭が次の行き先)。空にはならない。
+    pub path: Vec<ProvinceId>,
+    /// 次の辺に対する進捗 (辺コスト `AdjacencyEdge::cost` と同じ単位)。
+    pub progress: Fixed,
+}
+
+/// 移動が途中で止められた理由 ([`WorldEvent::UnitMoveBlocked`])。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MoveBlockReason {
+    /// 次のプロヴィンスに進入できない (陸地でない・中立国領・隣接が消えた等)。
+    CannotEnter,
+    /// 次のプロヴィンスに敵対 (戦争中の陣営の) ユニットがいる。
+    HostileUnit,
+}
+
+impl MoveBlockReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MoveBlockReason::CannotEnter => "cannot_enter",
+            MoveBlockReason::HostileUnit => "hostile_unit",
+        }
+    }
+}
+
+/// 移動が取り消された理由 ([`WorldEvent::UnitMoveCancelled`])。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MoveCancelReason {
+    /// `StopUnit`、または現在地への `MoveUnit`。
+    Ordered,
+    /// 戦争終了時に相手陣営の領内にいた。
+    WarEnded,
+}
+
+impl MoveCancelReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MoveCancelReason::Ordered => "ordered",
+            MoveCancelReason::WarEnded => "war_ended",
+        }
+    }
+}
 
 /// マップ表示モード。
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -162,6 +228,52 @@ pub enum WorldEvent {
         year: i32,
         month: u8,
     },
+    UnitSpawned {
+        unit: UnitId,
+        owner: RealmId,
+        province: ProvinceId,
+    },
+    UnitDisbanded {
+        unit: UnitId,
+    },
+    /// `MoveUnit` で経路が設定された (`steps` = 残り経路のプロヴィンス数)。
+    UnitMoveOrdered {
+        unit: UnitId,
+        to: ProvinceId,
+        steps: usize,
+    },
+    UnitMoveCancelled {
+        unit: UnitId,
+        reason: MoveCancelReason,
+    },
+    /// tick 処理で 1 プロヴィンス進んだ。
+    UnitMoved {
+        unit: UnitId,
+        from: ProvinceId,
+        to: ProvinceId,
+    },
+    /// 経路の終点に着いた (`UnitMoved` の直後に発行)。
+    UnitArrived {
+        unit: UnitId,
+        at: ProvinceId,
+    },
+    /// 次のプロヴィンスに入れず移動を中止した。
+    UnitMoveBlocked {
+        unit: UnitId,
+        at: ProvinceId,
+        next: ProvinceId,
+        reason: MoveBlockReason,
+    },
+    /// 戦争開始 (`a < b` に正規化した最上位 Realm)。
+    WarDeclared {
+        a: RealmId,
+        b: RealmId,
+    },
+    /// 戦争終了 (講和、または `SetParent` / `Annex` による自動終了)。
+    WarEnded {
+        a: RealmId,
+        b: RealmId,
+    },
 }
 
 /// `[r, g, b]` を `#RRGGBB` 形式にする。
@@ -263,6 +375,21 @@ pub enum LoadError {
     InvalidAdjacencyMultiplier { from: u16, to: u16, multiplier: f64 },
     #[error("adjacencies.json: {from} - {to} の接続が重複しています / duplicate adjacency")]
     DuplicateAdjacency { from: u16, to: u16 },
+    #[error("adjacencies.json: {from} - {to} の through プロヴィンス {through} は存在する海・湖プロヴィンスではありません / invalid through province (must be sea or lake)")]
+    InvalidAdjacencyThrough { from: u16, to: u16, through: u16 },
+
+    #[error("units.json: #{index} の owner `{tag}` は realms.json に未定義です / unknown unit owner tag")]
+    UnknownUnitOwner { index: usize, tag: String },
+    #[error("units.json: #{index} の province {province} は未定義です / unknown unit province")]
+    UnknownUnitProvince { index: usize, province: u16 },
+    #[error("units.json: #{index} の province {province} は種別 `{kind}` のため配置できません (陸地のみ) / units can only be placed on land", kind = .kind.as_str())]
+    NonLandUnitProvince {
+        index: usize,
+        province: u16,
+        kind: ProvinceKind,
+    },
+    #[error("scenario.json: rules.unit_speed {value} は正の値が必要です / unit_speed must be positive")]
+    InvalidUnitSpeed { value: Fixed },
 }
 
 /// コマンド適用エラー。
@@ -295,6 +422,18 @@ pub enum CommandError {
     ParentCycle { realm: RealmId, parent: RealmId },
     #[error("ティック数 {requested} が大きすぎます (最大 {max}) / tick count too large")]
     TickCountTooLarge { requested: u32, max: u32 },
+    #[error("ユニット {0} は存在しません / unknown unit")]
+    UnknownUnit(UnitId),
+    #[error("ユニット ID を使い切りました / unit ids exhausted")]
+    UnitIdsExhausted,
+    #[error("ユニット {unit} はプロヴィンス {to} へ移動できません (経路なし) / no path")]
+    NoPath { unit: UnitId, to: ProvinceId },
+    #[error("国 {a} と国 {b} は同じ陣営です / realms belong to the same top realm")]
+    SameSide { a: RealmId, b: RealmId },
+    #[error("国 {a} と国 {b} は既に戦争中です / already at war")]
+    AlreadyAtWar { a: RealmId, b: RealmId },
+    #[error("国 {a} と国 {b} は戦争中ではありません / not at war")]
+    NotAtWar { a: RealmId, b: RealmId },
 }
 
 /// コンソール入力のパースエラー。
@@ -321,6 +460,8 @@ pub enum ParseError {
     UnknownState(StateId),
     #[error("プロヴィンス {0} は存在しません / unknown province")]
     UnknownProvince(ProvinceId),
+    #[error("ユニット {0} は存在しません / unknown unit")]
+    UnknownUnit(UnitId),
     #[error("国タグ `{0}` は存在しません / unknown realm tag")]
     UnknownRealmTag(String),
     #[error("`{command}`: 不明なオプション `{option}` です / unknown option")]

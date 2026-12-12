@@ -5,13 +5,14 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{CommandError, ProvinceId, ProvinceKind, RealmId, StateId, WorldEvent};
+use crate::types::{CommandError, ProvinceId, ProvinceKind, RealmId, StateId, UnitId, WorldEvent};
 use crate::world::World;
 
 /// シミュレーション状態を変えるコマンド。
 ///
 /// リプレイログ用に serde 対応。JSON は内部タグ形式 (`kind` は snake_case、ID は数値):
-/// `{"kind":"set_owner","state":6,"realm":2}` / `{"kind":"set_parent","realm":3,"parent":null}`。
+/// `{"kind":"set_owner","state":6,"realm":2}` / `{"kind":"set_parent","realm":3,"parent":null}` /
+/// `{"kind":"move_unit","unit":1,"to":24}` / `{"kind":"declare_war","a":1,"b":2}`。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SimCommand {
@@ -32,6 +33,34 @@ pub enum SimCommand {
         realm: RealmId,
         parent: Option<RealmId>,
     },
+    /// ユニットを陸プロヴィンスに配置する (`UnitId` は採番)。
+    SpawnUnit {
+        owner: RealmId,
+        province: ProvinceId,
+    },
+    /// ユニットを解散する (ID は再利用しない)。
+    DisbandUnit {
+        unit: UnitId,
+    },
+    /// 経路を計算して移動を設定する。経路が無ければエラー、`to == location` なら移動解除。
+    MoveUnit {
+        unit: UnitId,
+        to: ProvinceId,
+    },
+    /// 移動を中止する。
+    StopUnit {
+        unit: UnitId,
+    },
+    /// `a` と `b` の最上位陣営どうしで宣戦する。同じ陣営・既に戦争中はエラー。
+    DeclareWar {
+        a: RealmId,
+        b: RealmId,
+    },
+    /// 講和する。双方の陣営間の占領を所有国へ戻す。戦争中でなければエラー。
+    MakePeace {
+        a: RealmId,
+        b: RealmId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,7 +70,7 @@ pub struct CommandResult {
 }
 
 impl World {
-    fn check_state(&self, id: StateId) -> Result<(), CommandError> {
+    pub(crate) fn check_state(&self, id: StateId) -> Result<(), CommandError> {
         if id.0 == 0 {
             Err(CommandError::ReservedState)
         } else if let Some(st) = self.state(id) {
@@ -59,7 +88,7 @@ impl World {
         }
     }
 
-    fn check_province(&self, id: ProvinceId) -> Result<(), CommandError> {
+    pub(crate) fn check_province(&self, id: ProvinceId) -> Result<(), CommandError> {
         if id.0 == 0 {
             Err(CommandError::ReservedProvince)
         } else if let Some(p) = self.province(id) {
@@ -76,7 +105,7 @@ impl World {
         }
     }
 
-    fn check_realm(&self, id: RealmId) -> Result<(), CommandError> {
+    pub(crate) fn check_realm(&self, id: RealmId) -> Result<(), CommandError> {
         if id.0 == 0 {
             Err(CommandError::ReservedRealm)
         } else if self.realm(id).is_none() {
@@ -86,7 +115,7 @@ impl World {
         }
     }
 
-    fn realm_label(&self, id: RealmId) -> String {
+    pub(crate) fn realm_label(&self, id: RealmId) -> String {
         self.realm(id)
             .map_or_else(|| id.to_string(), |c| format!("{} ({})", c.name, c.tag))
     }
@@ -100,6 +129,29 @@ impl World {
             }
             SimCommand::Annex { target, by } => self.cmd_annex(target, by),
             SimCommand::SetParent { realm, parent } => self.cmd_set_parent(realm, parent),
+            SimCommand::SpawnUnit { owner, province } => {
+                Self::wrap(self.cmd_spawn_unit(owner, province))
+            }
+            SimCommand::DisbandUnit { unit } => Self::wrap(self.cmd_disband_unit(unit)),
+            SimCommand::MoveUnit { unit, to } => Self::wrap(self.cmd_move_unit(unit, to)),
+            SimCommand::StopUnit { unit } => Self::wrap(self.cmd_stop_unit(unit)),
+            SimCommand::DeclareWar { a, b } => Self::wrap(self.cmd_declare_war(a, b)),
+            SimCommand::MakePeace { a, b } => Self::wrap(self.cmd_make_peace(a, b)),
+        }
+    }
+
+    fn wrap(
+        r: Result<(String, Vec<WorldEvent>), CommandError>,
+    ) -> Result<CommandResult, CommandError> {
+        r.map(|(message, events)| CommandResult { events, message })
+    }
+
+    /// 自動終了した戦争の件数をメッセージに付け足す。
+    fn wars_ended_suffix(ended: usize) -> String {
+        if ended == 0 {
+            String::new()
+        } else {
+            format!(" (戦争 {ended} 件が自動終了)")
         }
     }
 
@@ -134,23 +186,32 @@ impl World {
                 message: format!("{} の宗主は既に同じです (変更なし)", self.realm_label(realm)),
             });
         }
+        // 最上位でなくなる Realm の戦争は、宗主を付け替える前の陣営で終了処理をする。
+        let mut events = Vec::new();
+        let ended = if parent.is_some() {
+            self.end_wars_involving(realm, &mut events)
+        } else {
+            0
+        };
         self.realms[realm.0 as usize].parent = parent;
         self.lookup_dirty = true;
         let describe = |w: &World, p: Option<RealmId>| {
             p.map_or_else(|| "独立".to_string(), |p| w.realm_label(p))
         };
+        events.push(WorldEvent::RealmParentChanged {
+            realm,
+            old_parent,
+            new_parent: parent,
+        });
         Ok(CommandResult {
             message: format!(
-                "{} の宗主を {} → {} に変更しました",
+                "{} の宗主を {} → {} に変更しました{}",
                 self.realm_label(realm),
                 describe(self, old_parent),
-                describe(self, parent)
+                describe(self, parent),
+                Self::wars_ended_suffix(ended)
             ),
-            events: vec![WorldEvent::RealmParentChanged {
-                realm,
-                old_parent,
-                new_parent: parent,
-            }],
+            events,
         })
     }
 
@@ -253,6 +314,11 @@ impl World {
             return Err(CommandError::SameRealm(target));
         }
 
+        // 被併合国 (消滅する Realm) の戦争は、領土を移す前の陣営で終了処理をする。
+        // 占領を戻した後で下の移譲 (`controller == target` → `by`) が走るので、相手の占領も残らない。
+        let mut war_events = Vec::new();
+        let ended = self.end_wars_involving(target, &mut war_events);
+
         let mut states_transferred = 0;
         for st in self.states.iter_mut().filter(|s| s.owner == target) {
             st.owner = by;
@@ -283,20 +349,22 @@ impl World {
         }
         self.lookup_dirty = true;
 
-        let mut events = vec![WorldEvent::RealmAnnexed {
+        let mut events = war_events;
+        events.push(WorldEvent::RealmAnnexed {
             target,
             by,
             states_transferred,
             provinces_transferred,
-        }];
+        });
         events.extend(parent_events);
         Ok(CommandResult {
             message: format!(
-                "{} が {} を併合しました (ステート {} / プロヴィンス {})",
+                "{} が {} を併合しました (ステート {} / プロヴィンス {}){}",
                 self.realm_label(by),
                 self.realm_label(target),
                 states_transferred,
-                provinces_transferred
+                provinces_transferred,
+                Self::wars_ended_suffix(ended)
             ),
             events,
         })

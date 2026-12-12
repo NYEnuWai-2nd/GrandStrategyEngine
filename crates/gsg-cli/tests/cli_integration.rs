@@ -343,3 +343,88 @@ fn exit_codes_cover_arg_load_strict_reject_and_replay_mismatch() {
     ]);
     assert_eq!(mismatch_data.status.code(), Some(3));
 }
+
+/// M3b: `war` → `move` で敵地 (三重県 24) を占領し、出力の再現性とリプレイ往復を確かめる。
+/// `assets/data/units.json` のユニット 1 は東日本連邦 (EJP) の愛知県 (23) にいる。
+#[test]
+fn war_and_move_occupy_enemy_province_deterministically_and_replay() {
+    let tmp = TempDir::new("gsg_cli_war");
+    let replay_file = tmp.path.join("war.json");
+    let assets = assets_dir();
+    let assets_s = assets.to_str().unwrap();
+    let replay_s = replay_file.to_str().unwrap();
+    let args = |replay: Option<&str>| {
+        let mut v = vec![
+            "run",
+            "--assets",
+            assets_s,
+            "--ticks",
+            "48",
+            "--checksum-every",
+            "12",
+            "--cmd",
+            "@0 war EJP WJP",
+            "--cmd",
+            "@0 move 1 24",
+            // 48 tick 後に同じ占領を指定すると「変更なし」になる = 既に EJP が占領している。
+            "--cmd",
+            "@48 setcontroller 24 EJP",
+            "--dump-units",
+            "--json",
+        ];
+        if let Some(r) = replay {
+            v.extend(["--replay-out", r]);
+        }
+        v.into_iter().map(String::from).collect::<Vec<_>>()
+    };
+    let run = |replay: Option<&str>| {
+        let a = args(replay);
+        let refs: Vec<&str> = a.iter().map(String::as_str).collect();
+        run_cli(&refs)
+    };
+
+    let out1 = run(None);
+    assert_eq!(out1.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out1.stderr));
+    let out2 = run(Some(replay_s));
+    assert_eq!(out2.status.code(), Some(0));
+    assert_eq!(out1.stdout, out2.stdout, "同じ入力の 2 回の実行で出力が完全一致");
+
+    let json: Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(json["rejected"].as_array().unwrap().len(), 0, "{json}");
+    assert_eq!(json["events"]["WarDeclared"], 1);
+    assert_eq!(json["events"]["UnitMoved"], 1);
+    assert_eq!(json["events"]["UnitArrived"], 1);
+    assert_eq!(json["events"]["ProvinceControllerChanged"], 1);
+    let applied = json["applied"].as_array().unwrap();
+    assert!(
+        applied[2]["message"].as_str().unwrap().contains("変更なし"),
+        "{}",
+        applied[2]
+    );
+    let units = json["end"]["units"].as_array().unwrap();
+    assert_eq!(units.len(), 8);
+    assert_eq!(units[0]["id"], 1);
+    assert_eq!(units[0]["owner"], "EJP");
+    assert_eq!(units[0]["location"], 24);
+    assert_eq!(units[0]["moving_to"], Value::Null);
+    assert_eq!(json["checksums"].as_array().unwrap().len(), 4);
+
+    // --dump-units なしでは units を出さない。
+    let plain = run_cli(&["run", "--assets", assets_s, "--ticks", "1", "--json"]);
+    let plain_json: Value = serde_json::from_slice(&plain.stdout).unwrap();
+    assert!(plain_json["end"].get("units").is_none());
+
+    let rep = run_cli(&["replay", "--assets", assets_s, "--replay", replay_s, "--json"]);
+    assert_eq!(rep.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&rep.stderr));
+    let rep_json: Value = serde_json::from_slice(&rep.stdout).unwrap();
+    assert_eq!(rep_json["ok"], true);
+    assert_eq!(rep_json["actual_end_state_hash"], json["end"]["state_hash"]);
+    let log: Value = serde_json::from_str(&fs::read_to_string(&replay_file).unwrap()).unwrap();
+    let kinds: Vec<&str> = log["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["cmd"]["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, vec!["declare_war", "move_unit", "set_controller"]);
+}

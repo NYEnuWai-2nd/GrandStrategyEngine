@@ -2,6 +2,7 @@
 
 pub mod console;
 pub mod hud;
+pub mod units;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -153,6 +154,7 @@ pub fn adjacency_lines(world: &World, id: ProvinceId) -> Option<Vec<String>> {
             EdgeKind::Land => "陸路",
             EdgeKind::Strait => "海峡",
             EdgeKind::Canal => "運河",
+            EdgeKind::Blocked => "通行止め",
         };
         lines.push(format!("  → {:>5} {:<10} {} ({})  コスト {}", e.to.0, name, kind, e.kind.as_str(), e.cost));
     }

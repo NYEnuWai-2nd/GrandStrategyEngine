@@ -13,11 +13,15 @@
 //! - `adj [province_id]` (問い合わせ)
 //! - `path <from_id> <to_id> [same_owner]` / `path clear` (問い合わせ)
 //! - `hash` (問い合わせ: `data_hash` と `state_hash` を表示)
+//! - `spawn <realm_tag> <province_id>` (ユニット配置)
+//! - `move <unit_id> <province_id>` / `stop <unit_id>` / `disband <unit_id>` (ユニット操作)
+//! - `war <tag> <tag>` / `peace <tag> <tag>` (宣戦・講和)
+//! - `units [realm_tag]` (問い合わせ: ユニット一覧)
 //!
 //! コマンド名・国タグは大文字小文字を区別しない。
 
 use crate::command::SimCommand;
-use crate::types::{RealmId, ParseError, ProvinceId, StateId};
+use crate::types::{ParseError, ProvinceId, RealmId, StateId, UnitId};
 use crate::world::World;
 
 /// 状態を変えない問い合わせ。型は `gsg-core` が持ち、実行は呼び出し側 (`gsg-app`) が行う。
@@ -38,6 +42,8 @@ pub enum Query {
     PathClear,
     /// `hash`: `data_hash` (静的データ) と `state_hash` (動的状態) を 16 進で表示。
     Hash,
+    /// `units [realm_tag]`: ユニット一覧 (省略時は全ユニット。指定時はその Realm が直接所有するもの)。
+    Units(Option<RealmId>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,12 +58,19 @@ pub enum ConsoleAction {
 const COMMAND_NAMES: &[&str] = &[
     "adj",
     "annex",
+    "disband",
     "hash",
     "info",
+    "move",
     "path",
+    "peace",
     "setcontroller",
     "setowner",
     "setparent",
+    "spawn",
+    "stop",
+    "units",
+    "war",
 ];
 
 const SAME_OWNER: &str = "same_owner";
@@ -76,6 +89,13 @@ fn canonical_command(name: &str) -> Option<&'static str> {
         "adj" => Some("adj"),
         "path" => Some("path"),
         "hash" => Some("hash"),
+        "spawn" => Some("spawn"),
+        "move" => Some("move"),
+        "stop" => Some("stop"),
+        "disband" => Some("disband"),
+        "war" => Some("war"),
+        "peace" => Some("peace"),
+        "units" => Some("units"),
         _ => None,
     }
 }
@@ -85,6 +105,7 @@ enum ArgKind {
     StateId,
     ProvinceId,
     Realm,
+    Unit,
 }
 
 /// 正規コマンドの `idx` 番目(0 始まり)の引数の種類。
@@ -94,7 +115,11 @@ fn arg_kind(command: &str, idx: usize) -> Option<ArgKind> {
         ("setowner", 1) | ("setcontroller", 1) | ("annex", 0 | 1) | ("setparent", 0 | 1) => {
             Some(ArgKind::Realm)
         }
-        ("setcontroller", 0) | ("info", 0) | ("adj", 0) => Some(ArgKind::ProvinceId),
+        ("spawn", 0) | ("war" | "peace", 0 | 1) | ("units", 0) => Some(ArgKind::Realm),
+        ("setcontroller", 0) | ("info", 0) | ("adj", 0) | ("spawn" | "move", 1) => {
+            Some(ArgKind::ProvinceId)
+        }
+        ("move" | "stop" | "disband", 0) => Some(ArgKind::Unit),
         _ => None,
     }
 }
@@ -114,12 +139,21 @@ pub fn help_text() -> &'static str {
      \x20 path <from_id> <to_id> [same_owner] 経路探索 (same_owner: 同一占領国のみ通行) / find a path\n\
      \x20 path clear                          経路表示を消去 / clear the path overlay\n\
      \x20 hash                                data_hash / state_hash を表示 / show data & state hashes\n\
+     \x20 spawn <TAG> <province_id>           ユニットを配置 / spawn a unit\n\
+     \x20 move <unit_id> <province_id>        ユニットを移動 / move a unit\n\
+     \x20 stop <unit_id>                      ユニットの移動を中止 / stop a unit\n\
+     \x20 disband <unit_id>                   ユニットを解散 / disband a unit\n\
+     \x20 war <TAG> <TAG>                     宣戦 (最上位陣営どうし) / declare war\n\
+     \x20 peace <TAG> <TAG>                   講和 (占領を解除) / make peace\n\
+     \x20 units [TAG]                         ユニット一覧 / list units\n\
      \n\
      例 / Examples:\n\
      \x20 setowner 6 EJP\n\
      \x20 setcontroller 34 EJP\n\
      \x20 annex WJP EJP\n\
      \x20 setparent KYU WJP\n\
+     \x20 war EJP WJP\n\
+     \x20 move 1 24\n\
      \x20 path 1 47"
 }
 
@@ -192,6 +226,19 @@ fn province_arg(
     let id = ProvinceId(parse_u16(command, name, arg(command, args, idx, name)?)?);
     if id.0 == 0 || world.province(id).is_none() {
         return Err(ParseError::UnknownProvince(id));
+    }
+    Ok(id)
+}
+
+fn unit_arg(command: &str, args: &[&str], world: &World) -> Result<UnitId, ParseError> {
+    let value = arg(command, args, 0, "unit_id")?;
+    let id = UnitId(value.parse::<u32>().map_err(|_| ParseError::InvalidNumber {
+        command: command.to_string(),
+        argument: "unit_id",
+        value: value.to_string(),
+    })?);
+    if world.unit(id).is_none() {
+        return Err(ParseError::UnknownUnit(id));
     }
     Ok(id)
 }
@@ -296,6 +343,47 @@ pub fn parse_console_line(world: &World, input: &str) -> Result<ConsoleAction, P
             expect_max(command, &args, 0)?;
             Ok(ConsoleAction::Query(Query::Hash))
         }
+        "spawn" => {
+            expect_max(command, &args, 2)?;
+            let owner = realm_arg(world, command, &args, 0, "realm_tag")?;
+            let province = province_arg(command, &args, 1, "province_id", world)?;
+            Ok(ConsoleAction::Sim(SimCommand::SpawnUnit { owner, province }))
+        }
+        "move" => {
+            expect_max(command, &args, 2)?;
+            let unit = unit_arg(command, &args, world)?;
+            let to = province_arg(command, &args, 1, "province_id", world)?;
+            Ok(ConsoleAction::Sim(SimCommand::MoveUnit { unit, to }))
+        }
+        "stop" => {
+            expect_max(command, &args, 1)?;
+            let unit = unit_arg(command, &args, world)?;
+            Ok(ConsoleAction::Sim(SimCommand::StopUnit { unit }))
+        }
+        "disband" => {
+            expect_max(command, &args, 1)?;
+            let unit = unit_arg(command, &args, world)?;
+            Ok(ConsoleAction::Sim(SimCommand::DisbandUnit { unit }))
+        }
+        "war" | "peace" => {
+            expect_max(command, &args, 2)?;
+            let a = realm_arg(world, command, &args, 0, "realm_tag")?;
+            let b = realm_arg(world, command, &args, 1, "realm_tag")?;
+            Ok(ConsoleAction::Sim(if command == "war" {
+                SimCommand::DeclareWar { a, b }
+            } else {
+                SimCommand::MakePeace { a, b }
+            }))
+        }
+        "units" => {
+            expect_max(command, &args, 1)?;
+            match args.first() {
+                None => Ok(ConsoleAction::Query(Query::Units(None))),
+                Some(_) => Ok(ConsoleAction::Query(Query::Units(Some(realm_arg(
+                    world, command, &args, 0, "realm_tag",
+                )?)))),
+            }
+        }
         _ => unreachable!("canonical_command returned an unknown command: {command}"),
     }
 }
@@ -363,6 +451,15 @@ pub fn autocomplete_candidates(world: &World, prefix: &str) -> Vec<String> {
         Some(ArgKind::StateId) => id_candidates(world.states.iter().map(|s| s.id.0), &current_lc),
         Some(ArgKind::ProvinceId) => {
             id_candidates(world.provinces.iter().map(|p| p.id.0), &current_lc)
+        }
+        Some(ArgKind::Unit) => {
+            // ユニットは UnitId 昇順に保持されているので数値順のまま。
+            world
+                .units()
+                .iter()
+                .map(|u| u.id.0.to_string())
+                .filter(|id| id.starts_with(&current_lc))
+                .collect()
         }
         Some(ArgKind::Realm) => {
             let mut tags: Vec<String> = world
@@ -514,7 +611,10 @@ mod tests {
         let w = sample_world();
         assert_eq!(
             autocomplete_candidates(&w, ""),
-            vec!["adj", "annex", "hash", "info", "path", "setcontroller", "setowner", "setparent"]
+            vec![
+                "adj", "annex", "disband", "hash", "info", "move", "path", "peace",
+                "setcontroller", "setowner", "setparent", "spawn", "stop", "units", "war"
+            ]
         );
         assert_eq!(
             autocomplete_candidates(&w, "se"),
@@ -652,7 +752,7 @@ mod tests {
     fn autocompletes_adj_and_path() {
         let w = sample_world();
         assert_eq!(autocomplete_candidates(&w, "a"), vec!["adj", "annex"]);
-        assert_eq!(autocomplete_candidates(&w, "p"), vec!["path"]);
+        assert_eq!(autocomplete_candidates(&w, "p"), vec!["path", "peace"]);
         assert_eq!(
             autocomplete_candidates(&w, "adj "),
             vec!["adj 1", "adj 2", "adj 3"]
@@ -683,5 +783,91 @@ mod tests {
         assert!(autocomplete_candidates(&w, "path 1 3 same_owner ").is_empty());
         // clear の後は何も出さない。
         assert!(autocomplete_candidates(&w, "path clear ").is_empty());
+    }
+
+    #[test]
+    fn parses_unit_and_war_commands() {
+        let mut w = sample_world();
+        w.apply_command(SimCommand::SpawnUnit {
+            owner: RealmId(1),
+            province: ProvinceId(1),
+        })
+        .unwrap();
+        let cmd = |w: &World, l: &str| parse_console_line(w, l).unwrap();
+        assert_eq!(
+            cmd(&w, "spawn aaa 2"),
+            sim(SimCommand::SpawnUnit { owner: RealmId(1), province: ProvinceId(2) })
+        );
+        assert_eq!(
+            cmd(&w, "MOVE 1 3"),
+            sim(SimCommand::MoveUnit { unit: UnitId(1), to: ProvinceId(3) })
+        );
+        assert_eq!(cmd(&w, "stop 1"), sim(SimCommand::StopUnit { unit: UnitId(1) }));
+        assert_eq!(cmd(&w, "disband 1"), sim(SimCommand::DisbandUnit { unit: UnitId(1) }));
+        assert_eq!(
+            cmd(&w, "war AAA bbb"),
+            sim(SimCommand::DeclareWar { a: RealmId(1), b: RealmId(2) })
+        );
+        assert_eq!(
+            cmd(&w, "peace BBB AAA"),
+            sim(SimCommand::MakePeace { a: RealmId(2), b: RealmId(1) })
+        );
+        assert_eq!(cmd(&w, "units"), ConsoleAction::Query(Query::Units(None)));
+        assert_eq!(
+            cmd(&w, "units ccc"),
+            ConsoleAction::Query(Query::Units(Some(RealmId(3))))
+        );
+
+        let err = |l: &str| parse_console_line(&w, l).unwrap_err();
+        assert_eq!(err("move 9 1"), ParseError::UnknownUnit(UnitId(9)));
+        assert_eq!(err("stop 0"), ParseError::UnknownUnit(UnitId(0)));
+        assert!(matches!(err("move x 1"), ParseError::InvalidNumber { argument: "unit_id", .. }));
+        assert!(matches!(err("move 1"), ParseError::MissingArgument { .. }));
+        assert_eq!(err("move 1 0"), ParseError::UnknownProvince(ProvinceId(0)));
+        assert_eq!(err("spawn AAA 9"), ParseError::UnknownProvince(ProvinceId(9)));
+        assert_eq!(err("spawn ZZZ 1"), ParseError::UnknownRealmTag("ZZZ".into()));
+        assert!(matches!(err("war AAA"), ParseError::MissingArgument { .. }));
+        assert!(matches!(err("peace AAA BBB CCC"), ParseError::TooManyArguments { .. }));
+        assert!(matches!(err("disband 1 2"), ParseError::TooManyArguments { .. }));
+        assert!(matches!(err("units AAA BBB"), ParseError::TooManyArguments { .. }));
+        for c in ["spawn <TAG> <province_id>", "move <unit_id> <province_id>", "war <TAG> <TAG>", "units [TAG]"] {
+            assert!(help_text().contains(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn autocompletes_unit_and_war_commands() {
+        let mut w = sample_world();
+        for p in [1, 2, 1] {
+            w.apply_command(SimCommand::SpawnUnit {
+                owner: RealmId(1),
+                province: ProvinceId(p),
+            })
+            .unwrap();
+        }
+        w.apply_command(SimCommand::DisbandUnit { unit: UnitId(2) }).unwrap();
+        assert_eq!(autocomplete_candidates(&w, "move "), vec!["move 1", "move 3"]);
+        assert_eq!(autocomplete_candidates(&w, "stop 3"), vec!["stop 3"]);
+        assert_eq!(autocomplete_candidates(&w, "disband "), vec!["disband 1", "disband 3"]);
+        assert_eq!(
+            autocomplete_candidates(&w, "move 1 "),
+            vec!["move 1 1", "move 1 2", "move 1 3"]
+        );
+        assert_eq!(
+            autocomplete_candidates(&w, "spawn "),
+            vec!["spawn AAA", "spawn BBB", "spawn CCC"]
+        );
+        assert_eq!(
+            autocomplete_candidates(&w, "spawn AAA "),
+            vec!["spawn AAA 1", "spawn AAA 2", "spawn AAA 3"]
+        );
+        assert_eq!(autocomplete_candidates(&w, "war a"), vec!["war AAA"]);
+        assert_eq!(autocomplete_candidates(&w, "peace AAA b"), vec!["peace AAA BBB"]);
+        assert_eq!(autocomplete_candidates(&w, "units c"), vec!["units CCC"]);
+        assert!(autocomplete_candidates(&w, "units AAA ").is_empty());
+        assert!(autocomplete_candidates(&w, "stop 1 ").is_empty());
+        assert_eq!(autocomplete_candidates(&w, "w"), vec!["war"]);
+        assert_eq!(autocomplete_candidates(&w, "u"), vec!["units"]);
+        assert_eq!(autocomplete_candidates(&w, "d"), vec!["disband"]);
     }
 }

@@ -6,7 +6,8 @@
 //! `realms` / `provinces` の Vec 側から読むので、ハッシュ順序は常にファイル由来の Vec 順。
 //!
 //! 対象: `realms` / `states` / `provinces` / `scenario` / 隣接グラフ / `id_grid` と
-//! マップ寸法・`sea_rgb`・wrap 設定。
+//! マップ寸法・`sea_rgb`・wrap 設定。`units.json` の初期配置と `scenario.json` の
+//! `rules.unit_speed` は指定されているときだけ末尾に書く (無いアセットのハッシュは M3a と同じ)。
 //! 対象外: `lookup_dirty` / `id_texture_dirty` / `clock.tick` (表示・進行状態)。
 //!
 //! **Province のフィールドを増やすときは [`hash_province`] だけを直せばよい**
@@ -60,6 +61,10 @@ impl Fnv1a {
     }
 
     fn i32(&mut self, value: i32) {
+        self.write(&value.to_le_bytes());
+    }
+
+    fn i64(&mut self, value: i64) {
         self.write(&value.to_le_bytes());
     }
 
@@ -171,6 +176,23 @@ fn hash_adjacency(h: &mut Fnv1a, graph: &AdjacencyGraph) {
         h.u8(edge.kind as u8);
         h.u32(edge.cost);
     }
+    if !graph.through_entries().is_empty() {
+        h.u8(1);
+        h.u64(graph.through_entries().len() as u64);
+        for &(a, b, t) in graph.through_entries() {
+            h.u16(a.0);
+            h.u16(b.0);
+            h.u16(t.0);
+        }
+    }
+    if !graph.blocked_entries().is_empty() {
+        h.u8(2);
+        h.u64(graph.blocked_entries().len() as u64);
+        for &(a, b) in graph.blocked_entries() {
+            h.u16(a.0);
+            h.u16(b.0);
+        }
+    }
 }
 
 /// `World::data_hash` の実体。
@@ -208,13 +230,30 @@ pub(crate) fn compute(world: &World) -> u64 {
         h.u16(id);
     }
 
+    // M3b: `units.json` と `scenario.json` の `rules` は「あるときだけ」書く
+    // (どちらも無い既存アセットの data_hash を変えないため)。
+    if let Some(units) = &world.initial_units {
+        h.string("units");
+        h.u64(units.len() as u64);
+        for unit in units {
+            h.u16(unit.owner.0);
+            h.u16(unit.province.0);
+        }
+    }
+    if let Some(speed) = world.scenario.rules.unit_speed {
+        h.string("rules.unit_speed");
+        h.i64(speed.raw());
+    }
+
     h.0
 }
 
 /// `World::state_hash` の対象のバージョン。**対象を増やしたら上げる** (M3b のユニットなど)。
 ///
 /// v1: `clock.tick` / `rng.state()` / `states[].owner` / `provinces[].controller` / `realms[].parent`。
-pub const STATE_HASH_VERSION: u32 = 1;
+/// v2 (M3b): v1 に続けて `units` (ID 昇順に id・owner・location・movement の有無・path・
+/// progress の raw `i64`) / `next_unit_id` / `wars` (昇順のペア) を追記。
+pub const STATE_HASH_VERSION: u32 = 2;
 
 fn opt_id(h: &mut Fnv1a, id: Option<u16>) {
     match id {
@@ -249,6 +288,31 @@ pub(crate) fn compute_state(world: &World) -> u64 {
     h.u64(world.realms.len() as u64);
     for realm in &world.realms {
         opt_id(&mut h, realm.parent.map(|p| p.0));
+    }
+
+    // v2: ユニット (ID 昇順)・採番カウンタ・戦争状態。
+    h.u64(world.units().len() as u64);
+    for unit in world.units() {
+        h.u32(unit.id.0);
+        h.u16(unit.owner.0);
+        h.u16(unit.location.0);
+        match &unit.movement {
+            Some(mv) => {
+                h.u8(1);
+                h.u64(mv.path.len() as u64);
+                for p in &mv.path {
+                    h.u16(p.0);
+                }
+                h.i64(mv.progress.raw());
+            }
+            None => h.u8(0),
+        }
+    }
+    h.u32(world.next_unit_id());
+    h.u64(world.wars().len() as u64);
+    for &(a, b) in world.wars() {
+        h.u16(a.0);
+        h.u16(b.0);
     }
 
     h.0

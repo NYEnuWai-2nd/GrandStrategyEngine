@@ -3,7 +3,8 @@
 //! 読み込み対象:
 //! - `data/realms.json` (互換: 無ければ旧名 `data/countries.json`), `data/states.json`, `data/provinces.json`
 //! - `data/adjacencies.json` (任意。無ければ陸路のみ)
-//! - `data/scenario.json` (任意。無ければ既定の暦・ラベル)
+//! - `data/scenario.json` (任意。無ければ既定の暦・ラベル・ルール定数)
+//! - `data/units.json` (任意。初期ユニット配置。無ければユニットなし)
 //! - `map/japan_provinces.png` (8bit RGB PNG)
 
 use std::collections::BTreeMap;
@@ -28,7 +29,65 @@ pub const PROVINCES_FILE: &str = "data/provinces.json";
 pub const ADJACENCIES_FILE: &str = "data/adjacencies.json";
 /// 任意のシナリオ定義 (暦・開始日時・UI ラベル)。無ければ既定値。
 pub const SCENARIO_FILE: &str = "data/scenario.json";
+/// 任意の初期ユニット配置 `[{ "owner": "EJP", "province": 12 }, ...]`。
+pub const UNITS_FILE: &str = "data/units.json";
 pub const MAP_FILE: &str = "map/japan_provinces.png";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnitDef {
+    owner: String,
+    province: u16,
+}
+
+/// `units.json` (任意) を読み、検証して `world.initial_units` と `world.units` を設定する。
+///
+/// `owner` は realms.json と同じ tag 解決規則 (大文字小文字を区別しない。`NONE` は不可)。
+/// 陸地以外・未定義プロヴィンス・未定義 Realm はロードエラー。ロード順に `UnitId(1)` から採番する。
+fn load_units(world: &mut World, dir: &Path) -> Result<(), LoadError> {
+    let Some(defs) = read_optional_json::<Vec<UnitDef>>(&dir.join(UNITS_FILE))? else {
+        world.initial_units = None;
+        return Ok(());
+    };
+    let mut initial = Vec::with_capacity(defs.len());
+    for (index, def) in defs.into_iter().enumerate() {
+        let owner = world
+            .realm_by_tag(&def.owner)
+            .filter(|id| id.0 != 0)
+            .ok_or_else(|| LoadError::UnknownUnitOwner {
+                index,
+                tag: def.owner.clone(),
+            })?;
+        let province = ProvinceId(def.province);
+        let kind = match world.province(province) {
+            Some(p) if province.0 != 0 => p.kind,
+            _ => {
+                return Err(LoadError::UnknownUnitProvince {
+                    index,
+                    province: def.province,
+                })
+            }
+        };
+        if kind != ProvinceKind::Land {
+            return Err(LoadError::NonLandUnitProvince {
+                index,
+                province: def.province,
+                kind,
+            });
+        }
+        initial.push(crate::world::InitialUnit { owner, province });
+    }
+    for unit in &initial {
+        world
+            .push_unit(unit.owner, unit.province)
+            .map_err(|_| LoadError::TooManyEntries {
+                kind: "units",
+                count: initial.len(),
+            })?;
+    }
+    world.initial_units = Some(initial);
+    Ok(())
+}
 
 #[derive(Deserialize)]
 struct RealmDef {
@@ -449,17 +508,20 @@ pub fn load_from_dir_with_warnings(
     world.clock = scenario.new_clock();
     world.reseed(scenario.seed);
     world.scenario = scenario;
+    load_units(&mut world, dir)?;
     load_id_grid(&mut world, &dir.join(MAP_FILE))?;
     let extra: Vec<AdjacencyEntry> =
         read_optional_json(&dir.join(ADJACENCIES_FILE))?.unwrap_or_default();
-    world.adjacency = AdjacencyGraph::build(
-        world.provinces.len(),
+    let kinds: Vec<ProvinceKind> = world.provinces.iter().map(|p| p.kind).collect();
+    world.adjacency = AdjacencyGraph::build_with_kinds(
+        &kinds,
         world.map_width,
         world.map_height,
         world.wrap_x,
         world.wrap_y,
         &world.id_grid,
         &extra,
+        &mut warnings,
     )?;
     world.id_texture_dirty = true;
     world.lookup_dirty = true;
@@ -477,6 +539,7 @@ impl World {
     /// 一時 `World` の構築・検証に成功したときのみ `self` と入れ替える。
     /// `tick` と PRNG 状態だけを引き継ぎ、暦・開始日時・tick_unit・seed は新しい `scenario.json` のものを使う
     /// (seed は次回のロード・`reseed` から効く)。
+    /// ユニット・戦争状態は占領状態 (`controller`) と同様に新しいデータの初期状態 (`units.json`・戦争なし) に戻る。
     /// マップモード等の表示状態は `World` が持たないので対象外。
     /// 失敗時は `self` を一切変更しない。
     /// `adjacencies.json` / `scenario.json` の検証失敗も同様にロールバックされる。
@@ -974,6 +1037,96 @@ mod tests {
             },
             LoadError::UnknownAdjacencyProvince { from: 0, to: 1 }
         ));
+    }
+
+    #[test]
+    fn blocked_and_through_adjacencies_validate_warn_and_affect_data_hash() {
+        let mut f = Fixture::default();
+        // P1(Land), P2(Land), P3(Land), P4(Sea), P5(Lake), P6(Impassable)
+        // 行0 = [P1, P2, P3, P4(Sea)], 行1 = [P5(Lake), P6(Imp), Sea0, Sea0]
+        f.provinces = r#"{"sea_rgb":[0,0,255],"provinces":[
+            {"id":1,"name":"P1","rgb":[1,1,1],"state_id":1},
+            {"id":2,"name":"P2","rgb":[2,2,2],"state_id":1},
+            {"id":3,"name":"P3","rgb":[3,3,3],"state_id":2},
+            {"id":4,"name":"S4","rgb":[4,4,4],"kind":"sea"},
+            {"id":5,"name":"L5","rgb":[5,5,5],"kind":"lake"},
+            {"id":6,"name":"I6","rgb":[6,6,6],"kind":"impassable","state_id":2}]}"#
+            .into();
+        let sea = [0, 0, 255];
+        f.pixels = vec![
+            [1, 1, 1],
+            [2, 2, 2],
+            [3, 3, 3],
+            [4, 4, 4],
+            [5, 5, 5],
+            [6, 6, 6],
+            sea,
+            sea,
+        ];
+        let dir = f.write();
+        let base_world = load_from_dir(&dir).unwrap();
+        // P1-P2 は画素上で隣接している。
+        assert!(base_world
+            .adjacency()
+            .neighbors(ProvinceId(1))
+            .iter()
+            .any(|e| e.to == ProvinceId(2)));
+
+        // Blocked で P1-P2 の辺が消え、非隣接 P1-P3 の Blocked は警告 (エラーにはならない)。
+        // Strait (1-6 はすでに画素非隣接、1-3 も非隣接) に sea/lake の through を付ける。
+        std::fs::write(
+            dir.join(ADJACENCIES_FILE),
+            r#"[
+                {"from":1,"to":2,"kind":"blocked"},
+                {"from":1,"to":3,"kind":"blocked","cost_multiplier":2.0},
+                {"from":2,"to":6,"kind":"strait","through":4},
+                {"from":3,"to":1,"kind":"canal"}
+            ]"#,
+        )
+        .unwrap();
+        // 注意: 1-3 は Blocked と Canal が重複するので DuplicateAdjacency になるはず。
+        assert!(matches!(
+            load_from_dir(&dir).unwrap_err(),
+            LoadError::DuplicateAdjacency { .. }
+        ));
+
+        // 正常ケース: P1-P2 を blocked、P1-P3 (非隣接) を blocked + cost_multiplier、
+        // P1-P6 を strait + through: 4(sea)、P2-P3 を strait + through: 5(lake)。
+        std::fs::write(
+            dir.join(ADJACENCIES_FILE),
+            r#"[
+                {"from":1,"to":2,"kind":"blocked"},
+                {"from":1,"to":3,"kind":"blocked","cost_multiplier":2.0},
+                {"from":1,"to":6,"kind":"strait","through":4},
+                {"from":2,"to":3,"kind":"strait","through":5}
+            ]"#,
+        )
+        .unwrap();
+        let (w, warnings) = load_from_dir_with_warnings(&dir).unwrap();
+        assert!(!w
+            .adjacency()
+            .neighbors(ProvinceId(1))
+            .iter()
+            .any(|e| e.to == ProvinceId(2)));
+        assert_eq!(w.adjacency().through(ProvinceId(1), ProvinceId(6)), Some(ProvinceId(4)));
+        assert_eq!(w.adjacency().through(ProvinceId(3), ProvinceId(2)), Some(ProvinceId(5)));
+        // 1-3 の blocked に対して cost_multiplier 無視 + 非隣接 の 2 件警告。
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_ne!(w.data_hash(), base_world.data_hash());
+
+        // through が陸地・通行不可・0・未定義ならロードエラー。
+        for bad_through in [0u16, 2, 6, 99] {
+            std::fs::write(
+                dir.join(ADJACENCIES_FILE),
+                format!(r#"[{{"from":1,"to":3,"kind":"strait","through":{bad_through}}}]"#),
+            )
+            .unwrap();
+            let err = load_from_dir(&dir).unwrap_err();
+            assert!(
+                matches!(err, LoadError::InvalidAdjacencyThrough { through, .. } if through == bad_through),
+                "bad_through={bad_through}: {err}"
+            );
+        }
     }
 
     // ---- ProvinceKind (Milestone 2.5 Step 3) ----

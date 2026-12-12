@@ -59,6 +59,7 @@ struct Hoi4State {
     name_key: String,
     owner: String,
     provinces: Vec<u32>,
+    impassable: bool,
 }
 
 #[derive(Serialize)]
@@ -96,6 +97,15 @@ struct ProvincesFileOut {
     provinces: Vec<ProvinceOut>,
 }
 
+#[derive(Serialize)]
+struct AdjacencyOut {
+    from: u16,
+    to: u16,
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    through: Option<u16>,
+}
+
 /// 変換結果のサマリ件数。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConvertStats {
@@ -104,8 +114,13 @@ pub struct ConvertStats {
     pub land_provinces: usize,
     pub sea_provinces: usize,
     pub lake_provinces: usize,
+    pub impassable_provinces: usize,
     pub states: usize,
     pub realms: usize,
+    pub straits: usize,
+    pub blocked: usize,
+    pub canals: usize,
+    pub skipped_adjacencies: usize,
 }
 
 fn strip_utf8_bom(s: &str) -> &str {
@@ -409,6 +424,7 @@ fn parse_state_file(path: &Path) -> Result<Option<Hoi4State>, String> {
     let mut name_key = String::new();
     let mut owner: Option<String> = None;
     let mut provinces = Vec::new();
+    let mut impassable = false;
 
     let mut i = 0;
     let mut depth = 0usize;
@@ -432,6 +448,11 @@ fn parse_state_file(path: &Path) -> Result<Option<Hoi4State>, String> {
                 }
                 "name" => {
                     name_key = body[i + 2].clone();
+                    i += 3;
+                    continue;
+                }
+                "impassable" => {
+                    impassable = body[i + 2].eq_ignore_ascii_case("yes");
                     i += 3;
                     continue;
                 }
@@ -486,6 +507,7 @@ fn parse_state_file(path: &Path) -> Result<Option<Hoi4State>, String> {
         name_key,
         owner,
         provinces,
+        impassable,
     }))
 }
 
@@ -547,6 +569,109 @@ fn fallback_color(index: usize, sat: f64, val: f64) -> [u8; 3] {
     hsv_to_rgb(hue, sat, val)
 }
 
+struct AdjacenciesParsed {
+    entries: Vec<AdjacencyOut>,
+    straits: usize,
+    blocked: usize,
+    canals: usize,
+    skipped: usize,
+}
+
+fn parse_adjacencies_csv(
+    path: &Path,
+    hoi4_to_gsg: &HashMap<u32, (u16, CsvKind)>,
+) -> Result<AdjacenciesParsed, String> {
+    let bytes =
+        fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let raw = String::from_utf8_lossy(&bytes);
+    let mut out = AdjacenciesParsed {
+        entries: Vec::new(),
+        straits: 0,
+        blocked: 0,
+        canals: 0,
+        skipped: 0,
+    };
+    let mut seen_pairs: HashSet<(u16, u16)> = HashSet::new();
+
+    for (line_no, raw_line) in strip_utf8_bom(&raw).lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split(';').collect();
+        let from_str = parts[0].trim();
+        if from_str.eq_ignore_ascii_case("from") || from_str == "-1" {
+            continue;
+        }
+        if parts.len() < 4 {
+            return Err(format!(
+                "{}:{}: expected at least 4 ';'-separated fields, got {}",
+                path.display(),
+                line_no + 1,
+                parts.len()
+            ));
+        }
+
+        let kind = match parts[2].trim().to_ascii_lowercase().as_str() {
+            "sea" | "" => "strait",
+            "impassable" => "blocked",
+            "canal" => "canal",
+            _ => {
+                out.skipped += 1;
+                continue;
+            }
+        };
+
+        let (Ok(from_hoi4), Ok(to_hoi4)) = (from_str.parse::<u32>(), parts[1].trim().parse::<u32>())
+        else {
+            out.skipped += 1;
+            continue;
+        };
+        let (Some(&(from_gsg, _)), Some(&(to_gsg, _))) =
+            (hoi4_to_gsg.get(&from_hoi4), hoi4_to_gsg.get(&to_hoi4))
+        else {
+            out.skipped += 1;
+            continue;
+        };
+        if from_gsg == to_gsg {
+            out.skipped += 1;
+            continue;
+        }
+        let pair = (from_gsg.min(to_gsg), from_gsg.max(to_gsg));
+        if !seen_pairs.insert(pair) {
+            out.skipped += 1;
+            continue;
+        }
+
+        let through_str = parts[3].trim();
+        let through = if kind == "blocked" || through_str.is_empty() || through_str == "-1" {
+            None
+        } else if let Ok(through_hoi4) = through_str.parse::<u32>() {
+            match hoi4_to_gsg.get(&through_hoi4) {
+                // `gsg-core` の `through` は海峡が横切る海・湖プロヴィンスのみを許容する。
+                Some(&(through_gsg, CsvKind::Sea | CsvKind::Lake)) => Some(through_gsg),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        match kind {
+            "strait" => out.straits += 1,
+            "blocked" => out.blocked += 1,
+            "canal" => out.canals += 1,
+            _ => unreachable!(),
+        }
+        out.entries.push(AdjacencyOut {
+            from: from_gsg,
+            to: to_gsg,
+            kind,
+            through,
+        });
+    }
+    Ok(out)
+}
+
 pub fn run_hoi4(args: &Hoi4Args) -> Result<ConvertStats, String> {
     let csv_rows = parse_definition_csv(&args.csv)?;
     let (bmp_rgb, seen_csv_ids) = load_bmp_rgb(&args.bmp, &csv_rows)?;
@@ -558,6 +683,7 @@ pub fn run_hoi4(args: &Hoi4Args) -> Result<ConvertStats, String> {
     // Map HoI4 province ID -> GSG sequential StateId (1..=S).
     let mut state_id_map: HashMap<u32, u16> = HashMap::new();
     let mut prov_to_state: HashMap<u32, u16> = HashMap::new();
+    let mut impassable_states: HashSet<u16> = HashSet::new();
     let mut owner_tags: BTreeSet<String> = BTreeSet::new();
 
     if states_raw.len() > usize::from(u16::MAX) {
@@ -568,6 +694,9 @@ pub fn run_hoi4(args: &Hoi4Args) -> Result<ConvertStats, String> {
     for (idx, st) in states_raw.iter().enumerate() {
         let gsg_id = (idx + 1) as u16;
         state_id_map.insert(st.id, gsg_id);
+        if st.impassable {
+            impassable_states.insert(gsg_id);
+        }
         owner_tags.insert(st.owner.clone());
         for &pid in &st.provinces {
             prov_to_state.insert(pid, gsg_id);
@@ -616,44 +745,70 @@ pub fn run_hoi4(args: &Hoi4Args) -> Result<ConvertStats, String> {
     let mut land_count = 0usize;
     let mut sea_count = 0usize;
     let mut lake_count = 0usize;
+    let mut impassable_count = 0usize;
     let mut provinces_out = Vec::with_capacity(active_rows.len());
+    let mut hoi4_to_gsg: HashMap<u32, (u16, CsvKind)> = HashMap::with_capacity(active_rows.len());
 
     for (idx, row) in active_rows.iter().enumerate() {
         let gsg_id = (idx + 1) as u16;
-        let state_id = match row.kind {
+        hoi4_to_gsg.insert(row.id, (gsg_id, row.kind));
+        let (kind_str, state_id, name) = match row.kind {
             CsvKind::Land => {
-                land_count += 1;
                 let sid = prov_to_state.get(&row.id).copied().ok_or_else(|| {
                     format!(
                         "Land province {} ({}) has no owning state in history/states",
                         row.id, row.terrain
                     )
                 })?;
-                Some(sid)
+                if impassable_states.contains(&sid) {
+                    impassable_count += 1;
+                    (
+                        "impassable",
+                        Some(sid),
+                        format!("通行不可 #{} ({})", row.id, row.terrain),
+                    )
+                } else {
+                    land_count += 1;
+                    (
+                        row.kind.as_str(),
+                        Some(sid),
+                        format!("Prov #{} ({})", row.id, row.terrain),
+                    )
+                }
             }
             CsvKind::Sea => {
                 sea_count += 1;
-                None
+                (
+                    row.kind.as_str(),
+                    None,
+                    format!("海域 #{} ({})", row.id, row.terrain),
+                )
             }
             CsvKind::Lake => {
                 lake_count += 1;
-                None
+                (
+                    row.kind.as_str(),
+                    None,
+                    format!("湖 #{} ({})", row.id, row.terrain),
+                )
             }
-        };
-        let name = match row.kind {
-            CsvKind::Land => format!("Prov #{} ({})", row.id, row.terrain),
-            CsvKind::Sea => format!("海域 #{} ({})", row.id, row.terrain),
-            CsvKind::Lake => format!("湖 #{} ({})", row.id, row.terrain),
         };
         provinces_out.push(ProvinceOut {
             id: gsg_id,
             name,
             rgb: row.rgb,
-            kind: row.kind.as_str(),
+            kind: kind_str,
             state_id,
             controller: None,
         });
     }
+
+    let adj_csv_path = args.mod_dir.join("map").join("adjacencies.csv");
+    let adj_parsed = if adj_csv_path.is_file() {
+        Some(parse_adjacencies_csv(&adj_csv_path, &hoi4_to_gsg)?)
+    } else {
+        None
+    };
 
     let data_dir = args.out_dir.join("data");
     let map_dir = args.out_dir.join("map");
@@ -691,6 +846,22 @@ pub fn run_hoi4(args: &Hoi4Args) -> Result<ConvertStats, String> {
         "provinces.json",
         serde_json::to_string_pretty(&provinces_file).map_err(|e| e.to_string())?,
     )?;
+    let (straits, blocked, canals, skipped_adjacencies) = match adj_parsed {
+        Some(parsed) => {
+            write_json(
+                "adjacencies.json",
+                serde_json::to_string_pretty(&parsed.entries).map_err(|e| e.to_string())?,
+            )?;
+            (parsed.straits, parsed.blocked, parsed.canals, parsed.skipped)
+        }
+        None => {
+            let stale_adj = data_dir.join("adjacencies.json");
+            if stale_adj.exists() {
+                let _ = fs::remove_file(&stale_adj);
+            }
+            (0, 0, 0, 0)
+        }
+    };
 
     // Remove legacy countries.json if present so realms.json is clean.
     let legacy_countries = data_dir.join("countries.json");
@@ -705,20 +876,30 @@ pub fn run_hoi4(args: &Hoi4Args) -> Result<ConvertStats, String> {
         land_provinces: land_count,
         sea_provinces: sea_count,
         lake_provinces: lake_count,
+        impassable_provinces: impassable_count,
         states: states_out.len(),
         realms: realms_out.len(),
+        straits,
+        blocked,
+        canals,
+        skipped_adjacencies,
     };
 
     println!(
-        "HoI4 conversion complete -> {} ({}x{}): land={}, sea={}, lake={}, states={}, realms={}",
+        "HoI4 conversion complete -> {} ({}x{}): land={}, sea={}, lake={}, impassable={}, states={}, realms={}, straits={}, blocked={}, canals={}, skipped_adjacencies={}",
         args.out_dir.display(),
         stats.width,
         stats.height,
         stats.land_provinces,
         stats.sea_provinces,
         stats.lake_provinces,
+        stats.impassable_provinces,
         stats.states,
-        stats.realms
+        stats.realms,
+        stats.straits,
+        stats.blocked,
+        stats.canals,
+        stats.skipped_adjacencies
     );
     Ok(stats)
 }
@@ -746,31 +927,44 @@ mod tests {
         fs::create_dir_all(mod_dir.join("history/states")).unwrap();
         fs::create_dir_all(mod_dir.join("common/countries")).unwrap();
         fs::create_dir_all(mod_dir.join("localisation/japanese")).unwrap();
+        fs::create_dir_all(mod_dir.join("map")).unwrap();
 
+        // HoI4 ID 10, 20, 30, 40, 50 (非連番) + BMP に出ない 999 -> GSG 1..=5 に付け替え。
         fs::write(
             root.join("definition.csv"),
             "0;0;0;0;land;false;unknown;0\n\
-             1;10;20;30;land;true;plains;1\n\
-             2;40;50;60;sea;false;ocean;0\n\
-             3;70;80;90;lake;false;lakes;1\n",
+             10;10;20;30;land;true;plains;1\n\
+             20;40;50;60;sea;false;ocean;0\n\
+             30;70;80;90;lake;false;lakes;1\n\
+             40;100;110;120;land;false;desert;1\n\
+             50;130;140;150;land;true;hills;1\n\
+             999;200;200;200;land;false;plains;1\n",
         )
         .unwrap();
 
-        let mut bmp = RgbImage::new(3, 1);
-        bmp.put_pixel(0, 0, Rgb([10, 20, 30]));
-        bmp.put_pixel(1, 0, Rgb([40, 50, 60]));
-        bmp.put_pixel(2, 0, Rgb([70, 80, 90]));
+        let mut bmp = RgbImage::new(5, 1);
+        bmp.put_pixel(0, 0, Rgb([10, 20, 30]));   // HoI4 10 -> GSG 1 (land)
+        bmp.put_pixel(1, 0, Rgb([40, 50, 60]));   // HoI4 20 -> GSG 2 (sea)
+        bmp.put_pixel(2, 0, Rgb([70, 80, 90]));   // HoI4 30 -> GSG 3 (lake)
+        bmp.put_pixel(3, 0, Rgb([100, 110, 120])); // HoI4 40 -> GSG 4 (impassable)
+        bmp.put_pixel(4, 0, Rgb([130, 140, 150])); // HoI4 50 -> GSG 5 (land)
         bmp.save(root.join("provinces.bmp")).unwrap();
 
         fs::write(
             mod_dir.join("history/states/1-Test.txt"),
-            "state = {\n  id = 1\n  name = \"STATE_1\"\n  history = { owner = AAA }\n  provinces = { 1 }\n}\n",
+            "state = {\n  id = 1\n  name = \"STATE_1\"\n  history = { owner = AAA }\n  provinces = { 10 50 }\n}\n",
+        )
+        .unwrap();
+        // impassable = yes の州 (所有国 AAA は維持され、プロヴィンス種別は impassable)。
+        fs::write(
+            mod_dir.join("history/states/2-Wasteland.txt"),
+            "state = {\n  id = 2\n  name = \"STATE_2\"\n  impassable = yes\n  history = { owner = AAA }\n  provinces = { 40 }\n}\n",
         )
         .unwrap();
         // Commented-out state file should be ignored cleanly.
         fs::write(
-            mod_dir.join("history/states/2-Commented.txt"),
-            "# state = { id = 2 name = \"STATE_2\" }\n",
+            mod_dir.join("history/states/3-Commented.txt"),
+            "# state = { id = 3 name = \"STATE_3\" }\n",
         )
         .unwrap();
         fs::write(
@@ -783,6 +977,21 @@ mod tests {
             "\u{feff}l_japanese:\n AAA:0 \"アルファ\"\n STATE_1: \"第一州\"\n",
         )
         .unwrap();
+        // adjacencies.csv: BOM、4 種 Type、-1 Through、重複/自己参照/未存在/未知 Type のスキップ、終端 -1 行、末尾空行。
+        fs::write(
+            mod_dir.join("map/adjacencies.csv"),
+            "\u{feff}From;To;Type;Through;start_x;start_y;stop_x;stop_y;adjacency_rule_name;Comment\n\
+             10;50;sea;20;-1;-1;-1;-1;;sea strait\n\
+             20;30;;-1;-1;-1;-1;-1;NAMED_STRAIT;named strait\n\
+             40;50;impassable;-1;-1;-1;-1;-1;;blocked\n\
+             10;40;canal;-1;-1;-1;-1;-1;;canal\n\
+             50;10;sea;20;-1;-1;-1;-1;;duplicate pair -> skip\n\
+             10;10;sea;20;-1;-1;-1;-1;;self -> skip\n\
+             10;999;sea;20;-1;-1;-1;-1;;missing in BMP -> skip\n\
+             10;20;river;-1;-1;-1;-1;-1;;unknown type -> skip\n\
+             -1;-1;;-1;-1;-1;-1;-1;-1\n\n",
+        )
+        .unwrap();
 
         let out_dir = root.join("out");
         let stats = run_hoi4(&Hoi4Args {
@@ -793,11 +1002,16 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(stats.land_provinces, 1);
+        assert_eq!(stats.land_provinces, 2);
         assert_eq!(stats.sea_provinces, 1);
         assert_eq!(stats.lake_provinces, 1);
-        assert_eq!(stats.states, 1);
+        assert_eq!(stats.impassable_provinces, 1);
+        assert_eq!(stats.states, 2);
         assert_eq!(stats.realms, 1);
+        assert_eq!(stats.straits, 2);
+        assert_eq!(stats.blocked, 1);
+        assert_eq!(stats.canals, 1);
+        assert_eq!(stats.skipped_adjacencies, 4);
 
         let realms = fs::read_to_string(out_dir.join("data/realms.json")).unwrap();
         assert!(realms.contains("アルファ") && realms.contains("200"));
@@ -813,6 +1027,31 @@ mod tests {
         assert!(provs["provinces"][1].get("state_id").is_none());
         assert_eq!(provs["provinces"][2]["kind"], "lake");
         assert!(provs["provinces"][2].get("state_id").is_none());
+        assert_eq!(provs["provinces"][3]["kind"], "impassable");
+        assert_eq!(provs["provinces"][3]["state_id"], 2);
+        assert!(provs["provinces"][3].get("controller").is_none());
+        assert_eq!(provs["provinces"][4]["kind"], "land");
+        assert_eq!(provs["provinces"][4]["state_id"], 1);
+
+        let adj: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(out_dir.join("data/adjacencies.json")).unwrap())
+                .unwrap();
+        let arr = adj.as_array().unwrap();
+        assert_eq!(arr.len(), 4);
+        assert_eq!(arr[0]["from"], 1);
+        assert_eq!(arr[0]["to"], 5);
+        assert_eq!(arr[0]["kind"], "strait");
+        assert_eq!(arr[0]["through"], 2);
+        assert_eq!(arr[1]["from"], 2);
+        assert_eq!(arr[1]["to"], 3);
+        assert_eq!(arr[1]["kind"], "strait");
+        assert!(arr[1].get("through").is_none());
+        assert_eq!(arr[2]["from"], 4);
+        assert_eq!(arr[2]["to"], 5);
+        assert_eq!(arr[2]["kind"], "blocked");
+        assert_eq!(arr[3]["from"], 1);
+        assert_eq!(arr[3]["to"], 4);
+        assert_eq!(arr[3]["kind"], "canal");
         assert!(out_dir.join("map/japan_provinces.png").is_file());
 
         let _ = fs::remove_dir_all(&root);

@@ -1,7 +1,7 @@
 //! HUD: 上部バー、ホバーツールチップ、選択詳細パネル、マップ上のオーバーレイ線分。
 
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Shape, Stroke};
-use gsg_core::{EdgeKind, Labels, MapMode, PathResult, ProvinceId, ProvinceKind, World};
+use gsg_core::{EdgeKind, Labels, MapMode, PathResult, ProvinceId, ProvinceKind, UnitId, World};
 
 use super::{
     color_swatch, is_occupied, occupied_badge, province_kind_label, realm_color, realm_label,
@@ -208,22 +208,31 @@ pub fn selection_panel_id() -> egui::Id {
     egui::Id::unique("gsg_selection_panel")
 }
 
-/// 選択中プロヴィンス / ステート / 国家の詳細パネル (右下の半透明オーバーレイ)。
+/// 選択パネルで押された閉じるボタン。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SelectionPanelAction {
+    /// プロヴィンス選択の ✕。
+    pub close_province: bool,
+    /// ユニット選択の ✕。
+    pub close_unit: bool,
+}
+
+/// 選択中ユニット・プロヴィンス / ステート / 国家の詳細パネル (右下の半透明オーバーレイ)。
 ///
-/// 左下のコンソール (F1) と重ならないよう右下に固定する。
-///
-/// 閉じるボタンが押されたら `true`。
-pub fn selection_panel(ctx: &egui::Context, world: &World, selected: ProvinceId) -> bool {
-    if selected.0 == 0 {
-        return false;
+/// 左下のコンソール (F1) と重ならないよう右下に固定する。ユニット選択中は上段にユニット情報を出し、
+/// プロヴィンスも選択中なら下段に続けて出す (それぞれ独立に閉じられる)。
+pub fn selection_panel(
+    ctx: &egui::Context,
+    world: &World,
+    selected: ProvinceId,
+    selected_unit: Option<UnitId>,
+) -> SelectionPanelAction {
+    let mut action = SelectionPanelAction::default();
+    let unit_rows = selected_unit.and_then(|id| super::units::unit_info_rows(world, id).map(|r| (id, r)));
+    let province = world.province(selected).filter(|_| selected.0 != 0);
+    if unit_rows.is_none() && province.is_none() {
+        return action;
     }
-    let Some(p) = world.province(selected) else {
-        return false;
-    };
-    let owner = world.province_owner(selected);
-    let state = p.state_id.and_then(|sid| world.state(sid));
-    let labels = &world.scenario().labels;
-    let mut close = false;
 
     egui::Area::new(selection_panel_id())
         .order(egui::Order::Middle)
@@ -234,106 +243,164 @@ pub fn selection_panel(ctx: &egui::Context, world: &World, selected: ProvinceId)
                 .stroke(egui::Stroke::new(1.0, Color32::from_gray(205)))
                 .show(ui, |ui| {
                     ui.set_min_width(260.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&p.name).heading().strong());
-                        if is_occupied(world, p) {
-                            occupied_badge(ui);
+                    ui.set_max_width(400.0);
+                    if let Some((id, rows)) = &unit_rows {
+                        if unit_section(ui, world, *id, rows) {
+                            action.close_unit = true;
                         }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("✕").on_hover_text("選択解除").clicked() {
-                                close = true;
-                            }
-                        });
-                    });
-                    ui.separator();
-                    egui::Grid::new("gsg_selection_grid")
-                        .num_columns(2)
-                        .spacing([12.0, 4.0])
-                        .show(ui, |ui| {
-                            if p.kind.is_water() {
-                                ui.label("プロヴィンス");
-                            } else {
-                                ui.label(&labels.province);
-                            }
-                            ui.horizontal(|ui| {
-                                color_swatch(ui, Color32::from_rgb(p.rgb[0], p.rgb[1], p.rgb[2]));
-                                ui.label(format!(
-                                    "ID {}  {}",
-                                    p.id,
-                                    gsg_core::format_rgb_hex(&p.rgb)
-                                ));
-                            });
-                            ui.end_row();
-
-                            ui.label("種別");
-                            ui.label(province_kind_label(p.kind));
-                            ui.end_row();
-
-                            if !p.kind.is_water() {
-                                ui.label(&labels.state);
-                                match state {
-                                    Some(s) => {
-                                        ui.horizontal(|ui| {
-                                            color_swatch(ui, Color32::from_rgb(s.color[0], s.color[1], s.color[2]));
-                                            ui.label(format!(
-                                                "{} (ID {}, {} {})",
-                                                s.name,
-                                                s.id,
-                                                s.provinces.len(),
-                                                labels.province
-                                            ));
-                                        });
-                                    }
-                                    None => {
-                                        ui.label("なし");
-                                    }
-                                }
-                                ui.end_row();
-
-                                if p.kind == ProvinceKind::Land || owner.0 != 0 {
-                                    ui.label(format!("所有{}", labels.realm));
-                                    ui.horizontal(|ui| {
-                                        color_swatch(ui, realm_color(world, owner));
-                                        ui.label(realm_label(world, owner));
-                                    });
-                                    ui.end_row();
-
-                                    if let Some(top) = suzerain_of(world, owner) {
-                                        ui.label(format!("宗主{} (最上位)", labels.realm));
-                                        ui.horizontal(|ui| {
-                                            color_swatch(ui, realm_color(world, top));
-                                            ui.label(realm_label(world, top));
-                                        });
-                                        ui.end_row();
-                                    }
-                                }
-
-                                if let Some(ctl) = p.controller {
-                                    ui.label(format!("占領{}", labels.realm));
-                                    ui.horizontal(|ui| {
-                                        color_swatch(ui, realm_color(world, ctl));
-                                        ui.label(realm_label(world, ctl));
-                                    });
-                                    ui.end_row();
-                                }
-
-                                if owner.0 != 0 {
-                                    let owned_states = world.states.iter().filter(|s| s.owner == owner).count();
-                                    let controlled = world
-                                        .provinces
-                                        .iter()
-                                        .filter(|q| q.id.0 != 0 && q.controller == Some(owner))
-                                        .count();
-                                    ui.label(format!("{}規模", labels.realm));
-                                    ui.label(format!(
-                                        "{} {owned_states} / 支配{} {controlled}",
-                                        labels.state, labels.province
-                                    ));
-                                    ui.end_row();
-                                }
-                            }
-                        });
+                        if province.is_some() {
+                            ui.add_space(6.0);
+                            ui.separator();
+                        }
+                    }
+                    if let Some(p) = province {
+                        if province_section(ui, world, p) {
+                            action.close_province = true;
+                        }
+                    }
                 });
+        });
+    action
+}
+
+/// ユニット情報 (選択パネル上段)。✕ が押されたら `true`。
+fn unit_section(ui: &mut egui::Ui, world: &World, id: UnitId, rows: &[(String, String)]) -> bool {
+    let mut close = false;
+    let owner = world.unit(id).map(|u| u.owner);
+    ui.horizontal(|ui| {
+        if let Some(owner) = owner {
+            color_swatch(ui, realm_color(world, owner));
+        }
+        ui.label(RichText::new(format!("ユニット #{id}")).heading().strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("✕").on_hover_text("ユニット選択解除 (Esc)").clicked() {
+                close = true;
+            }
+        });
+    });
+    ui.label(
+        RichText::new("右クリックで移動先を指定")
+            .small()
+            .color(Color32::from_gray(110)),
+    );
+    egui::Grid::new("gsg_unit_grid")
+        .num_columns(2)
+        .spacing([12.0, 4.0])
+        .show(ui, |ui| {
+            for (label, value) in rows {
+                ui.label(label);
+                ui.label(value);
+                ui.end_row();
+            }
+        });
+    close
+}
+
+/// プロヴィンス / ステート / 国家の詳細 (選択パネル)。✕ が押されたら `true`。
+fn province_section(ui: &mut egui::Ui, world: &World, p: &gsg_core::Province) -> bool {
+    let selected = p.id;
+    let owner = world.province_owner(selected);
+    let state = p.state_id.and_then(|sid| world.state(sid));
+    let labels = &world.scenario().labels;
+    let mut close = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(&p.name).heading().strong());
+        if is_occupied(world, p) {
+            occupied_badge(ui);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("✕").on_hover_text("選択解除").clicked() {
+                close = true;
+            }
+        });
+    });
+    ui.separator();
+    egui::Grid::new("gsg_selection_grid")
+        .num_columns(2)
+        .spacing([12.0, 4.0])
+        .show(ui, |ui| {
+            if p.kind.is_water() {
+                ui.label("プロヴィンス");
+            } else {
+                ui.label(&labels.province);
+            }
+            ui.horizontal(|ui| {
+                color_swatch(ui, Color32::from_rgb(p.rgb[0], p.rgb[1], p.rgb[2]));
+                ui.label(format!(
+                    "ID {}  {}",
+                    p.id,
+                    gsg_core::format_rgb_hex(&p.rgb)
+                ));
+            });
+            ui.end_row();
+
+            ui.label("種別");
+            ui.label(province_kind_label(p.kind));
+            ui.end_row();
+
+            if !p.kind.is_water() {
+                ui.label(&labels.state);
+                match state {
+                    Some(s) => {
+                        ui.horizontal(|ui| {
+                            color_swatch(ui, Color32::from_rgb(s.color[0], s.color[1], s.color[2]));
+                            ui.label(format!(
+                                "{} (ID {}, {} {})",
+                                s.name,
+                                s.id,
+                                s.provinces.len(),
+                                labels.province
+                            ));
+                        });
+                    }
+                    None => {
+                        ui.label("なし");
+                    }
+                }
+                ui.end_row();
+
+                if p.kind == ProvinceKind::Land || owner.0 != 0 {
+                    ui.label(format!("所有{}", labels.realm));
+                    ui.horizontal(|ui| {
+                        color_swatch(ui, realm_color(world, owner));
+                        ui.label(realm_label(world, owner));
+                    });
+                    ui.end_row();
+
+                    if let Some(top) = suzerain_of(world, owner) {
+                        ui.label(format!("宗主{} (最上位)", labels.realm));
+                        ui.horizontal(|ui| {
+                            color_swatch(ui, realm_color(world, top));
+                            ui.label(realm_label(world, top));
+                        });
+                        ui.end_row();
+                    }
+                }
+
+                if let Some(ctl) = p.controller {
+                    ui.label(format!("占領{}", labels.realm));
+                    ui.horizontal(|ui| {
+                        color_swatch(ui, realm_color(world, ctl));
+                        ui.label(realm_label(world, ctl));
+                    });
+                    ui.end_row();
+                }
+
+                if owner.0 != 0 {
+                    let owned_states = world.states.iter().filter(|s| s.owner == owner).count();
+                    let controlled = world
+                        .provinces
+                        .iter()
+                        .filter(|q| q.id.0 != 0 && q.controller == Some(owner))
+                        .count();
+                    ui.label(format!("{}規模", labels.realm));
+                    ui.label(format!(
+                        "{} {owned_states} / 支配{} {controlled}",
+                        labels.state, labels.province
+                    ));
+                    ui.end_row();
+                }
+            }
         });
     close
 }
@@ -409,6 +476,7 @@ pub fn edge_style(kind: EdgeKind) -> (Color32, f32, bool) {
         EdgeKind::Land => (LAND_COLOR, 2.2, false),
         EdgeKind::Strait => (STRAIT_COLOR, 2.4, true),
         EdgeKind::Canal => (CANAL_COLOR, 2.4, true),
+        EdgeKind::Blocked => (LAND_COLOR, 2.2, false),
     }
 }
 

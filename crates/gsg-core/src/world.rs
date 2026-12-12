@@ -5,7 +5,7 @@
 //! - `StateId(0)` = 海域ダミーステート (`owner: RealmId(0)`、`provinces` は空)
 //! - `RealmId(0)` = 無所属 (`tag: "NONE"`, `name: "無所属"`)
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::adjacency::AdjacencyGraph;
 use crate::clock::{GameClock, MAX_ADVANCE_TICKS};
@@ -13,8 +13,15 @@ use crate::rng::SimRng;
 use crate::scenario::Scenario;
 use crate::types::{
     CommandError, MapMode, Province, ProvinceId, ProvinceKind, Realm, RealmId, State, StateId,
-    WorldEvent,
+    Unit, UnitId, WorldEvent,
 };
+
+/// `units.json` の 1 エントリ (検証・タグ解決済み)。ロード順に `UnitId(1)` から採番される。
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct InitialUnit {
+    pub owner: RealmId,
+    pub province: ProvinceId,
+}
 
 /// LUT テクスチャの幅(固定)。座標は `(id % 256, id / 256)`。
 pub const LUT_WIDTH: usize = 256;
@@ -72,6 +79,14 @@ pub struct World {
     /// 決定論 PRNG。ロード時に `scenario.seed` で初期化し、`reload` では tick と同様に引き継ぐ。
     /// 読み取りは [`World::rng`]、書き込みはシミュレーション処理から `rng_mut()` (crate 内) のみ。
     rng: SimRng,
+    /// ユニット (常に `UnitId` 昇順)。変更は `SimCommand` と tick 処理からのみ。
+    pub(crate) units: Vec<Unit>,
+    /// 次に採番する `UnitId` の値 (単調増加、再利用しない)。
+    pub(crate) next_unit_id: u32,
+    /// 戦争中の最上位 Realm のペア (`(小さい ID, 大きい ID)` に正規化)。
+    pub(crate) wars: BTreeSet<(RealmId, RealmId)>,
+    /// `units.json` の初期配置 (静的データ。`None` = ファイルなし)。`data_hash` の対象。
+    pub initial_units: Option<Vec<InitialUnit>>,
 }
 
 impl World {
@@ -118,7 +133,77 @@ impl World {
             scenario: Scenario::default(),
             adjacency: AdjacencyGraph::empty(),
             rng: SimRng::from_seed(0),
+            units: Vec::new(),
+            next_unit_id: 1,
+            wars: BTreeSet::new(),
+            initial_units: None,
         }
+    }
+
+    // ---- ユニット・戦争 (読み取り) ----
+
+    /// 全ユニット (`UnitId` 昇順)。
+    pub fn units(&self) -> &[Unit] {
+        &self.units
+    }
+
+    /// ID でユニットを引く (二分探索)。
+    pub fn unit(&self, id: UnitId) -> Option<&Unit> {
+        self.unit_index(id).map(|i| &self.units[i])
+    }
+
+    pub(crate) fn unit_index(&self, id: UnitId) -> Option<usize> {
+        self.units.binary_search_by_key(&id, |u| u.id).ok()
+    }
+
+    /// 指定プロヴィンスにいるユニット (`UnitId` 昇順)。
+    pub fn units_at(&self, province: ProvinceId) -> impl Iterator<Item = &Unit> + '_ {
+        self.units.iter().filter(move |u| u.location == province)
+    }
+
+    /// 次に採番される `UnitId` の値。
+    pub fn next_unit_id(&self) -> u32 {
+        self.next_unit_id
+    }
+
+    /// 戦争中の最上位 Realm ペア (昇順、各ペアは `(小さい ID, 大きい ID)`)。
+    pub fn wars(&self) -> &BTreeSet<(RealmId, RealmId)> {
+        &self.wars
+    }
+
+    /// 2 つの Realm を `top_realm` に射影した正規化ペア。
+    pub(crate) fn war_key(&self, a: RealmId, b: RealmId) -> (RealmId, RealmId) {
+        let (ta, tb) = (self.top_realm(a), self.top_realm(b));
+        if ta <= tb { (ta, tb) } else { (tb, ta) }
+    }
+
+    /// `a` と `b` の陣営 (最上位 Realm) が戦争中か。
+    pub fn at_war(&self, a: RealmId, b: RealmId) -> bool {
+        let key = self.war_key(a, b);
+        key.0 != key.1 && self.wars.contains(&key)
+    }
+
+    /// ユニット所有者 `owner` がプロヴィンス `p` に進入できるか。
+    ///
+    /// `p` が `Land` (`Impassable` は不可) で、`controller` の最上位陣営が `owner` と同じか、
+    /// `owner` と戦争中であること。中立国 (無所属 `RealmId(0)` を含む) の領土には入れない。
+    /// 経路の始点 (現在地) はこの判定に関係なく可とする (呼び出し側で扱う)。
+    pub fn can_enter(&self, owner: RealmId, p: ProvinceId) -> bool {
+        let Some(prov) = self.province(p) else {
+            return false;
+        };
+        if p.0 == 0 || !prov.kind.is_land_passable() {
+            return false;
+        }
+        match prov.controller {
+            Some(c) => self.same_top_realm(c, owner) || self.at_war(c, owner),
+            None => false,
+        }
+    }
+
+    /// `p` に `owner` と戦争中の陣営のユニットがいるか。
+    pub fn has_hostile_unit(&self, owner: RealmId, p: ProvinceId) -> bool {
+        self.units_at(p).any(|u| self.at_war(u.owner, owner))
     }
 
     /// 決定論 PRNG (読み取り専用。状態の確認・ハッシュ用)。
@@ -139,8 +224,10 @@ impl World {
 
     /// 動的状態ハッシュ (FNV-1a 64bit)。毎 tick 変わりうる状態だけを対象にする。
     ///
-    /// 対象 ([`STATE_HASH_VERSION`](crate::STATE_HASH_VERSION) = 1): `clock.tick` / `rng.state()` /
-    /// `states[].owner` / `provinces[].controller` (`None` を区別) / `realms[].parent`。
+    /// 対象 ([`STATE_HASH_VERSION`](crate::STATE_HASH_VERSION) = 2): `clock.tick` / `rng.state()` /
+    /// `states[].owner` / `provinces[].controller` (`None` を区別) / `realms[].parent` /
+    /// `units` (ID 昇順に id・owner・location・movement の有無・path・progress) /
+    /// `next_unit_id` / `wars` (昇順)。
     /// 静的データ (名前・色・暦・隣接・`id_grid`) は [`World::data_hash`] 側、
     /// dirty フラグ・LUT・経路探索キャッシュなどの派生状態はどちらにも含まない。
     /// 呼ばれたときだけ計算する (毎 tick 自動では計算しない)。
@@ -272,12 +359,12 @@ impl World {
     }
 
     /// `index == RealmId.0` で最上位 Realm を引く表 (LUT 生成用に 1 回だけ計算する)。
-    fn top_realm_table(&self) -> Vec<RealmId> {
+    pub(crate) fn top_realm_table(&self) -> Vec<RealmId> {
         self.realms.iter().map(|r| self.top_realm(r.id)).collect()
     }
 
     /// 最上位 Realm の表から引く (表に無い ID は無所属)。
-    fn top_of(tops: &[RealmId], id: RealmId) -> RealmId {
+    pub(crate) fn top_of(tops: &[RealmId], id: RealmId) -> RealmId {
         tops.get(usize::from(id.0)).copied().unwrap_or(RealmId(0))
     }
 
@@ -406,7 +493,8 @@ impl World {
     // ---- 時間進行 ----
 
     /// 1 ティック進める。日・月境界を跨いだ場合は `DayChanged` / `MonthChanged` を、
-    /// 最後に `TickAdvanced` を返す。描画色は変わらないので dirty フラグは立てない。
+    /// 続いてユニットの移動・占領イベントを、最後に `TickAdvanced` を返す。
+    /// 占領が変わったときだけ `lookup_dirty` を立てる。
     pub fn step(&mut self) -> Vec<WorldEvent> {
         self.advance_ticks(1)
     }
@@ -430,11 +518,32 @@ impl World {
         if n == 0 {
             return Vec::new();
         }
+        let mut events = Vec::new();
+        let mut remaining = n;
+        while remaining > 0 {
+            // 移動中のユニットが無ければ残りを一括で進める (イベント列は 1 tick ずつと同じ)。
+            let chunk = if self.units.iter().any(|u| u.movement.is_some()) {
+                1
+            } else {
+                remaining
+            };
+            self.advance_clock(chunk, &mut events);
+            if chunk == 1 {
+                self.process_units(&mut events);
+            }
+            remaining -= chunk;
+        }
+        events.push(WorldEvent::TickAdvanced {
+            tick: self.clock.tick,
+        });
+        events
+    }
+
+    /// 時計を `n` tick 進め、跨いだ日・月の境界イベントを積む。
+    fn advance_clock(&mut self, n: u32, events: &mut Vec<WorldEvent>) {
         let old_days = self.clock.day_index();
         self.clock.tick = self.clock.tick.saturating_add(u64::from(n));
         let new_days = self.clock.day_index();
-
-        let mut events = Vec::new();
         for d in (old_days + 1)..=new_days {
             let (year, month, day) = self.clock.ymd_at_day(d);
             events.push(WorldEvent::DayChanged { year, month, day });
@@ -442,10 +551,6 @@ impl World {
                 events.push(WorldEvent::MonthChanged { year, month });
             }
         }
-        events.push(WorldEvent::TickAdvanced {
-            tick: self.clock.tick,
-        });
-        events
     }
 }
 
@@ -551,7 +656,8 @@ mod tests {
         // マップモードを切り替えて LUT を作っても World は変化しない。
         assert_eq!(format!("{w:?}"), before);
         assert!(!before.contains("map_mode"));
-        assert!(!before.contains("speed") && !before.contains("paused"));
+        // `rules.unit_speed` はルール定数で、app の再生速度 (`speed`) とは別物。
+        assert!(!before.contains(" speed:") && !before.contains("paused"));
     }
 
     #[test]

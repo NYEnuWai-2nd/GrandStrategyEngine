@@ -68,6 +68,38 @@ struct EndInfo {
     tick: u64,
     date: String,
     state_hash: String,
+    /// `--dump-units` 指定時のみ。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    units: Option<Vec<UnitDump>>,
+}
+
+#[derive(Serialize)]
+struct UnitDump {
+    id: u32,
+    /// 所有 Realm のタグ。
+    owner: String,
+    location: u16,
+    /// 移動中なら最終目的地のプロヴィンス ID、停止中は `null`。
+    moving_to: Option<u16>,
+}
+
+fn dump_units(world: &World) -> Vec<UnitDump> {
+    world
+        .units()
+        .iter()
+        .map(|u| UnitDump {
+            id: u.id.0,
+            owner: world
+                .realm(u.owner)
+                .map_or_else(|| u.owner.to_string(), |r| r.tag.clone()),
+            location: u.location.0,
+            moving_to: u
+                .movement
+                .as_ref()
+                .and_then(|mv| mv.path.last())
+                .map(|p| p.0),
+        })
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -118,6 +150,15 @@ fn event_kind_name(event: &WorldEvent) -> Option<&'static str> {
         WorldEvent::TickAdvanced { .. } => None,
         WorldEvent::DayChanged { .. } => Some("DayChanged"),
         WorldEvent::MonthChanged { .. } => Some("MonthChanged"),
+        WorldEvent::UnitSpawned { .. } => Some("UnitSpawned"),
+        WorldEvent::UnitDisbanded { .. } => Some("UnitDisbanded"),
+        WorldEvent::UnitMoveOrdered { .. } => Some("UnitMoveOrdered"),
+        WorldEvent::UnitMoveCancelled { .. } => Some("UnitMoveCancelled"),
+        WorldEvent::UnitMoved { .. } => Some("UnitMoved"),
+        WorldEvent::UnitArrived { .. } => Some("UnitArrived"),
+        WorldEvent::UnitMoveBlocked { .. } => Some("UnitMoveBlocked"),
+        WorldEvent::WarDeclared { .. } => Some("WarDeclared"),
+        WorldEvent::WarEnded { .. } => Some("WarEnded"),
     }
 }
 
@@ -138,7 +179,7 @@ fn execute_console_line(
     match action {
         ConsoleAction::Sim(cmd) => recorder.apply(world, cmd).map_err(|e| e.to_string()),
         ConsoleAction::Query(_) => Err(format!(
-            "問い合わせコマンド `{line}` は `gsg-cli run` では拒否されます (M3a は状態変更コマンドのみ対応)"
+            "問い合わせコマンド `{line}` は `gsg-cli run` では拒否されます (状態変更コマンドのみ対応。ユニット一覧は `--dump-units`)"
         )),
     }
 }
@@ -153,6 +194,13 @@ fn format_run_human(r: &RunReport) -> String {
         "end:   tick {} ({}) state_hash={}",
         r.end.tick, r.end.date, r.end.state_hash
     );
+    if let Some(units) = &r.end.units {
+        let _ = writeln!(out, "units ({}):", units.len());
+        for u in units {
+            let moving = u.moving_to.map_or_else(String::new, |p| format!(" -> {p}"));
+            let _ = writeln!(out, "  #{} {} @{}{}", u.id, u.owner, u.location, moving);
+        }
+    }
     if !r.checksums.is_empty() {
         let _ = writeln!(out, "checksums ({}):", r.checksums.len());
         for c in &r.checksums {
@@ -269,6 +317,7 @@ pub fn execute_run(args: &RunArgs, assets_dir: &Path) -> CliOutput {
             tick: world.clock().tick,
             date: world.format_datetime(),
             state_hash: format_hash(replay_log.end_state_hash),
+            units: args.dump_units.then(|| dump_units(&world)),
         },
         checksums,
         applied,

@@ -10,9 +10,14 @@
 //!   "tick_unit": "hour",
 //!   "calendar": { "month_days": [31,28,31,30,31,30,31,31,30,31,30,31], "month_names": null },
 //!   "labels": { "realm": "国家", "state": "地方", "province": "県" },
-//!   "seed": 0
+//!   "seed": 0,
+//!   "rules": { "unit_speed": 18 }
 //! }
 //! ```
+//!
+//! `rules` (任意) はシミュレーションのルール定数。`rules.unit_speed` はユニットが 1 tick に進む
+//! 辺コスト量 ([`Fixed`])。省略時は [`DEFAULT_UNIT_SPEED`]。指定値は `data_hash` に含める
+//! (省略時は何も書かないので、`rules` を持たない既存アセットの `data_hash` は変わらない)。
 //!
 //! `seed` (任意。既定 `0`) は **実行パラメータ** 扱いで `data_hash` に含めない
 //! (リプレイログ側に記録する)。`World::reseed` / CLI の `--seed` で上書きできる。
@@ -20,7 +25,31 @@
 use serde::{Deserialize, Serialize};
 
 use crate::clock::{CalendarDate, CalendarDays, GameClock, TickUnit};
+use crate::fixed::Fixed;
 use crate::types::LoadError;
+
+/// `rules.unit_speed` の既定値 (1 tick あたり辺コスト 18)。
+///
+/// 日本地図 (`assets/`) の陸-陸の隣接辺コストの中央値は 421 (92 本、四分位 332 / 535)。
+/// 18 なら中央値の辺を `ceil(421 / 18) = 24` tick (= 1 日、`tick_unit = hour`) で渡れる。
+pub const DEFAULT_UNIT_SPEED: Fixed = Fixed::from_int(18);
+
+/// シミュレーションのルール定数 (`scenario.json` の `rules`)。
+///
+/// 各値は「ファイルで指定されたか」を保持する (`None` = 省略 = 既定値)。`data_hash` は
+/// 指定された値だけを書くので、`rules` を持たないアセットのハッシュは互換のまま。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Rules {
+    pub unit_speed: Option<Fixed>,
+}
+
+impl Rules {
+    /// ユニットが 1 tick に進む辺コスト量 (省略時は [`DEFAULT_UNIT_SPEED`])。
+    pub fn unit_speed(&self) -> Fixed {
+        self.unit_speed.unwrap_or(DEFAULT_UNIT_SPEED)
+    }
+}
 
 pub const DEFAULT_REALM_LABEL: &str = "国家";
 pub const DEFAULT_STATE_LABEL: &str = "地方";
@@ -57,6 +86,8 @@ pub struct Scenario {
     pub labels: Labels,
     /// 既定の乱数シード (ロード時に `World` の PRNG をこれで初期化する)。`data_hash` の対象外。
     pub seed: u64,
+    /// ルール定数 (`rules`)。指定された値は `data_hash` の対象。
+    pub rules: Rules,
 }
 
 impl Scenario {
@@ -90,6 +121,7 @@ pub struct ScenarioFile {
     calendar: CalendarFile,
     labels: Labels,
     seed: u64,
+    rules: Rules,
 }
 
 #[derive(Debug, Deserialize)]
@@ -156,6 +188,12 @@ impl ScenarioFile {
             }
         }
 
+        if let Some(speed) = self.rules.unit_speed {
+            if speed <= Fixed::ZERO {
+                return Err(LoadError::InvalidUnitSpeed { value: speed });
+            }
+        }
+
         Ok(Scenario {
             start: self.start,
             tick_unit: self.tick_unit,
@@ -163,6 +201,7 @@ impl ScenarioFile {
             month_names: self.calendar.month_names,
             labels: self.labels,
             seed: self.seed,
+            rules: self.rules,
         })
     }
 }
@@ -243,6 +282,31 @@ mod tests {
             u64::MAX
         );
         assert!(serde_json::from_str::<ScenarioFile>(r#"{ "seed": -1 }"#).is_err());
+    }
+
+    #[test]
+    fn rules_unit_speed_is_optional_and_validated() {
+        let s = parse("{}").unwrap();
+        assert_eq!(s.rules.unit_speed, None);
+        assert_eq!(s.rules.unit_speed(), DEFAULT_UNIT_SPEED);
+        assert_eq!(DEFAULT_UNIT_SPEED, Fixed::from_int(18));
+        let s = parse(r#"{ "rules": { "unit_speed": 2.5 } }"#).unwrap();
+        assert_eq!(s.rules.unit_speed(), Fixed::from_milli(2500));
+        let s = parse(r#"{ "rules": { "unit_speed": "0.001" } }"#).unwrap();
+        assert_eq!(s.rules.unit_speed(), Fixed::from_milli(1));
+        let s = parse(r#"{ "rules": {} }"#).unwrap();
+        assert_eq!(s.rules.unit_speed, None);
+        for bad in [r#"{ "rules": { "unit_speed": 0 } }"#, r#"{ "rules": { "unit_speed": -1 } }"#] {
+            assert!(
+                matches!(
+                    serde_json::from_str::<ScenarioFile>(bad).unwrap().into_scenario(),
+                    Err(LoadError::InvalidUnitSpeed { .. })
+                ),
+                "{bad}"
+            );
+        }
+        assert!(serde_json::from_str::<ScenarioFile>(r#"{ "rules": { "unit_speed": 0.0001 } }"#).is_err());
+        assert!(serde_json::from_str::<ScenarioFile>(r#"{ "rules": { "speed": 1 } }"#).is_err());
     }
 
     #[test]

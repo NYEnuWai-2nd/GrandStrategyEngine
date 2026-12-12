@@ -44,6 +44,8 @@ pub struct RunArgs {
     pub replay_out: Option<PathBuf>,
     pub strict: bool,
     pub json: bool,
+    /// `--dump-units`: 出力の `end` にユニット一覧を足す。
+    pub dump_units: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +68,7 @@ pub fn usage_text(target: HelpTarget) -> &'static str {
              \x20 gsg-cli run [--assets <dir>] [--seed <u64>] --ticks <N>\n\
              \x20             [--cmd \"@<tick> <コンソール行>\"]...\n\
              \x20             [--checksum-every <K>] [--replay-out <file>] [--strict] [--json]\n\
+             \x20             [--dump-units]\n\
              \x20 gsg-cli replay [--assets <dir>] --replay <file> [--json]\n\
              \x20 gsg-cli validate [--assets <dir>] [--json]"
         }
@@ -73,7 +76,8 @@ pub fn usage_text(target: HelpTarget) -> &'static str {
             "使い方 / Usage:\n\
              \x20 gsg-cli run [--assets <dir>] [--seed <u64>] --ticks <N>\n\
              \x20             [--cmd \"@<tick> <コンソール行>\"]...\n\
-             \x20             [--checksum-every <K>] [--replay-out <file>] [--strict] [--json]\n\n\
+             \x20             [--checksum-every <K>] [--replay-out <file>] [--strict] [--json]\n\
+             \x20             [--dump-units]\n\n\
              オプション:\n\
              \x20 --assets <dir>        アセットディレクトリ (既定: assets/ 自動探索)\n\
              \x20 --seed <u64>          PRNG シードを上書き (既定: scenario.json の seed)\n\
@@ -82,7 +86,8 @@ pub fn usage_text(target: HelpTarget) -> &'static str {
              \x20 --checksum-every <K>  K ティックごと (と最終 tick) の state_hash を出力\n\
              \x20 --replay-out <file>   リプレイログ JSON を保存\n\
              \x20 --strict              コマンド拒否時に即終了 (終了コード 2)\n\
-             \x20 --json                JSON 形式で出力"
+             \x20 --json                JSON 形式で出力\n\
+             \x20 --dump-units          終了時のユニット一覧 (id / owner / location / moving_to) を出力"
         }
         HelpTarget::Replay => {
             "使い方 / Usage:\n\
@@ -155,12 +160,15 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
     let mut replay_out: Option<PathBuf> = None;
     let mut strict = false;
     let mut json = false;
+    let mut dump_units = false;
 
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let s = arg.as_str();
         if s == "-h" || s == "--help" {
             return Ok(CliCommand::Help(HelpTarget::Run));
+        } else if s == "--dump-units" {
+            dump_units = true;
         } else if s == "--strict" {
             strict = true;
         } else if s == "--json" {
@@ -202,6 +210,7 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
         replay_out,
         strict,
         json,
+        dump_units,
     }))
 }
 
@@ -432,6 +441,7 @@ mod tests {
                 replay_out: Some(PathBuf::from("out.json")),
                 strict: true,
                 json: true,
+                dump_units: false,
             })
         );
 

@@ -10,6 +10,7 @@
 //! - `pathfind`: 世代カウンタ式 A* 経路探索
 //! - `console_parser`: コンソール入力のパーサ (SimCommand と問い合わせ [`Query`] のみ)
 //! - [`rng`]: 決定論 PRNG [`SimRng`] (xoshiro256** / SplitMix64)
+//! - `units`: ユニットの移動・占領と戦争状態 ([`World::units`] / [`World::at_war`] / [`World::can_enter`])
 //! - [`replay`]: リプレイログ [`ReplayLog`] と再生・記録、動的状態ハッシュ [`World::state_hash`] の表示形式
 
 pub mod adjacency;
@@ -24,6 +25,7 @@ pub mod replay;
 pub mod rng;
 pub mod scenario;
 pub mod types;
+mod units;
 pub mod world;
 
 #[cfg(test)]
@@ -48,12 +50,13 @@ pub use replay::{
     REPLAY_FORMAT_VERSION,
 };
 pub use rng::SimRng;
-pub use scenario::{Labels, Scenario};
+pub use scenario::{Labels, Rules, Scenario, DEFAULT_UNIT_SPEED};
 pub use types::{
-    format_rgb_hex, CommandError, LoadError, MapMode, ParseError, Province, ProvinceId,
-    ProvinceKind, Realm, RealmId, State, StateId, WorldEvent,
+    format_rgb_hex, CommandError, LoadError, MapMode, MoveBlockReason, MoveCancelReason, Movement,
+    ParseError, Province, ProvinceId, ProvinceKind, Realm, RealmId, State, StateId, Unit, UnitId,
+    WorldEvent,
 };
 pub use world::{
-    LookupTables, World, HIERARCHY_FLAG_OCCUPIED, HIERARCHY_FLAG_SEA, LUT_ENTRIES, LUT_HEIGHT,
+    InitialUnit, LookupTables, World, HIERARCHY_FLAG_OCCUPIED, HIERARCHY_FLAG_SEA, LUT_ENTRIES, LUT_HEIGHT,
     LUT_WIDTH, PROVINCE_FLAG_IMPASSABLE, PROVINCE_FLAG_LAKE, PROVINCE_FLAG_SEA,
 };

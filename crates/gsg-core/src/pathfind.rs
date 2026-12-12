@@ -328,6 +328,7 @@ mod tests {
             to: 3,
             kind: EdgeKind::Strait,
             cost_multiplier: None,
+            through: None,
         }];
         let g = AdjacencyGraph::build(5, 6, 1, false, false, &grid, &extra).unwrap();
         let r = pf

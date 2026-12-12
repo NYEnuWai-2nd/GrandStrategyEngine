@@ -30,9 +30,17 @@ const FLAG_SRGB_TARGET: u32 = 1u;
 const FLAG_WRAP_X: u32 = 2u;
 const FLAG_WRAP_Y: u32 = 4u;
 
-const PROV_FLAG_SEA: u32 = 1u;
+const PROV_FLAG_SEA: u32 = 1u;        // gsg_core::PROVINCE_FLAG_SEA (海・湖・ID 0)
+const PROV_FLAG_LAKE: u32 = 2u;       // gsg_core::PROVINCE_FLAG_LAKE (SEA と併用)
+const PROV_FLAG_IMPASSABLE: u32 = 4u; // gsg_core::PROVINCE_FLAG_IMPASSABLE
 
 const SEA_DISPLAY_COLOR: vec3<f32> = vec3<f32>(0.680, 0.820, 0.930);
+// 湖: 海より明るく緑寄りの水色 (海岸線の処理は海と同じ)。
+const LAKE_DISPLAY_COLOR: vec3<f32> = vec3<f32>(0.800, 0.945, 0.975);
+// 通行不可: 所有色を暗く沈め、占領斜線と逆向き (x - y) の細い暗灰色の線を重ねる。
+const IMPASSABLE_DARKEN: f32 = 0.50;
+const IMPASSABLE_TINT: vec3<f32> = vec3<f32>(0.300, 0.290, 0.280);
+const IMPASSABLE_HATCH_COLOR: vec3<f32> = vec3<f32>(0.110, 0.105, 0.100);
 const BACKGROUND: vec3<f32> = vec3<f32>(0.680, 0.820, 0.930);
 const COAST_COLOR: vec3<f32> = vec3<f32>(0.260, 0.390, 0.510);
 const COUNTRY_COLOR: vec3<f32> = vec3<f32>(0.150, 0.170, 0.210);
@@ -120,19 +128,24 @@ fn luma_of(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.299, 0.587, 0.114));
 }
 
-fn base_color_for_id(id: u32, stripe: f32, selected_state_id: u32) -> vec3<f32> {
+fn base_color_for_id(id: u32, stripe: f32, hatch: f32, selected_state_id: u32) -> vec3<f32> {
     if (id == 0u) {
         return SEA_DISPLAY_COLOR;
     }
+    let pflags = prov_flags(id);
     var color: vec3<f32>;
-    if (is_sea_id(id)) {
-        color = SEA_DISPLAY_COLOR;
+    if ((pflags & PROV_FLAG_SEA) != 0u) {
+        color = select(SEA_DISPLAY_COLOR, LAKE_DISPLAY_COLOR, (pflags & PROV_FLAG_LAKE) != 0u);
     } else {
         let primary = textureLoad(primary_lut, lut_coord(id), 0);
         color = primary.rgb;
         if (primary.a > 0.5) {
             let occupier = textureLoad(secondary_lut, lut_coord(id), 0).rgb;
             color = mix(primary.rgb, occupier, stripe);
+        }
+        if ((pflags & PROV_FLAG_IMPASSABLE) != 0u) {
+            color = mix(color * IMPASSABLE_DARKEN, IMPASSABLE_TINT, 0.35);
+            color = mix(color, IMPASSABLE_HATCH_COLOR, 0.85 * hatch);
         }
     }
     let luma = luma_of(color);
@@ -170,6 +183,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let tri = abs(fract(s) - 0.5) * 2.0;                              // 0..1 の三角波
     let aa = (texels_per_px.x + texels_per_px.y) / period;             // 1px 相当の幅
     let stripe = smoothstep(0.5 - aa, 0.5 + aa, tri);
+    // 通行不可の斜線: 占領斜線と逆向き (x - y)、デューティ 25% の細線で区別する。
+    let tri2 = abs(fract((p.x - p.y) / period) - 0.5) * 2.0;
+    let hatch = smoothstep(0.75 - aa, 0.75 + aa, tri2);
 
     if (!in_map(uv)) {
         return finish(BACKGROUND);
@@ -190,7 +206,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var color = vec3<f32>(0.0);
     for (var i = 0; i < 4; i++) {
         let sid = id_at(uv + rgss[i] * u.uv_per_px);
-        color += base_color_for_id(sid, stripe, selected_state_id);
+        color += base_color_for_id(sid, stripe, hatch, selected_state_id);
     }
     color *= 0.25;
 
@@ -226,13 +242,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     var country_hits = 0.0;
     var front_hits = 0.0;
+    // 通行不可は controller を持たないので、隣接との controller 差を前線 (占領境界) として描かない。
+    let impassable = (prov_flags(id) & PROV_FLAG_IMPASSABLE) != 0u;
     for (var i = 0; i < 8; i++) {
         let n = id_at(uv + dirs8[i] * (r_country * u.uv_per_px));
         if (n != id && !is_sea && !is_sea_id(n)) {
             let hn = hier(n);
             if (hn.y != h.y) {
                 country_hits += 1.0;
-            } else if (hn.z != h.z) {
+            } else if (hn.z != h.z && !impassable && (prov_flags(n) & PROV_FLAG_IMPASSABLE) == 0u) {
                 front_hits += 1.0;
             }
         }

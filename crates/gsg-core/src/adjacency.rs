@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{LoadError, ProvinceId};
+use crate::types::{LoadError, ProvinceId, ProvinceKind};
 
 /// UV 距離 `1.0` あたりの整数コストスケール。
 pub const DIST_SCALE: f64 = 10_000.0;
@@ -27,6 +27,7 @@ pub enum EdgeKind {
     Land = 0,
     Strait = 1,
     Canal = 2,
+    Blocked = 3,
 }
 
 impl EdgeKind {
@@ -35,13 +36,14 @@ impl EdgeKind {
             EdgeKind::Land => "land",
             EdgeKind::Strait => "strait",
             EdgeKind::Canal => "canal",
+            EdgeKind::Blocked => "blocked",
         }
     }
 
     /// JSON で `cost_multiplier` 省略時の既定係数 (`Land` = 1.0, `Strait` = 1.5, `Canal` = 1.0)。
     pub fn default_multiplier(self) -> f64 {
         match self {
-            EdgeKind::Land | EdgeKind::Canal => 1.0,
+            EdgeKind::Land | EdgeKind::Canal | EdgeKind::Blocked => 1.0,
             EdgeKind::Strait => 1.5,
         }
     }
@@ -61,8 +63,10 @@ pub struct AdjacencyEntry {
     pub from: u16,
     pub to: u16,
     pub kind: EdgeKind,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_multiplier: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<u16>,
 }
 
 /// CSR (Compressed Sparse Row) 形式の無向隣接グラフ。
@@ -78,6 +82,10 @@ pub struct AdjacencyGraph {
     pub wrap_y: bool,
     /// ヒューリスティックの許容性を保つ最小エッジ係数 `min(1.0, min_e multiplier)`。
     min_cost_multiplier: f64,
+    /// `through` が指定された無向ペア `(min, max, through)` の昇順リスト (M3b では保持のみ)。
+    through_provinces: Vec<(ProvinceId, ProvinceId, ProvinceId)>,
+    /// `Blocked` が指定された無向ペア `(min, max)` の昇順リスト (グラフ辺には含めない)。
+    blocked_pairs: Vec<(ProvinceId, ProvinceId)>,
 }
 
 /// 作業用: 重心アキュムレータ。
@@ -111,7 +119,28 @@ impl AdjacencyGraph {
             wrap_x: false,
             wrap_y: false,
             min_cost_multiplier: 1.0,
+            through_provinces: Vec::new(),
+            blocked_pairs: Vec::new(),
         }
+    }
+
+    /// 指定ペアの `through` 海・湖プロヴィンス (指定されていれば)。
+    pub fn through(&self, a: ProvinceId, b: ProvinceId) -> Option<ProvinceId> {
+        let key = (a.min(b), a.max(b));
+        self.through_provinces
+            .binary_search_by_key(&key, |&(p, q, _)| (p, q))
+            .ok()
+            .map(|idx| self.through_provinces[idx].2)
+    }
+
+    /// `through` 付きペア `(min, max, through)` の昇順スライス。
+    pub fn through_entries(&self) -> &[(ProvinceId, ProvinceId, ProvinceId)] {
+        &self.through_provinces
+    }
+
+    /// `Blocked` 指定ペア `(min, max)` の昇順スライス。
+    pub fn blocked_entries(&self) -> &[(ProvinceId, ProvinceId)] {
+        &self.blocked_pairs
     }
 
     /// 頂点数 (`ProvinceId(0)` を含む)。
@@ -139,11 +168,64 @@ impl AdjacencyGraph {
         id_grid: &[u16],
         extra: &[AdjacencyEntry],
     ) -> Result<Self, LoadError> {
+        let mut warnings = Vec::new();
+        Self::build_inner(
+            num_provinces,
+            None,
+            width,
+            height,
+            wrap_x,
+            wrap_y,
+            id_grid,
+            extra,
+            &mut warnings,
+        )
+    }
+
+    /// `ProvinceKind` 検証とロード警告収集付きで CSR グラフと UV 重心を構築する。
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_kinds(
+        kinds: &[ProvinceKind],
+        width: u32,
+        height: u32,
+        wrap_x: bool,
+        wrap_y: bool,
+        id_grid: &[u16],
+        extra: &[AdjacencyEntry],
+        warnings: &mut Vec<String>,
+    ) -> Result<Self, LoadError> {
+        Self::build_inner(
+            kinds.len(),
+            Some(kinds),
+            width,
+            height,
+            wrap_x,
+            wrap_y,
+            id_grid,
+            extra,
+            warnings,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_inner(
+        num_provinces: usize,
+        kinds: Option<&[ProvinceKind]>,
+        width: u32,
+        height: u32,
+        wrap_x: bool,
+        wrap_y: bool,
+        id_grid: &[u16],
+        extra: &[AdjacencyEntry],
+        warnings: &mut Vec<String>,
+    ) -> Result<Self, LoadError> {
         let n = num_provinces.max(1);
 
         // --- extra の検証 ---
         let mut extra_map: HashMap<(u16, u16), (EdgeKind, f64)> =
             HashMap::with_capacity(extra.len());
+        let mut through_provinces: Vec<(ProvinceId, ProvinceId, ProvinceId)> = Vec::new();
+        let mut blocked_pairs: Vec<(ProvinceId, ProvinceId)> = Vec::new();
         for e in extra {
             if e.from == 0 || e.to == 0 || usize::from(e.from) >= n || usize::from(e.to) >= n {
                 return Err(LoadError::UnknownAdjacencyProvince {
@@ -154,16 +236,41 @@ impl AdjacencyGraph {
             if e.from == e.to {
                 return Err(LoadError::SelfAdjacency { province: e.from });
             }
-            let mult = e
-                .cost_multiplier
-                .unwrap_or_else(|| e.kind.default_multiplier());
-            if !mult.is_finite() || mult <= 0.0 {
-                return Err(LoadError::InvalidAdjacencyMultiplier {
-                    from: e.from,
-                    to: e.to,
-                    multiplier: mult,
-                });
+            if let Some(t) = e.through {
+                let valid_through = t != 0
+                    && match kinds {
+                        Some(ks) => ks.get(usize::from(t)).is_some_and(|k| k.is_water()),
+                        None => usize::from(t) < n,
+                    };
+                if !valid_through {
+                    return Err(LoadError::InvalidAdjacencyThrough {
+                        from: e.from,
+                        to: e.to,
+                        through: t,
+                    });
+                }
             }
+            let mult = if e.kind == EdgeKind::Blocked {
+                if e.cost_multiplier.is_some() {
+                    warnings.push(format!(
+                        "adjacencies.json: {} - {} は blocked のため cost_multiplier は無視されます / cost_multiplier ignored for blocked adjacency",
+                        e.from, e.to
+                    ));
+                }
+                1.0
+            } else {
+                let mult = e
+                    .cost_multiplier
+                    .unwrap_or_else(|| e.kind.default_multiplier());
+                if !mult.is_finite() || mult <= 0.0 {
+                    return Err(LoadError::InvalidAdjacencyMultiplier {
+                        from: e.from,
+                        to: e.to,
+                        multiplier: mult,
+                    });
+                }
+                mult
+            };
             let key = (e.from.min(e.to), e.from.max(e.to));
             if extra_map.insert(key, (e.kind, mult)).is_some() {
                 return Err(LoadError::DuplicateAdjacency {
@@ -171,7 +278,15 @@ impl AdjacencyGraph {
                     to: e.to,
                 });
             }
+            if let Some(t) = e.through {
+                through_provinces.push((ProvinceId(key.0), ProvinceId(key.1), ProvinceId(t)));
+            }
+            if e.kind == EdgeKind::Blocked {
+                blocked_pairs.push((ProvinceId(key.0), ProvinceId(key.1)));
+            }
         }
+        through_provinces.sort_unstable_by_key(|&(a, b, _)| (a.0, b.0));
+        blocked_pairs.sort_unstable_by_key(|&(a, b)| (a.0, b.0));
 
         // --- id_grid 1 パス走査 ---
         let (w, h) = (width as usize, height as usize);
@@ -189,14 +304,30 @@ impl AdjacencyGraph {
         land_pairs.sort_unstable();
         land_pairs.dedup();
 
+        // 画素上で隣接していない Blocked エントリはエラーにせず警告 (入力順で決定論的)。
+        for e in extra {
+            if e.kind == EdgeKind::Blocked {
+                let key = (e.from.min(e.to), e.from.max(e.to));
+                if land_pairs.binary_search(&key).is_err() {
+                    warnings.push(format!(
+                        "adjacencies.json: blocked 指定 {} - {} は画素上で隣接していません / blocked pair is not pixel-adjacent",
+                        e.from, e.to
+                    ));
+                }
+            }
+        }
+
         let centroids = Self::finalize_centroids(n, w, h, wrap_x, wrap_y, &acc);
 
-        // --- 無向ペアのマージ (extra が land を上書き) ---
+        // --- 無向ペアのマージ (extra が land を上書き、Blocked は辺を作らない) ---
         let mut undirected: Vec<(u16, u16, EdgeKind, f64)> =
             Vec::with_capacity(land_pairs.len() + extra_map.len());
         let mut used: HashSet<(u16, u16)> = HashSet::with_capacity(extra_map.len());
         for &(a, b) in &land_pairs {
             match extra_map.get(&(a, b)) {
+                Some(&(EdgeKind::Blocked, _)) => {
+                    used.insert((a, b));
+                }
                 Some(&(kind, mult)) => {
                     used.insert((a, b));
                     undirected.push((a, b, kind, mult));
@@ -205,7 +336,7 @@ impl AdjacencyGraph {
             }
         }
         for (&(a, b), &(kind, mult)) in &extra_map {
-            if !used.contains(&(a, b)) {
+            if !used.contains(&(a, b)) && kind != EdgeKind::Blocked {
                 undirected.push((a, b, kind, mult));
             }
         }
@@ -256,6 +387,8 @@ impl AdjacencyGraph {
             wrap_x,
             wrap_y,
             min_cost_multiplier: min_mult,
+            through_provinces,
+            blocked_pairs,
         })
     }
 
@@ -414,6 +547,7 @@ mod tests {
             to,
             kind,
             cost_multiplier: None,
+            through: None,
         }
     }
 
@@ -519,6 +653,7 @@ mod tests {
                 to: 1,
                 kind: EdgeKind::Canal,
                 cost_multiplier: Some(0.5),
+                through: None,
             },
         ];
         let g = AdjacencyGraph::build(4, 3, 1, false, false, &grid, &extra).unwrap();
@@ -568,6 +703,7 @@ mod tests {
                 to: 2,
                 kind: EdgeKind::Strait,
                 cost_multiplier: Some(bad),
+                through: None,
             };
             assert!(matches!(
                 build(&[e]),
@@ -608,6 +744,116 @@ mod tests {
                 }
             }
             assert_eq!(g.heuristic(ProvinceId(goal), ProvinceId(goal)), 0);
+        }
+    }
+
+    #[test]
+    fn blocked_suppresses_pixel_edge_and_warns_when_non_adjacent_or_with_multiplier() {
+        // [1 2 0 / 3 3 0]: (1,2) と (1,3) と (2,3) が画素隣接。
+        let grid = [1, 2, 0, 3, 3, 0];
+        let kinds = [
+            ProvinceKind::Sea,
+            ProvinceKind::Land,
+            ProvinceKind::Land,
+            ProvinceKind::Land,
+        ];
+        let extra = [
+            // 画素隣接 (1, 2) を Blocked で遮断。cost_multiplier 指定は警告。
+            AdjacencyEntry {
+                from: 1,
+                to: 2,
+                kind: EdgeKind::Blocked,
+                cost_multiplier: Some(0.0), // Blocked では無視されエラーにもならない
+                through: None,
+            },
+        ];
+        let mut warnings = Vec::new();
+        let g = AdjacencyGraph::build_with_kinds(&kinds, 3, 2, false, false, &grid, &extra, &mut warnings)
+            .unwrap();
+        assert_eq!(nb(&g, 1), vec![3]);
+        assert_eq!(nb(&g, 2), vec![3]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("cost_multiplier"), "{warnings:?}");
+        assert_eq!(g.blocked_entries(), &[(ProvinceId(1), ProvinceId(2))]);
+
+        // 画素上で非隣接のペア (1, 3 は今回は [1 0 3] にして非隣接にする) を Blocked にすると警告。
+        let grid2 = [1, 0, 3];
+        let mut warnings2 = Vec::new();
+        let g2 = AdjacencyGraph::build_with_kinds(
+            &kinds,
+            3,
+            1,
+            false,
+            false,
+            &grid2,
+            &[entry(1, 3, EdgeKind::Blocked)],
+            &mut warnings2,
+        )
+        .unwrap();
+        assert!(nb(&g2, 1).is_empty());
+        assert_eq!(warnings2.len(), 1, "{warnings2:?}");
+        assert!(warnings2[0].contains("隣接") || warnings2[0].contains("pixel-adjacent"));
+    }
+
+    #[test]
+    fn through_validates_water_province_and_stores_mapping() {
+        // P1(Land), P2(Land), P3(Sea), P4(Lake), P5(Impassable)
+        let grid = [1, 3, 2, 4, 5, 0];
+        let kinds = [
+            ProvinceKind::Sea,
+            ProvinceKind::Land,
+            ProvinceKind::Land,
+            ProvinceKind::Sea,
+            ProvinceKind::Lake,
+            ProvinceKind::Impassable,
+        ];
+        let ok_extra = [
+            AdjacencyEntry {
+                from: 1,
+                to: 2,
+                kind: EdgeKind::Strait,
+                cost_multiplier: None,
+                through: Some(3),
+            },
+            AdjacencyEntry {
+                from: 2,
+                to: 5,
+                kind: EdgeKind::Strait,
+                cost_multiplier: None,
+                through: Some(4),
+            },
+        ];
+        let mut warnings = Vec::new();
+        let g = AdjacencyGraph::build_with_kinds(&kinds, 6, 1, false, false, &grid, &ok_extra, &mut warnings)
+            .unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(g.through(ProvinceId(2), ProvinceId(1)), Some(ProvinceId(3)));
+        assert_eq!(g.through(ProvinceId(2), ProvinceId(5)), Some(ProvinceId(4)));
+        assert_eq!(g.through(ProvinceId(1), ProvinceId(3)), None);
+
+        for bad_through in [0, 1, 5, 99] {
+            let bad = [AdjacencyEntry {
+                from: 1,
+                to: 2,
+                kind: EdgeKind::Strait,
+                cost_multiplier: None,
+                through: Some(bad_through),
+            }];
+            let err = AdjacencyGraph::build_with_kinds(
+                &kinds,
+                6,
+                1,
+                false,
+                false,
+                &grid,
+                &bad,
+                &mut Vec::new(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, LoadError::InvalidAdjacencyThrough { through, .. } if through == bad_through),
+                "unexpected err for {bad_through}: {err}"
+            );
         }
     }
 }
