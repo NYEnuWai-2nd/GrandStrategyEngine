@@ -7,7 +7,8 @@
 //!
 //! 対象: `realms` / `states` / `provinces` / `scenario` / 隣接グラフ / `id_grid` と
 //! マップ寸法・`sea_rgb`・wrap 設定。`units.json` の初期配置と `scenario.json` の
-//! `rules.*` (M3c の戦闘ルールと `units.json` の `strength` を含む) は指定されているときだけ末尾に書く (無いアセットのハッシュは M3a と同じ)。
+//! `rules.*` (M3c の戦闘ルールと `units.json` の `strength`、M4a の資源・勝敗ルールと `realms.json` の
+//! `stockpile`・既定値以外の `labels.resource` を含む) は指定されているときだけ末尾に書く (無いアセットのハッシュは M3a と同じ)。
 //! 対象外: `lookup_dirty` / `id_texture_dirty` / `clock.tick` (表示・進行状態)。
 //!
 //! **Province のフィールドを増やすときは [`hash_province`] だけを直せばよい**
@@ -278,6 +279,45 @@ pub(crate) fn compute(world: &World) -> u64 {
         h.u32(v);
     }
 
+    // M4a: 資源・勝敗のルール、`realms.json` の `stockpile`、`labels.resource` も指定があるときだけ書く
+    // (どれも無い既存アセットの data_hash を変えないため。`labels.resource` は既定値と違うときだけ)。
+    for (key, value) in [
+        ("rules.initial_stockpile", rules.initial_stockpile),
+        ("rules.max_stockpile", rules.max_stockpile),
+        ("rules.base_daily_income", rules.base_daily_income),
+        ("rules.province_daily_income", rules.province_daily_income),
+        ("rules.reinforce_cost_per_strength", rules.reinforce_cost_per_strength),
+        ("rules.recruit_cost", rules.recruit_cost),
+        ("rules.recruit_initial_strength", rules.recruit_initial_strength),
+        ("rules.victory_land_ratio", rules.victory_land_ratio),
+    ] {
+        if let Some(v) = value {
+            h.string(key);
+            h.i64(v.raw());
+        }
+    }
+    if let Some(v) = rules.max_days {
+        h.string("rules.max_days");
+        h.u32(v);
+    }
+    if world.initial_stockpiles.iter().any(Option::is_some) {
+        h.string("realms.stockpile");
+        h.u64(world.initial_stockpiles.len() as u64);
+        for value in &world.initial_stockpiles {
+            match value {
+                Some(v) => {
+                    h.u8(1);
+                    h.i64(v.raw());
+                }
+                None => h.u8(0),
+            }
+        }
+    }
+    if world.scenario.labels.resource != crate::scenario::DEFAULT_RESOURCE_LABEL {
+        h.string("labels.resource");
+        h.string(&world.scenario.labels.resource);
+    }
+
     h.0
 }
 
@@ -288,7 +328,9 @@ pub(crate) fn compute(world: &World) -> u64 {
 /// progress の raw `i64`) / `next_unit_id` / `wars` (昇順のペア) を追記。
 /// v3 (M3c): v2 に続けて、各ユニット (ID 昇順) の id・`strength` の raw `i64`、`battles`
 /// (ID 昇順に id・province・attackers・defenders・start_tick)、`next_battle_id` を追記。
-pub const STATE_HASH_VERSION: u32 = 3;
+/// v4 (M4a Step 3): v3 に続けて、各 Realm (ID 順、`realms` の件数ぶん) の資源 `stockpile` の raw `i64`、
+/// 決着 `match_outcome` (有無・勝者 (有無と ID)・理由・tick) を追記。
+pub const STATE_HASH_VERSION: u32 = 4;
 
 fn opt_id(h: &mut Fnv1a, id: Option<u16>) {
     match id {
@@ -371,6 +413,25 @@ pub(crate) fn compute_state(world: &World) -> u64 {
         h.u64(battle.start_tick);
     }
     h.u32(world.next_battle_id());
+
+    // v4: 資源・決着。
+    h.u64(world.realms.len() as u64);
+    for realm in &world.realms {
+        h.i64(world.stockpile(realm.id).raw());
+    }
+    match world.match_outcome() {
+        Some(outcome) => {
+            h.u8(1);
+            opt_id(&mut h, outcome.winner.map(|r| r.0));
+            h.u8(match outcome.reason {
+                crate::types::MatchEndReason::LandControl => 0,
+                crate::types::MatchEndReason::Elimination => 1,
+                crate::types::MatchEndReason::TimeLimit => 2,
+            });
+            h.u64(outcome.tick);
+        }
+        None => h.u8(0),
+    }
 
     h.0
 }

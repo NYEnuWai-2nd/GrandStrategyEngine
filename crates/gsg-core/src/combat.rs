@@ -460,23 +460,32 @@ impl World {
         }
     }
 
-    /// (4) 兵力の回復: 戦闘に参加しておらず、自陣営が支配するプロヴィンスにいるユニットの兵力を
+    /// (4) 兵力の回復 (補充): 戦闘に参加しておらず、自陣営が支配するプロヴィンスにいるユニットの兵力を
     /// `recovery_per_day × days` だけ回復する (上限 `unit_max_strength`)。イベントは出さない。
+    ///
+    /// M4a: `rules.reinforce_cost_per_strength > 0` なら、回復量 × コストを **所有国** (直接の owner) の
+    /// 資源から払う。足りないときは `UnitId` 昇順の先着順に払える分だけ回復させる: 払いきれなかった
+    /// 最初のユニットは払える量まで部分回復し、それ以降のその所有国のユニットは回復しない。
+    /// 費用は `回復量 × コスト` (`Fixed` の乗算、0 方向切り捨て)。
     pub(crate) fn recover_units(&mut self, days: u64) {
         let rules = &self.scenario.rules;
         let max = rules.unit_max_strength();
+        let cost = rules.reinforce_cost_per_strength();
         let amount = rules
             .recovery_per_day()
             .mul_int(i64::try_from(days).unwrap_or(i64::MAX));
         if amount <= Fixed::ZERO {
             return;
         }
+        let paid = cost > Fixed::ZERO;
         let mut fighting: Vec<UnitId> = self
             .battles
             .iter()
             .flat_map(|b| b.attackers.iter().chain(b.defenders.iter()).copied())
             .collect();
         fighting.sort_unstable();
+        // 資源が尽きた (払いきれないユニットが出た) 所有国。`index == RealmId.0`。
+        let mut exhausted = vec![false; if paid { self.realms.len() } else { 0 }];
         for i in 0..self.units.len() {
             let u = &self.units[i];
             if u.strength >= max || fighting.binary_search(&u.id).is_ok() {
@@ -486,9 +495,32 @@ impl World {
                 .province(u.location)
                 .and_then(|p| p.controller)
                 .is_some_and(|c| self.same_top_realm(c, u.owner));
-            if own {
-                let s = self.units[i].strength + amount;
-                self.units[i].strength = s.min(max);
+            if !own {
+                continue;
+            }
+            let need = amount.min(max - u.strength);
+            let owner = u.owner;
+            let gain = if paid {
+                let oi = usize::from(owner.0);
+                if exhausted.get(oi).copied().unwrap_or(true) {
+                    continue;
+                }
+                let have = self.stockpile(owner);
+                let full = need * cost;
+                if have >= full {
+                    self.add_stockpile(owner, -full);
+                    need
+                } else {
+                    exhausted[oi] = true;
+                    let gain = have.checked_div(cost).unwrap_or(Fixed::ZERO).min(need);
+                    self.add_stockpile(owner, -(gain * cost));
+                    gain
+                }
+            } else {
+                need
+            };
+            if gain > Fixed::ZERO {
+                self.units[i].strength += gain;
             }
         }
     }

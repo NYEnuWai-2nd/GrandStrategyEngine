@@ -415,8 +415,9 @@ mod tests {
             autocomplete_candidates(&w, ""),
             vec![
                 "adj", "annex", "battles", "clear", "disband", "hash", "help", "info", "mapmode",
-                "move", "path", "pause", "peace", "reload", "setcontroller", "setowner",
-                "setparent", "setstrength", "spawn", "speed", "stop", "tick", "units", "war"
+                "move", "path", "pause", "peace", "realms", "recruit", "reload", "setcontroller",
+                "setowner", "setparent", "setstrength", "spawn", "speed", "stop", "tick", "units",
+                "war"
             ]
         );
         assert_eq!(

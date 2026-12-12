@@ -12,6 +12,7 @@
 //! - [`rng`]: 決定論 PRNG [`SimRng`] (xoshiro256** / SplitMix64)
 //! - `units`: ユニットの移動・占領と戦争状態 ([`World::units`] / [`World::at_war`] / [`World::can_enter`])
 //! - `combat`: 戦闘の開始・解決・退却・回復 ([`World::battles`])
+//! - `economy`: 資源・収入・部隊編成・勝敗判定 ([`World::stockpile`] / [`World::match_outcome`])
 //! - [`replay`]: リプレイログ [`ReplayLog`] と再生・記録、動的状態ハッシュ [`World::state_hash`] の表示形式
 //! - [`save`]: セーブデータ [`WorldSave`] ([`World::to_save`] / [`World::apply_save`])
 
@@ -21,6 +22,7 @@ mod combat;
 pub mod command;
 pub mod console_parser;
 mod data_hash;
+mod economy;
 pub mod fixed;
 pub mod loader;
 pub mod pathfind;
@@ -60,11 +62,12 @@ pub use save::{
 };
 pub use scenario::{
     Labels, Rules, Scenario, DEFAULT_COMBAT_DAMAGE_RATE, DEFAULT_COMBAT_SPREAD_PERMILLE,
-    DEFAULT_DEFENDER_BONUS, DEFAULT_RECOVERY_PER_DAY, DEFAULT_RETREAT_THRESHOLD,
-    DEFAULT_UNIT_MAX_STRENGTH, DEFAULT_UNIT_SPEED,
+    DEFAULT_DEFENDER_BONUS, DEFAULT_RECOVERY_PER_DAY, DEFAULT_RESOURCE_LABEL,
+    DEFAULT_RETREAT_THRESHOLD, DEFAULT_UNIT_MAX_STRENGTH, DEFAULT_UNIT_SPEED,
 };
 pub use types::{
-    format_rgb_hex, Battle, BattleId, BattleSide, CommandError, LoadError, MapMode, MoveBlockReason, MoveCancelReason, Movement,
+    format_rgb_hex, Battle, BattleId, BattleSide, CommandError, LoadError, MapMode, MatchEndReason,
+    MatchOutcome, MoveBlockReason, MoveCancelReason, Movement,
     ParseError, Province, ProvinceId, ProvinceKind, Realm, RealmId, State, StateId, Unit, UnitId,
     WorldEvent,
 };

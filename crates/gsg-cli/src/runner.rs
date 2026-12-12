@@ -5,8 +5,8 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use gsg_core::{
-    format_hash, load_from_dir, parse_console_line, CommandResult, ConsoleAction, ReplayError,
-    ReplayLog, ReplayRecorder, World, WorldEvent, WorldSave,
+    format_hash, load_from_dir, parse_console_line, CommandResult, ConsoleAction, RealmId,
+    ReplayError, ReplayLog, ReplayRecorder, World, WorldEvent, WorldSave,
 };
 use serde::Serialize;
 
@@ -75,6 +75,75 @@ struct EndInfo {
     /// `--dump-battles` 指定時のみ。
     #[serde(skip_serializing_if = "Option::is_none")]
     battles: Option<Vec<BattleDump>>,
+    /// `--dump-realms` 指定時のみ。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    realms: Option<Vec<RealmDump>>,
+    /// 決着している場合のみ (勝敗判定が有効なシナリオ)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    match_outcome: Option<MatchOutcomeDump>,
+}
+
+#[derive(Serialize)]
+struct MatchOutcomeDump {
+    /// 勝者のタグ (最上位 Realm が無いときだけ `null`)。
+    winner: Option<String>,
+    /// `land_control` / `elimination` / `time_limit`。
+    reason: &'static str,
+    tick: u64,
+}
+
+fn dump_match_outcome(world: &World) -> Option<MatchOutcomeDump> {
+    world.match_outcome().map(|o| MatchOutcomeDump {
+        winner: o.winner.map(|r| realm_tag(world, r)),
+        reason: o.reason.as_str(),
+        tick: o.tick,
+    })
+}
+
+fn realm_tag(world: &World, id: RealmId) -> String {
+    world
+        .realm(id)
+        .map_or_else(|| id.to_string(), |r| r.tag.clone())
+}
+
+#[derive(Serialize)]
+struct RealmDump {
+    id: u16,
+    tag: String,
+    /// 宗主のタグ (独立は `null`)。
+    parent: Option<String>,
+    /// 資源 (`Fixed` の文字列表現。資源の仕組みが無効なら常に `"0"`)。
+    stockpile: String,
+    /// 1 日あたりの収入 (`Fixed` の文字列表現。上限による頭打ちは含まない)。
+    daily_income: String,
+    /// 直接支配している陸プロヴィンスの数。
+    controlled_land: u32,
+    /// 最上位 Realm のみ: 陣営 (傀儡を含む) の陸地の支配率 (`Fixed` の文字列表現)。傀儡は `null`。
+    side_land_ratio: Option<String>,
+    /// 直接所有しているユニットの数。
+    units: usize,
+}
+
+fn dump_realms(world: &World) -> Vec<RealmDump> {
+    let controlled = world.controlled_land_counts();
+    world
+        .realms
+        .iter()
+        .filter(|r| r.id.0 != 0)
+        .map(|r| RealmDump {
+            id: r.id.0,
+            tag: r.tag.clone(),
+            parent: r.parent.map(|p| realm_tag(world, p)),
+            stockpile: world.stockpile(r.id).to_string(),
+            daily_income: world.daily_income(r.id).to_string(),
+            controlled_land: controlled.get(usize::from(r.id.0)).copied().unwrap_or(0),
+            side_land_ratio: r
+                .parent
+                .is_none()
+                .then(|| world.side_land_ratio(r.id).to_string()),
+            units: world.units().iter().filter(|u| u.owner == r.id).count(),
+        })
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -196,6 +265,8 @@ fn event_kind_name(event: &WorldEvent) -> Option<&'static str> {
         WorldEvent::UnitRetreated { .. } => Some("UnitRetreated"),
         WorldEvent::UnitExpelled { .. } => Some("UnitExpelled"),
         WorldEvent::BattleEnded { .. } => Some("BattleEnded"),
+        WorldEvent::UnitRecruited { .. } => Some("UnitRecruited"),
+        WorldEvent::MatchEnded { .. } => Some("MatchEnded"),
     }
 }
 
@@ -216,7 +287,7 @@ fn execute_console_line(
     match action {
         ConsoleAction::Sim(cmd) => recorder.apply(world, cmd).map_err(|e| e.to_string()),
         ConsoleAction::Query(_) => Err(format!(
-            "問い合わせコマンド `{line}` は `gsg-cli run` では拒否されます (状態変更コマンドのみ対応。ユニット一覧は `--dump-units`、戦闘は `--dump-battles`)"
+            "問い合わせコマンド `{line}` は `gsg-cli run` では拒否されます (状態変更コマンドのみ対応。ユニット一覧は `--dump-units`、戦闘は `--dump-battles`、資源・支配率は `--dump-realms`)"
         )),
     }
 }
@@ -263,6 +334,33 @@ fn format_run_human(r: &RunReport) -> String {
                 b.start_tick
             );
         }
+    }
+    if let Some(realms) = &r.end.realms {
+        let _ = writeln!(out, "realms ({}):", realms.len());
+        for realm in realms {
+            let parent = realm
+                .parent
+                .as_ref()
+                .map_or_else(String::new, |p| format!(" (parent {p})"));
+            let ratio = realm
+                .side_land_ratio
+                .as_ref()
+                .map_or_else(String::new, |v| format!(" side_ratio={v}"));
+            let _ = writeln!(
+                out,
+                "  {}{} stockpile={} income={}/day land={}{} units={}",
+                realm.tag, parent, realm.stockpile, realm.daily_income, realm.controlled_land, ratio, realm.units
+            );
+        }
+    }
+    if let Some(m) = &r.end.match_outcome {
+        let _ = writeln!(
+            out,
+            "match: winner={} reason={} tick={}",
+            m.winner.as_deref().unwrap_or("-"),
+            m.reason,
+            m.tick
+        );
     }
     if !r.checksums.is_empty() {
         let _ = writeln!(out, "checksums ({}):", r.checksums.len());
@@ -394,6 +492,8 @@ pub fn execute_run(args: &RunArgs, assets_dir: &Path) -> CliOutput {
             state_hash: format_hash(replay_log.end_state_hash),
             units: args.dump_units.then(|| dump_units(&world)),
             battles: args.dump_battles.then(|| dump_battles(&world)),
+            realms: args.dump_realms.then(|| dump_realms(&world)),
+            match_outcome: dump_match_outcome(&world),
         },
         checksums,
         applied,

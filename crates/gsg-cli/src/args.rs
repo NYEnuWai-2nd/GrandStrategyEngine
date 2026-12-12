@@ -48,6 +48,8 @@ pub struct RunArgs {
     pub dump_units: bool,
     /// `--dump-battles`: 出力の `end` に進行中の戦闘の一覧を足す。
     pub dump_battles: bool,
+    /// `--dump-realms`: 出力の `end` に Realm ごとの資源・支配地・支配率を足す。
+    pub dump_realms: bool,
     /// `--load <file>`: 開始前にセーブデータ (`WorldSave` JSON) を復元する。開始 tick はセーブの tick。
     pub load: Option<PathBuf>,
     /// `--save-out <file>`: 終了時の状態をセーブデータとして保存する。
@@ -74,7 +76,8 @@ pub fn usage_text(target: HelpTarget) -> &'static str {
              \x20 gsg-cli run [--assets <dir>] [--seed <u64>] --ticks <N>\n\
              \x20             [--cmd \"@<tick> <コンソール行>\"]...\n\
              \x20             [--checksum-every <K>] [--replay-out <file>] [--strict] [--json]\n\
-             \x20             [--dump-units] [--dump-battles] [--load <file>] [--save-out <file>]\n\
+             \x20             [--dump-units] [--dump-battles] [--dump-realms]\n\
+             \x20             [--load <file>] [--save-out <file>]\n\
              \x20 gsg-cli replay [--assets <dir>] --replay <file> [--json]\n\
              \x20 gsg-cli validate [--assets <dir>] [--json]"
         }
@@ -83,7 +86,8 @@ pub fn usage_text(target: HelpTarget) -> &'static str {
              \x20 gsg-cli run [--assets <dir>] [--seed <u64>] --ticks <N>\n\
              \x20             [--cmd \"@<tick> <コンソール行>\"]...\n\
              \x20             [--checksum-every <K>] [--replay-out <file>] [--strict] [--json]\n\
-             \x20             [--dump-units] [--dump-battles] [--load <file>] [--save-out <file>]\n\n\
+             \x20             [--dump-units] [--dump-battles] [--dump-realms]\n\
+             \x20             [--load <file>] [--save-out <file>]\n\n\
              オプション:\n\
              \x20 --assets <dir>        アセットディレクトリ (既定: assets/ 自動探索)\n\
              \x20 --seed <u64>          PRNG シードを上書き (既定: scenario.json の seed)\n\
@@ -95,6 +99,7 @@ pub fn usage_text(target: HelpTarget) -> &'static str {
              \x20 --json                JSON 形式で出力\n\
              \x20 --dump-units          終了時のユニット一覧 (id / owner / location / moving_to / strength) を出力\n\
              \x20 --dump-battles        終了時に進行中の戦闘 (id / province / attackers / defenders / start_tick) を出力\n\
+             \x20 --dump-realms         終了時の Realm ごとの資源・日収・支配地・陣営の支配率・ユニット数を出力\n\
              \x20 --load <file>         開始前にセーブデータを復元 (開始 tick はセーブの tick。\n\
              \x20                       PRNG もセーブから復元するので --seed とは併用不可)\n\
              \x20 --save-out <file>     終了時の状態をセーブデータ JSON に保存"
@@ -172,6 +177,7 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
     let mut json = false;
     let mut dump_units = false;
     let mut dump_battles = false;
+    let mut dump_realms = false;
     let mut load: Option<PathBuf> = None;
     let mut save_out: Option<PathBuf> = None;
 
@@ -184,6 +190,8 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
             dump_units = true;
         } else if s == "--dump-battles" {
             dump_battles = true;
+        } else if s == "--dump-realms" {
+            dump_realms = true;
         } else if s == "--strict" {
             strict = true;
         } else if s == "--json" {
@@ -243,6 +251,7 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
         json,
         dump_units,
         dump_battles,
+        dump_realms,
         load,
         save_out,
     }))
@@ -478,6 +487,7 @@ mod tests {
                 json: true,
                 dump_units: false,
                 dump_battles: false,
+                dump_realms: false,
                 load: None,
                 save_out: Some(PathBuf::from("end.json")),
             })
@@ -489,6 +499,14 @@ mod tests {
         };
         assert_eq!(loaded.load, Some(PathBuf::from("s.json")));
         assert_eq!((loaded.seed, loaded.save_out), (None, None));
+        assert!(!loaded.dump_realms);
+
+        let dumps = parse_cli(&svec(&["run", "--ticks", "1", "--dump-realms", "--dump-units"])).unwrap();
+        let CliCommand::Run(dumps) = dumps else {
+            panic!("run になるはず");
+        };
+        assert!(dumps.dump_realms && dumps.dump_units && !dumps.dump_battles);
+        assert!(usage_text(HelpTarget::Run).contains("--dump-realms"));
 
         let replay = parse_cli(&svec(&[
             "replay",

@@ -611,6 +611,8 @@ fn autocomplete_first_token_offers_canonical_commands_only() {
         "move",
         "path",
         "peace",
+        "realms",
+        "recruit",
         "setcontroller",
         "setowner",
         "setparent",
@@ -1600,6 +1602,26 @@ fn local_hoi4_mod_reconverted_with_sea_and_lake_loads_and_builds_luts() {
 // ---------------------------------------------------------------------------
 // Milestone 3a Step 2: data_hash 互換・state_hash・リプレイ
 // ---------------------------------------------------------------------------
+
+/// M4a Step 3: 新しい資源・勝敗のルールを指定していない `assets/` では、資源の仕組みも勝敗判定も無効
+/// (資源は 0 のまま、`RecruitUnit` は拒否、決着しない)。`data_hash` は下のテストで固定している。
+#[test]
+fn assets_without_m4a_rules_keep_resources_and_victory_disabled() {
+    let mut world = load_real();
+    assert!(!world.resources_enabled());
+    assert!(!world.scenario().rules.victory_enabled());
+    assert_eq!(world.scenario().labels.resource, gsg_core::DEFAULT_RESOURCE_LABEL);
+    world.step_n(24 * 30).unwrap();
+    assert!(world.match_outcome().is_none());
+    for realm in &world.realms {
+        assert_eq!(world.stockpile(realm.id), gsg_core::Fixed::ZERO);
+    }
+    let unit = world.units()[0].clone();
+    assert!(matches!(
+        world.apply_command(SimCommand::RecruitUnit { owner: unit.owner, province: unit.location }),
+        Err(gsg_core::CommandError::RecruitDisabled)
+    ));
+}
 
 /// `seed` 追加 (M3a) の前後で既存アセットの `data_hash` が変わらないこと。
 /// 値は M3a 着手前 (`d0916bd`) のコードで `assets/` を読んで得たもの。

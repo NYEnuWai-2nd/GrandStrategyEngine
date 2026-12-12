@@ -70,6 +70,14 @@ pub enum SimCommand {
         unit: UnitId,
         strength: Fixed,
     },
+    /// M4a: 部隊を編成する。`owner` が直接支配する (`controller == Some(owner)`) 陸プロヴィンスで、
+    /// そこで戦闘が起きておらず、資源が `rules.recruit_cost` 以上のとき、費用を払って兵力
+    /// `rules.recruit_initial_strength` のユニットを置く。資源の仕組みが無効なシナリオではエラー。
+    /// (デバッグ用の無条件配置は `SpawnUnit`。)
+    RecruitUnit {
+        owner: RealmId,
+        province: ProvinceId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,6 +156,9 @@ impl World {
             SimCommand::MakePeace { a, b } => Self::wrap(self.cmd_make_peace(a, b)),
             SimCommand::SetStrength { unit, strength } => {
                 Self::wrap(self.cmd_set_strength(unit, strength))
+            }
+            SimCommand::RecruitUnit { owner, province } => {
+                Self::wrap(self.cmd_recruit_unit(owner, province))
             }
         }
     }

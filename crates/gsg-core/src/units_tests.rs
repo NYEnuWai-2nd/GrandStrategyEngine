@@ -707,7 +707,8 @@ fn state_hash_covers_units_movement_and_wars() {
     apply(&mut w, SimCommand::MakePeace { a: AAA, b: BBB });
     apply(&mut w, SimCommand::DisbandUnit { unit: u });
     assert_ne!(w.state_hash(), h0);
-    assert_eq!(crate::STATE_HASH_VERSION, 3);
+    // 版の値そのものはリテラルで書かない (版を上げるたびに直さずに済むように)。
+    const _: () = assert!(crate::STATE_HASH_VERSION >= 3);
 }
 
 #[test]

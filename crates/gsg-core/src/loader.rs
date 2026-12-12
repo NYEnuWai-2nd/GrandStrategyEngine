@@ -15,6 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
 use crate::adjacency::{AdjacencyEntry, AdjacencyGraph};
+use crate::fixed::Fixed;
 use crate::scenario::ScenarioFile;
 use crate::types::{
     LoadError, Province, ProvinceId, ProvinceKind, Realm, RealmId, State, StateId, WorldEvent,
@@ -110,6 +111,9 @@ struct RealmDef {
     /// 宗主のタグ (省略 / `null` = 独立)。`countries.json` 形式にはこの項目が無い。
     #[serde(default)]
     parent: Option<String>,
+    /// M4a: 資源の初期値 (省略時は `rules.initial_stockpile`)。指定すると資源の仕組みが有効になる。
+    #[serde(default)]
+    stockpile: Option<Fixed>,
 }
 
 #[derive(Deserialize)]
@@ -317,6 +321,7 @@ fn build_world(
         if let Some(parent) = def.parent {
             parent_tags.push((id, parent));
         }
+        world.initial_stockpiles.push(def.stockpile);
         world.realms.push(Realm {
             id,
             tag,
@@ -498,6 +503,29 @@ fn read_realm_defs(dir: &Path, warnings: &mut Vec<String>) -> Result<Vec<RealmDe
     }
 }
 
+/// `realms.json` の `stockpile` の値域 (0 以上、`rules.max_stockpile` 以下)。
+fn check_realm_stockpiles(world: &World) -> Result<(), LoadError> {
+    let max = world.scenario.rules.max_stockpile;
+    for (realm, value) in world.realms.iter().zip(&world.initial_stockpiles) {
+        let Some(value) = *value else {
+            continue;
+        };
+        let expected = if value < Fixed::ZERO {
+            "0 以上 / must be >= 0"
+        } else if max.is_some_and(|m| value > m) {
+            "rules.max_stockpile 以下 / must be <= rules.max_stockpile"
+        } else {
+            continue;
+        };
+        return Err(LoadError::InvalidRealmStockpile {
+            tag: realm.tag.clone(),
+            value,
+            expected,
+        });
+    }
+    Ok(())
+}
+
 /// `assets_dir` から [`World`] を読み込み・検証する。
 pub fn load_from_dir(assets_dir: impl AsRef<Path>) -> Result<World, LoadError> {
     load_from_dir_with_warnings(assets_dir).map(|(world, _warnings)| world)
@@ -521,6 +549,8 @@ pub fn load_from_dir_with_warnings(
     world.clock = scenario.new_clock();
     world.reseed(scenario.seed);
     world.scenario = scenario;
+    check_realm_stockpiles(&world)?;
+    world.init_stockpiles();
     load_units(&mut world, dir)?;
     load_id_grid(&mut world, &dir.join(MAP_FILE))?;
     let extra: Vec<AdjacencyEntry> =

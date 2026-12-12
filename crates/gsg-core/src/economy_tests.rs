@@ -1,0 +1,543 @@
+//! `economy.rs` (資源・補充・編成・勝敗) の単体テスト (`units_tests.rs` の帯状マップを使う)。
+//!
+//! ```text
+//! P1 P2 P3 | P4 P5 P6 | P7 | P8   (AAA | BBB | CCC | DDD、陸 8。P9 海、P10 通行不可 (BBB 領))
+//! ```
+//! `tick_unit = hour` なので 24 tick で 1 日。
+
+use crate::command::SimCommand;
+use crate::fixed::Fixed;
+use crate::save::{SaveError, WorldSave};
+use crate::test_support::assert_save_load_trajectory_eq;
+use crate::types::{CommandError, LoadError, MatchEndReason, ProvinceKind, RealmId, UnitId, WorldEvent};
+use crate::units::tests::{apply, mv, p, set_parent, spawn, war, write_strip, AAA, BBB, CCC};
+use crate::world::World;
+
+const DAY: u64 = 24;
+
+fn f(n: i64) -> Fixed {
+    Fixed::from_int(n)
+}
+
+/// `rules` (JSON オブジェクトの中身) を足した帯状マップ。`unit_speed` は 500。
+fn eco(rules: &str, units: Option<&str>) -> World {
+    let scenario = format!(r#"{{ "rules": {{ "unit_speed": 500 {}{} }} }}"#, if rules.is_empty() { "" } else { "," }, rules);
+    World::load_from_dir(write_strip(Some(&scenario), units)).unwrap()
+}
+
+/// `realms.json` を差し替えた帯状マップ。
+fn eco_realms(rules: &str, realms: &str) -> Result<World, LoadError> {
+    let scenario = format!(r#"{{ "rules": {{ "unit_speed": 500, {rules} }} }}"#);
+    let dir = write_strip(Some(&scenario), None);
+    std::fs::write(dir.join("data/realms.json"), realms).unwrap();
+    World::load_from_dir(dir)
+}
+
+fn steps(w: &mut World, n: u64) -> Vec<WorldEvent> {
+    let mut events = Vec::new();
+    for _ in 0..n {
+        events.extend(w.step());
+    }
+    events
+}
+
+fn recruit(w: &mut World, owner: RealmId, at: u16) -> Result<Vec<WorldEvent>, CommandError> {
+    w.apply_command(SimCommand::RecruitUnit { owner, province: p(at) })
+        .map(|r| r.events)
+}
+
+fn set_controller(w: &mut World, province: u16, realm: RealmId) {
+    apply(w, SimCommand::SetController { province: p(province), realm });
+}
+
+fn strength(w: &World, id: u32) -> Fixed {
+    w.unit(UnitId(id)).unwrap().strength
+}
+
+fn match_events(events: &[WorldEvent]) -> Vec<WorldEvent> {
+    events
+        .iter()
+        .filter(|e| matches!(e, WorldEvent::MatchEnded { .. }))
+        .cloned()
+        .collect()
+}
+
+// ---- 無効時 (M3c 互換) ----
+
+#[test]
+fn without_resource_rules_the_mechanism_is_disabled() {
+    let mut w = eco("", Some(r#"[{"owner":"AAA","province":1,"strength":50}]"#));
+    assert!(!w.resources_enabled());
+    assert!(!w.scenario().rules.victory_enabled());
+    steps(&mut w, 3 * DAY);
+    for r in 0..5 {
+        assert_eq!(w.stockpile(RealmId(r)), Fixed::ZERO);
+    }
+    assert_eq!(w.daily_income(AAA), Fixed::ZERO);
+    // 回復は M3c どおり無料 (既定 5/日)。
+    assert_eq!(strength(&w, 1), f(65));
+    assert!(matches!(recruit(&mut w, AAA, 1), Err(CommandError::RecruitDisabled)));
+    assert!(w.match_outcome().is_none());
+}
+
+// ---- 収入 ----
+
+#[test]
+fn income_is_paid_daily_per_directly_controlled_land_and_capped() {
+    let mut w = eco(
+        r#""base_daily_income": 1, "province_daily_income": 2, "max_stockpile": 20"#,
+        None,
+    );
+    assert!(w.resources_enabled());
+    // CCC は BBB の傀儡になっても、自分が支配する P7 の分を自分で得る。
+    set_parent(&mut w, CCC, Some(BBB));
+    assert_eq!(w.daily_income(AAA), f(7));
+    assert_eq!(w.daily_income(CCC), f(3));
+
+    steps(&mut w, DAY - 1);
+    assert_eq!(w.stockpile(AAA), Fixed::ZERO, "日付が変わるまでは収入なし");
+    steps(&mut w, 1);
+    assert_eq!(w.stockpile(AAA), f(7));
+    assert_eq!(w.stockpile(BBB), f(7), "P10 (通行不可) は数えない");
+    assert_eq!(w.stockpile(CCC), f(3));
+    assert_eq!(w.stockpile(RealmId(0)), Fixed::ZERO, "無所属は収入なし");
+    steps(&mut w, DAY);
+    assert_eq!(w.stockpile(AAA), f(14));
+    steps(&mut w, DAY);
+    assert_eq!(w.stockpile(AAA), f(20), "max_stockpile で頭打ち");
+    steps(&mut w, DAY);
+    assert_eq!(w.stockpile(AAA), f(20));
+
+    // 陸地を失った Realm は基本収入も得ない。
+    set_controller(&mut w, 7, BBB);
+    let before = w.stockpile(CCC);
+    steps(&mut w, DAY);
+    assert_eq!(w.stockpile(CCC), before);
+    assert_eq!(w.daily_income(CCC), Fixed::ZERO);
+}
+
+#[test]
+fn realms_json_stockpile_overrides_initial_stockpile_and_is_validated() {
+    let realms = |aaa: &str| {
+        format!(
+            r#"[{{"tag":"AAA","name":"Alpha","color":[200,0,0]{aaa}}},
+                {{"tag":"BBB","name":"Beta","color":[0,200,0]}},
+                {{"tag":"CCC","name":"Gamma","color":[0,0,200]}},
+                {{"tag":"DDD","name":"Delta","color":[200,200,0]}}]"#
+        )
+    };
+    let w = eco_realms(r#""initial_stockpile": 3, "max_stockpile": 50"#, &realms(r#","stockpile":12.5"#)).unwrap();
+    assert_eq!(w.stockpile(AAA), Fixed::from_milli(12_500));
+    assert_eq!(w.stockpile(BBB), f(3));
+    assert_eq!(w.stockpile(RealmId(0)), Fixed::ZERO);
+
+    // realms.json の stockpile だけでも資源の仕組みは有効になる。
+    let scenario_free = write_strip(None, None);
+    std::fs::write(scenario_free.join("data/realms.json"), realms(r#","stockpile":5"#)).unwrap();
+    let w = World::load_from_dir(scenario_free).unwrap();
+    assert!(w.resources_enabled());
+    assert_eq!((w.stockpile(AAA), w.stockpile(BBB)), (f(5), Fixed::ZERO));
+
+    for bad in [r#","stockpile":-1"#, r#","stockpile":51"#] {
+        let err = eco_realms(r#""max_stockpile": 50"#, &realms(bad)).unwrap_err();
+        assert!(matches!(err, LoadError::InvalidRealmStockpile { ref tag, .. } if tag == "AAA"), "{err}");
+    }
+}
+
+// ---- 補充 ----
+
+#[test]
+fn reinforcement_pays_in_unit_id_order_and_partially_reinforces_the_last_affordable_unit() {
+    let units = r#"[{"owner":"AAA","province":1,"strength":90},
+                    {"owner":"AAA","province":2,"strength":90},
+                    {"owner":"AAA","province":3,"strength":90},
+                    {"owner":"BBB","province":4,"strength":90}]"#;
+    let mut w = eco(r#""reinforce_cost_per_strength": 2, "initial_stockpile": 13"#, Some(units));
+    steps(&mut w, DAY);
+    // 回復 5 × 2 = 10。ユニット 1 は全額、ユニット 2 は残り 3 で 1.5 だけ、ユニット 3 は回復しない。
+    assert_eq!(strength(&w, 1), f(95));
+    assert_eq!(strength(&w, 2), Fixed::from_milli(91_500));
+    assert_eq!(strength(&w, 3), f(90));
+    assert_eq!(w.stockpile(AAA), Fixed::ZERO);
+    // 所有国ごとに別の資源 (BBB は自分の 13 から払う)。
+    assert_eq!(strength(&w, 4), f(95));
+    assert_eq!(w.stockpile(BBB), f(3));
+    // 資源が尽きたら誰も回復しない。
+    steps(&mut w, DAY);
+    assert_eq!((strength(&w, 1), strength(&w, 3)), (f(95), f(90)));
+    // 上限までの分だけ払う (BBB: 残り 5 のうち 3 で 1.5)。
+    assert_eq!(strength(&w, 4), Fixed::from_milli(96_500));
+    assert_eq!(w.stockpile(BBB), Fixed::ZERO);
+}
+
+#[test]
+fn income_comes_before_reinforcement_on_the_same_day() {
+    let units = r#"[{"owner":"AAA","province":1,"strength":90}]"#;
+    let mut w = eco(r#""reinforce_cost_per_strength": 1, "base_daily_income": 4"#, Some(units));
+    steps(&mut w, DAY);
+    assert_eq!(strength(&w, 1), f(94), "その日の収入 4 で補充する");
+    assert_eq!(w.stockpile(AAA), Fixed::ZERO);
+    // 満タンのユニットには払わない。
+    steps(&mut w, 2 * DAY);
+    assert_eq!(strength(&w, 1), f(100));
+    assert_eq!(w.stockpile(AAA), f(2));
+}
+
+// ---- 編成 ----
+
+#[test]
+fn recruit_pays_cost_and_creates_a_unit_with_the_configured_strength() {
+    let mut w = eco(
+        r#""recruit_cost": 30, "recruit_initial_strength": 40, "initial_stockpile": 50"#,
+        None,
+    );
+    w.check_recruit(AAA, p(1)).unwrap();
+    let events = recruit(&mut w, AAA, 1).unwrap();
+    let id = UnitId(1);
+    assert_eq!(
+        events,
+        vec![WorldEvent::UnitRecruited { unit: id, owner: AAA, province: p(1), cost: f(30) }]
+    );
+    assert_eq!(w.unit(id).unwrap().strength, f(40));
+    assert_eq!(w.unit(id).unwrap().location, p(1));
+    assert_eq!(w.stockpile(AAA), f(20));
+    assert_eq!(w.next_unit_id(), 2);
+
+    let before = w.to_save();
+    let err = recruit(&mut w, AAA, 2).unwrap_err();
+    assert!(
+        matches!(err, CommandError::InsufficientStockpile { realm: AAA, need, have } if need == f(30) && have == f(20)),
+        "{err}"
+    );
+    assert_eq!(w.to_save(), before, "拒否されたコマンドは World を変えない");
+}
+
+#[test]
+fn recruit_is_rejected_on_enemy_occupied_puppet_non_land_and_battle_provinces() {
+    let mut w = eco(r#""recruit_cost": 10, "initial_stockpile": 100"#, None);
+    set_parent(&mut w, CCC, Some(AAA));
+    war(&mut w, AAA, BBB);
+    // P2 は AAA 領だが BBB が占領中。
+    set_controller(&mut w, 2, BBB);
+    // P4 で戦闘を起こす (AAA ユニットが P3 から BBB ユニットのいる P4 へ攻撃)。
+    let a = spawn(&mut w, AAA, 3);
+    spawn(&mut w, BBB, 4);
+    mv(&mut w, a, 4).unwrap();
+    steps(&mut w, 3);
+    assert!(w.battle_at(p(4)).is_some());
+    let before = w.to_save();
+
+    let not_controlled = |e: CommandError, prov: u16, realm: RealmId| {
+        matches!(e, CommandError::ProvinceNotControlled { province, realm: r } if province == p(prov) && r == realm)
+    };
+    assert!(not_controlled(recruit(&mut w, AAA, 2).unwrap_err(), 2, AAA), "敵の占領地");
+    assert!(not_controlled(recruit(&mut w, AAA, 5).unwrap_err(), 5, AAA), "敵の領土");
+    assert!(not_controlled(recruit(&mut w, AAA, 7).unwrap_err(), 7, AAA), "傀儡の領土 (直接の支配が必要)");
+    assert!(matches!(recruit(&mut w, BBB, 4).unwrap_err(), CommandError::BattleInProgress(pr) if pr == p(4)));
+    assert!(matches!(
+        recruit(&mut w, AAA, 9).unwrap_err(),
+        CommandError::NonLandProvince { kind: ProvinceKind::Sea, .. }
+    ));
+    assert!(matches!(
+        recruit(&mut w, BBB, 10).unwrap_err(),
+        CommandError::NonLandProvince { kind: ProvinceKind::Impassable, .. }
+    ));
+    assert!(matches!(recruit(&mut w, RealmId(0), 1).unwrap_err(), CommandError::ReservedRealm));
+    assert!(matches!(recruit(&mut w, RealmId(9), 1).unwrap_err(), CommandError::UnknownRealm(_)));
+    assert_eq!(w.to_save(), before);
+
+    // 占領した側は占領地で編成できる (直接支配しているので)。
+    recruit(&mut w, BBB, 2).unwrap();
+    assert_eq!(w.units().last().unwrap().location, p(2));
+    assert_eq!(w.stockpile(BBB), f(90));
+}
+
+// ---- 勝敗 ----
+
+#[test]
+fn land_ratio_victory_is_decided_at_the_end_of_the_day_and_never_overwritten() {
+    let mut w = eco(r#""victory_land_ratio": 0.5"#, None);
+    assert_eq!(w.land_province_count(), 8);
+    assert_eq!(w.side_land_ratio(AAA), Fixed::from_milli(375));
+    set_controller(&mut w, 4, AAA);
+    assert_eq!(w.side_land_ratio(AAA), Fixed::from_milli(500));
+    let events = steps(&mut w, DAY - 1);
+    assert!(match_events(&events).is_empty());
+    assert!(w.match_outcome().is_none());
+    let events = steps(&mut w, 1);
+    assert_eq!(
+        match_events(&events),
+        vec![WorldEvent::MatchEnded { winner: Some(AAA), reason: MatchEndReason::LandControl }]
+    );
+    // MatchEnded は日次処理の最後 (DayChanged の後)。
+    let day = events.iter().position(|e| matches!(e, WorldEvent::DayChanged { .. })).unwrap();
+    let end = events.iter().position(|e| matches!(e, WorldEvent::MatchEnded { .. })).unwrap();
+    assert!(day < end);
+    let outcome = *w.match_outcome().unwrap();
+    assert_eq!((outcome.winner, outcome.reason, outcome.tick), (Some(AAA), MatchEndReason::LandControl, DAY));
+
+    // その後 BBB が圧倒しても上書きしない (シミュレーションは続く)。
+    for prov in 1..=8 {
+        set_controller(&mut w, prov, BBB);
+    }
+    let events = steps(&mut w, 3 * DAY);
+    assert!(match_events(&events).is_empty());
+    assert_eq!(*w.match_outcome().unwrap(), outcome);
+    assert_eq!(w.clock().tick, 4 * DAY);
+}
+
+#[test]
+fn land_ratio_counts_the_whole_side_and_ties_go_to_the_lower_realm_id() {
+    // 傀儡 CCC の P7 は宗主 BBB の陣営に数える (4/8)。
+    let mut w = eco(r#""victory_land_ratio": 0.5"#, None);
+    set_parent(&mut w, CCC, Some(BBB));
+    assert_eq!(w.side_land_ratio(CCC), Fixed::from_milli(500), "傀儡を渡すと陣営の値");
+    let events = steps(&mut w, DAY);
+    assert_eq!(
+        match_events(&events),
+        vec![WorldEvent::MatchEnded { winner: Some(BBB), reason: MatchEndReason::LandControl }]
+    );
+
+    // AAA と BBB がともに 3/8 で閾値以上 → 同率は ID の小さい AAA。
+    let mut w = eco(r#""victory_land_ratio": 0.375"#, None);
+    steps(&mut w, DAY);
+    assert_eq!(w.match_outcome().unwrap().winner, Some(AAA));
+    // 閾値以上が複数なら支配率の高い方。
+    let mut w = eco(r#""victory_land_ratio": 0.3"#, None);
+    set_controller(&mut w, 3, BBB);
+    steps(&mut w, DAY);
+    assert_eq!(w.match_outcome().unwrap().winner, Some(BBB));
+}
+
+#[test]
+fn elimination_wins_when_every_other_side_has_lost_its_land() {
+    let mut w = eco(r#""victory_land_ratio": 1"#, None);
+    for prov in 4..=7 {
+        set_controller(&mut w, prov, AAA);
+    }
+    // P8 は誰も支配していない (分母には数える) ので AAA の支配率は 7/8 で閾値未満。
+    w.provinces[8].controller = None;
+    let events = steps(&mut w, DAY);
+    assert_eq!(
+        match_events(&events),
+        vec![WorldEvent::MatchEnded { winner: Some(AAA), reason: MatchEndReason::Elimination }]
+    );
+}
+
+#[test]
+fn max_days_picks_the_highest_ratio_and_breaks_ties_by_realm_id() {
+    let mut w = eco(r#""victory_land_ratio": 1, "max_days": 2"#, None);
+    steps(&mut w, DAY);
+    assert!(w.match_outcome().is_none(), "1 日目は上限前");
+    let events = steps(&mut w, DAY);
+    assert_eq!(
+        match_events(&events),
+        vec![WorldEvent::MatchEnded { winner: Some(AAA), reason: MatchEndReason::TimeLimit }],
+        "AAA と BBB が同率 (3/8) → ID の小さい AAA"
+    );
+    assert_eq!(w.match_outcome().unwrap().tick, 2 * DAY);
+
+    let mut w = eco(r#""victory_land_ratio": 1, "max_days": 2"#, None);
+    set_controller(&mut w, 1, BBB);
+    steps(&mut w, 2 * DAY);
+    assert_eq!(w.match_outcome().unwrap().winner, Some(BBB));
+    assert_eq!(w.match_outcome().unwrap().reason, MatchEndReason::TimeLimit);
+}
+
+// ---- 一括進行 ----
+
+/// `step_n` と `step` の繰り返しが、状態・イベント列 (`TickAdvanced` を除く) とも一致する。
+fn assert_bulk_equals_stepping(base: &World, setup: impl Fn(&mut World), n: u32) {
+    let mut bulk = base.clone();
+    setup(&mut bulk);
+    let mut single = bulk.clone();
+    let bulk_events: Vec<WorldEvent> = bulk
+        .step_n(n)
+        .unwrap()
+        .into_iter()
+        .filter(|e| !matches!(e, WorldEvent::TickAdvanced { .. }))
+        .collect();
+    let single_events: Vec<WorldEvent> = steps(&mut single, u64::from(n))
+        .into_iter()
+        .filter(|e| !matches!(e, WorldEvent::TickAdvanced { .. }))
+        .collect();
+    assert_eq!(bulk_events, single_events);
+    assert_eq!(bulk.state_hash(), single.state_hash());
+    assert_eq!(bulk.to_save(), single.to_save());
+}
+
+#[test]
+fn step_n_matches_repeated_step_with_income_cap_partial_reinforcement_and_max_days() {
+    let units = r#"[{"owner":"AAA","province":1,"strength":40},
+                    {"owner":"AAA","province":2,"strength":60},
+                    {"owner":"BBB","province":4,"strength":35}]"#;
+    let rules = r#""base_daily_income": 1, "province_daily_income": "0.75", "max_stockpile": 9,
+                   "reinforce_cost_per_strength": "1.5", "victory_land_ratio": 1, "max_days": 4"#;
+    // 移動も戦闘もない (一括進行の経路) 状態で、上限・部分補充・max_days の決着をまたぐ。
+    let w = eco(rules, Some(units));
+    assert_bulk_equals_stepping(&w, |_| {}, (6 * DAY + 7) as u32);
+    let mut done = w.clone();
+    done.step_n((6 * DAY) as u32).unwrap();
+    assert_eq!(done.match_outcome().unwrap().reason, MatchEndReason::TimeLimit);
+    assert!(done.stockpile(AAA) <= f(9));
+
+    // 途中から移動・戦闘が入る場合と、tick_unit = day のシナリオ。
+    assert_bulk_equals_stepping(
+        &w,
+        |w| {
+            war(w, AAA, BBB);
+            let a = UnitId(1);
+            mv(w, a, 5).unwrap();
+        },
+        (5 * DAY) as u32,
+    );
+    let day_scenario = format!(r#"{{ "tick_unit": "day", "rules": {{ "unit_speed": 500, {rules} }} }}"#);
+    let w = World::load_from_dir(write_strip(Some(&day_scenario), Some(units))).unwrap();
+    assert_bulk_equals_stepping(&w, |_| {}, 10);
+}
+
+// ---- セーブ／ロード ----
+
+#[test]
+fn save_load_mid_income_reinforcement_and_recruitment_continues_identically() {
+    let units = r#"[{"owner":"AAA","province":3,"strength":70},
+                    {"owner":"BBB","province":4,"strength":60}]"#;
+    let rules = r#""base_daily_income": 2, "province_daily_income": 1, "max_stockpile": 40,
+                   "reinforce_cost_per_strength": 1, "recruit_cost": 6, "initial_stockpile": 8,
+                   "recruit_initial_strength": 60"#;
+    let w = eco(rules, Some(units));
+    let setup = |w: &mut World| {
+        war(w, AAA, BBB);
+        recruit(w, AAA, 1).unwrap();
+        recruit(w, BBB, 6).unwrap();
+        // AAA の編成ユニットが P4 (BBB ユニット) へ攻撃し、戦闘・補充・収入が重なる。
+        let id = w.units().last().unwrap().id;
+        mv(w, UnitId(id.0 - 1), 4).unwrap();
+    };
+    // 1 日目の途中 (収入前) と、補充が続いている 2 日目の途中で止める。
+    let mut probe = w.clone();
+    setup(&mut probe);
+    steps(&mut probe, 10);
+    assert_eq!(probe.battles().len(), 1, "tick 10 は戦闘中");
+    let events = assert_save_load_trajectory_eq(&w, setup, 10, 3 * DAY);
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, WorldEvent::BattleEnded { .. } | WorldEvent::UnitRetreated { .. })));
+    assert_save_load_trajectory_eq(&w, setup, DAY + 5, 2 * DAY);
+
+    // 資源の値そのものがロード後も一致する。
+    let mut a = w.clone();
+    setup(&mut a);
+    steps(&mut a, DAY + 5);
+    let mut b = w.clone();
+    b.apply_save(&WorldSave::from_json(&a.to_save().to_json_pretty()).unwrap()).unwrap();
+    for r in 0..5 {
+        assert_eq!(b.stockpile(RealmId(r)), a.stockpile(RealmId(r)));
+    }
+}
+
+#[test]
+fn save_load_after_match_ended_keeps_the_outcome() {
+    let w = eco(r#""victory_land_ratio": 0.375, "base_daily_income": 1"#, None);
+    let events = assert_save_load_trajectory_eq(&w, |_| {}, DAY + 3, 2 * DAY);
+    assert!(match_events(&events).is_empty(), "決着後は再び MatchEnded を出さない");
+    let mut a = w.clone();
+    steps(&mut a, DAY + 3);
+    let save = a.to_save();
+    assert_eq!(save.match_outcome, a.match_outcome().copied());
+    assert!(save.match_outcome.is_some());
+    let mut b = w.clone();
+    b.apply_save(&save).unwrap();
+    assert_eq!(b.match_outcome(), a.match_outcome());
+}
+
+#[test]
+fn tampered_stockpile_or_outcome_is_rejected_and_world_is_untouched() {
+    use serde_json::Value;
+    let mut w = eco(r#""base_daily_income": 1, "max_stockpile": 5"#, None);
+    steps(&mut w, DAY);
+    let save = w.to_save();
+    let tampered = |edit: &dyn Fn(&mut Value)| {
+        let mut v: Value = serde_json::from_str(&save.to_json_pretty()).unwrap();
+        edit(&mut v);
+        let s = WorldSave::from_json(&v.to_string()).unwrap();
+        let mut target = w.clone();
+        let before = target.to_save();
+        let r = target.apply_save(&s);
+        assert_eq!(target.to_save(), before);
+        r
+    };
+    // 値を変えると state_hash が合わない。
+    assert!(matches!(
+        tampered(&|v| v["realms"][1]["stockpile"] = "2".into()),
+        Err(SaveError::StateHashMismatch { .. })
+    ));
+    // 負・上限超過・無所属の資源・勝敗判定のないシナリオの決着は不正。
+    for edit in [
+        &(|v: &mut Value| v["realms"][1]["stockpile"] = "-1".into()) as &dyn Fn(&mut Value),
+        &|v: &mut Value| v["realms"][1]["stockpile"] = "6".into(),
+        &|v: &mut Value| v["realms"][0]["stockpile"] = "1".into(),
+        &|v: &mut Value| {
+            v["match_outcome"] = serde_json::json!({ "winner": 1, "reason": "land_control", "tick": 1 })
+        },
+    ] {
+        assert!(matches!(tampered(edit), Err(SaveError::Invalid { .. })));
+    }
+}
+
+// ---- data_hash ----
+
+#[test]
+fn new_rules_realm_stockpile_and_resource_label_are_part_of_data_hash_only_when_specified() {
+    let plain = eco("", None);
+    let base = plain.data_hash();
+    for rules in [
+        r#""initial_stockpile": 1"#,
+        r#""max_stockpile": 1"#,
+        r#""base_daily_income": 1"#,
+        r#""province_daily_income": 1"#,
+        r#""reinforce_cost_per_strength": 1"#,
+        r#""recruit_cost": 1"#,
+        r#""recruit_initial_strength": 1"#,
+        r#""victory_land_ratio": 1"#,
+        r#""victory_land_ratio": 1, "max_days": 3"#,
+    ] {
+        assert_ne!(eco(rules, None).data_hash(), base, "{rules}");
+    }
+    assert_ne!(
+        eco(r#""victory_land_ratio": 1, "max_days": 3"#, None).data_hash(),
+        eco(r#""victory_land_ratio": 1"#, None).data_hash()
+    );
+
+    let with_label = |label: &str| {
+        let scenario = format!(r#"{{ "labels": {{ "resource": "{label}" }}, "rules": {{ "unit_speed": 500 }} }}"#);
+        World::load_from_dir(write_strip(Some(&scenario), None)).unwrap()
+    };
+    assert_eq!(with_label("物資").data_hash(), base, "既定値は書かない");
+    assert_ne!(with_label("金").data_hash(), base);
+    assert_eq!(with_label("金").scenario().labels.resource, "金");
+
+    let dir = write_strip(Some(r#"{ "rules": { "unit_speed": 500 } }"#), None);
+    std::fs::write(
+        dir.join("data/realms.json"),
+        r#"[{"tag":"AAA","name":"Alpha","color":[200,0,0],"stockpile":1},
+            {"tag":"BBB","name":"Beta","color":[0,200,0]},
+            {"tag":"CCC","name":"Gamma","color":[0,0,200]},
+            {"tag":"DDD","name":"Delta","color":[200,200,0]}]"#,
+    )
+    .unwrap();
+    assert_ne!(World::load_from_dir(dir).unwrap().data_hash(), base);
+}
+
+#[test]
+fn stockpile_and_outcome_are_part_of_state_hash() {
+    let mut w = eco(r#""victory_land_ratio": 0.375"#, None);
+    let h0 = w.state_hash();
+    let mut other = w.clone();
+    other.add_stockpile(AAA, Fixed::from_milli(1));
+    assert_ne!(other.state_hash(), h0);
+    steps(&mut w, DAY);
+    let mut undecided = w.clone();
+    undecided.match_outcome = None;
+    assert_ne!(undecided.state_hash(), w.state_hash());
+}

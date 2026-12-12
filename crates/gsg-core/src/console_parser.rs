@@ -19,6 +19,8 @@
 //! - `units [realm_tag]` (問い合わせ: ユニット一覧)
 //! - `battles` (問い合わせ: 進行中の戦闘の一覧)
 //! - `setstrength <unit_id> <value>` / `set_strength` (デバッグ: 兵力の設定)
+//! - `recruit <realm_tag> <province_id>` (部隊編成。資源を払う)
+//! - `realms` (問い合わせ: Realm ごとの資源・支配率と決着)
 //!
 //! コマンド名・国タグは大文字小文字を区別しない。
 
@@ -48,6 +50,8 @@ pub enum Query {
     Units(Option<RealmId>),
     /// `battles`: 進行中の戦闘の一覧。
     Battles,
+    /// `realms`: Realm ごとの資源・支配地・陣営の支配率と、決着の有無。
+    Realms,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +73,8 @@ const COMMAND_NAMES: &[&str] = &[
     "move",
     "path",
     "peace",
+    "realms",
+    "recruit",
     "setcontroller",
     "setowner",
     "setparent",
@@ -104,6 +110,8 @@ fn canonical_command(name: &str) -> Option<&'static str> {
         "units" => Some("units"),
         "battles" => Some("battles"),
         "setstrength" | "set_strength" => Some("setstrength"),
+        "recruit" => Some("recruit"),
+        "realms" => Some("realms"),
         _ => None,
     }
 }
@@ -123,8 +131,8 @@ fn arg_kind(command: &str, idx: usize) -> Option<ArgKind> {
         ("setowner", 1) | ("setcontroller", 1) | ("annex", 0 | 1) | ("setparent", 0 | 1) => {
             Some(ArgKind::Realm)
         }
-        ("spawn", 0) | ("war" | "peace", 0 | 1) | ("units", 0) => Some(ArgKind::Realm),
-        ("setcontroller", 0) | ("info", 0) | ("adj", 0) | ("spawn" | "move", 1) => {
+        ("spawn" | "recruit", 0) | ("war" | "peace", 0 | 1) | ("units", 0) => Some(ArgKind::Realm),
+        ("setcontroller", 0) | ("info", 0) | ("adj", 0) | ("spawn" | "move" | "recruit", 1) => {
             Some(ArgKind::ProvinceId)
         }
         ("move" | "stop" | "disband" | "setstrength", 0) => Some(ArgKind::Unit),
@@ -157,6 +165,8 @@ pub fn help_text() -> &'static str {
      \x20 battles                             進行中の戦闘の一覧 / list ongoing battles\n\
      \x20 setstrength <unit_id> <value>       兵力を設定 (デバッグ) / set unit strength\n\
      \x20   (alias: set_strength)\n\
+     \x20 recruit <TAG> <province_id>         部隊を編成 (資源を払う) / recruit a unit\n\
+     \x20 realms                              資源・支配率・決着を表示 / list stockpiles & land control\n\
      \n\
      例 / Examples:\n\
      \x20 setowner 6 EJP\n\
@@ -398,6 +408,16 @@ pub fn parse_console_line(world: &World, input: &str) -> Result<ConsoleAction, P
         "battles" => {
             expect_max(command, &args, 0)?;
             Ok(ConsoleAction::Query(Query::Battles))
+        }
+        "recruit" => {
+            expect_max(command, &args, 2)?;
+            let owner = realm_arg(world, command, &args, 0, "realm_tag")?;
+            let province = province_arg(command, &args, 1, "province_id", world)?;
+            Ok(ConsoleAction::Sim(SimCommand::RecruitUnit { owner, province }))
+        }
+        "realms" => {
+            expect_max(command, &args, 0)?;
+            Ok(ConsoleAction::Query(Query::Realms))
         }
         "setstrength" => {
             expect_max(command, &args, 2)?;
@@ -641,8 +661,8 @@ mod tests {
             autocomplete_candidates(&w, ""),
             vec![
                 "adj", "annex", "battles", "disband", "hash", "info", "move", "path", "peace",
-                "setcontroller", "setowner", "setparent", "setstrength", "spawn", "stop", "units",
-                "war"
+                "realms", "recruit", "setcontroller", "setowner", "setparent", "setstrength",
+                "spawn", "stop", "units", "war"
             ]
         );
         assert_eq!(
@@ -896,6 +916,41 @@ mod tests {
         assert_eq!(parse_console_line(&w, "setstrength 9 1").unwrap_err(), ParseError::UnknownUnit(UnitId(9)));
         assert_eq!(autocomplete_candidates(&w, "setstrength "), vec!["setstrength 1"]);
         for c in ["battles", "setstrength <unit_id> <value>"] {
+            assert!(help_text().contains(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn parses_recruit_and_realms() {
+        let w = sample_world();
+        assert_eq!(
+            parse_console_line(&w, "recruit aaa 2").unwrap(),
+            sim(SimCommand::RecruitUnit { owner: RealmId(1), province: ProvinceId(2) })
+        );
+        assert_eq!(parse_console_line(&w, "realms").unwrap(), ConsoleAction::Query(Query::Realms));
+        assert!(matches!(
+            parse_console_line(&w, "realms AAA"),
+            Err(ParseError::TooManyArguments { .. })
+        ));
+        assert!(matches!(
+            parse_console_line(&w, "recruit AAA"),
+            Err(ParseError::MissingArgument { .. })
+        ));
+        assert_eq!(
+            parse_console_line(&w, "recruit ZZZ 1").unwrap_err(),
+            ParseError::UnknownRealmTag("ZZZ".into())
+        );
+        assert_eq!(
+            parse_console_line(&w, "recruit AAA 9").unwrap_err(),
+            ParseError::UnknownProvince(ProvinceId(9))
+        );
+        assert_eq!(autocomplete_candidates(&w, "rec"), vec!["recruit"]);
+        assert_eq!(autocomplete_candidates(&w, "recruit b"), vec!["recruit BBB"]);
+        assert_eq!(
+            autocomplete_candidates(&w, "recruit AAA "),
+            vec!["recruit AAA 1", "recruit AAA 2", "recruit AAA 3"]
+        );
+        for c in ["recruit <TAG> <province_id>", "realms"] {
             assert!(help_text().contains(c), "{c}");
         }
     }

@@ -262,6 +262,19 @@ impl GameClock {
         }
     }
 
+    /// 次に [`GameClock::day_index`] が増える (日付が変わる) までの tick 数 (常に 1 以上)。
+    ///
+    /// `World::step_n` の一括進行を日付境界で区切るのに使う。
+    pub fn ticks_to_next_day(&self) -> u64 {
+        match self.tick_unit {
+            TickUnit::Hour => {
+                let hour = u64::from(self.start_hour).saturating_add(self.tick) % HOURS_PER_DAY;
+                HOURS_PER_DAY - hour
+            }
+            TickUnit::Day => 1,
+        }
+    }
+
     /// 開始日から `elapsed_days` 日後の `(year, month, day)`。
     pub fn ymd_at_day(&self, elapsed_days: u64) -> (i32, u8, u8) {
         self.calendar.date_after_days(

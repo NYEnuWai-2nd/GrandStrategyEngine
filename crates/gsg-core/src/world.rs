@@ -13,8 +13,8 @@ use crate::fixed::Fixed;
 use crate::rng::SimRng;
 use crate::scenario::Scenario;
 use crate::types::{
-    Battle, CommandError, MapMode, Province, ProvinceId, ProvinceKind, Realm, RealmId, State,
-    StateId, Unit, UnitId, WorldEvent,
+    Battle, CommandError, MapMode, MatchOutcome, Province, ProvinceId, ProvinceKind, Realm,
+    RealmId, State, StateId, Unit, UnitId, WorldEvent,
 };
 
 /// `units.json` の 1 エントリ (検証・タグ解決済み)。ロード順に `UnitId(1)` から採番される。
@@ -94,6 +94,14 @@ pub struct World {
     pub(crate) next_battle_id: u32,
     /// `units.json` の初期配置 (静的データ。`None` = ファイルなし)。`data_hash` の対象。
     pub initial_units: Option<Vec<InitialUnit>>,
+    /// M4a: `realms.json` の `stockpile` (静的データ。`index == RealmId.0`、`None` = 省略)。
+    /// 1 つでも指定があれば `data_hash` の対象。
+    pub(crate) initial_stockpiles: Vec<Option<Fixed>>,
+    /// M4a: 各 Realm の資源 (動的状態。`index == RealmId.0`。足りない添字は 0 とみなす)。
+    /// `Realm` は静的データなのでここに分けて持つ。`state_hash` と `WorldSave` の対象。
+    pub(crate) stockpiles: Vec<Fixed>,
+    /// M4a: 決着 (動的状態。一度決まったら上書きしない)。`state_hash` と `WorldSave` の対象。
+    pub(crate) match_outcome: Option<MatchOutcome>,
     /// ロード直後 (アセットそのもの) の `data_hash`。`None` = ローダーを通していない World。
     /// `data_hash` は所有・占領・宗主も対象にするのでプレイ中に変わる。セーブの照合にはこちらを使う。
     pub(crate) asset_data_hash: Option<u64>,
@@ -149,6 +157,9 @@ impl World {
             battles: Vec::new(),
             next_battle_id: 1,
             initial_units: None,
+            initial_stockpiles: vec![None],
+            stockpiles: vec![Fixed::ZERO],
+            match_outcome: None,
             asset_data_hash: None,
         }
     }
@@ -252,10 +263,11 @@ impl World {
 
     /// 動的状態ハッシュ (FNV-1a 64bit)。毎 tick 変わりうる状態だけを対象にする。
     ///
-    /// 対象 ([`STATE_HASH_VERSION`](crate::STATE_HASH_VERSION) = 3): `clock.tick` / `rng.state()` /
+    /// 対象 ([`STATE_HASH_VERSION`](crate::STATE_HASH_VERSION) = 4): `clock.tick` / `rng.state()` /
     /// `states[].owner` / `provinces[].controller` (`None` を区別) / `realms[].parent` /
     /// `units` (ID 昇順に id・owner・location・movement の有無・path・progress) /
-    /// `next_unit_id` / `wars` (昇順) / 各ユニットの `strength` / `battles` / `next_battle_id`。
+    /// `next_unit_id` / `wars` (昇順) / 各ユニットの `strength` / `battles` / `next_battle_id` /
+    /// 各 Realm の資源 (`stockpile`) / 決着 (`match_outcome`)。
     /// 静的データ (名前・色・暦・隣接・`id_grid`) は [`World::data_hash`] 側、
     /// dirty フラグ・LUT・経路探索キャッシュなどの派生状態はどちらにも含まない。
     /// 呼ばれたときだけ計算する (毎 tick 自動では計算しない)。
@@ -531,7 +543,8 @@ impl World {
     // ---- 時間進行 ----
 
     /// 1 ティック進める。処理順は (1) 時計 (`DayChanged` / `MonthChanged`) → (2) 戦闘の解決 →
-    /// (3) ユニットの移動・占領 → (4) 兵力の回復 (日付が変わった tick のみ、イベントなし)。
+    /// (3) ユニットの移動・占領 → (4) 日次処理 (日付が変わった tick のみ): 収入 → 補充 (兵力の回復。
+    /// イベントなし) → 勝敗判定 (`MatchEnded`)。
     /// 最後に `TickAdvanced` を返す。占領が変わったときだけ `lookup_dirty` を立てる。
     pub fn step(&mut self) -> Vec<WorldEvent> {
         self.advance_ticks(1)
@@ -557,23 +570,25 @@ impl World {
             return Vec::new();
         }
         let mut events = Vec::new();
-        let mut remaining = n;
+        let mut remaining = u64::from(n);
         while remaining > 0 {
-            // 移動中のユニットも戦闘も無ければ残りを一括で進める (イベント列・状態は 1 tick ずつと同じ。
-            // 回復は位置・支配・戦闘が変わらないので、跨いだ日数ぶんまとめて適用しても同じ結果になる)。
-            let chunk = if self.battles.is_empty() && self.units.iter().all(|u| u.movement.is_none())
-            {
-                remaining
+            // 移動中のユニットも戦闘も無ければ、次の日付境界までをまとめて進める (その間は tick 処理が
+            // 何もしないので、イベント列・状態は 1 tick ずつと同じ)。日次処理 (収入・資源を払う補充・
+            // 上限・勝敗判定・`max_days`) は日ごとに結果が変わりうるので、一括でも必ず 1 日ずつ行う。
+            let idle =
+                self.battles.is_empty() && self.units.iter().all(|u| u.movement.is_none());
+            let chunk = if idle {
+                remaining.min(self.clock.ticks_to_next_day())
             } else {
                 1
             };
             let days = self.advance_clock(chunk, &mut events);
-            if chunk == 1 {
+            if !idle {
                 self.resolve_battles(&mut events);
                 self.process_units(&mut events);
             }
-            if days > 0 {
-                self.recover_units(days);
+            for _ in 0..days {
+                self.run_daily(&mut events);
             }
             remaining -= chunk;
         }
@@ -584,9 +599,9 @@ impl World {
     }
 
     /// 時計を `n` tick 進め、跨いだ日・月の境界イベントを積む。戻り値は跨いだ日数。
-    fn advance_clock(&mut self, n: u32, events: &mut Vec<WorldEvent>) -> u64 {
+    fn advance_clock(&mut self, n: u64, events: &mut Vec<WorldEvent>) -> u64 {
         let old_days = self.clock.day_index();
-        self.clock.tick = self.clock.tick.saturating_add(u64::from(n));
+        self.clock.tick = self.clock.tick.saturating_add(n);
         let new_days = self.clock.day_index();
         for d in (old_days + 1)..=new_days {
             let (year, month, day) = self.clock.ymd_at_day(d);

@@ -2,7 +2,8 @@
 //!
 //! # 保存する範囲
 //! **動的状態だけ** を保存する: `tick`・PRNG の内部状態・`states[].owner`・`provinces[].controller`・
-//! `realms[].parent`・ユニット (兵力・移動を含む)・`next_unit_id`・戦争・戦闘・`next_battle_id`。
+//! `realms[].parent`・ユニット (兵力・移動を含む)・`next_unit_id`・戦争・戦闘・`next_battle_id`・
+//! 各 Realm の資源 (`realms[].stockpile`)・決着 (`match_outcome`。v2 で追加)。
 //! マップ・画素・名前・色・ルールなどの静的データは含めず、ロード先の `World` (同じアセットから
 //! 読み込んだもの) のものを使う。アセットが同じであることは `data_hash` で照合する
 //! (`World::data_hash` は所有・占領・宗主も含みプレイ中に変わるので、ロード時に控えた
@@ -18,22 +19,30 @@
 //!
 //! ```json
 //! {
-//!   "save_format_version": 1,
-//!   "state_hash_version": 3,
+//!   "save_format_version": 2,
+//!   "state_hash_version": 4,
 //!   "data_hash": "0x1234abcd5678ef90",
 //!   "expected_state_hash": "0x0fedcba987654321",
 //!   "tick": 60,
 //!   "rng": ["0x...", "0x...", "0x...", "0x..."],
 //!   "states": [{ "id": 0, "owner": 0 }, { "id": 1, "owner": 1 }],
 //!   "provinces": [{ "id": 0, "controller": null }, { "id": 1, "controller": 1 }],
-//!   "realms": [{ "id": 0, "parent": null }, { "id": 1, "parent": null }],
+//!   "realms": [{ "id": 0, "parent": null, "stockpile": "0" }, { "id": 1, "parent": null, "stockpile": "12.5" }],
 //!   "units": [{ "id": 1, "owner": 1, "location": 29, "strength": "87.5",
 //!               "movement": { "path": [27], "progress": "1250" } }],
 //!   "next_unit_id": 7,
 //!   "wars": [[1, 2]],
 //!   "battles": [{ "id": 1, "province": 27, "attackers": [1], "defenders": [4], "start_tick": 47 }],
-//!   "next_battle_id": 2
+//!   "next_battle_id": 2,
+//!   "match_outcome": null
 //! }
+//! ```
+//!
+//! `match_outcome` は決着後 `{ "winner": 1, "reason": "land_control", "tick": 480 }`
+//! (`reason` は `land_control` / `elimination` / `time_limit`)。
+//!
+//! ```text
+//! v1 → v2 (M4a Step 3): realms[].stockpile と match_outcome を追加
 //! ```
 
 use std::collections::BTreeSet;
@@ -46,12 +55,14 @@ use crate::fixed::Fixed;
 use crate::replay::{format_hash, hex_u64};
 use crate::rng::SimRng;
 use crate::types::{
-    Battle, BattleId, Movement, ProvinceId, ProvinceKind, RealmId, StateId, Unit, UnitId,
+    Battle, BattleId, MatchOutcome, Movement, ProvinceId, ProvinceKind, RealmId, StateId, Unit,
+    UnitId,
 };
 use crate::world::World;
 
 /// 現行のセーブ形式。
-pub const SAVE_FORMAT_VERSION: u32 = 1;
+/// v1: M4a Step 1。v2: M4a Step 3 (`realms[].stockpile` と `match_outcome`)。
+pub const SAVE_FORMAT_VERSION: u32 = 2;
 
 /// `[u64; 4]` (PRNG の状態語) を `"0x..."` 文字列 4 個の配列で (de)serialize する serde 補助。
 mod hex_u64_array4 {
@@ -103,12 +114,14 @@ pub struct SavedProvince {
     pub controller: Option<RealmId>,
 }
 
-/// Realm の動的状態 (`parent`)。`id` は `World::realms` の添字と一致する。
+/// Realm の動的状態 (`parent` と資源)。`id` は `World::realms` の添字と一致する。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedRealm {
     pub id: RealmId,
     pub parent: Option<RealmId>,
+    /// 資源 (`Fixed` の文字列表現。資源の仕組みが無効なら常に 0)。
+    pub stockpile: Fixed,
 }
 
 /// ユニットの移動状態 ([`Movement`] と同じ)。
@@ -173,6 +186,8 @@ pub struct WorldSave {
     /// 進行中の戦闘 (`BattleId` 昇順)。
     pub battles: Vec<SavedBattle>,
     pub next_battle_id: u32,
+    /// 決着 (未決着は `null`)。
+    pub match_outcome: Option<MatchOutcome>,
 }
 
 /// [`World::apply_save`] の失敗。どの失敗でも `World` は変更されない。
@@ -249,6 +264,7 @@ impl World {
                 .map(|r| SavedRealm {
                     id: r.id,
                     parent: r.parent,
+                    stockpile: self.stockpile(r.id),
                 })
                 .collect(),
             units: self
@@ -279,6 +295,7 @@ impl World {
                 })
                 .collect(),
             next_battle_id: self.next_battle_id,
+            match_outcome: self.match_outcome,
         }
     }
 
@@ -411,6 +428,8 @@ impl World {
             }
             realm.parent = saved.parent;
         }
+        self.stockpiles = save.realms.iter().map(|r| r.stockpile).collect();
+        self.match_outcome = save.match_outcome;
 
         let rng = SimRng::from_state(save.rng)
             .ok_or_else(|| "rng の内部状態が全 0 です (xoshiro256** の禁止状態)".to_string())?;
@@ -538,6 +557,40 @@ impl World {
                 if mv.progress < Fixed::ZERO {
                     return invalid(format!("ユニット {} の移動の進捗が負です", u.id));
                 }
+            }
+        }
+
+        let resources = self.resources_enabled();
+        let max_stockpile = self.scenario.rules.max_stockpile;
+        for (i, &s) in self.stockpiles.iter().enumerate() {
+            if s < Fixed::ZERO {
+                return invalid(format!("realms[{i}].stockpile {s} が負です"));
+            }
+            if (i == 0 || !resources) && s != Fixed::ZERO {
+                return invalid(format!(
+                    "realms[{i}].stockpile {s} は 0 である必要があります (無所属、または資源の仕組みが無効)"
+                ));
+            }
+            if let Some(max) = max_stockpile {
+                if s > max {
+                    return invalid(format!("realms[{i}].stockpile {s} が上限 {max} を超えています"));
+                }
+            }
+        }
+        if let Some(outcome) = &self.match_outcome {
+            if !self.scenario.rules.victory_enabled() {
+                return invalid("勝敗判定が無効なシナリオに match_outcome があります");
+            }
+            if let Some(w) = outcome.winner {
+                if w.0 == 0 || usize::from(w.0) >= realm_count {
+                    return invalid(format!("match_outcome.winner {w} は不正な Realm です"));
+                }
+            }
+            if outcome.tick > self.clock.tick {
+                return invalid(format!(
+                    "match_outcome.tick {} が現在の tick {} より後です",
+                    outcome.tick, self.clock.tick
+                ));
             }
         }
 

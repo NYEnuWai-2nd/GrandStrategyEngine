@@ -364,6 +364,52 @@ pub enum WorldEvent {
         province: ProvinceId,
         winner: Option<BattleSide>,
     },
+    /// `RecruitUnit` で部隊を編成した (`cost` を `owner` の資源から支払った)。
+    UnitRecruited {
+        unit: UnitId,
+        owner: RealmId,
+        province: ProvinceId,
+        cost: Fixed,
+    },
+    /// 勝敗が決まった (日次処理の最後。1 局に 1 回だけ発行され、[`World::match_outcome`](crate::World::match_outcome) に記録される)。
+    MatchEnded {
+        winner: Option<RealmId>,
+        reason: MatchEndReason,
+    },
+}
+
+/// 決着の理由 ([`WorldEvent::MatchEnded`] / [`MatchOutcome`])。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchEndReason {
+    /// 陸地の支配率が `rules.victory_land_ratio` 以上になった。
+    LandControl,
+    /// 他の最上位陣営がすべて陸地を失った。
+    Elimination,
+    /// `rules.max_days` に達した (支配率が最も高い陣営の勝ち、同率は `RealmId` の小さい方)。
+    TimeLimit,
+}
+
+impl MatchEndReason {
+    /// 文字列表現 (`snake_case`。CLI・セーブの JSON と同じ)。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MatchEndReason::LandControl => "land_control",
+            MatchEndReason::Elimination => "elimination",
+            MatchEndReason::TimeLimit => "time_limit",
+        }
+    }
+}
+
+/// 決着の記録 ([`World::match_outcome`](crate::World::match_outcome))。決まった後は上書きしない。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatchOutcome {
+    /// 勝者 (最上位 Realm)。最上位 Realm が 1 つも無いときだけ `None`。
+    pub winner: Option<RealmId>,
+    pub reason: MatchEndReason,
+    /// 決着した tick。
+    pub tick: u64,
 }
 
 /// `[r, g, b]` を `#RRGGBB` 形式にする。
@@ -488,6 +534,12 @@ pub enum LoadError {
     },
     #[error("units.json: #{index} の strength {value} は 0 より大きく unit_max_strength {max} 以下が必要です / invalid unit strength")]
     InvalidUnitStrength { index: usize, value: Fixed, max: Fixed },
+    #[error("realms.json: `{tag}` の stockpile {value} は不正です ({expected}) / invalid realm stockpile")]
+    InvalidRealmStockpile {
+        tag: String,
+        value: Fixed,
+        expected: &'static str,
+    },
 }
 
 /// コマンド適用エラー。
@@ -534,6 +586,14 @@ pub enum CommandError {
     NotAtWar { a: RealmId, b: RealmId },
     #[error("兵力 {value} は 0 より大きく {max} 以下が必要です / strength out of range")]
     InvalidStrength { value: Fixed, max: Fixed },
+    #[error("このシナリオでは部隊編成 (資源の仕組み) が無効です / recruiting is disabled (no resource rules)")]
+    RecruitDisabled,
+    #[error("プロヴィンス {province} は国 {realm} が支配していません / province is not controlled by the realm")]
+    ProvinceNotControlled { province: ProvinceId, realm: RealmId },
+    #[error("プロヴィンス {0} では戦闘中です / a battle is in progress in the province")]
+    BattleInProgress(ProvinceId),
+    #[error("国 {realm} の資源が足りません (必要 {need} / 保有 {have}) / insufficient stockpile")]
+    InsufficientStockpile { realm: RealmId, need: Fixed, have: Fixed },
 }
 
 /// コンソール入力のパースエラー。

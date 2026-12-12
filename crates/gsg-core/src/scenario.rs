@@ -23,6 +23,12 @@
 //! `combat_spread_permille` / `retreat_threshold` / `recovery_per_day`) も同じく任意で、
 //! 指定されたものだけ `data_hash` に書く。
 //!
+//! M4a の資源・補充・編成 (`initial_stockpile` / `max_stockpile` / `base_daily_income` /
+//! `province_daily_income` / `reinforce_cost_per_strength` / `recruit_cost` /
+//! `recruit_initial_strength`) と勝敗 (`victory_land_ratio` / `max_days`) も任意。
+//! 資源のルールが 1 つも指定されていない (かつ `realms.json` に `stockpile` も無い) と資源の仕組み
+//! 全体が無効になり、M3c の挙動のまま。`victory_land_ratio` が無いと勝敗判定はしない。
+//!
 //! `seed` (任意。既定 `0`) は **実行パラメータ** 扱いで `data_hash` に含めない
 //! (リプレイログ側に記録する)。`World::reseed` / CLI の `--seed` で上書きできる。
 
@@ -71,6 +77,25 @@ pub struct Rules {
     pub retreat_threshold: Option<Fixed>,
     /// 戦闘していない自陣営支配下のユニットが 1 日に回復する兵力 (0 以上)。
     pub recovery_per_day: Option<Fixed>,
+    /// M4a: 各 Realm の資源の初期値 (0 以上。`realms.json` の `stockpile` が優先)。
+    pub initial_stockpile: Option<Fixed>,
+    /// M4a: 資源の上限 (0 以上。省略時は上限なし)。
+    pub max_stockpile: Option<Fixed>,
+    /// M4a: 毎日の基本収入 (0 以上。陸プロヴィンスを 1 つ以上支配している Realm だけが得る)。
+    pub base_daily_income: Option<Fixed>,
+    /// M4a: 直接支配している陸プロヴィンス 1 つあたりの毎日の収入 (0 以上)。
+    pub province_daily_income: Option<Fixed>,
+    /// M4a: 兵力 1 の回復 (補充) にかかる資源 (0 以上。0 / 省略なら補充は無料)。
+    pub reinforce_cost_per_strength: Option<Fixed>,
+    /// M4a: `RecruitUnit` の費用 (0 以上)。
+    pub recruit_cost: Option<Fixed>,
+    /// M4a: 編成したユニットの兵力 (`0 < v <= unit_max_strength`。省略時は `unit_max_strength`)。
+    pub recruit_initial_strength: Option<Fixed>,
+    /// M4a: 勝利に必要な陸地の支配率 (0..=1)。省略時は勝敗判定をしない。
+    pub victory_land_ratio: Option<Fixed>,
+    /// M4a: 対局の日数上限 (1 以上。`victory_land_ratio` と一緒に指定する)。開始日から数えて
+    /// この日数に達した日次処理で、支配率が最も高い陣営の勝ちになる。
+    pub max_days: Option<u32>,
 }
 
 impl Rules {
@@ -102,6 +127,53 @@ impl Rules {
 
     pub fn recovery_per_day(&self) -> Fixed {
         self.recovery_per_day.unwrap_or(DEFAULT_RECOVERY_PER_DAY)
+    }
+
+    /// 資源の仕組み (収入・補充の費用・編成) が有効か: 資源のルールが 1 つでも指定されているか。
+    /// (`realms.json` の `stockpile` だけでも有効になる。そちらは [`World::resources_enabled`](crate::World::resources_enabled) が見る。)
+    pub fn resource_rules_specified(&self) -> bool {
+        [
+            self.initial_stockpile,
+            self.max_stockpile,
+            self.base_daily_income,
+            self.province_daily_income,
+            self.reinforce_cost_per_strength,
+            self.recruit_cost,
+            self.recruit_initial_strength,
+        ]
+        .iter()
+        .any(Option::is_some)
+    }
+
+    pub fn initial_stockpile(&self) -> Fixed {
+        self.initial_stockpile.unwrap_or(Fixed::ZERO)
+    }
+
+    pub fn base_daily_income(&self) -> Fixed {
+        self.base_daily_income.unwrap_or(Fixed::ZERO)
+    }
+
+    pub fn province_daily_income(&self) -> Fixed {
+        self.province_daily_income.unwrap_or(Fixed::ZERO)
+    }
+
+    pub fn reinforce_cost_per_strength(&self) -> Fixed {
+        self.reinforce_cost_per_strength.unwrap_or(Fixed::ZERO)
+    }
+
+    pub fn recruit_cost(&self) -> Fixed {
+        self.recruit_cost.unwrap_or(Fixed::ZERO)
+    }
+
+    /// 編成したユニットの兵力 (省略時は `unit_max_strength`)。
+    pub fn recruit_initial_strength(&self) -> Fixed {
+        self.recruit_initial_strength
+            .unwrap_or_else(|| self.unit_max_strength())
+    }
+
+    /// 勝敗判定が有効か (`victory_land_ratio` が指定されているか)。
+    pub fn victory_enabled(&self) -> bool {
+        self.victory_land_ratio.is_some()
     }
 
     /// 退却の閾値となる兵力 (`unit_max_strength × retreat_threshold`)。これを **下回る** と退却する。
@@ -149,6 +221,55 @@ impl Rules {
                 return bad("retreat_threshold", v.to_string(), "0..=1");
             }
         }
+        for (key, value) in [
+            ("initial_stockpile", self.initial_stockpile),
+            ("max_stockpile", self.max_stockpile),
+            ("base_daily_income", self.base_daily_income),
+            ("province_daily_income", self.province_daily_income),
+            ("reinforce_cost_per_strength", self.reinforce_cost_per_strength),
+            ("recruit_cost", self.recruit_cost),
+        ] {
+            if let Some(v) = value {
+                if v < Fixed::ZERO {
+                    return bad(key, v.to_string(), "0 以上 / must be >= 0");
+                }
+            }
+        }
+        if let (Some(init), Some(max)) = (self.initial_stockpile, self.max_stockpile) {
+            if init > max {
+                return bad(
+                    "initial_stockpile",
+                    init.to_string(),
+                    "max_stockpile 以下 / must be <= max_stockpile",
+                );
+            }
+        }
+        if let Some(v) = self.recruit_initial_strength {
+            if v <= Fixed::ZERO || v > self.unit_max_strength() {
+                return bad(
+                    "recruit_initial_strength",
+                    v.to_string(),
+                    "0 より大きく unit_max_strength 以下 / must be in (0, unit_max_strength]",
+                );
+            }
+        }
+        if let Some(v) = self.victory_land_ratio {
+            if v < Fixed::ZERO || v > Fixed::ONE {
+                return bad("victory_land_ratio", v.to_string(), "0..=1");
+            }
+        }
+        if let Some(v) = self.max_days {
+            if v == 0 {
+                return bad("max_days", v.to_string(), "1 以上 / must be >= 1");
+            }
+            if self.victory_land_ratio.is_none() {
+                return bad(
+                    "max_days",
+                    v.to_string(),
+                    "victory_land_ratio と一緒に指定してください / requires victory_land_ratio",
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -156,6 +277,8 @@ impl Rules {
 pub const DEFAULT_REALM_LABEL: &str = "国家";
 pub const DEFAULT_STATE_LABEL: &str = "地方";
 pub const DEFAULT_PROVINCE_LABEL: &str = "県";
+/// `labels.resource` の既定値 (M4a の資源の呼び名)。
+pub const DEFAULT_RESOURCE_LABEL: &str = "物資";
 
 /// HUD・マップモードボタン・選択パネルの見出しに使う UI ラベル。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +287,8 @@ pub struct Labels {
     pub realm: String,
     pub state: String,
     pub province: String,
+    /// 資源の呼び名 (M4a。既定 [`DEFAULT_RESOURCE_LABEL`])。既定値のときは `data_hash` に書かない。
+    pub resource: String,
 }
 
 impl Default for Labels {
@@ -172,6 +297,7 @@ impl Default for Labels {
             realm: DEFAULT_REALM_LABEL.to_string(),
             state: DEFAULT_STATE_LABEL.to_string(),
             province: DEFAULT_PROVINCE_LABEL.to_string(),
+            resource: DEFAULT_RESOURCE_LABEL.to_string(),
         }
     }
 }
@@ -442,6 +568,56 @@ mod tests {
             );
         }
         assert!(serde_json::from_str::<ScenarioFile>(r#"{ "rules": { "combat_spread_permille": 1.5 } }"#).is_err());
+    }
+
+    #[test]
+    fn resource_and_victory_rules_are_optional_and_validated() {
+        let s = parse("{}").unwrap();
+        assert!(!s.rules.resource_rules_specified());
+        assert!(!s.rules.victory_enabled());
+        assert_eq!(s.labels.resource, "物資");
+        let s = parse(
+            r#"{ "labels": { "resource": "金" },
+                 "rules": { "initial_stockpile": 10, "max_stockpile": 100, "base_daily_income": 1,
+                 "province_daily_income": "0.5", "reinforce_cost_per_strength": 2, "recruit_cost": 30,
+                 "recruit_initial_strength": 40, "victory_land_ratio": 0.75, "max_days": 365 } }"#,
+        )
+        .unwrap();
+        assert!(s.rules.resource_rules_specified());
+        assert!(s.rules.victory_enabled());
+        assert_eq!(s.labels.resource, "金");
+        assert_eq!(s.rules.province_daily_income(), Fixed::from_milli(500));
+        assert_eq!(s.rules.recruit_initial_strength(), Fixed::from_int(40));
+        assert_eq!(s.rules.max_days, Some(365));
+        // 1 つでも指定すれば資源の仕組みが有効。編成時の兵力の既定は unit_max_strength。
+        let s = parse(r#"{ "rules": { "recruit_cost": 0 } }"#).unwrap();
+        assert!(s.rules.resource_rules_specified());
+        assert_eq!(s.rules.recruit_initial_strength(), DEFAULT_UNIT_MAX_STRENGTH);
+        for bad in [
+            r#"{ "rules": { "initial_stockpile": -1 } }"#,
+            r#"{ "rules": { "max_stockpile": -1 } }"#,
+            r#"{ "rules": { "base_daily_income": -1 } }"#,
+            r#"{ "rules": { "province_daily_income": -1 } }"#,
+            r#"{ "rules": { "reinforce_cost_per_strength": -1 } }"#,
+            r#"{ "rules": { "recruit_cost": -1 } }"#,
+            r#"{ "rules": { "initial_stockpile": 11, "max_stockpile": 10 } }"#,
+            r#"{ "rules": { "recruit_initial_strength": 0 } }"#,
+            r#"{ "rules": { "recruit_initial_strength": 101 } }"#,
+            r#"{ "rules": { "unit_max_strength": 50, "recruit_initial_strength": 60 } }"#,
+            r#"{ "rules": { "victory_land_ratio": 1.001 } }"#,
+            r#"{ "rules": { "victory_land_ratio": -0.1 } }"#,
+            r#"{ "rules": { "victory_land_ratio": 0.5, "max_days": 0 } }"#,
+            r#"{ "rules": { "max_days": 10 } }"#,
+        ] {
+            assert!(
+                matches!(
+                    serde_json::from_str::<ScenarioFile>(bad).unwrap().into_scenario(),
+                    Err(LoadError::InvalidRule { .. })
+                ),
+                "{bad}"
+            );
+        }
+        assert!(serde_json::from_str::<ScenarioFile>(r#"{ "rules": { "max_days": -1 } }"#).is_err());
     }
 
     #[test]

@@ -220,8 +220,9 @@ fn find_assets_dir(cli: Option<&Path>, cwd: &Path, exe: Option<&Path>) -> Result
 /// 文末は「〜しました」「〜されました」に揃える。開発者モードは内部 ID (`ユニット #1` / `大阪 (27)` /
 /// `戦闘 #3`) を含め、プレイヤーモードは含めない (ユニット通知は選択中のものだけなので「選択中のユニット」)。
 fn event_note(world: &World, e: &gsg_core::WorldEvent, mode: UiMode) -> Option<String> {
-    use gsg_core::{BattleSide, MoveBlockReason, WorldEvent};
+    use gsg_core::{BattleSide, MatchEndReason, MoveBlockReason, WorldEvent};
     let place = |p: ProvinceId| ui::province_display(world, p, mode);
+    let realm = |r: gsg_core::RealmId| ui::realm_display(world, r, mode);
     let unit = |id: UnitId| match mode {
         UiMode::Developer => format!("ユニット #{id}"),
         UiMode::Player => "選択中のユニット".to_string(),
@@ -257,6 +258,32 @@ fn event_note(world: &World, e: &gsg_core::WorldEvent, mode: UiMode) -> Option<S
         }
         WorldEvent::UnitRetreated { unit: u, from, to } => {
             format!("{}が{}から{}へ退却しました", unit(u), place(from), place(to))
+        }
+        WorldEvent::UnitRecruited { unit: u, owner, province, cost } => {
+            let resource = &world.scenario().labels.resource;
+            match mode {
+                UiMode::Developer => format!(
+                    "{}が{}で部隊 (ユニット #{u}) を編成しました ({resource} {cost} を消費)",
+                    realm(owner),
+                    place(province)
+                ),
+                UiMode::Player => format!(
+                    "{}が{}で部隊を編成しました ({resource} {cost} を消費)",
+                    realm(owner),
+                    place(province)
+                ),
+            }
+        }
+        WorldEvent::MatchEnded { winner, reason } => {
+            let why = match reason {
+                MatchEndReason::LandControl => "支配率が勝利条件に達しました",
+                MatchEndReason::Elimination => "他の陣営がすべての領土を失いました",
+                MatchEndReason::TimeLimit => "期限に達しました",
+            };
+            match winner {
+                Some(w) => format!("{why}。{}の勝利で決着しました", realm(w)),
+                None => format!("{why}。勝者なしで決着しました"),
+            }
         }
         _ => return None,
     })
@@ -557,6 +584,9 @@ impl GsgApp {
                 WorldEvent::UnitDestroyed { unit, .. } => (LogKind::Error, true, Some(unit)),
                 WorldEvent::UnitExpelled { unit, .. } => (LogKind::Info, false, Some(unit)),
                 WorldEvent::UnitRetreated { unit, .. } => (LogKind::Error, true, Some(unit)),
+                // 編成はコンソールにだけ出す (AI の編成で HUD 通知が埋まらないように。通知の優先度は Step 5)。
+                WorldEvent::UnitRecruited { unit, .. } => (LogKind::Info, false, Some(unit)),
+                WorldEvent::MatchEnded { .. } => (LogKind::Success, false, None),
                 _ => continue,
             };
             if let Some(text) = event_note(&self.world, e, UiMode::Developer) {
@@ -2279,5 +2309,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(dev_text, format!("大阪府 (27)で戦闘 #{battle}が開始されました"));
+    }
+
+    #[test]
+    fn recruit_and_match_end_notices_hide_internal_ids_in_player_mode() {
+        use gsg_core::{Fixed, MatchEndReason, WorldEvent};
+        let app = japan_app();
+        let ejp = app.world.realm_by_tag("EJP").unwrap();
+        let recruited = WorldEvent::UnitRecruited {
+            unit: UnitId(9),
+            owner: ejp,
+            province: ProvinceId(23),
+            cost: Fixed::from_int(15),
+        };
+        let player = event_note(&app.world, &recruited, UiMode::Player).unwrap();
+        assert!(player.contains("東日本連邦") && player.contains("物資 15"), "{player}");
+        assert!(!player.contains("EJP") && !player.contains("#9") && !player.contains("(23)"), "{player}");
+        let dev = event_note(&app.world, &recruited, UiMode::Developer).unwrap();
+        assert!(dev.contains("(EJP)") && dev.contains("#9") && dev.contains("(23)"), "{dev}");
+
+        let ended = WorldEvent::MatchEnded { winner: Some(ejp), reason: MatchEndReason::TimeLimit };
+        let player = event_note(&app.world, &ended, UiMode::Player).unwrap();
+        assert_eq!(player, "期限に達しました。東日本連邦の勝利で決着しました");
+        let none = WorldEvent::MatchEnded { winner: None, reason: MatchEndReason::Elimination };
+        assert!(event_note(&app.world, &none, UiMode::Player).unwrap().contains("勝者なし"));
+    }
+
+    #[test]
+    fn match_end_is_notified_on_the_hud() {
+        use gsg_core::{MatchEndReason, WorldEvent};
+        let mut app = japan_app();
+        let ejp = app.world.realm_by_tag("EJP").unwrap();
+        app.report_tick_events(&[WorldEvent::MatchEnded { winner: Some(ejp), reason: MatchEndReason::LandControl }]);
+        let toast = app.toast.clone().expect("決着の通知");
+        assert!(!toast.error && toast.text.contains("東日本連邦の勝利"), "{toast:?}");
+        assert!(app.console.last_log().unwrap().text.contains("(EJP)"));
     }
 }

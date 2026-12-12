@@ -281,6 +281,10 @@ impl Console {
                 self.push(LogKind::Info, battle_lines(world).join("\n"));
                 SubmitOutcome::default()
             }
+            Ok(ConsoleInput::Query(Query::Realms)) => {
+                self.push(LogKind::Info, realm_lines(world).join("\n"));
+                SubmitOutcome::default()
+            }
             Ok(ConsoleInput::Sim(cmd)) => match world.apply_command(cmd) {
                 Ok(result) => {
                     self.push(LogKind::Success, result.message);
@@ -497,6 +501,53 @@ fn unit_lines(world: &World, realm: Option<RealmId>) -> Vec<String> {
     lines
 }
 
+/// `realms` の表示行 (`RealmId` 順): 資源・日収・直接支配する陸地・陣営の支配率と、決着の有無。
+fn realm_lines(world: &World) -> Vec<String> {
+    let tag = |id: RealmId| world.realm(id).map_or_else(|| id.to_string(), |r| r.tag.clone());
+    let rules = &world.scenario().rules;
+    let resource = &world.scenario().labels.resource;
+    let counts = world.controlled_land_counts();
+    let mut lines = vec![format!(
+        "国: {} (陸プロヴィンス {}、資源 [{}] {})",
+        world.realms.len().saturating_sub(1),
+        world.land_province_count(),
+        resource,
+        if world.resources_enabled() { "有効" } else { "無効" }
+    )];
+    for r in world.realms.iter().filter(|r| r.id.0 != 0) {
+        let side = match r.parent {
+            None => format!(" 陣営支配率 {}", world.side_land_ratio(r.id)),
+            Some(p) => format!(" (宗主 {})", tag(p)),
+        };
+        lines.push(format!(
+            "  {:<5} {} {} {} (日収 {}) 支配 {}{}",
+            r.tag,
+            r.name,
+            resource,
+            world.stockpile(r.id),
+            world.daily_income(r.id),
+            counts.get(usize::from(r.id.0)).copied().unwrap_or(0),
+            side
+        ));
+    }
+    match (world.match_outcome(), rules.victory_land_ratio) {
+        (Some(m), _) => lines.push(format!(
+            "決着: {} ({}、tick {})",
+            m.winner.map_or_else(|| "勝者なし".to_string(), tag),
+            m.reason.as_str(),
+            m.tick
+        )),
+        (None, Some(ratio)) => lines.push(format!(
+            "勝利条件: 支配率 {ratio} 以上{}",
+            rules
+                .max_days
+                .map_or_else(String::new, |d| format!(" / {d} 日で支配率が最も高い陣営"))
+        )),
+        (None, None) => lines.push("勝敗判定: 無効".to_string()),
+    }
+    lines
+}
+
 /// `battles` の表示行 (`BattleId` 昇順)。
 fn battle_lines(world: &World) -> Vec<String> {
     let tag = |id: RealmId| world.realm(id).map_or_else(|| id.to_string(), |r| r.tag.clone());
@@ -572,6 +623,22 @@ mod tests {
         });
         w.tag_to_realm.insert("EXX".into(), gsg_core::RealmId(2));
         w
+    }
+
+    #[test]
+    fn realms_query_lists_stockpiles_and_victory_state() {
+        let mut c = Console::default();
+        let mut w = world();
+        c.submit("realms", &mut w, ProvinceId(0));
+        // push は複数行を 1 行ずつのログに分ける。
+        let text = &c.log.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("EJP") && text.contains("EXX"), "{text}");
+        assert!(text.contains("物資 0") && text.contains("資源 [物資] 無効"), "{text}");
+        assert!(text.contains("勝敗判定: 無効"), "{text}");
+        // 資源の仕組みが無効なら recruit はエラーになり、World は変わらない。
+        let before = w.state_hash();
+        c.submit("recruit EJP 1", &mut w, ProvinceId(0));
+        assert_eq!(w.state_hash(), before);
     }
 
     #[test]

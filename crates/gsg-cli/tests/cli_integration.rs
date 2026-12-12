@@ -612,3 +612,87 @@ fn load_rejects_missing_tampered_and_foreign_saves() {
     ]);
     assert!(err.contains("data hash mismatch"), "{err}");
 }
+
+/// M4a Step 3: 資源・編成・勝敗のルールを足したアセットの一時コピーで、`recruit` と `--dump-realms` と
+/// 決着 (`max_days`) を確かめる。2 回の実行で出力が一致し、リプレイも一致する。
+#[test]
+fn resources_recruit_and_match_outcome_are_reported_and_replay() {
+    let tmp = TempDir::new("gsg_cli_economy");
+    let assets = tmp.path.join("assets");
+    copy_dir_all(&assets_dir(), &assets).unwrap();
+    fs::write(
+        assets.join("data/scenario.json"),
+        r#"{
+  "start": { "year": 1936, "month": 1, "day": 1, "hour": 0 },
+  "tick_unit": "hour",
+  "labels": { "realm": "国家", "state": "地方", "province": "県", "resource": "物資" },
+  "rules": { "initial_stockpile": 20, "base_daily_income": 1, "province_daily_income": 0.5,
+             "max_stockpile": 30, "recruit_cost": 15, "recruit_initial_strength": 50,
+             "victory_land_ratio": 0.9, "max_days": 3 }
+}"#,
+    )
+    .unwrap();
+    let assets_s = assets.to_str().unwrap();
+    let replay = tmp.path.join("eco_replay.json");
+    let replay_s = replay.to_str().unwrap();
+    let run = |extra: &[&str]| {
+        let mut args = vec![
+            "run", "--assets", assets_s, "--ticks", "80", "--cmd", "@0 recruit EJP 23", "--cmd",
+            "@1 recruit EJP 23", "--dump-realms", "--json",
+        ];
+        args.extend_from_slice(extra);
+        let out = run_cli(&args);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+    let first = run(&["--replay-out", replay_s]);
+    assert_eq!(first, run(&[]), "同じ入力なら出力も同じ");
+    let v: Value = serde_json::from_slice(&first).unwrap();
+
+    // 1 回目は成功 (20 → 5)、2 回目は資源不足で拒否。
+    assert_eq!(v["applied"].as_array().unwrap().len(), 1, "{v}");
+    let rejected = v["rejected"].as_array().unwrap();
+    assert_eq!(rejected.len(), 1);
+    assert!(rejected[0]["error"].as_str().unwrap().contains("資源が足りません"), "{v}");
+    assert_eq!(v["events"]["UnitRecruited"], 1);
+    assert_eq!(v["events"]["MatchEnded"], 1);
+
+    let realms = v["end"]["realms"].as_array().unwrap();
+    assert_eq!(realms.len(), 3);
+    let ejp = &realms[0];
+    assert_eq!(ejp["tag"], "EJP");
+    assert_eq!(ejp["parent"], Value::Null);
+    assert_eq!(ejp["units"], 4, "初期 3 + 編成 1");
+    let land = ejp["controlled_land"].as_u64().unwrap();
+    assert!(land > 0);
+    // 5 + 3 日ぶんの収入 (1 + 0.5 × 支配数)、上限 30。
+    let income = 1.0 + 0.5 * land as f64;
+    let expected = (5.0 + 3.0 * income).min(30.0);
+    assert_eq!(ejp["stockpile"].as_str().unwrap().parse::<f64>().unwrap(), expected);
+    assert!(ejp["side_land_ratio"].as_str().is_some());
+
+    // max_days = 3 で 3 日目 (tick 72) に決着。勝者は支配率が最も高い陣営。
+    let m = &v["end"]["match_outcome"];
+    assert_eq!(m["reason"], "time_limit", "{v}");
+    assert_eq!(m["tick"], 72);
+    let best = realms
+        .iter()
+        .max_by(|a, b| {
+            a["controlled_land"]
+                .as_u64()
+                .cmp(&b["controlled_land"].as_u64())
+                .then_with(|| b["id"].as_u64().cmp(&a["id"].as_u64()))
+        })
+        .unwrap();
+    assert_eq!(m["winner"], best["tag"]);
+
+    let out = run_cli(&["replay", "--assets", assets_s, "--replay", replay_s]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // 新ルールのない assets/ では realms の資源は 0、決着もしない。
+    let out = run_cli(&["run", "--assets", assets_dir().to_str().unwrap(), "--ticks", "48", "--dump-realms", "--json"]);
+    assert!(out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(v["end"]["realms"].as_array().unwrap().iter().all(|r| r["stockpile"] == "0"));
+    assert!(v["end"].get("match_outcome").is_none());
+}
