@@ -10,7 +10,7 @@ use gsg_core::{
 };
 use serde::Serialize;
 
-use crate::args::{resolve_cmds, ReplayArgs, RunArgs};
+use crate::args::{resolve_cmds, ReplayArgs, RunArgs, ScheduledCmd};
 
 pub mod exit_code {
     pub const SUCCESS: i32 = 0;
@@ -122,6 +122,8 @@ struct RealmDump {
     side_land_ratio: Option<String>,
     /// 直接所有しているユニットの数。
     units: usize,
+    /// AI 担当か。
+    ai: bool,
 }
 
 fn dump_realms(world: &World) -> Vec<RealmDump> {
@@ -142,6 +144,7 @@ fn dump_realms(world: &World) -> Vec<RealmDump> {
                 .is_none()
                 .then(|| world.side_land_ratio(r.id).to_string()),
             units: world.units().iter().filter(|u| u.owner == r.id).count(),
+            ai: world.is_ai(r.id),
         })
         .collect()
 }
@@ -267,6 +270,8 @@ fn event_kind_name(event: &WorldEvent) -> Option<&'static str> {
         WorldEvent::BattleEnded { .. } => Some("BattleEnded"),
         WorldEvent::UnitRecruited { .. } => Some("UnitRecruited"),
         WorldEvent::MatchEnded { .. } => Some("MatchEnded"),
+        WorldEvent::RealmAiChanged { .. } => Some("RealmAiChanged"),
+        WorldEvent::AiCommandFailed { .. } => Some("AiCommandFailed"),
     }
 }
 
@@ -348,8 +353,15 @@ fn format_run_human(r: &RunReport) -> String {
                 .map_or_else(String::new, |v| format!(" side_ratio={v}"));
             let _ = writeln!(
                 out,
-                "  {}{} stockpile={} income={}/day land={}{} units={}",
-                realm.tag, parent, realm.stockpile, realm.daily_income, realm.controlled_land, ratio, realm.units
+                "  {}{} stockpile={} income={}/day land={}{} units={}{}",
+                realm.tag,
+                parent,
+                realm.stockpile,
+                realm.daily_income,
+                realm.controlled_land,
+                ratio,
+                realm.units,
+                if realm.ai { " ai" } else { "" }
             );
         }
     }
@@ -400,10 +412,21 @@ pub fn execute_run(args: &RunArgs, assets_dir: &Path) -> CliOutput {
     }
 
     let start_tick = world.clock().tick;
-    let scheduled = match resolve_cmds(&args.cmds, start_tick, args.ticks) {
+    let mut scheduled = match resolve_cmds(&args.cmds, start_tick, args.ticks) {
         Ok(cmds) => cmds,
         Err(e) => return CliOutput::err(exit_code::ARG_OR_LOAD_ERROR, e),
     };
+    // `--ai-all` / `--player`: 開始 tick の先頭に `ai <TAG> on` を差し込む (リプレイに SetRealmAi として残る)。
+    match ai_setup_lines(&world, args) {
+        Ok(lines) => {
+            let setup = lines.into_iter().map(|line| ScheduledCmd {
+                tick: start_tick,
+                line,
+            });
+            scheduled.splice(0..0, setup);
+        }
+        Err(e) => return CliOutput::err(exit_code::ARG_OR_LOAD_ERROR, e),
+    }
     let end_tick = start_tick + args.ticks;
     let data_hash = world.data_hash();
     let start_date = world.format_datetime();
@@ -543,6 +566,29 @@ pub fn execute_run(args: &RunArgs, assets_dir: &Path) -> CliOutput {
         format_run_human(&report)
     };
     CliOutput::ok(stdout)
+}
+
+/// `--ai-all` / `--player <TAG>` を、開始 tick に適用するコンソール行 (`ai <TAG> on`) にする。
+/// 既に AI 担当の Realm は省く (リプレイに無駄な行を残さない)。`--player` の陣営は最上位 Realm が
+/// 同じ Realm (傀儡を含む) で、それ以外がすべて AI 担当になる。
+fn ai_setup_lines(world: &World, args: &RunArgs) -> Result<Vec<String>, String> {
+    let player_side = match &args.player {
+        Some(tag) => Some(world.top_realm(
+            world
+                .realm_by_tag(tag)
+                .filter(|r| r.0 != 0)
+                .ok_or_else(|| format!("`--player` の国タグ `{tag}` は存在しません"))?,
+        )),
+        None if args.ai_all => None,
+        None => return Ok(Vec::new()),
+    };
+    Ok(world
+        .realms
+        .iter()
+        .filter(|r| r.id.0 != 0 && !world.is_ai(r.id))
+        .filter(|r| player_side.is_none_or(|side| world.top_realm(r.id) != side))
+        .map(|r| format!("ai {} on", r.tag))
+        .collect())
 }
 
 /// `--load`: セーブデータ JSON を読み、`world` に復元する (失敗時は `world` を変えない)。

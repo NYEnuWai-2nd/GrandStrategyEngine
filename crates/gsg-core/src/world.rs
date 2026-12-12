@@ -5,9 +5,10 @@
 //! - `StateId(0)` = 海域ダミーステート (`owner: RealmId(0)`、`provinces` は空)
 //! - `RealmId(0)` = 無所属 (`tag: "NONE"`, `name: "無所属"`)
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::adjacency::AdjacencyGraph;
+use crate::ai::AiOrder;
 use crate::clock::{GameClock, MAX_ADVANCE_TICKS};
 use crate::fixed::Fixed;
 use crate::rng::SimRng;
@@ -102,6 +103,14 @@ pub struct World {
     pub(crate) stockpiles: Vec<Fixed>,
     /// M4a: 決着 (動的状態。一度決まったら上書きしない)。`state_hash` と `WorldSave` の対象。
     pub(crate) match_outcome: Option<MatchOutcome>,
+    /// M4a Step 4: `realms.json` の `"ai": true` (静的データ。`index == RealmId.0`)。
+    /// 1 つでも `true` があれば `data_hash` の対象。
+    pub(crate) initial_ai: Vec<bool>,
+    /// M4a Step 4: AI が担当する Realm (動的状態。`SetRealmAi` で変わる)。`state_hash` と `WorldSave` の対象。
+    pub(crate) ai_realms: BTreeSet<RealmId>,
+    /// M4a Step 4: AI がユニットに出した移動命令の目標の記憶 (動的状態。目標が無効になったかの判定用)。
+    /// `state_hash` と `WorldSave` の対象。
+    pub(crate) ai_orders: BTreeMap<UnitId, AiOrder>,
     /// ロード直後 (アセットそのもの) の `data_hash`。`None` = ローダーを通していない World。
     /// `data_hash` は所有・占領・宗主も対象にするのでプレイ中に変わる。セーブの照合にはこちらを使う。
     pub(crate) asset_data_hash: Option<u64>,
@@ -160,6 +169,9 @@ impl World {
             initial_stockpiles: vec![None],
             stockpiles: vec![Fixed::ZERO],
             match_outcome: None,
+            initial_ai: vec![false],
+            ai_realms: BTreeSet::new(),
+            ai_orders: BTreeMap::new(),
             asset_data_hash: None,
         }
     }
@@ -263,11 +275,11 @@ impl World {
 
     /// 動的状態ハッシュ (FNV-1a 64bit)。毎 tick 変わりうる状態だけを対象にする。
     ///
-    /// 対象 ([`STATE_HASH_VERSION`](crate::STATE_HASH_VERSION) = 4): `clock.tick` / `rng.state()` /
+    /// 対象 ([`STATE_HASH_VERSION`](crate::STATE_HASH_VERSION) = 5): `clock.tick` / `rng.state()` /
     /// `states[].owner` / `provinces[].controller` (`None` を区別) / `realms[].parent` /
     /// `units` (ID 昇順に id・owner・location・movement の有無・path・progress) /
     /// `next_unit_id` / `wars` (昇順) / 各ユニットの `strength` / `battles` / `next_battle_id` /
-    /// 各 Realm の資源 (`stockpile`) / 決着 (`match_outcome`)。
+    /// 各 Realm の資源 (`stockpile`) / 決着 (`match_outcome`) / AI 担当 (`ai_realms`) と AI の目標 (`ai_orders`)。
     /// 静的データ (名前・色・暦・隣接・`id_grid`) は [`World::data_hash`] 側、
     /// dirty フラグ・LUT・経路探索キャッシュなどの派生状態はどちらにも含まない。
     /// 呼ばれたときだけ計算する (毎 tick 自動では計算しない)。
@@ -544,7 +556,8 @@ impl World {
 
     /// 1 ティック進める。処理順は (1) 時計 (`DayChanged` / `MonthChanged`) → (2) 戦闘の解決 →
     /// (3) ユニットの移動・占領 → (4) 日次処理 (日付が変わった tick のみ): 収入 → 補充 (兵力の回復。
-    /// イベントなし) → 勝敗判定 (`MatchEnded`)。
+    /// イベントなし) → 勝敗判定 (`MatchEnded`) → NPC AI (未決着のとき。AI が適用したコマンドの
+    /// イベントもこの戻り値に含む。[`crate::ai`] を参照)。
     /// 最後に `TickAdvanced` を返す。占領が変わったときだけ `lookup_dirty` を立てる。
     pub fn step(&mut self) -> Vec<WorldEvent> {
         self.advance_ticks(1)
@@ -574,7 +587,8 @@ impl World {
         while remaining > 0 {
             // 移動中のユニットも戦闘も無ければ、次の日付境界までをまとめて進める (その間は tick 処理が
             // 何もしないので、イベント列・状態は 1 tick ずつと同じ)。日次処理 (収入・資源を払う補充・
-            // 上限・勝敗判定・`max_days`) は日ごとに結果が変わりうるので、一括でも必ず 1 日ずつ行う。
+            // 上限・勝敗判定・`max_days`・NPC AI) は日ごとに結果が変わりうるので、一括でも必ず日付境界で
+            // 区切って 1 日ずつ行う (AI が出した移動命令は次の tick から per-tick 処理に戻る)。
             let idle =
                 self.battles.is_empty() && self.units.iter().all(|u| u.movement.is_none());
             let chunk = if idle {

@@ -603,6 +603,7 @@ fn autocomplete_first_token_offers_canonical_commands_only() {
     // コア側が返すのはシミュレーション / 問い合わせコマンドのみ (app 側の分は gsg-app が結合する)。
     let all = vec![
         "adj",
+        "ai",
         "annex",
         "battles",
         "disband",

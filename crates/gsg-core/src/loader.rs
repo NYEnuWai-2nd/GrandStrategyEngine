@@ -114,6 +114,9 @@ struct RealmDef {
     /// M4a: 資源の初期値 (省略時は `rules.initial_stockpile`)。指定すると資源の仕組みが有効になる。
     #[serde(default)]
     stockpile: Option<Fixed>,
+    /// M4a Step 4: 開始時に AI が担当するか (省略 = `false`)。
+    #[serde(default)]
+    ai: bool,
 }
 
 #[derive(Deserialize)]
@@ -322,6 +325,7 @@ fn build_world(
             parent_tags.push((id, parent));
         }
         world.initial_stockpiles.push(def.stockpile);
+        world.initial_ai.push(def.ai);
         world.realms.push(Realm {
             id,
             tag,
@@ -551,6 +555,7 @@ pub fn load_from_dir_with_warnings(
     world.scenario = scenario;
     check_realm_stockpiles(&world)?;
     world.init_stockpiles();
+    world.init_ai();
     load_units(&mut world, dir)?;
     load_id_grid(&mut world, &dir.join(MAP_FILE))?;
     let extra: Vec<AdjacencyEntry> =

@@ -285,6 +285,18 @@ fn event_note(world: &World, e: &gsg_core::WorldEvent, mode: UiMode) -> Option<S
                 None => format!("{why}。勝者なしで決着しました"),
             }
         }
+        WorldEvent::WarDeclared { a, b } => {
+            format!("{}と{}が戦争状態に入りました", realm(a), realm(b))
+        }
+        WorldEvent::RealmAiChanged { realm: r, enabled } => {
+            let state = if enabled { "AI が担当するようになりました" } else { "AI の担当から外れました" };
+            format!("{}は{state}", realm(r))
+        }
+        // AI の不具合の目印 (コアの英日併記のエラー文を含む) なので開発者モードだけ。
+        WorldEvent::AiCommandFailed { realm: r, ref reason } => match mode {
+            UiMode::Developer => format!("{}の AI のコマンドが拒否されました: {reason}", realm(r)),
+            UiMode::Player => return None,
+        },
         _ => return None,
     })
 }
@@ -587,6 +599,10 @@ impl GsgApp {
                 // 編成はコンソールにだけ出す (AI の編成で HUD 通知が埋まらないように。通知の優先度は Step 5)。
                 WorldEvent::UnitRecruited { unit, .. } => (LogKind::Info, false, Some(unit)),
                 WorldEvent::MatchEnded { .. } => (LogKind::Success, false, None),
+                // AI の宣戦はコンソールにも HUD にも出す (外部コマンドの宣戦はコンソールの結果文で出る)。
+                WorldEvent::WarDeclared { .. } => (LogKind::Error, true, None),
+                // AI 担当の切り替えは外部コマンドの結果文で分かるので、ここでは扱わない。
+                WorldEvent::AiCommandFailed { .. } => (LogKind::Error, false, None),
                 _ => continue,
             };
             if let Some(text) = event_note(&self.world, e, UiMode::Developer) {
@@ -2344,5 +2360,57 @@ mod tests {
         let toast = app.toast.clone().expect("決着の通知");
         assert!(!toast.error && toast.text.contains("東日本連邦の勝利"), "{toast:?}");
         assert!(app.console.last_log().unwrap().text.contains("(EJP)"));
+    }
+
+    #[test]
+    fn ai_war_and_ai_notices_hide_internal_ids_in_player_mode() {
+        use gsg_core::WorldEvent;
+        let mut app = japan_app();
+        let ejp = app.world.realm_by_tag("EJP").unwrap();
+        let wjp = app.world.realm_by_tag("WJP").unwrap();
+        let war = WorldEvent::WarDeclared { a: ejp, b: wjp };
+        let player = event_note(&app.world, &war, UiMode::Player).unwrap();
+        assert_eq!(player, "東日本連邦と西日本連合が戦争状態に入りました");
+        let dev = event_note(&app.world, &war, UiMode::Developer).unwrap();
+        assert!(dev.contains("(EJP)") && dev.contains("(WJP)"), "{dev}");
+
+        let ai = WorldEvent::RealmAiChanged { realm: wjp, enabled: true };
+        let player = event_note(&app.world, &ai, UiMode::Player).unwrap();
+        assert_eq!(player, "西日本連合はAI が担当するようになりました");
+        let off = WorldEvent::RealmAiChanged { realm: wjp, enabled: false };
+        assert!(event_note(&app.world, &off, UiMode::Player).unwrap().contains("外れました"));
+
+        // AI のコマンド拒否は開発者向け (プレイヤーモードでは通知しない)。
+        let failed = WorldEvent::AiCommandFailed { realm: wjp, reason: "x".into() };
+        assert_eq!(event_note(&app.world, &failed, UiMode::Player), None);
+        assert!(event_note(&app.world, &failed, UiMode::Developer).unwrap().contains("(WJP)"));
+
+        // AI の宣戦 (step の戻り値) は HUD とコンソールに出る。
+        app.ui_mode = UiMode::Player;
+        app.toast = None;
+        app.report_tick_events(&[war]);
+        let toast = app.toast.clone().expect("宣戦の通知");
+        assert!(toast.error && toast.text == "東日本連邦と西日本連合が戦争状態に入りました", "{toast:?}");
+        assert!(app.console.last_log().unwrap().text.contains("(EJP)"));
+        app.toast = None;
+        app.report_tick_events(&[failed]);
+        assert!(app.toast.is_none(), "プレイヤーモードでは AI の不具合を通知しない");
+        assert!(app.console.last_log().unwrap().text.contains("拒否"));
+    }
+
+    #[test]
+    fn ai_realms_run_inside_the_app_tick_and_report_their_actions() {
+        let mut app = japan_app();
+        app.run_line("ai WJP on");
+        assert!(app.world.is_ai(app.world.realm_by_tag("WJP").unwrap()));
+        app.run_line("war EJP WJP");
+        let before = app.world.state_hash();
+        app.run_line("tick 48");
+        assert_ne!(app.world.state_hash(), before);
+        assert!(!app.world.ai_orders().is_empty(), "WJP の AI が部隊を動かしている");
+        app.run_line("realms");
+        let log = app.console.log_texts();
+        assert!(log.iter().any(|l| l.contains("WJP") && l.contains("[AI]")), "{log:?}");
+        assert!(!log.iter().any(|l| l.contains("EJP") && l.contains("[AI]")), "{log:?}");
     }
 }

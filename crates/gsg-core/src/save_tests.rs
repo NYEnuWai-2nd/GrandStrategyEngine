@@ -257,6 +257,8 @@ fn json_has_only_dynamic_fields_and_hex_hashes() {
         "battles",
         "next_battle_id",
         "match_outcome",
+        "ai_realms",
+        "ai_orders",
     ];
     let mut keys_sorted = keys.clone();
     keys_sorted.sort_unstable();

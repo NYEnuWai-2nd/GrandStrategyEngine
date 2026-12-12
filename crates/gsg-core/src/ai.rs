@@ -1,0 +1,1013 @@
+//! 決定論 NPC AI (M4a Step 4)。
+//!
+//! # 実行境界
+//! - 判断は純粋関数 [`decide_daily`] (`&World` → `Vec<SimCommand>`)。浮動小数・`HashMap` の反復・
+//!   時刻・スレッド・乱数を使わず、`Fixed` と整数だけで決める。同点は ID の小さい方。
+//! - [`World::step`] の日次処理の最後 (勝敗判定の後) に、未決着なら [`World::ai_realms`] のうち
+//!   **最上位** の Realm を `RealmId` 昇順に評価し、返したコマンドを通常の `apply_command` で検証・適用する。
+//!   拒否されたコマンドは捨てて [`WorldEvent::AiCommandFailed`] を出す (AI の不具合の目印。テストで 0 件を確認)。
+//!   適用したコマンドのイベントは `step` / `step_n` の戻り値に含める。
+//! - AI のコマンドは `ReplayLog` に記録しない (同じ状態から同じ判断が再現される)。外部コマンドの
+//!   `SetRealmAi` だけが記録される。
+//! - 評価される最上位 Realm は、自分のユニットと、自陣営 (最上位が自分) のうち **AI 担当の傀儡** が所有する
+//!   ユニットを動かす。編成と宣戦は最上位 Realm 自身の名義で行う。
+//!
+//! # 1 日の判断 (1 つの最上位 Realm)
+//! 0. **敵と戦線**: 敵 = 戦争中の最上位陣営のうち、陸地かユニットを持つもの (**滅んだ陣営は敵として
+//!    扱わない**。講和しないので戦争の記録は残るが、それで「戦争中」のまま止まらないように)。
+//!    戦線 = 自陣営の土地が敵の土地と陸路で接していること。戦線が無いときは平時と同じく、他陣営と
+//!    接する自陣営の土地を前線として集結・編成する。
+//! 1. **宣戦** (`rules.ai_declare_war` が有効なときだけ): 戦線が無く、陸路で隣接する戦争中でない
+//!    他の最上位陣営のうち `自陣営の総兵力 >= 相手の総兵力 × rules.ai_war_strength_ratio` (かつ自陣営の
+//!    総兵力 > 0) のものがあれば、総兵力が最も小さい相手 (同じなら ID の小さい方) に `DeclareWar`。
+//!    この日の部隊運用は、宣戦した相手を敵として判断する (コマンドは宣戦を先に適用する)。講和はしない。
+//! 2. **編成**: 資源が `recruit_cost + rules.ai_reserve_stockpile` 以上で、自陣営の総兵力が目標
+//!    ([`army_goal`]: `min(前線の土地の数 × 兵力上限 × 3, max(前線の土地の数 × 兵力上限,
+//!    敵の総兵力 × ai_attack_ratio))`。戦線が無ければ敵の代わりに、宣戦できるとき隣接する最も弱い
+//!    陣営の総兵力 × `ai_war_strength_ratio`) 未満なら 1 日 1 部隊まで、編成できて (所有かつ支配、
+//!    `rules.recruit_in_occupied` なら占領地も) 安全 (その場と隣接地に敵ユニットがいない) な土地から、
+//!    前線への距離が最小の所 (同じなら ID の小さい方) で `RecruitUnit`。前線の無い陣営は編成しない。
+//! 3. **部隊運用**: 再判断が必要なユニット ([`unit_needs_orders`]) だけに行き先を割り当てる。
+//!    行き先の候補 (目標) と優先度 (段階 × 平均辺コストを距離に足す。小さいほど優先):
+//!    - 段階 0: 自陣営の土地での戦闘の防衛 (必要兵力 = 攻撃側の総兵力)
+//!    - 段階 1: 敵ユニットが隣接する手薄な前線の防衛 (必要兵力 = 隣接する敵の兵力 + そこへ向かう敵の兵力)、
+//!      進行中の攻撃戦闘への増援 (必要兵力 = 防御側の兵力 × `ai_attack_ratio`)、敵のいない隣接敵地の占領
+//!    - 段階 2: 敵のいる隣接敵地への攻撃 (必要兵力 = 防御側の兵力 × `ai_attack_ratio`。自陣営の総兵力で
+//!      まかなえるときだけ = 勝算のある攻撃)。勝算のある敵地にいる敵は段階 1 の脅威に数えない
+//!      (攻撃で抑える。防御に兵力を取られて攻め切れない膠着を防ぐ)。割り当てで必要兵力が集まらな
+//!      かった攻撃には突入せず、目標に隣接する自陣営の土地 (ID の最小。既に隣接していればその場) で待つ
+//!    - 段階 4: 前線 (戦線が無ければ他陣営との国境) への集結 (必要兵力 = 戦線では兵力上限の半分、
+//!      国境では兵力上限)
+//!
+//!    脅威には戦闘に参加している敵ユニットを数えない (戦闘で足止めされている)。
+//!    各目標の残り必要兵力から、再判断しないユニット (移動中で目標が有効なもの・戦闘の防御側・
+//!    AI 担当でない傀儡のもの) の兵力を先に引く。割り当ては、残り必要兵力のある目標を始点とする
+//!    多始点 Dijkstra (自陣営が入れる土地だけを通る) で各ユニットに「距離 + 優先度」が最小の目標を
+//!    引き当て、`UnitId` 昇順に必要兵力を埋める (埋まった目標を除いて最大 4 回繰り返す)。目標の上に
+//!    いるユニットは距離 0 なので、同じかより低い優先度の目標よりその場に留まる方を選ぶ。
+//!    行き先が決まらないユニットはその場に留まる (無効になった経路で移動中なら `StopUnit`)。兵力が上限の半分未満のユニット (`recovery_per_day > 0` のとき)
+//!    は、自陣営の土地にいれば行き先を割り当てずにその場で回復を待つ (移動中なら止める)。
+//!
+//! # 目標が無効になる条件 ([`unit_needs_orders`])
+//! 止まっている (移動の取り消し・停止・`UnitMoveBlocked`・退却・到着を含む) / 行き先に入れない /
+//! 攻撃の行き先が自陣営の支配になった / 向かっていた戦闘が終わり、行き先がもう敵地でない。
+//! 戦闘の防御側は動かさない。それ以外の移動中のユニットは経路を維持する (振動を防ぐ)。
+//! 攻撃かどうか・向かっていた戦闘は、AI が `MoveUnit` を適用したときに [`AiOrder`] として
+//! [`World::ai_orders`] に記憶する (動的状態。`state_hash` と `WorldSave` の対象)。
+//!
+//! # 計算量
+//! 前線・兵力の集計は 1 日に 1 回 ([`AiDay`]) と陣営の領土の大きさに比例する。経路探索 (Dijkstra) は
+//! 再判断が必要なユニットがいる陣営だけ、その日のユニットの位置がすべて決まった時点で打ち切る。
+//! `AiDay` の内容 (支配・陣営・隣接) は AI のコマンド (宣戦・編成・移動) で変わらないので、
+//! 1 日の途中で使い回しても [`decide_daily`] を個別に呼んだ結果と一致する。戦闘の参加状況の索引
+//! ([`BattleIndex`]) は、戦闘中のユニットへの移動・停止を適用したときだけ作り直す。
+//! 編成の場所は前線から Dijkstra で広げ、最初に条件を満たした土地で打ち切る。
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+
+use serde::{Deserialize, Serialize};
+
+use crate::adjacency::AdjacencyGraph;
+use crate::command::SimCommand;
+use crate::fixed::Fixed;
+use crate::types::{BattleId, CommandError, ProvinceId, RealmId, Unit, UnitId, WorldEvent};
+use crate::world::World;
+
+/// AI が `MoveUnit` で出した目標の記憶 ([`World::ai_orders`])。目標が無効になったかの判定に使う。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiOrder {
+    /// 行き先 (命令時の経路の終点)。
+    pub target: ProvinceId,
+    /// 命令時に行き先が戦争中の陣営の支配地だった (攻撃)。
+    pub attack: bool,
+    /// 命令時に行き先で進行中だった戦闘。
+    pub battle: Option<BattleId>,
+}
+
+/// 優先度の段階 (距離に `段階 × 平均辺コスト` を足す)。
+const TIER_DEFEND_BATTLE: u64 = 0;
+const TIER_DEFEND_THREAT: u64 = 1;
+const TIER_ATTACK_BATTLE: u64 = 1;
+const TIER_CAPTURE_EMPTY: u64 = 1;
+const TIER_ATTACK: u64 = 2;
+const TIER_GARRISON: u64 = 4;
+/// 部隊運用の割り当ての最大回数。
+const MAX_ASSIGN_ROUNDS: usize = 4;
+/// 編成で目指す総兵力の上限 = 前線の土地 1 つあたり兵力上限のこの倍 ([`army_goal`])。
+const AI_MAX_STRENGTH_PER_FRONT: i64 = 3;
+
+/// 1 日の AI の評価で共有する集計。AI のコマンドでは変わらない内容 (支配・陣営・隣接) と、
+/// 日の始めのユニットの陣営別の一覧だけを持つ (ユニットの状態はその都度 `World` から読む)。
+pub(crate) struct AiDay {
+    /// `index == RealmId.0` の最上位 Realm。
+    tops: Vec<RealmId>,
+    /// `index == ProvinceId.0`: 通行可能な陸地なら支配者の最上位 Realm (陣営)、それ以外は `RealmId(0)`。
+    side_of: Vec<RealmId>,
+    /// 陣営 → 支配する陸地 (ID 昇順)。
+    side_provinces: BTreeMap<RealmId, Vec<ProvinceId>>,
+    /// 陣営 → 陸路で隣接する他の陣営 (無所属を除く)。
+    neighbor_sides: BTreeMap<RealmId, BTreeSet<RealmId>>,
+    /// 陣営 → 日の始めのユニット (ID 昇順)。日の途中で編成されたユニットは `first_new_unit` 以降の ID。
+    units_by_side: BTreeMap<RealmId, Vec<UnitId>>,
+    first_new_unit: u32,
+    /// 陸地どうしの辺コストの平均 (1 以上)。優先度の段階を距離に換算する単位。
+    step_cost: u64,
+}
+
+impl AiDay {
+    pub(crate) fn new(world: &World) -> Self {
+        let tops = world.top_realm_table();
+        let top = |r: RealmId| World::top_of(&tops, r);
+        let side_of: Vec<RealmId> = world
+            .provinces
+            .iter()
+            .map(|p| {
+                if p.id.0 != 0 && p.kind.is_land_passable() {
+                    p.controller.map_or(RealmId(0), top)
+                } else {
+                    RealmId(0)
+                }
+            })
+            .collect();
+        let mut side_provinces: BTreeMap<RealmId, Vec<ProvinceId>> = BTreeMap::new();
+        let mut neighbor_sides: BTreeMap<RealmId, BTreeSet<RealmId>> = BTreeMap::new();
+        let graph = world.adjacency();
+        let (mut cost_sum, mut cost_count) = (0u64, 0u64);
+        for (i, &s) in side_of.iter().enumerate() {
+            let p = ProvinceId(i as u16);
+            if !is_land(world, p) {
+                continue;
+            }
+            if s.0 != 0 {
+                side_provinces.entry(s).or_default().push(p);
+            }
+            for e in graph.neighbors(p) {
+                if !is_land(world, e.to) {
+                    continue;
+                }
+                cost_sum += u64::from(e.cost);
+                cost_count += 1;
+                let t = side_of.get(usize::from(e.to.0)).copied().unwrap_or(RealmId(0));
+                if s.0 != 0 && t.0 != 0 && s != t {
+                    neighbor_sides.entry(s).or_default().insert(t);
+                }
+            }
+        }
+        let mut units_by_side: BTreeMap<RealmId, Vec<UnitId>> = BTreeMap::new();
+        for u in world.units() {
+            units_by_side.entry(top(u.owner)).or_default().push(u.id);
+        }
+        let step_cost = cost_sum.checked_div(cost_count).unwrap_or(1).max(1);
+        AiDay {
+            tops,
+            side_of,
+            side_provinces,
+            neighbor_sides,
+            units_by_side,
+            first_new_unit: world.next_unit_id(),
+            step_cost,
+        }
+    }
+
+    fn top(&self, r: RealmId) -> RealmId {
+        World::top_of(&self.tops, r)
+    }
+
+    fn side_of(&self, p: ProvinceId) -> RealmId {
+        self.side_of
+            .get(usize::from(p.0))
+            .copied()
+            .unwrap_or(RealmId(0))
+    }
+
+    /// 陣営 `side` のユニット (現在の状態、ID 昇順)。日の始めの一覧と、その後に編成されたユニット。
+    fn side_units<'a>(&'a self, world: &'a World, side: RealmId) -> impl Iterator<Item = &'a Unit> + 'a {
+        let listed = self
+            .units_by_side
+            .get(&side)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(move |&id| world.unit(id));
+        let start = world
+            .units()
+            .partition_point(|u| u.id.0 < self.first_new_unit);
+        let fresh = world.units()[start..]
+            .iter()
+            .filter(move |u| self.top(u.owner) == side);
+        listed.chain(fresh)
+    }
+
+    fn side_strength(&self, world: &World, side: RealmId) -> Fixed {
+        self.side_units(world, side).map(|u| u.strength).sum()
+    }
+
+    /// 陣営が陸地かユニットを持つか (持たない陣営は戦争中でも敵として扱わない)。
+    fn is_active(&self, world: &World, side: RealmId) -> bool {
+        self.side_provinces.contains_key(&side) || self.side_units(world, side).next().is_some()
+    }
+}
+
+fn is_land(world: &World, p: ProvinceId) -> bool {
+    p.0 != 0 && world.province(p).is_some_and(|q| q.kind.is_land_passable())
+}
+
+/// 多始点 Dijkstra の作業領域 (世代カウンタ式。中身は結果に影響しない)。
+/// 鍵は `(距離, 始点のタグ)` の辞書順なので、同じ距離なら小さいタグ (= 小さい ID の目標) が勝つ。
+pub(crate) struct AiScratch {
+    generation: u32,
+    stamp: Vec<u32>,
+    settled: Vec<u32>,
+    dist: Vec<u64>,
+    tag: Vec<u32>,
+    heap: BinaryHeap<Reverse<(u64, u32, u16)>>,
+}
+
+impl AiScratch {
+    pub(crate) fn new(num_provinces: usize) -> Self {
+        AiScratch {
+            generation: 0,
+            stamp: vec![0; num_provinces],
+            settled: vec![0; num_provinces],
+            dist: vec![0; num_provinces],
+            tag: vec![0; num_provinces],
+            heap: BinaryHeap::new(),
+        }
+    }
+
+    /// `sources` (`(始点, 初期距離, タグ)`) から探索する。`enter(q)` が偽の頂点には入らず、
+    /// `expand(p)` が偽の頂点からは先へ広げない。`on_settle(p)` が `true` を返したら打ち切る。
+    fn run(
+        &mut self,
+        graph: &AdjacencyGraph,
+        sources: impl Iterator<Item = (ProvinceId, u64, u32)>,
+        enter: impl Fn(ProvinceId) -> bool,
+        expand: impl Fn(ProvinceId) -> bool,
+        mut on_settle: impl FnMut(ProvinceId) -> bool,
+    ) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.stamp.iter_mut().for_each(|s| *s = 0);
+            self.settled.iter_mut().for_each(|s| *s = 0);
+            self.generation = 1;
+        }
+        let g = self.generation;
+        self.heap.clear();
+        let n = self.stamp.len();
+        for (p, d, t) in sources {
+            let i = usize::from(p.0);
+            if i >= n || !enter(p) {
+                continue;
+            }
+            if self.stamp[i] != g || (d, t) < (self.dist[i], self.tag[i]) {
+                self.stamp[i] = g;
+                self.dist[i] = d;
+                self.tag[i] = t;
+                self.heap.push(Reverse((d, t, p.0)));
+            }
+        }
+        while let Some(Reverse((d, t, raw))) = self.heap.pop() {
+            let i = usize::from(raw);
+            if self.settled[i] == g || (self.dist[i], self.tag[i]) != (d, t) {
+                continue;
+            }
+            self.settled[i] = g;
+            let p = ProvinceId(raw);
+            if on_settle(p) {
+                break;
+            }
+            if !expand(p) {
+                continue;
+            }
+            for e in graph.neighbors(p) {
+                let j = usize::from(e.to.0);
+                if j >= n || self.settled[j] == g || !enter(e.to) {
+                    continue;
+                }
+                let nd = d + u64::from(e.cost);
+                if self.stamp[j] != g || (nd, t) < (self.dist[j], self.tag[j]) {
+                    self.stamp[j] = g;
+                    self.dist[j] = nd;
+                    self.tag[j] = t;
+                    self.heap.push(Reverse((nd, t, e.to.0)));
+                }
+            }
+        }
+    }
+
+    /// 直前の探索で確定した `(距離, タグ)`。
+    fn get(&self, p: ProvinceId) -> Option<(u64, u32)> {
+        let i = usize::from(p.0);
+        (i < self.settled.len() && self.settled[i] == self.generation && self.generation != 0)
+            .then(|| (self.dist[i], self.tag[i]))
+    }
+}
+
+/// `realm` (最上位 Realm) の 1 日の判断 (状態は変えない)。最上位でない・存在しない Realm は空。
+///
+/// 返す順は 宣戦 → 編成 → 移動 (`UnitId` 昇順)。[`World::step`] の日次処理はこの順に適用する。
+pub fn decide_daily(world: &World, realm: RealmId) -> Vec<SimCommand> {
+    let day = AiDay::new(world);
+    let mut scratch = AiScratch::new(world.adjacency().num_provinces());
+    decide_with(&day, &mut scratch, &BattleIndex::new(world), world, realm)
+}
+
+/// ユニットが AI の再判断を必要とするか (モジュール説明の「目標が無効になる条件」)。
+/// 存在しないユニットは `false`。AI 担当かどうかは見ない。
+pub fn unit_needs_orders(world: &World, unit: UnitId) -> bool {
+    world
+        .unit(unit)
+        .is_some_and(|u| needs_orders(world, u, world.defending_battle(u.id).is_some()))
+}
+
+/// `defending`: `u` が戦闘の防御側か (呼び出し側が [`BattleIndex`] などで引く)。
+fn needs_orders(world: &World, u: &Unit, defending: bool) -> bool {
+    if defending {
+        return false; // 戦闘の防御側はその場で戦う
+    }
+    let Some(dest) = u.movement.as_ref().and_then(|mv| mv.path.last().copied()) else {
+        return true; // 止まっている
+    };
+    if !world.can_enter(u.owner, dest) {
+        return true;
+    }
+    let Some(order) = world.ai_orders.get(&u.id).filter(|o| o.target == dest) else {
+        return false; // AI 以外の命令 (または記憶なし) は経路を維持する
+    };
+    let controller = world.province(dest).and_then(|p| p.controller);
+    if order.attack && controller.is_some_and(|c| world.same_top_realm(c, u.owner)) {
+        return true; // 占領済み
+    }
+    if let Some(b) = order.battle {
+        let enemy_land = controller.is_some_and(|c| world.at_war(c, u.owner));
+        if world.battle(b).is_none() && !enemy_land {
+            return true; // 戦闘が終わり、もう敵地でない
+        }
+    }
+    false
+}
+
+/// 敵ユニットの兵力の集計 (プロヴィンスごと)。
+#[derive(Default)]
+struct EnemyStrengths {
+    /// 現在地 (すべての敵ユニット)。
+    at: BTreeMap<ProvinceId, Fixed>,
+    /// 現在地 (戦闘に参加していない敵ユニットだけ。隣の土地への脅威)。
+    free_at: BTreeMap<ProvinceId, Fixed>,
+    /// 次の行き先 (戦闘に参加していない移動中の敵ユニット)。
+    next: BTreeMap<ProvinceId, Fixed>,
+}
+
+/// 判断の文脈 (1 つの最上位 Realm)。
+struct Ctx<'a> {
+    day: &'a AiDay,
+    world: &'a World,
+    realm: RealmId,
+    /// 戦争中 (この日に宣戦する相手を含む) で陸地かユニットを持つ陣営 (昇順)。
+    enemies: Vec<RealmId>,
+    /// 自陣営の土地が `enemies` の土地と陸路で接している (戦線がある)。無ければ平時と同じく
+    /// 他陣営との国境を前線として扱う。
+    has_front: bool,
+    battles: &'a BattleIndex,
+}
+
+/// 判断の時点の戦闘の参加状況 (`World` の線形探索を避ける索引)。AI のコマンドで戦闘が変わるのは
+/// 戦闘中のユニットに `MoveUnit` / `StopUnit` を適用したとき (離脱) だけなので、日次処理はその
+/// ときだけ作り直す ([`BattleIndex::affected_by`])。
+pub(crate) struct BattleIndex {
+    /// 戦闘に参加しているユニット (攻撃側・防御側)。
+    fighting: BTreeSet<UnitId>,
+    /// 戦闘の防御側のユニット。
+    defending: BTreeSet<UnitId>,
+    /// 戦闘が起きているプロヴィンス。
+    provinces: BTreeSet<ProvinceId>,
+}
+
+impl BattleIndex {
+    fn new(world: &World) -> Self {
+        let mut index = BattleIndex {
+            fighting: BTreeSet::new(),
+            defending: BTreeSet::new(),
+            provinces: BTreeSet::new(),
+        };
+        for b in world.battles() {
+            index.provinces.insert(b.province);
+            index.fighting.extend(b.attackers.iter().chain(&b.defenders).copied());
+            index.defending.extend(b.defenders.iter().copied());
+        }
+        index
+    }
+
+    /// `cmd` を適用すると戦闘の参加状況が変わりうるか。
+    fn affected_by(&self, cmd: &SimCommand) -> bool {
+        match cmd {
+            SimCommand::MoveUnit { unit, .. } | SimCommand::StopUnit { unit } => {
+                self.fighting.contains(unit)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// `realm` の陣営の土地が `enemies` (昇順) のどれかの土地と陸路で接しているか。
+fn has_front(day: &AiDay, realm: RealmId, enemies: &[RealmId]) -> bool {
+    day.neighbor_sides
+        .get(&realm)
+        .is_some_and(|n| n.iter().any(|s| enemies.binary_search(s).is_ok()))
+}
+
+impl Ctx<'_> {
+    fn is_enemy(&self, side: RealmId) -> bool {
+        self.enemies.binary_search(&side).is_ok()
+    }
+
+    /// 自陣営のユニットが入れる土地か (`World::can_enter` と同じ。宣戦予定の相手も敵とみなす)。
+    fn passable(&self, p: ProvinceId) -> bool {
+        let s = self.day.side_of(p);
+        s.0 != 0 && (s == self.realm || self.is_enemy(s))
+    }
+
+    fn own_provinces(&self) -> &[ProvinceId] {
+        self.day
+            .side_provinces
+            .get(&self.realm)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// 敵陣営のユニットの兵力の集計。
+    fn enemy_strengths(&self) -> EnemyStrengths {
+        let mut s = EnemyStrengths::default();
+        for &e in &self.enemies {
+            for u in self.day.side_units(self.world, e) {
+                *s.at.entry(u.location).or_insert(Fixed::ZERO) += u.strength;
+                if self.battles.fighting.contains(&u.id) {
+                    continue; // 戦闘中の敵は隣の土地への脅威に数えない
+                }
+                *s.free_at.entry(u.location).or_insert(Fixed::ZERO) += u.strength;
+                if let Some(&p) = u.movement.as_ref().and_then(|mv| mv.path.first()) {
+                    *s.next.entry(p).or_insert(Fixed::ZERO) += u.strength;
+                }
+            }
+        }
+        s
+    }
+}
+
+pub(crate) fn decide_with(
+    day: &AiDay,
+    scratch: &mut AiScratch,
+    battles: &BattleIndex,
+    world: &World,
+    realm: RealmId,
+) -> Vec<SimCommand> {
+    let mut cmds = Vec::new();
+    if realm.0 == 0 || world.realm(realm).is_none_or(|r| r.parent.is_some()) {
+        return cmds;
+    }
+    // 戦争中の最上位陣営 (`World::at_war` と同じ: 戦争の記録は最上位どうしの組) のうち、陸地も
+    // ユニットも持たないもの (滅んだ陣営) は敵として扱わない。
+    let mut enemies: Vec<RealmId> = world
+        .wars()
+        .iter()
+        .filter_map(|&(a, b)| match (a == realm, b == realm) {
+            (true, false) => Some(b),
+            (false, true) => Some(a),
+            _ => None,
+        })
+        .filter(|&r| r.0 != 0 && day.top(r) == r && day.is_active(world, r))
+        .collect();
+    enemies.sort_unstable();
+    enemies.dedup();
+
+    let rules = &world.scenario.rules;
+    if rules.ai_declare_war() && !has_front(day, realm, &enemies) {
+        if let Some(target) = choose_war_target(day, world, realm) {
+            cmds.push(SimCommand::DeclareWar { a: realm, b: target });
+            enemies.push(target);
+            enemies.sort_unstable();
+        }
+    }
+    let ctx = Ctx {
+        day,
+        world,
+        realm,
+        has_front: has_front(day, realm, &enemies),
+        enemies,
+        battles,
+    };
+    let enemy = ctx.enemy_strengths();
+    if let Some(province) = choose_recruit_site(&ctx, scratch, &enemy.at) {
+        cmds.push(SimCommand::RecruitUnit {
+            owner: realm,
+            province,
+        });
+    }
+    plan_units(&ctx, scratch, &enemy, &mut cmds);
+    cmds
+}
+
+/// 宣戦の相手: 隣接する他の最上位陣営のうち、自陣営の総兵力が相手の総兵力 × 閾値以上のもので、
+/// 総兵力が最も小さいもの (同じなら ID の小さい方)。
+fn choose_war_target(day: &AiDay, world: &World, realm: RealmId) -> Option<RealmId> {
+    let neighbors = day.neighbor_sides.get(&realm)?;
+    let mine = day.side_strength(world, realm);
+    if mine <= Fixed::ZERO {
+        return None;
+    }
+    let ratio = world.scenario.rules.ai_war_strength_ratio();
+    neighbors
+        .iter()
+        .copied()
+        .filter(|&n| {
+            n != realm
+                && n.0 != 0
+                && world.realm(n).is_some_and(|r| r.parent.is_none())
+                && !world.at_war(realm, n)
+        })
+        .map(|n| (day.side_strength(world, n), n))
+        .filter(|&(theirs, _)| mine >= theirs * ratio)
+        .min()
+        .map(|(_, n)| n)
+}
+
+/// 編成する場所 (モジュール説明の 2.)。
+fn choose_recruit_site(
+    ctx: &Ctx<'_>,
+    scratch: &mut AiScratch,
+    enemy_at: &BTreeMap<ProvinceId, Fixed>,
+) -> Option<ProvinceId> {
+    let world = ctx.world;
+    if !world.resources_enabled() {
+        return None;
+    }
+    let rules = &world.scenario.rules;
+    if world.stockpile(ctx.realm) < rules.recruit_cost() + rules.ai_reserve_stockpile() {
+        return None;
+    }
+    let graph = world.adjacency();
+    let own = ctx.own_provinces();
+    let side = ctx.realm;
+    let foreign = |q: ProvinceId| {
+        let s = ctx.day.side_of(q);
+        s.0 != 0 && s != side && (!ctx.has_front || ctx.is_enemy(s))
+    };
+    let fronts: Vec<ProvinceId> = own
+        .iter()
+        .copied()
+        .filter(|&p| graph.neighbors(p).iter().any(|e| foreign(e.to)))
+        .collect();
+    if ctx.day.side_strength(world, side) >= army_goal(ctx, fronts.len()) {
+        return None; // 必要な兵力は揃っている (際限なく編成しない)
+    }
+    let own_side = |p: ProvinceId| ctx.day.side_of(p) == side;
+    let threatened = |p: ProvinceId| {
+        enemy_at.contains_key(&p) || graph.neighbors(p).iter().any(|e| enemy_at.contains_key(&e.to))
+    };
+    let eligible = |p: ProvinceId| {
+        world.province(p).and_then(|q| q.controller) == Some(ctx.realm)
+            && !threatened(p)
+            && world.check_recruit(ctx.realm, p).is_ok()
+    };
+    // 前線からの距離の昇順 (同じなら ID の小さい方) に確定するので、最初に見つかった所が最小。
+    let mut found = None;
+    scratch.run(
+        graph,
+        fronts.iter().map(|&p| (p, 0, 0)),
+        own_side,
+        own_side,
+        |p| {
+            let hit = eligible(p);
+            if hit {
+                found = Some(p);
+            }
+            hit
+        },
+    );
+    // 前線から届かない土地 (飛び地) しか無ければ ID の最小。
+    found.or_else(|| own.iter().copied().find(|&p| scratch.get(p).is_none() && eligible(p)))
+}
+
+/// 編成をやめる自陣営の総兵力 (モジュール説明の 2.)。`front_len` は前線の自陣営の土地の数。
+///
+/// - 戦線あり: `max(前線 × 兵力上限, 敵陣営の総兵力 × ai_attack_ratio)` (攻め切るのに要る兵力)。
+/// - 戦線なし: `min(前線 × 兵力上限 × AI_MAX_STRENGTH_PER_FRONT, max(前線 × 兵力上限, 相手 × 比))`。
+///   相手は宣戦できるとき隣接する最も弱い他陣営の総兵力 (比は `ai_war_strength_ratio`)、それ以外は 0。
+///   平時の AI どうしが互いの兵力を目標にして際限なく増やさないよう、前線の長さで頭打ちにする。
+fn army_goal(ctx: &Ctx<'_>, front_len: usize) -> Fixed {
+    let (day, world) = (ctx.day, ctx.world);
+    let rules = &world.scenario.rules;
+    let front = rules.unit_max_strength().mul_int(front_len as i64);
+    if ctx.has_front {
+        let total: Fixed = ctx.enemies.iter().map(|&e| day.side_strength(world, e)).sum();
+        return front.max(total * rules.ai_attack_ratio());
+    }
+    let opponent = if rules.ai_declare_war() {
+        day.neighbor_sides
+            .get(&ctx.realm)
+            .into_iter()
+            .flatten()
+            .map(|&n| day.side_strength(world, n))
+            .min()
+            .map_or(Fixed::ZERO, |s| s * rules.ai_war_strength_ratio())
+    } else {
+        Fixed::ZERO
+    };
+    front.max(opponent).min(front.mul_int(AI_MAX_STRENGTH_PER_FRONT))
+}
+
+/// 部隊運用の目標。
+struct Target {
+    province: ProvinceId,
+    tier: u64,
+    demand: Fixed,
+}
+
+fn add_target(targets: &mut BTreeMap<ProvinceId, (u64, Fixed)>, p: ProvinceId, tier: u64, demand: Fixed) {
+    if demand <= Fixed::ZERO {
+        return;
+    }
+    let e = targets.entry(p).or_insert((tier, demand));
+    e.0 = e.0.min(tier);
+    e.1 = e.1.max(demand);
+}
+
+/// 部隊運用 (モジュール説明の 3.)。
+fn plan_units(ctx: &Ctx<'_>, scratch: &mut AiScratch, enemy: &EnemyStrengths, cmds: &mut Vec<SimCommand>) {
+    let (day, world, side) = (ctx.day, ctx.world, ctx.realm);
+    // 再判断するユニットと、それ以外の自陣営のユニットが押さえている (向かっている) 兵力。
+    let rules = &world.scenario.rules;
+    let max_strength = rules.unit_max_strength();
+    let rest_below = if rules.recovery_per_day() > Fixed::ZERO {
+        max_strength.div_int(2)
+    } else {
+        Fixed::ZERO
+    };
+    let mut pending: Vec<&Unit> = Vec::new();
+    let mut committed: BTreeMap<ProvinceId, Fixed> = BTreeMap::new();
+    // 再判断したユニットの行き先 (現在地 = その場に留まる。移動中なら止める)。
+    let mut orders: BTreeMap<UnitId, (ProvinceId, bool)> = BTreeMap::new();
+    for u in day.side_units(world, side) {
+        let controlled = u.owner == side || world.ai_realms.contains(&u.owner);
+        if controlled && needs_orders(world, u, ctx.battles.defending.contains(&u.id)) {
+            // 再判断したのに行き先が決まらないユニットは、無効になった経路を捨ててその場に留まる。
+            orders.insert(u.id, (u.location, u.movement.is_some()));
+            if u.strength < rest_below
+                && day.side_of(u.location) == side
+                && !ctx.battles.fighting.contains(&u.id)
+            {
+                // 消耗したユニットは自陣営の土地で回復を待つ (小出しの攻撃と退却の繰り返しを防ぐ)。
+                *committed.entry(u.location).or_insert(Fixed::ZERO) += u.strength;
+                continue;
+            }
+            pending.push(u);
+        } else {
+            let at = u
+                .movement
+                .as_ref()
+                .and_then(|mv| mv.path.last().copied())
+                .unwrap_or(u.location);
+            *committed.entry(at).or_insert(Fixed::ZERO) += u.strength;
+        }
+    }
+    assign_targets(ctx, scratch, enemy, pending, &committed, &mut orders);
+    // コマンド (UnitId 昇順)。
+    for (unit, (to, moving)) in orders {
+        let Some(u) = world.unit(unit) else {
+            continue;
+        };
+        if to != u.location {
+            cmds.push(SimCommand::MoveUnit { unit, to });
+        } else if moving {
+            cmds.push(SimCommand::StopUnit { unit });
+        }
+    }
+}
+
+/// 再判断するユニット `pending` に目標を割り当てて `orders` の行き先を書き換える (モジュール説明の 3.)。
+fn assign_targets(
+    ctx: &Ctx<'_>,
+    scratch: &mut AiScratch,
+    enemy: &EnemyStrengths,
+    pending: Vec<&Unit>,
+    committed: &BTreeMap<ProvinceId, Fixed>,
+    orders: &mut BTreeMap<UnitId, (ProvinceId, bool)>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let (day, world, side) = (ctx.day, ctx.world, ctx.realm);
+    let rules = &world.scenario.rules;
+    let max_strength = rules.unit_max_strength();
+    let graph = world.adjacency();
+
+    // 目標の収集。
+    let attack_ratio = rules.ai_attack_ratio();
+    let get = |m: &BTreeMap<ProvinceId, Fixed>, p: ProvinceId| m.get(&p).copied().unwrap_or(Fixed::ZERO);
+    let strength_of = |ids: &[UnitId]| -> Fixed {
+        ids.iter().filter_map(|&id| world.unit(id)).map(|u| u.strength).sum()
+    };
+    let mut raw: BTreeMap<ProvinceId, (u64, Fixed)> = BTreeMap::new();
+    for b in world.battles() {
+        let s = day.side_of(b.province);
+        if s == side {
+            add_target(&mut raw, b.province, TIER_DEFEND_BATTLE, strength_of(&b.attackers));
+        } else if ctx.is_enemy(s)
+            && b
+                .attackers
+                .iter()
+                .any(|&a| world.unit(a).is_some_and(|u| day.top(u.owner) == side))
+        {
+            let need = strength_of(&b.defenders) * attack_ratio;
+            add_target(&mut raw, b.province, TIER_ATTACK_BATTLE, need);
+        }
+    }
+    let total: Fixed = day.side_strength(world, side);
+    // 隣接する敵地のうち、勝算のある (防御側の兵力 × 攻撃比 <= 自陣営の総兵力) 所。そこにいる敵は
+    // 攻撃で抑えるので、隣の自陣営の土地への脅威に数えない (防御に兵力を取られて攻め切れなくならないように)。
+    let defense_at = |a: ProvinceId| get(&enemy.at, a) + get(&enemy.next, a);
+    let mut attack_candidates: BTreeSet<ProvinceId> = BTreeSet::new();
+    for &p in ctx.own_provinces() {
+        for e in graph.neighbors(p) {
+            if ctx.is_enemy(day.side_of(e.to)) {
+                attack_candidates.insert(e.to);
+            }
+        }
+    }
+    let winnable = |a: ProvinceId| defense_at(a) * attack_ratio <= total;
+    for &p in ctx.own_provinces() {
+        let mut war_front = false;
+        let mut foreign_border = false;
+        let mut threat = get(&enemy.next, p);
+        for e in graph.neighbors(p) {
+            let s = day.side_of(e.to);
+            if s.0 == 0 || s == side {
+                continue;
+            }
+            if ctx.is_enemy(s) {
+                war_front = true;
+                if !winnable(e.to) {
+                    threat += get(&enemy.free_at, e.to);
+                }
+            } else {
+                foreign_border = true;
+            }
+        }
+        if war_front {
+            if threat > Fixed::ZERO {
+                add_target(&mut raw, p, TIER_DEFEND_THREAT, threat);
+            } else {
+                add_target(&mut raw, p, TIER_GARRISON, max_strength.div_int(2));
+            }
+        } else if !ctx.has_front && foreign_border {
+            add_target(&mut raw, p, TIER_GARRISON, max_strength);
+        }
+    }
+    for &a in &attack_candidates {
+        if ctx.battles.provinces.contains(&a) {
+            continue; // 自陣営の攻撃戦闘は上で扱った (他陣営どうしの戦闘には加わらない)
+        }
+        let defense = defense_at(a);
+        if defense <= Fixed::ZERO {
+            add_target(&mut raw, a, TIER_CAPTURE_EMPTY, Fixed::ONE);
+        } else if winnable(a) {
+            add_target(&mut raw, a, TIER_ATTACK, defense * attack_ratio);
+        }
+    }
+    if raw.is_empty() {
+        return;
+    }
+    let targets: Vec<Target> = raw
+        .into_iter()
+        .map(|(province, (tier, demand))| Target {
+            province,
+            tier,
+            demand,
+        })
+        .collect();
+    let mut remaining: Vec<Fixed> = targets
+        .iter()
+        .map(|t| t.demand - get(committed, t.province))
+        .collect();
+
+    // 多始点 Dijkstra で引き当てる。目標の上にいるユニットは距離 0 なので、同じかより低い優先度の
+    // 目標よりもその場に留まる方を選ぶ (振動を防ぐ)。
+    let mut assigned: BTreeMap<UnitId, usize> = BTreeMap::new();
+    let mut open: Vec<&Unit> = pending;
+    for _ in 0..MAX_ASSIGN_ROUNDS {
+        if open.is_empty() || remaining.iter().all(|&r| r <= Fixed::ZERO) {
+            break;
+        }
+        let locations: BTreeSet<ProvinceId> = open.iter().map(|u| u.location).collect();
+        let mut left = locations.len();
+        let sources = targets
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| remaining[i] > Fixed::ZERO)
+            .map(|(i, t)| (t.province, t.tier * day.step_cost, i as u32));
+        scratch.run(
+            graph,
+            sources,
+            |q| ctx.passable(q) || locations.contains(&q),
+            |p| ctx.passable(p),
+            |p| {
+                if locations.contains(&p) {
+                    left -= 1;
+                }
+                left == 0
+            },
+        );
+        let mut progress = false;
+        let mut deferred = Vec::new();
+        for u in open {
+            let Some((_, tag)) = scratch.get(u.location) else {
+                continue; // 届く目標がない
+            };
+            let t = tag as usize;
+            if remaining[t] > Fixed::ZERO {
+                remaining[t] -= u.strength;
+                assigned.insert(u.id, t);
+                progress = true;
+            } else {
+                deferred.push(u);
+            }
+        }
+        open = deferred;
+        if !progress {
+            break;
+        }
+    }
+
+    // 行き先。必要兵力が集まらなかった攻撃 (戦闘の始まっていない敵地) には小出しに突入せず、
+    // 隣接する自陣営の土地 (ID の最小) で待つ (既に隣接する自陣営の土地にいれば留まる)。
+    let own = |q: ProvinceId| day.side_of(q) == side;
+    let adjacent = |q: ProvinceId, a: ProvinceId| graph.neighbors(q).iter().any(|e| e.to == a);
+    for (unit, t) in assigned {
+        let Some(u) = world.unit(unit) else {
+            continue;
+        };
+        let mut to = targets[t].province;
+        if targets[t].tier == TIER_ATTACK && remaining[t] > Fixed::ZERO {
+            if own(u.location) && adjacent(u.location, to) {
+                to = u.location;
+            } else if let Some(stage) = graph.neighbors(to).iter().map(|e| e.to).filter(|&q| own(q)).min() {
+                to = stage;
+            }
+        }
+        if let Some(order) = orders.get_mut(&unit) {
+            order.0 = to;
+        }
+    }
+}
+
+impl World {
+    // ---- 読み取り ----
+
+    /// AI が担当する Realm (昇順)。日次処理で評価されるのはこのうち最上位の Realm。
+    pub fn ai_realms(&self) -> &BTreeSet<RealmId> {
+        &self.ai_realms
+    }
+
+    /// Realm を AI が担当しているか。
+    pub fn is_ai(&self, realm: RealmId) -> bool {
+        self.ai_realms.contains(&realm)
+    }
+
+    /// AI がユニットに出した移動命令の目標の記憶 (`UnitId` 昇順)。
+    pub fn ai_orders(&self) -> &BTreeMap<UnitId, AiOrder> {
+        &self.ai_orders
+    }
+
+    // ---- ロード ----
+
+    /// AI 担当を初期値 (`realms.json` の `"ai": true`) にし、目標の記憶を消す。
+    pub(crate) fn init_ai(&mut self) {
+        self.ai_realms = self
+            .initial_ai
+            .iter()
+            .enumerate()
+            .filter(|&(i, &ai)| i != 0 && ai)
+            .map(|(i, _)| RealmId(i as u16))
+            .collect();
+        self.ai_orders.clear();
+    }
+
+    // ---- 日次処理 ----
+
+    /// NPC AI の日次処理 (勝敗判定の後。モジュール説明を参照)。
+    pub(crate) fn run_ai(&mut self, events: &mut Vec<WorldEvent>) {
+        if self.ai_realms.is_empty() || self.match_outcome.is_some() {
+            return;
+        }
+        let realms: Vec<RealmId> = self
+            .ai_realms
+            .iter()
+            .copied()
+            .filter(|&r| r.0 != 0 && self.realm(r).is_some_and(|x| x.parent.is_none()))
+            .collect();
+        if realms.is_empty() {
+            return;
+        }
+        self.prune_ai_orders();
+        let day = AiDay::new(self);
+        let mut scratch = AiScratch::new(self.adjacency.num_provinces());
+        let mut battles = BattleIndex::new(self);
+        for realm in realms {
+            let cmds = decide_with(&day, &mut scratch, &battles, self, realm);
+            let stale = cmds.iter().any(|c| battles.affected_by(c));
+            for cmd in cmds {
+                self.apply_ai_command(realm, cmd, events);
+            }
+            if stale {
+                battles = BattleIndex::new(self);
+            }
+        }
+    }
+
+    /// 目標の記憶から、存在しない・止まっている・行き先が変わったユニットの分を消す。
+    fn prune_ai_orders(&mut self) {
+        let units = &self.units;
+        self.ai_orders.retain(|id, order| {
+            units
+                .binary_search_by_key(id, |u| u.id)
+                .ok()
+                .and_then(|i| units[i].movement.as_ref())
+                .and_then(|mv| mv.path.last())
+                == Some(&order.target)
+        });
+    }
+
+    fn apply_ai_command(&mut self, realm: RealmId, cmd: SimCommand, events: &mut Vec<WorldEvent>) {
+        let order = match cmd {
+            SimCommand::MoveUnit { unit, to } => self.unit(unit).map(|u| {
+                let attack = self
+                    .province(to)
+                    .and_then(|p| p.controller)
+                    .is_some_and(|c| self.at_war(c, u.owner));
+                (
+                    unit,
+                    AiOrder {
+                        target: to,
+                        attack,
+                        battle: self.battle_at(to).map(|b| b.id),
+                    },
+                )
+            }),
+            _ => None,
+        };
+        match self.apply_command(cmd) {
+            Ok(result) => {
+                events.extend(result.events);
+                if let Some((unit, order)) = order {
+                    self.ai_orders.insert(unit, order);
+                }
+            }
+            Err(e) => events.push(WorldEvent::AiCommandFailed {
+                realm,
+                reason: e.to_string(),
+            }),
+        }
+    }
+
+    // ---- コマンド ----
+
+    /// `SetRealmAi`: AI 担当を切り替える。無効にしたら、その Realm のユニットの目標の記憶を消す。
+    pub(crate) fn cmd_set_realm_ai(
+        &mut self,
+        realm: RealmId,
+        enabled: bool,
+    ) -> Result<(String, Vec<WorldEvent>), CommandError> {
+        self.check_realm(realm)?;
+        if self.ai_realms.contains(&realm) == enabled {
+            let state = if enabled { "AI 担当です" } else { "AI 担当ではありません" };
+            return Ok((
+                format!("{} は既に {state} (変更なし)", self.realm_label(realm)),
+                Vec::new(),
+            ));
+        }
+        if enabled {
+            self.ai_realms.insert(realm);
+        } else {
+            self.ai_realms.remove(&realm);
+            let owned: Vec<UnitId> = self
+                .units
+                .iter()
+                .filter(|u| u.owner == realm)
+                .map(|u| u.id)
+                .collect();
+            for id in owned {
+                self.ai_orders.remove(&id);
+            }
+        }
+        let done = if enabled { "AI 担当にしました" } else { "AI 担当から外しました" };
+        Ok((
+            format!("{} を {done}", self.realm_label(realm)),
+            vec![WorldEvent::RealmAiChanged { realm, enabled }],
+        ))
+    }
+}
+
+#[cfg(test)]
+#[path = "ai_tests.rs"]
+mod tests;

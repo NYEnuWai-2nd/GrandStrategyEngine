@@ -15,8 +15,10 @@
 //! - `economy`: 資源・収入・部隊編成・勝敗判定 ([`World::stockpile`] / [`World::match_outcome`])
 //! - [`replay`]: リプレイログ [`ReplayLog`] と再生・記録、動的状態ハッシュ [`World::state_hash`] の表示形式
 //! - [`save`]: セーブデータ [`WorldSave`] ([`World::to_save`] / [`World::apply_save`])
+//! - [`ai`]: 決定論 NPC AI ([`ai::decide_daily`]。日次処理で [`World::ai_realms`] を評価する)
 
 pub mod adjacency;
+pub mod ai;
 pub mod clock;
 mod combat;
 pub mod command;
@@ -38,6 +40,7 @@ pub mod world;
 mod test_support;
 
 pub use adjacency::{AdjacencyEdge, AdjacencyEntry, AdjacencyGraph, EdgeKind, DIST_SCALE};
+pub use ai::{decide_daily, unit_needs_orders, AiOrder};
 pub use clock::{
     CalendarDate, CalendarDays, CalendarError, GameClock, TickUnit, DEFAULT_MONTH_DAYS,
     DEFAULT_START_DAY, DEFAULT_START_HOUR, DEFAULT_START_MONTH, DEFAULT_START_YEAR,
@@ -57,11 +60,12 @@ pub use replay::{
 };
 pub use rng::SimRng;
 pub use save::{
-    SaveError, SavedBattle, SavedMovement, SavedProvince, SavedRealm, SavedState, SavedUnit,
-    WorldSave, SAVE_FORMAT_VERSION,
+    SaveError, SavedAiOrder, SavedBattle, SavedMovement, SavedProvince, SavedRealm, SavedState,
+    SavedUnit, WorldSave, SAVE_FORMAT_VERSION,
 };
 pub use scenario::{
-    Labels, Rules, Scenario, DEFAULT_COMBAT_DAMAGE_RATE, DEFAULT_COMBAT_SPREAD_PERMILLE,
+    Labels, Rules, Scenario, DEFAULT_AI_ATTACK_RATIO, DEFAULT_AI_WAR_STRENGTH_RATIO,
+    DEFAULT_COMBAT_DAMAGE_RATE, DEFAULT_COMBAT_SPREAD_PERMILLE,
     DEFAULT_DEFENDER_BONUS, DEFAULT_RECOVERY_PER_DAY, DEFAULT_RESOURCE_LABEL,
     DEFAULT_RETREAT_THRESHOLD, DEFAULT_UNIT_MAX_STRENGTH, DEFAULT_UNIT_SPEED,
 };

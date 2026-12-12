@@ -29,6 +29,10 @@
 //! 資源のルールが 1 つも指定されていない (かつ `realms.json` に `stockpile` も無い) と資源の仕組み
 //! 全体が無効になり、M3c の挙動のまま。`victory_land_ratio` が無いと勝敗判定はしない。
 //!
+//! M4a Step 4 の NPC AI の調整値 (`ai_declare_war` / `ai_war_strength_ratio` / `ai_attack_ratio` /
+//! `ai_reserve_stockpile`) も任意で、指定されたものだけ `data_hash` に書く。AI 担当の Realm が
+//! 無ければ使われない。
+//!
 //! `seed` (任意。既定 `0`) は **実行パラメータ** 扱いで `data_hash` に含めない
 //! (リプレイログ側に記録する)。`World::reseed` / CLI の `--seed` で上書きできる。
 
@@ -56,6 +60,10 @@ pub const DEFAULT_COMBAT_SPREAD_PERMILLE: u32 = 200;
 pub const DEFAULT_RETREAT_THRESHOLD: Fixed = Fixed::from_milli(300);
 /// `rules.recovery_per_day` の既定値 (1 日に回復する兵力)。
 pub const DEFAULT_RECOVERY_PER_DAY: Fixed = Fixed::from_int(5);
+/// `rules.ai_war_strength_ratio` の既定値 (AI は総兵力が隣国のこの倍以上なら宣戦する)。
+pub const DEFAULT_AI_WAR_STRENGTH_RATIO: Fixed = Fixed::from_milli(1500);
+/// `rules.ai_attack_ratio` の既定値 (AI は防御側の兵力のこの倍を集めて攻撃する)。
+pub const DEFAULT_AI_ATTACK_RATIO: Fixed = Fixed::from_milli(1200);
 
 /// シミュレーションのルール定数 (`scenario.json` の `rules`)。
 ///
@@ -91,11 +99,22 @@ pub struct Rules {
     pub recruit_cost: Option<Fixed>,
     /// M4a: 編成したユニットの兵力 (`0 < v <= unit_max_strength`。省略時は `unit_max_strength`)。
     pub recruit_initial_strength: Option<Fixed>,
+    /// M4a Step 3 追補: 占領地 (支配しているが所有していない土地) でも `RecruitUnit` できるか
+    /// (省略時は `false` = 自国が所有し、かつ支配している土地だけ)。
+    pub recruit_in_occupied: Option<bool>,
     /// M4a: 勝利に必要な陸地の支配率 (0..=1)。省略時は勝敗判定をしない。
     pub victory_land_ratio: Option<Fixed>,
     /// M4a: 対局の日数上限 (1 以上。`victory_land_ratio` と一緒に指定する)。開始日から数えて
     /// この日数に達した日次処理で、支配率が最も高い陣営の勝ちになる。
     pub max_days: Option<u32>,
+    /// M4a Step 4: AI が宣戦するか (省略時は `false` = AI は宣戦しない)。
+    pub ai_declare_war: Option<bool>,
+    /// M4a Step 4: AI が宣戦する兵力比の閾値 (自陣営の総兵力 >= 隣国の総兵力 × この値。正の値)。
+    pub ai_war_strength_ratio: Option<Fixed>,
+    /// M4a Step 4: AI が攻撃に集める兵力 = 防御側の兵力 × この値 (正の値)。
+    pub ai_attack_ratio: Option<Fixed>,
+    /// M4a Step 4: AI が編成のときに残す資源の予備 (0 以上。省略時は 0)。
+    pub ai_reserve_stockpile: Option<Fixed>,
 }
 
 impl Rules {
@@ -174,6 +193,29 @@ impl Rules {
     /// 勝敗判定が有効か (`victory_land_ratio` が指定されているか)。
     pub fn victory_enabled(&self) -> bool {
         self.victory_land_ratio.is_some()
+    }
+
+    /// 占領地でも編成できるか (省略時は `false`)。
+    pub fn recruit_in_occupied(&self) -> bool {
+        self.recruit_in_occupied.unwrap_or(false)
+    }
+
+    /// AI が宣戦するか (省略時は `false`)。
+    pub fn ai_declare_war(&self) -> bool {
+        self.ai_declare_war.unwrap_or(false)
+    }
+
+    pub fn ai_war_strength_ratio(&self) -> Fixed {
+        self.ai_war_strength_ratio
+            .unwrap_or(DEFAULT_AI_WAR_STRENGTH_RATIO)
+    }
+
+    pub fn ai_attack_ratio(&self) -> Fixed {
+        self.ai_attack_ratio.unwrap_or(DEFAULT_AI_ATTACK_RATIO)
+    }
+
+    pub fn ai_reserve_stockpile(&self) -> Fixed {
+        self.ai_reserve_stockpile.unwrap_or(Fixed::ZERO)
     }
 
     /// 退却の閾値となる兵力 (`unit_max_strength × retreat_threshold`)。これを **下回る** と退却する。
@@ -268,6 +310,21 @@ impl Rules {
                     v.to_string(),
                     "victory_land_ratio と一緒に指定してください / requires victory_land_ratio",
                 );
+            }
+        }
+        for (key, value) in [
+            ("ai_war_strength_ratio", self.ai_war_strength_ratio),
+            ("ai_attack_ratio", self.ai_attack_ratio),
+        ] {
+            if let Some(v) = value {
+                if v <= Fixed::ZERO {
+                    return bad(key, v.to_string(), "正の値 / must be positive");
+                }
+            }
+        }
+        if let Some(v) = self.ai_reserve_stockpile {
+            if v < Fixed::ZERO {
+                return bad("ai_reserve_stockpile", v.to_string(), "0 以上 / must be >= 0");
             }
         }
         Ok(())

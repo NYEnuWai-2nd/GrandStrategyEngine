@@ -696,3 +696,66 @@ fn resources_recruit_and_match_outcome_are_reported_and_replay() {
     assert!(v["end"]["realms"].as_array().unwrap().iter().all(|r| r["stockpile"] == "0"));
     assert!(v["end"].get("match_outcome").is_none());
 }
+
+#[test]
+fn ai_all_match_is_decided_deterministically_and_replays() {
+    let tmp = TempDir::new("gsg_cli_ai");
+    let assets = tmp.path.join("assets");
+    copy_dir_all(&assets_dir(), &assets).unwrap();
+    fs::write(
+        assets.join("data/scenario.json"),
+        r#"{
+  "seed": 7,
+  "rules": { "initial_stockpile": 100, "max_stockpile": 1000, "base_daily_income": 2,
+             "province_daily_income": 1, "reinforce_cost_per_strength": "0.2",
+             "recruit_cost": 60, "recruit_initial_strength": 60,
+             "victory_land_ratio": "0.75", "max_days": 720, "ai_declare_war": true }
+}"#,
+    )
+    .unwrap();
+    let assets_s = assets.to_str().unwrap();
+    let replay = tmp.path.join("ai_replay.json");
+    let replay_s = replay.to_str().unwrap();
+    let run = |extra: &[&str]| {
+        let mut args = vec!["run", "--assets", assets_s, "--ticks", "8760", "--dump-realms", "--json"];
+        args.extend_from_slice(extra);
+        let out = run_cli(&args);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+    let first = run(&["--ai-all", "--replay-out", replay_s]);
+    assert_eq!(first, run(&["--ai-all"]), "同じシードなら出力も同じ");
+    let v: Value = serde_json::from_slice(&first).unwrap();
+    assert!(v["end"]["match_outcome"]["winner"].is_string(), "AI どうしの対局が決着する: {v}");
+    assert_eq!(v["events"]["RealmAiChanged"], 3);
+    assert!(v["events"].get("AiCommandFailed").is_none(), "AI のコマンドは拒否されない: {v}");
+    assert!(v["events"]["WarDeclared"].as_u64().unwrap() > 0);
+    assert!(v["end"]["realms"].as_array().unwrap().iter().all(|r| r["ai"] == true));
+    let applied: Vec<&str> =
+        v["applied"].as_array().unwrap().iter().map(|a| a["line"].as_str().unwrap()).collect();
+    assert_eq!(applied, ["ai EJP on", "ai WJP on", "ai KYU on"]);
+
+    // リプレイには SetRealmAi だけが残り、再生で同じ end_state_hash になる。
+    let log: Value = serde_json::from_str(&fs::read_to_string(&replay).unwrap()).unwrap();
+    let cmds = log["commands"].as_array().unwrap();
+    assert_eq!(cmds.len(), 3);
+    assert!(cmds.iter().all(|c| c["cmd"]["kind"] == "set_realm_ai" && c["tick"] == 0));
+    assert_eq!(log["end_state_hash"], v["end"]["state_hash"]);
+    let out = run_cli(&["replay", "--assets", assets_s, "--replay", replay_s]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // --player: その陣営以外が AI。存在しないタグはエラー。
+    let out = run_cli(&["run", "--assets", assets_s, "--ticks", "0", "--player", "wjp", "--dump-realms", "--json"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ai: Vec<(&str, bool)> = v["end"]["realms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["tag"].as_str().unwrap(), r["ai"].as_bool().unwrap()))
+        .collect();
+    assert_eq!(ai, [("EJP", true), ("WJP", false), ("KYU", true)]);
+    let out = run_cli(&["run", "--assets", assets_s, "--ticks", "0", "--player", "ZZZ"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("ZZZ"));
+}

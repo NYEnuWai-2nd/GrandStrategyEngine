@@ -54,6 +54,10 @@ pub struct RunArgs {
     pub load: Option<PathBuf>,
     /// `--save-out <file>`: 終了時の状態をセーブデータとして保存する。
     pub save_out: Option<PathBuf>,
+    /// `--ai-all`: 開始 tick に全 Realm を AI 担当にする (`SetRealmAi` としてリプレイに記録)。
+    pub ai_all: bool,
+    /// `--player <TAG>`: 開始 tick に、その陣営 (最上位が同じ Realm) 以外を AI 担当にする。
+    pub player: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +82,7 @@ pub fn usage_text(target: HelpTarget) -> &'static str {
              \x20             [--checksum-every <K>] [--replay-out <file>] [--strict] [--json]\n\
              \x20             [--dump-units] [--dump-battles] [--dump-realms]\n\
              \x20             [--load <file>] [--save-out <file>]\n\
+             \x20             [--ai-all | --player <TAG>]\n\
              \x20 gsg-cli replay [--assets <dir>] --replay <file> [--json]\n\
              \x20 gsg-cli validate [--assets <dir>] [--json]"
         }
@@ -87,7 +92,8 @@ pub fn usage_text(target: HelpTarget) -> &'static str {
              \x20             [--cmd \"@<tick> <コンソール行>\"]...\n\
              \x20             [--checksum-every <K>] [--replay-out <file>] [--strict] [--json]\n\
              \x20             [--dump-units] [--dump-battles] [--dump-realms]\n\
-             \x20             [--load <file>] [--save-out <file>]\n\n\
+             \x20             [--load <file>] [--save-out <file>]\n\
+             \x20             [--ai-all | --player <TAG>]\n\n\
              オプション:\n\
              \x20 --assets <dir>        アセットディレクトリ (既定: assets/ 自動探索)\n\
              \x20 --seed <u64>          PRNG シードを上書き (既定: scenario.json の seed)\n\
@@ -102,7 +108,9 @@ pub fn usage_text(target: HelpTarget) -> &'static str {
              \x20 --dump-realms         終了時の Realm ごとの資源・日収・支配地・陣営の支配率・ユニット数を出力\n\
              \x20 --load <file>         開始前にセーブデータを復元 (開始 tick はセーブの tick。\n\
              \x20                       PRNG もセーブから復元するので --seed とは併用不可)\n\
-             \x20 --save-out <file>     終了時の状態をセーブデータ JSON に保存"
+             \x20 --save-out <file>     終了時の状態をセーブデータ JSON に保存\n\
+             \x20 --ai-all              開始 tick に全 Realm を AI 担当にする (SetRealmAi として記録)\n\
+             \x20 --player <TAG>        開始 tick に TAG の陣営以外の Realm を AI 担当にする"
         }
         HelpTarget::Replay => {
             "使い方 / Usage:\n\
@@ -180,6 +188,8 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
     let mut dump_realms = false;
     let mut load: Option<PathBuf> = None;
     let mut save_out: Option<PathBuf> = None;
+    let mut ai_all = false;
+    let mut player: Option<String> = None;
 
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -194,6 +204,8 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
             dump_realms = true;
         } else if s == "--strict" {
             strict = true;
+        } else if s == "--ai-all" {
+            ai_all = true;
         } else if s == "--json" {
             json = true;
         } else if let Some(val) = take_flag_value(s, "--assets", &mut it)? {
@@ -228,6 +240,11 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
                 return Err("オプション `--save-out` に空のパスは指定できません".to_string());
             }
             save_out = Some(PathBuf::from(val));
+        } else if let Some(val) = take_flag_value(s, "--player", &mut it)? {
+            if val.trim().is_empty() {
+                return Err("オプション `--player` に空のタグは指定できません".to_string());
+            }
+            player = Some(val.trim().to_string());
         } else {
             return Err(format!("`run` の不明なオプションまたは引数です: `{s}`"));
         }
@@ -239,6 +256,9 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
             "`--load` と `--seed` は同時に指定できません (PRNG の状態はセーブデータから復元されます)"
                 .to_string(),
         );
+    }
+    if ai_all && player.is_some() {
+        return Err("`--ai-all` と `--player` は同時に指定できません".to_string());
     }
     Ok(CliCommand::Run(RunArgs {
         assets,
@@ -254,6 +274,8 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
         dump_realms,
         load,
         save_out,
+        ai_all,
+        player,
     }))
 }
 
@@ -490,8 +512,24 @@ mod tests {
                 dump_realms: false,
                 load: None,
                 save_out: Some(PathBuf::from("end.json")),
+                ai_all: false,
+                player: None,
             })
         );
+
+        let ai = parse_cli(&svec(&["run", "--ticks", "1", "--ai-all"])).unwrap();
+        let CliCommand::Run(ai) = ai else {
+            panic!("run になるはず");
+        };
+        assert!(ai.ai_all && ai.player.is_none());
+        let player = parse_cli(&svec(&["run", "--ticks", "1", "--player=ejp"])).unwrap();
+        let CliCommand::Run(player) = player else {
+            panic!("run になるはず");
+        };
+        assert_eq!((player.ai_all, player.player.as_deref()), (false, Some("ejp")));
+        let both = parse_cli(&svec(&["run", "--ticks", "1", "--ai-all", "--player", "EJP"]));
+        assert!(both.unwrap_err().contains("同時に指定できません"));
+        assert!(parse_cli(&svec(&["run", "--ticks", "1", "--player"])).is_err());
 
         let loaded = parse_cli(&svec(&["run", "--load", "s.json", "--ticks", "5"])).unwrap();
         let CliCommand::Run(loaded) = loaded else {

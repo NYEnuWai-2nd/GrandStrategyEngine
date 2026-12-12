@@ -376,6 +376,17 @@ pub enum WorldEvent {
         winner: Option<RealmId>,
         reason: MatchEndReason,
     },
+    /// `SetRealmAi` で Realm の AI 担当が切り替わった (M4a Step 4)。変更なしのときは出さない。
+    RealmAiChanged {
+        realm: RealmId,
+        enabled: bool,
+    },
+    /// AI (`realm` の日次判断) が出したコマンドが検証で拒否された (M4a Step 4)。AI の不具合の目印で、
+    /// 通常は発生しない (テストで 0 件を確認する)。コマンドは捨てられ、状態は変わらない。
+    AiCommandFailed {
+        realm: RealmId,
+        reason: String,
+    },
 }
 
 /// 決着の理由 ([`WorldEvent::MatchEnded`] / [`MatchOutcome`])。
@@ -590,6 +601,8 @@ pub enum CommandError {
     RecruitDisabled,
     #[error("プロヴィンス {province} は国 {realm} が支配していません / province is not controlled by the realm")]
     ProvinceNotControlled { province: ProvinceId, realm: RealmId },
+    #[error("プロヴィンス {province} は国 {realm} の領土ではありません (占領地では編成できません) / province is not owned by the realm (occupied land)")]
+    ProvinceNotOwned { province: ProvinceId, realm: RealmId },
     #[error("プロヴィンス {0} では戦闘中です / a battle is in progress in the province")]
     BattleInProgress(ProvinceId),
     #[error("国 {realm} の資源が足りません (必要 {need} / 保有 {have}) / insufficient stockpile")]

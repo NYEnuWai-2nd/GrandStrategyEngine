@@ -21,6 +21,7 @@
 //! - `setstrength <unit_id> <value>` / `set_strength` (デバッグ: 兵力の設定)
 //! - `recruit <realm_tag> <province_id>` (部隊編成。資源を払う)
 //! - `realms` (問い合わせ: Realm ごとの資源・支配率と決着)
+//! - `ai <realm_tag> <on|off>` / `setai` / `set_ai` (AI 担当の切り替え)
 //!
 //! コマンド名・国タグは大文字小文字を区別しない。
 
@@ -65,6 +66,7 @@ pub enum ConsoleAction {
 /// 正規コマンド名(ソート済み)。補完の第一候補に使う。
 const COMMAND_NAMES: &[&str] = &[
     "adj",
+    "ai",
     "annex",
     "battles",
     "disband",
@@ -89,6 +91,8 @@ const SAME_OWNER: &str = "same_owner";
 /// `setparent <tag> none`: 宗主を外して独立させる。
 const NO_PARENT: &str = "none";
 const PATH_CLEAR: &str = "clear";
+/// `ai <tag> on|off` の値 (補完候補の順)。
+const AI_SWITCHES: [&str; 2] = ["off", "on"];
 
 /// 入力されたコマンド名を正規名へ解決する(大文字小文字は無視)。
 fn canonical_command(name: &str) -> Option<&'static str> {
@@ -112,6 +116,7 @@ fn canonical_command(name: &str) -> Option<&'static str> {
         "setstrength" | "set_strength" => Some("setstrength"),
         "recruit" => Some("recruit"),
         "realms" => Some("realms"),
+        "ai" | "setai" | "set_ai" => Some("ai"),
         _ => None,
     }
 }
@@ -131,7 +136,9 @@ fn arg_kind(command: &str, idx: usize) -> Option<ArgKind> {
         ("setowner", 1) | ("setcontroller", 1) | ("annex", 0 | 1) | ("setparent", 0 | 1) => {
             Some(ArgKind::Realm)
         }
-        ("spawn" | "recruit", 0) | ("war" | "peace", 0 | 1) | ("units", 0) => Some(ArgKind::Realm),
+        ("spawn" | "recruit" | "ai", 0) | ("war" | "peace", 0 | 1) | ("units", 0) => {
+            Some(ArgKind::Realm)
+        }
         ("setcontroller", 0) | ("info", 0) | ("adj", 0) | ("spawn" | "move" | "recruit", 1) => {
             Some(ArgKind::ProvinceId)
         }
@@ -167,6 +174,8 @@ pub fn help_text() -> &'static str {
      \x20   (alias: set_strength)\n\
      \x20 recruit <TAG> <province_id>         部隊を編成 (資源を払う) / recruit a unit\n\
      \x20 realms                              資源・支配率・決着を表示 / list stockpiles & land control\n\
+     \x20 ai <TAG> <on|off>                   AI 担当を切り替え / toggle NPC AI control\n\
+     \x20   (alias: setai, set_ai)\n\
      \n\
      例 / Examples:\n\
      \x20 setowner 6 EJP\n\
@@ -419,6 +428,22 @@ pub fn parse_console_line(world: &World, input: &str) -> Result<ConsoleAction, P
             expect_max(command, &args, 0)?;
             Ok(ConsoleAction::Query(Query::Realms))
         }
+        "ai" => {
+            expect_max(command, &args, 2)?;
+            let realm = realm_arg(world, command, &args, 0, "realm_tag")?;
+            let value = arg(command, &args, 1, "on|off")?;
+            let enabled = match value.to_lowercase().as_str() {
+                "on" | "true" | "1" => true,
+                "off" | "false" | "0" => false,
+                _ => {
+                    return Err(ParseError::UnknownOption {
+                        command: command.to_string(),
+                        option: value.to_string(),
+                    })
+                }
+            };
+            Ok(ConsoleAction::Sim(SimCommand::SetRealmAi { realm, enabled }))
+        }
         "setstrength" => {
             expect_max(command, &args, 2)?;
             let unit = unit_arg(command, &args, world)?;
@@ -475,6 +500,15 @@ pub fn autocomplete_candidates(world: &World, prefix: &str) -> Vec<String> {
 
     let command = canonical_command(&done[0].to_lowercase());
     let base = format!("{} ", done.join(" "));
+    if command == Some("ai") && done.len() == 2 {
+        out.extend(
+            AI_SWITCHES
+                .iter()
+                .filter(|v| v.starts_with(&current_lc))
+                .map(|v| format!("{base}{v}")),
+        );
+        return out;
+    }
     if command == Some("path") {
         let mut names: Vec<String> = Vec::new();
         let province_ids = || id_candidates(world.provinces.iter().map(|p| p.id.0), &current_lc);
@@ -660,7 +694,7 @@ mod tests {
         assert_eq!(
             autocomplete_candidates(&w, ""),
             vec![
-                "adj", "annex", "battles", "disband", "hash", "info", "move", "path", "peace",
+                "adj", "ai", "annex", "battles", "disband", "hash", "info", "move", "path", "peace",
                 "realms", "recruit", "setcontroller", "setowner", "setparent", "setstrength",
                 "spawn", "stop", "units", "war"
             ]
@@ -800,7 +834,7 @@ mod tests {
     #[test]
     fn autocompletes_adj_and_path() {
         let w = sample_world();
-        assert_eq!(autocomplete_candidates(&w, "a"), vec!["adj", "annex"]);
+        assert_eq!(autocomplete_candidates(&w, "a"), vec!["adj", "ai", "annex"]);
         assert_eq!(autocomplete_candidates(&w, "p"), vec!["path", "peace"]);
         assert_eq!(
             autocomplete_candidates(&w, "adj "),
@@ -953,6 +987,39 @@ mod tests {
         for c in ["recruit <TAG> <province_id>", "realms"] {
             assert!(help_text().contains(c), "{c}");
         }
+    }
+
+    #[test]
+    fn parses_and_completes_ai_switch() {
+        let w = sample_world();
+        assert_eq!(
+            parse_console_line(&w, "ai bbb on").unwrap(),
+            sim(SimCommand::SetRealmAi { realm: RealmId(2), enabled: true })
+        );
+        for line in ["setai AAA OFF", "set_ai aaa false", "ai AAA 0"] {
+            assert_eq!(
+                parse_console_line(&w, line).unwrap(),
+                sim(SimCommand::SetRealmAi { realm: RealmId(1), enabled: false }),
+                "{line}"
+            );
+        }
+        assert!(matches!(
+            parse_console_line(&w, "ai AAA maybe"),
+            Err(ParseError::UnknownOption { .. })
+        ));
+        assert!(matches!(parse_console_line(&w, "ai AAA"), Err(ParseError::MissingArgument { .. })));
+        assert!(matches!(
+            parse_console_line(&w, "ai AAA on x"),
+            Err(ParseError::TooManyArguments { .. })
+        ));
+        assert_eq!(
+            parse_console_line(&w, "ai ZZZ on").unwrap_err(),
+            ParseError::UnknownRealmTag("ZZZ".into())
+        );
+        assert_eq!(autocomplete_candidates(&w, "ai c"), vec!["ai CCC"]);
+        assert_eq!(autocomplete_candidates(&w, "ai AAA "), vec!["ai AAA off", "ai AAA on"]);
+        assert_eq!(autocomplete_candidates(&w, "setai AAA on"), vec!["setai AAA on"]);
+        assert!(help_text().contains("ai <TAG> <on|off>"));
     }
 
     #[test]

@@ -152,6 +152,12 @@ impl Console {
         self.log.last()
     }
 
+    /// ログの全行 (古い順)。
+    #[cfg(test)]
+    pub fn log_texts(&self) -> Vec<&str> {
+        self.log.iter().map(|l| l.text.as_str()).collect()
+    }
+
     #[cfg(test)]
     pub fn log_len(&self) -> usize {
         self.log.len()
@@ -520,14 +526,15 @@ fn realm_lines(world: &World) -> Vec<String> {
             Some(p) => format!(" (宗主 {})", tag(p)),
         };
         lines.push(format!(
-            "  {:<5} {} {} {} (日収 {}) 支配 {}{}",
+            "  {:<5} {} {} {} (日収 {}) 支配 {}{}{}",
             r.tag,
             r.name,
             resource,
             world.stockpile(r.id),
             world.daily_income(r.id),
             counts.get(usize::from(r.id.0)).copied().unwrap_or(0),
-            side
+            side,
+            if world.is_ai(r.id) { " [AI]" } else { "" }
         ));
     }
     match (world.match_outcome(), rules.victory_land_ratio) {

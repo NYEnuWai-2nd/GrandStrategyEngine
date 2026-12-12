@@ -300,6 +300,10 @@ pub(crate) fn compute(world: &World) -> u64 {
         h.string("rules.max_days");
         h.u32(v);
     }
+    if let Some(v) = rules.recruit_in_occupied {
+        h.string("rules.recruit_in_occupied");
+        h.u8(u8::from(v));
+    }
     if world.initial_stockpiles.iter().any(Option::is_some) {
         h.string("realms.stockpile");
         h.u64(world.initial_stockpiles.len() as u64);
@@ -318,6 +322,29 @@ pub(crate) fn compute(world: &World) -> u64 {
         h.string(&world.scenario.labels.resource);
     }
 
+    // M4a Step 4: AI の調整値と `realms.json` の `"ai": true` も指定があるときだけ書く。
+    if let Some(v) = rules.ai_declare_war {
+        h.string("rules.ai_declare_war");
+        h.u8(u8::from(v));
+    }
+    for (key, value) in [
+        ("rules.ai_war_strength_ratio", rules.ai_war_strength_ratio),
+        ("rules.ai_attack_ratio", rules.ai_attack_ratio),
+        ("rules.ai_reserve_stockpile", rules.ai_reserve_stockpile),
+    ] {
+        if let Some(v) = value {
+            h.string(key);
+            h.i64(v.raw());
+        }
+    }
+    if world.initial_ai.iter().any(|&ai| ai) {
+        h.string("realms.ai");
+        h.u64(world.initial_ai.len() as u64);
+        for &ai in &world.initial_ai {
+            h.u8(u8::from(ai));
+        }
+    }
+
     h.0
 }
 
@@ -330,7 +357,9 @@ pub(crate) fn compute(world: &World) -> u64 {
 /// (ID 昇順に id・province・attackers・defenders・start_tick)、`next_battle_id` を追記。
 /// v4 (M4a Step 3): v3 に続けて、各 Realm (ID 順、`realms` の件数ぶん) の資源 `stockpile` の raw `i64`、
 /// 決着 `match_outcome` (有無・勝者 (有無と ID)・理由・tick) を追記。
-pub const STATE_HASH_VERSION: u32 = 4;
+/// v5 (M4a Step 4): v4 に続けて、AI 担当の Realm `ai_realms` (昇順の ID 列) と AI の目標の記憶
+/// `ai_orders` (`UnitId` 昇順に unit・target・attack・battle (有無と ID)) を追記。
+pub const STATE_HASH_VERSION: u32 = 5;
 
 fn opt_id(h: &mut Fnv1a, id: Option<u16>) {
     match id {
@@ -431,6 +460,25 @@ pub(crate) fn compute_state(world: &World) -> u64 {
             h.u64(outcome.tick);
         }
         None => h.u8(0),
+    }
+
+    // v5: AI 担当と AI の目標の記憶。
+    h.u64(world.ai_realms().len() as u64);
+    for r in world.ai_realms() {
+        h.u16(r.0);
+    }
+    h.u64(world.ai_orders().len() as u64);
+    for (unit, order) in world.ai_orders() {
+        h.u32(unit.0);
+        h.u16(order.target.0);
+        h.u8(u8::from(order.attack));
+        match order.battle {
+            Some(b) => {
+                h.u8(1);
+                h.u32(b.0);
+            }
+            None => h.u8(0),
+        }
     }
 
     h.0

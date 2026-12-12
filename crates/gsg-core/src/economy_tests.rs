@@ -246,10 +246,40 @@ fn recruit_is_rejected_on_enemy_occupied_puppet_non_land_and_battle_provinces() 
     assert!(matches!(recruit(&mut w, RealmId(9), 1).unwrap_err(), CommandError::UnknownRealm(_)));
     assert_eq!(w.to_save(), before);
 
-    // 占領した側は占領地で編成できる (直接支配しているので)。
-    recruit(&mut w, BBB, 2).unwrap();
-    assert_eq!(w.units().last().unwrap().location, p(2));
-    assert_eq!(w.stockpile(BBB), f(90));
+    // 既定 (`recruit_in_occupied` 省略) では、占領した側も占領地 (所有していない土地) では編成できない。
+    assert!(matches!(
+        recruit(&mut w, BBB, 2).unwrap_err(),
+        CommandError::ProvinceNotOwned { province, realm: BBB } if province == p(2)
+    ));
+    assert_eq!(w.to_save(), before);
+}
+
+#[test]
+fn recruit_in_occupied_allows_recruiting_on_occupied_land_and_is_hashed_only_when_specified() {
+    let setup = |rules: &str| {
+        let mut w = eco(rules, None);
+        war(&mut w, AAA, BBB);
+        set_controller(&mut w, 2, BBB); // P2 は AAA 領だが BBB が占領中
+        w
+    };
+    let base = r#""recruit_cost": 10, "initial_stockpile": 100"#;
+    let default = setup(base);
+    let off = setup(&format!(r#"{base}, "recruit_in_occupied": false"#));
+    let mut on = setup(&format!(r#"{base}, "recruit_in_occupied": true"#));
+    assert!(!default.scenario.rules.recruit_in_occupied());
+    assert_ne!(default.data_hash(), off.data_hash(), "指定したときだけ data_hash に入る");
+    assert_ne!(off.data_hash(), on.data_hash());
+    assert!(matches!(off.check_recruit(BBB, p(2)), Err(CommandError::ProvinceNotOwned { .. })));
+
+    // 有効なら占領地で編成できる。支配していない土地 (所有していても敵が占領中) は従来どおり拒否。
+    recruit(&mut on, BBB, 2).unwrap();
+    assert_eq!(on.units().last().unwrap().location, p(2));
+    assert_eq!(on.stockpile(BBB), f(90));
+    assert!(matches!(
+        on.check_recruit(AAA, p(2)),
+        Err(CommandError::ProvinceNotControlled { realm: AAA, .. })
+    ));
+    on.check_recruit(AAA, p(1)).unwrap();
 }
 
 // ---- 勝敗 ----

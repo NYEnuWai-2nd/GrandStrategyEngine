@@ -78,6 +78,13 @@ pub enum SimCommand {
         owner: RealmId,
         province: ProvinceId,
     },
+    /// M4a Step 4: Realm の AI 担当を切り替える (`{"kind":"set_realm_ai","realm":2,"enabled":true}`)。
+    /// 外部コマンドなのでリプレイに記録される (AI 自身のコマンドは記録しない)。日次処理で評価されるのは
+    /// AI 担当の **最上位** Realm で、その陣営のうち AI 担当の Realm のユニットを動かす。
+    SetRealmAi {
+        realm: RealmId,
+        enabled: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,6 +166,9 @@ impl World {
             }
             SimCommand::RecruitUnit { owner, province } => {
                 Self::wrap(self.cmd_recruit_unit(owner, province))
+            }
+            SimCommand::SetRealmAi { realm, enabled } => {
+                Self::wrap(self.cmd_set_realm_ai(realm, enabled))
             }
         }
     }

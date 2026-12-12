@@ -3,7 +3,8 @@
 //! # 保存する範囲
 //! **動的状態だけ** を保存する: `tick`・PRNG の内部状態・`states[].owner`・`provinces[].controller`・
 //! `realms[].parent`・ユニット (兵力・移動を含む)・`next_unit_id`・戦争・戦闘・`next_battle_id`・
-//! 各 Realm の資源 (`realms[].stockpile`)・決着 (`match_outcome`。v2 で追加)。
+//! 各 Realm の資源 (`realms[].stockpile`)・決着 (`match_outcome`。v2 で追加)・AI 担当 (`ai_realms`)・
+//! AI の目標の記憶 (`ai_orders`。v3 で追加)。
 //! マップ・画素・名前・色・ルールなどの静的データは含めず、ロード先の `World` (同じアセットから
 //! 読み込んだもの) のものを使う。アセットが同じであることは `data_hash` で照合する
 //! (`World::data_hash` は所有・占領・宗主も含みプレイ中に変わるので、ロード時に控えた
@@ -19,8 +20,8 @@
 //!
 //! ```json
 //! {
-//!   "save_format_version": 2,
-//!   "state_hash_version": 4,
+//!   "save_format_version": 3,
+//!   "state_hash_version": 5,
 //!   "data_hash": "0x1234abcd5678ef90",
 //!   "expected_state_hash": "0x0fedcba987654321",
 //!   "tick": 60,
@@ -34,7 +35,9 @@
 //!   "wars": [[1, 2]],
 //!   "battles": [{ "id": 1, "province": 27, "attackers": [1], "defenders": [4], "start_tick": 47 }],
 //!   "next_battle_id": 2,
-//!   "match_outcome": null
+//!   "match_outcome": null,
+//!   "ai_realms": [2, 3],
+//!   "ai_orders": [{ "unit": 4, "target": 27, "attack": true, "battle": null }]
 //! }
 //! ```
 //!
@@ -43,6 +46,7 @@
 //!
 //! ```text
 //! v1 → v2 (M4a Step 3): realms[].stockpile と match_outcome を追加
+//! v2 → v3 (M4a Step 4): ai_realms と ai_orders を追加
 //! ```
 
 use std::collections::BTreeSet;
@@ -50,6 +54,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::ai::AiOrder;
 use crate::data_hash::STATE_HASH_VERSION;
 use crate::fixed::Fixed;
 use crate::replay::{format_hash, hex_u64};
@@ -62,7 +67,8 @@ use crate::world::World;
 
 /// 現行のセーブ形式。
 /// v1: M4a Step 1。v2: M4a Step 3 (`realms[].stockpile` と `match_outcome`)。
-pub const SAVE_FORMAT_VERSION: u32 = 2;
+/// v3: M4a Step 4 (`ai_realms` と `ai_orders`)。
+pub const SAVE_FORMAT_VERSION: u32 = 3;
 
 /// `[u64; 4]` (PRNG の状態語) を `"0x..."` 文字列 4 個の配列で (de)serialize する serde 補助。
 mod hex_u64_array4 {
@@ -154,6 +160,16 @@ pub struct SavedBattle {
     pub start_tick: u64,
 }
 
+/// AI の目標の記憶 1 件 ([`AiOrder`] と `UnitId`)。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedAiOrder {
+    pub unit: UnitId,
+    pub target: ProvinceId,
+    pub attack: bool,
+    pub battle: Option<BattleId>,
+}
+
 /// セーブデータ。`World` の動的状態だけを持つ (モジュール説明を参照)。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -188,6 +204,10 @@ pub struct WorldSave {
     pub next_battle_id: u32,
     /// 決着 (未決着は `null`)。
     pub match_outcome: Option<MatchOutcome>,
+    /// AI が担当する Realm (ID 昇順)。
+    pub ai_realms: Vec<RealmId>,
+    /// AI の目標の記憶 (`unit` 昇順)。
+    pub ai_orders: Vec<SavedAiOrder>,
 }
 
 /// [`World::apply_save`] の失敗。どの失敗でも `World` は変更されない。
@@ -296,6 +316,17 @@ impl World {
                 .collect(),
             next_battle_id: self.next_battle_id,
             match_outcome: self.match_outcome,
+            ai_realms: self.ai_realms.iter().copied().collect(),
+            ai_orders: self
+                .ai_orders
+                .iter()
+                .map(|(&unit, o)| SavedAiOrder {
+                    unit,
+                    target: o.target,
+                    attack: o.attack,
+                    battle: o.battle,
+                })
+                .collect(),
         }
     }
 
@@ -481,6 +512,37 @@ impl World {
             })
             .collect();
         self.next_battle_id = save.next_battle_id;
+
+        let mut ai_realms = BTreeSet::new();
+        for (i, &r) in save.ai_realms.iter().enumerate() {
+            if r.0 == 0 || !realm_ok(r) {
+                return invalid(format!("ai_realms[{i}] {r} は不正な Realm です"));
+            }
+            if ai_realms.last().is_some_and(|&prev| prev >= r) {
+                return invalid(format!("ai_realms[{i}] {r} が昇順でない (または重複している) です"));
+            }
+            ai_realms.insert(r);
+        }
+        self.ai_realms = ai_realms;
+        self.ai_orders.clear();
+        let mut prev_order: Option<UnitId> = None;
+        for (i, o) in save.ai_orders.iter().enumerate() {
+            if prev_order.is_some_and(|p| p >= o.unit) {
+                return invalid(format!(
+                    "ai_orders[{i}].unit {} が昇順でない (または重複している) です",
+                    o.unit
+                ));
+            }
+            prev_order = Some(o.unit);
+            self.ai_orders.insert(
+                o.unit,
+                AiOrder {
+                    target: o.target,
+                    attack: o.attack,
+                    battle: o.battle,
+                },
+            );
+        }
         Ok(())
     }
 
@@ -601,6 +663,23 @@ impl World {
                         "戦争 ({a}, {b}) の {r} は最上位 Realm ではありません (宗主がいます)"
                     ));
                 }
+            }
+        }
+
+        // AI の目標の記憶は、解散・壊滅したユニットの分が次の日次処理まで残りうるので、ユニットの
+        // 存在は問わない (ID 範囲と行き先・戦闘 ID の範囲だけ検査する)。
+        for (unit, o) in &self.ai_orders {
+            if unit.0 == 0 || unit.0 >= self.next_unit_id {
+                return invalid(format!("ai_orders のユニット {unit} が範囲 1..{} の外です", self.next_unit_id));
+            }
+            if !land(o.target) {
+                return invalid(format!(
+                    "ai_orders のユニット {unit} の行き先 {} は存在しないか陸地ではありません",
+                    o.target
+                ));
+            }
+            if o.battle.is_some_and(|b| b.0 == 0 || b.0 >= self.next_battle_id) {
+                return invalid(format!("ai_orders のユニット {unit} の戦闘 ID が範囲外です"));
             }
         }
 

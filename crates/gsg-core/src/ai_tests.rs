@@ -1,0 +1,911 @@
+//! `ai.rs` (決定論 NPC AI) の単体テスト。
+//!
+//! 帯状マップ (`units_tests.rs`):
+//! ```text
+//! P1 P2 P3 | P4 P5 P6 | P7 | P8   (AAA | BBB | CCC | DDD、陸 8。P9 海、P10 通行不可 (BBB 領))
+//! ```
+//! と、日本地図 (`assets/` を一時ディレクトリへ写してルールだけ足したもの。`assets/` 自体は変えない)。
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use super::{decide_daily, unit_needs_orders, AiOrder};
+use crate::command::SimCommand;
+use crate::fixed::Fixed;
+use crate::replay::{ReplayLog, ReplayRecorder};
+use crate::save::{SaveError, WorldSave};
+use crate::test_support::assert_save_load_trajectory_eq;
+use crate::types::{BattleId, CommandError, LoadError, RealmId, UnitId, WorldEvent};
+use crate::units::tests::{apply, mv, p, spawn, war, write_strip, AAA, BBB, CCC, DDD};
+use crate::world::World;
+use crate::STATE_HASH_VERSION;
+
+const DAY: u64 = 24;
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// 資源・編成・勝敗のルール (日本地図の対局用)。
+const MATCH_RULES: &str = r#""initial_stockpile": 100, "max_stockpile": 1000,
+    "base_daily_income": 2, "province_daily_income": 1, "reinforce_cost_per_strength": "0.2",
+    "recruit_cost": 60, "recruit_initial_strength": 60,
+    "victory_land_ratio": "0.75", "max_days": 720, "ai_declare_war": true"#;
+
+/// 日本地図 (`assets/`) を一時ディレクトリへ写し、`scenario.json` の `rules` を差し替える。
+fn japan_with_rules(rules: &str, seed: u64) -> World {
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir: PathBuf =
+        std::env::temp_dir().join(format!("gsg_ai_test_{}_{}", std::process::id(), n));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::create_dir_all(dir.join("map")).unwrap();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    for f in ["realms.json", "states.json", "provinces.json", "adjacencies.json", "units.json"] {
+        std::fs::copy(src.join("data").join(f), dir.join("data").join(f)).unwrap();
+    }
+    std::fs::copy(src.join("map/japan_provinces.png"), dir.join("map/japan_provinces.png")).unwrap();
+    std::fs::write(
+        dir.join("data/scenario.json"),
+        format!(r#"{{ "seed": {seed}, "rules": {{ {rules} }} }}"#),
+    )
+    .unwrap();
+    World::load_from_dir(dir).unwrap()
+}
+
+/// 帯状マップに `rules` を足したもの (`unit_speed` は 500)。
+fn strip_with(rules: &str, units: Option<&str>) -> World {
+    let scenario = format!(
+        r#"{{ "rules": {{ "unit_speed": 500 {}{} }} }}"#,
+        if rules.is_empty() { "" } else { "," },
+        rules
+    );
+    World::load_from_dir(write_strip(Some(&scenario), units)).unwrap()
+}
+
+fn set_ai(w: &mut World, realm: RealmId, enabled: bool) -> Vec<WorldEvent> {
+    apply(w, SimCommand::SetRealmAi { realm, enabled })
+}
+
+fn all_ai(w: &mut World) {
+    let realms: Vec<RealmId> = w.realms.iter().skip(1).map(|r| r.id).collect();
+    for r in realms {
+        set_ai(w, r, true);
+    }
+}
+
+fn steps(w: &mut World, n: u64) -> Vec<WorldEvent> {
+    let mut events = Vec::new();
+    for _ in 0..n {
+        events.extend(w.step());
+    }
+    events
+}
+
+fn failures(events: &[WorldEvent]) -> Vec<&WorldEvent> {
+    events
+        .iter()
+        .filter(|e| matches!(e, WorldEvent::AiCommandFailed { .. }))
+        .collect()
+}
+
+fn count(events: &[WorldEvent], pred: impl Fn(&WorldEvent) -> bool) -> usize {
+    events.iter().filter(|e| pred(e)).count()
+}
+
+fn order_of(w: &World, unit: UnitId) -> Option<AiOrder> {
+    w.ai_orders().get(&unit).copied()
+}
+
+// ---- SetRealmAi・初期指定・ルール ----
+
+#[test]
+fn set_realm_ai_toggles_reports_and_rejects_reserved_or_unknown_realms() {
+    let mut w = strip_with("", None);
+    assert!(w.ai_realms().is_empty(), "既定では AI 担当なし");
+    let r = w
+        .apply_command(SimCommand::SetRealmAi { realm: BBB, enabled: true })
+        .unwrap();
+    assert_eq!(r.events, vec![WorldEvent::RealmAiChanged { realm: BBB, enabled: true }]);
+    assert!(r.message.contains("AI 担当"), "{}", r.message);
+    assert!(w.is_ai(BBB) && !w.is_ai(AAA));
+    // 同じ指定は変更なし (イベントなし)。
+    assert!(set_ai(&mut w, BBB, true).is_empty());
+    assert!(matches!(
+        w.apply_command(SimCommand::SetRealmAi { realm: RealmId(0), enabled: true }),
+        Err(CommandError::ReservedRealm)
+    ));
+    assert!(matches!(
+        w.apply_command(SimCommand::SetRealmAi { realm: RealmId(9), enabled: true }),
+        Err(CommandError::UnknownRealm(_))
+    ));
+    assert_eq!(
+        set_ai(&mut w, BBB, false),
+        vec![WorldEvent::RealmAiChanged { realm: BBB, enabled: false }]
+    );
+    assert!(w.ai_realms().is_empty());
+
+    // リプレイ用の JSON 表現。
+    let json = serde_json::to_string(&SimCommand::SetRealmAi { realm: BBB, enabled: true }).unwrap();
+    assert_eq!(json, r#"{"kind":"set_realm_ai","realm":2,"enabled":true}"#);
+}
+
+#[test]
+fn disabling_ai_forgets_the_orders_of_that_realms_units() {
+    let mut w = strip_with("", None);
+    let u = spawn(&mut w, AAA, 1);
+    set_ai(&mut w, AAA, true);
+    war(&mut w, AAA, BBB);
+    steps(&mut w, DAY);
+    assert!(order_of(&w, u).is_some(), "AI が移動命令を出して記憶している");
+    set_ai(&mut w, AAA, false);
+    assert!(order_of(&w, u).is_none());
+    assert!(w.unit(u).unwrap().movement.is_some(), "移動自体は続く");
+}
+
+#[test]
+fn realms_json_ai_flag_sets_initial_ai_realms_and_is_hashed_only_when_true() {
+    let realms = |ai_bbb: &str| {
+        format!(
+            r#"[{{"tag":"AAA","name":"Alpha","color":[200,0,0]}},
+                {{"tag":"BBB","name":"Beta","color":[0,200,0]{ai_bbb}}},
+                {{"tag":"CCC","name":"Gamma","color":[0,0,200]}},
+                {{"tag":"DDD","name":"Delta","color":[200,200,0]}}]"#
+        )
+    };
+    let load = |ai_bbb: &str| {
+        let dir = write_strip(None, None);
+        std::fs::write(dir.join("data/realms.json"), realms(ai_bbb)).unwrap();
+        World::load_from_dir(dir).unwrap()
+    };
+    let plain = load("");
+    let explicit_false = load(r#","ai":false"#);
+    let with_ai = load(r#","ai":true"#);
+    assert!(plain.ai_realms().is_empty() && explicit_false.ai_realms().is_empty());
+    assert_eq!(with_ai.ai_realms().iter().copied().collect::<Vec<_>>(), vec![BBB]);
+    assert_eq!(plain.data_hash(), explicit_false.data_hash());
+    assert_ne!(plain.data_hash(), with_ai.data_hash());
+    assert_ne!(plain.state_hash(), with_ai.state_hash(), "ai_realms は state_hash の対象");
+
+    // リロードで初期指定に戻る (ユニット・戦争と同じく新しいデータの初期状態)。
+    let mut reloaded = with_ai.clone();
+    set_ai(&mut reloaded, AAA, true);
+    let dir = write_strip(None, None);
+    std::fs::write(dir.join("data/realms.json"), realms(r#","ai":true"#)).unwrap();
+    reloaded.reload_from_dir(dir).unwrap();
+    assert_eq!(reloaded.ai_realms().iter().copied().collect::<Vec<_>>(), vec![BBB]);
+}
+
+#[test]
+fn ai_rules_are_validated_and_part_of_data_hash_only_when_specified() {
+    let base = strip_with("", None);
+    for rules in [
+        r#""ai_declare_war": true"#,
+        r#""ai_declare_war": false"#,
+        r#""ai_war_strength_ratio": 2"#,
+        r#""ai_attack_ratio": "1.5""#,
+        r#""ai_reserve_stockpile": 30"#,
+    ] {
+        assert_ne!(strip_with(rules, None).data_hash(), base.data_hash(), "{rules}");
+    }
+    for (rules, key) in [
+        (r#""ai_war_strength_ratio": 0"#, "ai_war_strength_ratio"),
+        (r#""ai_attack_ratio": -1"#, "ai_attack_ratio"),
+        (r#""ai_reserve_stockpile": -1"#, "ai_reserve_stockpile"),
+    ] {
+        let scenario = format!(r#"{{ "rules": {{ {rules} }} }}"#);
+        let err = World::load_from_dir(write_strip(Some(&scenario), None)).unwrap_err();
+        assert!(matches!(err, LoadError::InvalidRule { key: k, .. } if k == key), "{err}");
+    }
+}
+
+#[test]
+fn ai_state_is_part_of_state_hash() {
+    let base = strip_with("", None);
+    let mut ai = base.clone();
+    set_ai(&mut ai, CCC, true);
+    assert_ne!(base.state_hash(), ai.state_hash());
+    let mut ordered = ai.clone();
+    ordered.ai_orders.insert(UnitId(1), AiOrder { target: p(2), attack: false, battle: None });
+    assert_ne!(ai.state_hash(), ordered.state_hash());
+    let mut attack = ai.clone();
+    attack.ai_orders.insert(UnitId(1), AiOrder { target: p(2), attack: true, battle: None });
+    assert_ne!(ordered.state_hash(), attack.state_hash());
+    // ハッシュ対象を増やしたので版も上がっている (値は定数参照のみで書く)。
+    assert_eq!(ai.to_save().state_hash_version, STATE_HASH_VERSION);
+}
+
+// ---- 目標が無効になる条件 ----
+
+#[test]
+fn idle_units_need_orders_but_battle_defenders_hold_their_ground() {
+    let mut w = strip_with("", None);
+    let a = spawn(&mut w, AAA, 3);
+    let b = spawn(&mut w, BBB, 4);
+    assert!(unit_needs_orders(&w, a), "止まっているユニット");
+    assert!(!unit_needs_orders(&w, UnitId(99)), "存在しないユニット");
+    war(&mut w, AAA, BBB);
+    mv(&mut w, a, 4).unwrap();
+    steps(&mut w, 3); // P3 → P4 の辺コストに達して戦闘開始
+    assert!(w.attacking_battle(a).is_some() && w.defending_battle(b).is_some());
+    assert!(!unit_needs_orders(&w, b), "戦闘の防御側は動かさない");
+    assert!(!unit_needs_orders(&w, a), "記憶のない移動 (プレイヤーの命令) は維持する");
+}
+
+#[test]
+fn moving_units_are_re_decided_only_when_their_target_became_invalid() {
+    let mut w = strip_with("", None);
+    let a = spawn(&mut w, AAA, 3);
+    war(&mut w, AAA, BBB);
+    mv(&mut w, a, 5).unwrap();
+    let attack = AiOrder { target: p(5), attack: true, battle: None };
+    w.ai_orders.insert(a, attack);
+    assert!(!unit_needs_orders(&w, a), "有効な攻撃目標");
+    // `decide_daily` が新しい命令を出すか (= 再判断されたか)。
+    let re_decided = |w: &World, unit: UnitId| {
+        decide_daily(w, AAA).iter().any(|c| {
+            matches!(c, SimCommand::MoveUnit { unit: u, .. } | SimCommand::StopUnit { unit: u } if *u == unit)
+        })
+    };
+    assert!(!re_decided(&w, a), "有効な目標の移動中のユニットには命令を出さない");
+
+    // 行き先が自陣営の支配になった (占領済み)。
+    let mut captured = w.clone();
+    apply(&mut captured, SimCommand::SetController { province: p(5), realm: AAA });
+    assert!(unit_needs_orders(&captured, a));
+    assert!(re_decided(&captured, a));
+    // 記憶が攻撃でなければ、自陣営の支配地への移動は有効のまま。
+    let mut garrison = captured.clone();
+    garrison.ai_orders.insert(a, AiOrder { attack: false, ..attack });
+    assert!(!unit_needs_orders(&garrison, a));
+    // 記憶の行き先が今の経路の終点と違う (AI 以外が出し直した) なら記憶は使わない。
+    let mut other = captured.clone();
+    other.ai_orders.insert(a, AiOrder { target: p(6), ..attack });
+    assert!(!unit_needs_orders(&other, a));
+
+    // 行き先に入れなくなった (講和)。講和で移動は取り消されるので、取り消されない位置で確認する。
+    let mut peace = w.clone();
+    let home = spawn(&mut peace, AAA, 1);
+    mv(&mut peace, home, 5).unwrap();
+    peace.ai_orders.insert(home, attack);
+    apply(&mut peace, SimCommand::MakePeace { a: AAA, b: BBB });
+    assert!(peace.unit(home).unwrap().movement.is_some(), "自領内なので移動は残る");
+    assert!(unit_needs_orders(&peace, home), "can_enter が偽");
+    assert!(re_decided(&peace, home));
+
+    // 向かっていた戦闘が終わり、行き先がもう敵地でない。
+    let mut ended = w.clone();
+    let reinforce = spawn(&mut ended, AAA, 1);
+    mv(&mut ended, reinforce, 3).unwrap();
+    let to_battle = AiOrder { target: p(3), attack: false, battle: Some(BattleId(42)) };
+    ended.ai_orders.insert(reinforce, to_battle);
+    assert!(unit_needs_orders(&ended, reinforce), "戦闘 42 は無く、P3 は自領");
+    assert!(re_decided(&ended, reinforce));
+    // 行き先がまだ敵地なら (攻撃の続き) 有効のまま。
+    ended.ai_orders.insert(a, AiOrder { battle: Some(BattleId(42)), ..attack });
+    assert!(!unit_needs_orders(&ended, a));
+
+    // 移動の取り消し・停止 (`StopUnit`) → 止まっているので再判断。
+    let mut stopped = w.clone();
+    apply(&mut stopped, SimCommand::StopUnit { unit: a });
+    assert!(unit_needs_orders(&stopped, a));
+}
+
+#[test]
+fn blocked_and_retreated_units_are_re_decided() {
+    // 中立国 CCC 領 (P7) を通る経路が、途中で入れなくなって止められる (`UnitMoveBlocked`)。
+    let mut w = strip_with("", None);
+    let u = spawn(&mut w, BBB, 6);
+    war(&mut w, BBB, CCC);
+    mv(&mut w, u, 7).unwrap();
+    w.ai_orders.insert(u, AiOrder { target: p(7), attack: true, battle: None });
+    apply(&mut w, SimCommand::MakePeace { a: BBB, b: CCC });
+    // P6 は自領なので移動は残るが、行き先 P7 には入れない。
+    assert!(unit_needs_orders(&w, u));
+    let events = steps(&mut w, 4);
+    assert!(events.iter().any(|e| matches!(e, WorldEvent::UnitMoveBlocked { unit, .. } if *unit == u)));
+    assert!(w.unit(u).unwrap().movement.is_none() && unit_needs_orders(&w, u));
+
+    // 退却した攻撃側は移動が取り消されて止まる。
+    let mut w = strip_with(r#""retreat_threshold": "0.9""#, None);
+    let a = spawn(&mut w, AAA, 3);
+    spawn(&mut w, BBB, 4);
+    war(&mut w, AAA, BBB);
+    mv(&mut w, a, 4).unwrap();
+    w.ai_orders.insert(a, AiOrder { target: p(4), attack: true, battle: None });
+    let events = steps(&mut w, 40);
+    assert!(events.iter().any(|e| matches!(e, WorldEvent::UnitRetreated { unit, .. } if *unit == a)));
+    assert!(unit_needs_orders(&w, a));
+}
+
+#[test]
+fn units_with_valid_targets_are_not_re_ordered_on_the_next_day() {
+    // AAA (AI) の 2 部隊が BBB 領へ向かう。翌日の判断で、目標が有効な移動中のユニットに命令は出ない。
+    let mut w = World::load_from_dir(write_strip(Some(r#"{ "rules": { "unit_speed": 100 } }"#), None)).unwrap();
+    let a1 = spawn(&mut w, AAA, 1);
+    let a2 = spawn(&mut w, AAA, 2);
+    set_ai(&mut w, AAA, true);
+    war(&mut w, AAA, BBB);
+    let day1 = steps(&mut w, DAY);
+    let ordered = |events: &[WorldEvent], u: UnitId| {
+        events
+            .iter()
+            .any(|e| matches!(e, WorldEvent::UnitMoveOrdered { unit, .. } if *unit == u))
+    };
+    assert!(ordered(&day1, a1) && ordered(&day1, a2), "{day1:?}");
+    assert!(failures(&day1).is_empty());
+    let moving: Vec<UnitId> = [a1, a2]
+        .into_iter()
+        .filter(|&u| w.unit(u).unwrap().movement.is_some() && !unit_needs_orders(&w, u))
+        .collect();
+    assert!(!moving.is_empty(), "目標が有効なまま移動中のユニットがいる");
+    let day2 = steps(&mut w, DAY);
+    for u in moving {
+        if !day2.iter().any(|e| matches!(e, WorldEvent::UnitArrived { unit, .. } | WorldEvent::UnitMoveBlocked { unit, .. } if *unit == u)) {
+            assert!(!ordered(&day2, u), "ユニット {u} は経路を維持する: {day2:?}");
+        }
+    }
+}
+
+// ---- 判断の中身 ----
+
+#[test]
+fn ai_attacks_an_adjacent_empty_enemy_province_and_captures_it() {
+    let mut w = strip_with("", None);
+    let a = spawn(&mut w, AAA, 3);
+    set_ai(&mut w, AAA, true);
+    war(&mut w, AAA, BBB);
+    let cmds = decide_daily(&w, AAA);
+    assert_eq!(cmds, vec![SimCommand::MoveUnit { unit: a, to: p(4) }]);
+    let events = steps(&mut w, DAY);
+    assert!(failures(&events).is_empty());
+    assert_eq!(order_of(&w, a), Some(AiOrder { target: p(4), attack: true, battle: None }));
+    let events = steps(&mut w, 2 * DAY);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        WorldEvent::ProvinceControllerChanged { province, new_controller, .. }
+            if *province == p(4) && *new_controller == AAA
+    )));
+}
+
+#[test]
+fn ai_without_targets_or_units_does_nothing_and_non_top_realms_are_not_evaluated() {
+    let mut w = strip_with("", None);
+    assert!(decide_daily(&w, AAA).is_empty(), "ユニットも資源もない");
+    let a = spawn(&mut w, AAA, 1);
+    // 平時: 他陣営との国境 (P3) へ集結する。
+    assert_eq!(decide_daily(&w, AAA), vec![SimCommand::MoveUnit { unit: a, to: p(3) }]);
+    // 傀儡は評価しない (宗主 BBB の陣営として判断される)。
+    apply(&mut w, SimCommand::SetParent { realm: AAA, parent: Some(BBB) });
+    assert!(decide_daily(&w, AAA).is_empty());
+    assert!(decide_daily(&w, RealmId(0)).is_empty());
+    assert!(decide_daily(&w, RealmId(99)).is_empty());
+}
+
+#[test]
+fn top_realm_moves_ai_puppet_units_but_not_non_ai_puppet_units() {
+    let mut w = strip_with("", None);
+    apply(&mut w, SimCommand::SetParent { realm: AAA, parent: Some(BBB) });
+    let puppet_unit = spawn(&mut w, AAA, 1);
+    set_ai(&mut w, BBB, true);
+    war(&mut w, BBB, CCC);
+    let cmds = decide_daily(&w, BBB);
+    assert!(
+        !cmds.iter().any(|c| matches!(c, SimCommand::MoveUnit { unit, .. } if *unit == puppet_unit)),
+        "AI 担当でない傀儡のユニットは動かさない: {cmds:?}"
+    );
+    set_ai(&mut w, AAA, true);
+    let cmds = decide_daily(&w, BBB);
+    assert!(
+        cmds.iter().any(|c| matches!(c, SimCommand::MoveUnit { unit, .. } if *unit == puppet_unit)),
+        "{cmds:?}"
+    );
+}
+
+#[test]
+fn ai_defends_a_threatened_border_before_garrisoning_a_quiet_one() {
+    // AAA (AI) は P1..P3、BBB の大軍が P4 にいる。AAA の部隊は P3 (BBB と接する) を守りに行く。
+    let mut w = strip_with("", None);
+    let a = spawn(&mut w, AAA, 1);
+    spawn(&mut w, BBB, 4);
+    war(&mut w, AAA, BBB);
+    assert_eq!(decide_daily(&w, AAA), vec![SimCommand::MoveUnit { unit: a, to: p(3) }]);
+}
+
+#[test]
+fn ai_does_not_attack_without_a_chance_and_reinforces_its_own_attack() {
+    // BBB の P4 に 3 部隊。AAA の 1 部隊 (兵力 100) では 300 × 1.2 に届かないので攻撃しない。
+    let mut w = strip_with("", None);
+    let a = spawn(&mut w, AAA, 2);
+    for _ in 0..3 {
+        spawn(&mut w, BBB, 4);
+    }
+    war(&mut w, AAA, BBB);
+    let cmds = decide_daily(&w, AAA);
+    assert!(!cmds.contains(&SimCommand::MoveUnit { unit: a, to: p(4) }), "{cmds:?}");
+
+    // 既に始まっている攻撃戦闘へは増援する。
+    let mut w = strip_with("", None);
+    let attacker = spawn(&mut w, AAA, 3);
+    let reserve = spawn(&mut w, AAA, 1);
+    spawn(&mut w, BBB, 4);
+    war(&mut w, AAA, BBB);
+    mv(&mut w, attacker, 4).unwrap();
+    steps(&mut w, 3);
+    assert!(w.attacking_battle(attacker).is_some());
+    let cmds = decide_daily(&w, AAA);
+    assert!(cmds.contains(&SimCommand::MoveUnit { unit: reserve, to: p(4) }), "{cmds:?}");
+}
+
+#[test]
+fn ai_recruits_once_a_day_near_the_front_keeping_the_reserve() {
+    let rules = r#""initial_stockpile": 100, "recruit_cost": 40, "ai_reserve_stockpile": 30"#;
+    let mut w = strip_with(rules, None);
+    // 平時の前線 = 他陣営と接する P3。直接支配する P1..P3 のうち P3 が最も前線に近い。
+    assert_eq!(
+        decide_daily(&w, AAA),
+        vec![SimCommand::RecruitUnit { owner: AAA, province: p(3) }]
+    );
+    // 敵ユニットが隣接する土地は安全でないので避ける (P2 が次に近い)。
+    let mut threatened = w.clone();
+    war(&mut threatened, AAA, BBB);
+    spawn(&mut threatened, BBB, 4);
+    let cmds = decide_daily(&threatened, AAA);
+    assert_eq!(cmds.first(), Some(&SimCommand::RecruitUnit { owner: AAA, province: p(2) }));
+
+    set_ai(&mut w, AAA, true);
+    let events = steps(&mut w, DAY);
+    assert_eq!(count(&events, |e| matches!(e, WorldEvent::UnitRecruited { .. })), 1, "1 日 1 部隊まで");
+    assert_eq!(w.stockpile(AAA), Fixed::from_int(60));
+    // 60 - 40 = 20 < 予備 30 なので、もう編成しない。
+    let events = steps(&mut w, DAY);
+    assert_eq!(count(&events, |e| matches!(e, WorldEvent::UnitRecruited { .. })), 0);
+    assert!(failures(&events).is_empty());
+
+    // 資源の仕組みが無効なら編成しない。
+    assert!(decide_daily(&strip_with("", None), AAA).is_empty());
+}
+
+#[test]
+fn ai_declares_war_only_when_enabled_and_strong_enough_on_the_weakest_neighbor() {
+    // BBB (P4..P6) の隣は AAA (P1..P3) と CCC (P7)。
+    let setup = |rules: &str, aaa: usize, ccc: usize| {
+        let mut w = strip_with(rules, None);
+        spawn(&mut w, BBB, 5);
+        spawn(&mut w, BBB, 5);
+        for _ in 0..aaa {
+            spawn(&mut w, AAA, 1);
+        }
+        for _ in 0..ccc {
+            spawn(&mut w, CCC, 7);
+        }
+        w
+    };
+    let declared = |w: &World| {
+        decide_daily(w, BBB)
+            .into_iter()
+            .find(|c| matches!(c, SimCommand::DeclareWar { .. }))
+    };
+    // 無効 (既定) なら宣戦しない。
+    assert_eq!(declared(&setup("", 0, 1)), None);
+    // 200 >= 100 × 1.5: 総兵力の小さい方 (AAA 0) を選ぶ。同じ兵力なら ID の小さい方。
+    let on = r#""ai_declare_war": true"#;
+    assert_eq!(declared(&setup(on, 0, 1)), Some(SimCommand::DeclareWar { a: BBB, b: AAA }));
+    assert_eq!(declared(&setup(on, 1, 0)), Some(SimCommand::DeclareWar { a: BBB, b: CCC }));
+    assert_eq!(declared(&setup(on, 1, 1)), Some(SimCommand::DeclareWar { a: BBB, b: AAA }));
+    // 200 < 200 × 1.5 なので宣戦しない。閾値を下げれば宣戦する。
+    assert_eq!(declared(&setup(on, 2, 2)), None);
+    let low = r#""ai_declare_war": true, "ai_war_strength_ratio": 1"#;
+    assert_eq!(declared(&setup(low, 2, 2)), Some(SimCommand::DeclareWar { a: BBB, b: AAA }));
+    // 戦線 (敵と接する土地) があれば新たに宣戦しない (総力戦: 講和もしない)。
+    let mut at_war = setup(on, 0, 0);
+    war(&mut at_war, BBB, CCC);
+    assert_eq!(declared(&at_war), None);
+    // 隣接していない DDD には宣戦しない。DDD と戦争中でも戦線が無いので、隣の AAA に宣戦する。
+    let mut far_war = setup(on, 0, 0);
+    war(&mut far_war, BBB, DDD);
+    assert_eq!(declared(&far_war), Some(SimCommand::DeclareWar { a: BBB, b: AAA }));
+
+    // 宣戦した日の部隊運用は、宣戦した相手を敵として判断する (コマンドは宣戦が先)。
+    let w = setup(on, 0, 1);
+    let cmds = decide_daily(&w, BBB);
+    assert_eq!(cmds[0], SimCommand::DeclareWar { a: BBB, b: AAA });
+    assert!(cmds.iter().any(|c| matches!(c, SimCommand::MoveUnit { to, .. } if *to == p(3))), "{cmds:?}");
+    let mut w = w;
+    set_ai(&mut w, BBB, true);
+    let events = steps(&mut w, DAY);
+    assert!(failures(&events).is_empty(), "{events:?}");
+    assert!(w.at_war(BBB, AAA));
+}
+
+/// AAA と BBB が戦争中で、BBB の陸地 (P4..P6) をすべて AAA が占領した帯状マップ (BBB は滅んだ陣営)。
+fn strip_with_destroyed_bbb(rules: &str) -> World {
+    let mut w = strip_with(rules, None);
+    war(&mut w, AAA, BBB);
+    for prov in 4..=6 {
+        apply(&mut w, SimCommand::SetController { province: p(prov), realm: AAA });
+    }
+    w
+}
+
+#[test]
+fn destroyed_enemies_are_inactive_so_the_ai_declares_on_the_next_neighbor() {
+    // 陸地もユニットも無い BBB との戦争は残っているが、AAA は「戦争中」で止まらず隣の CCC (P7) に宣戦する。
+    let mut w = strip_with_destroyed_bbb(r#""ai_declare_war": true"#);
+    let a = spawn(&mut w, AAA, 1);
+    let cmds = decide_daily(&w, AAA);
+    assert_eq!(cmds[0], SimCommand::DeclareWar { a: AAA, b: CCC }, "{cmds:?}");
+    // 宣戦した CCC の空き地 (P7) を取りに行く。
+    assert!(cmds.contains(&SimCommand::MoveUnit { unit: a, to: p(7) }), "{cmds:?}");
+    set_ai(&mut w, AAA, true);
+    let events = steps(&mut w, DAY);
+    assert!(failures(&events).is_empty(), "{events:?}");
+    assert!(w.at_war(AAA, CCC));
+
+    // BBB のユニットが残っていても (陸地は無い)、戦線が無いので同じく次の隣国に宣戦する。
+    let mut w = strip_with_destroyed_bbb(r#""ai_declare_war": true"#);
+    spawn(&mut w, AAA, 1);
+    spawn(&mut w, AAA, 1);
+    let bbb = spawn(&mut w, BBB, 8); // 帯の端 (DDD 領) に取り残された BBB の部隊
+    assert!(w.unit(bbb).is_some());
+    let cmds = decide_daily(&w, AAA);
+    assert_eq!(cmds[0], SimCommand::DeclareWar { a: AAA, b: CCC }, "{cmds:?}");
+}
+
+#[test]
+fn without_war_declarations_the_ai_rallies_to_foreign_borders_after_its_enemy_is_destroyed() {
+    let mut w = strip_with_destroyed_bbb("");
+    let a = spawn(&mut w, AAA, 1);
+    // 敵と接する土地が無いので、平時と同じく他陣営 (CCC) との国境 P6 に集結する。
+    assert_eq!(decide_daily(&w, AAA), vec![SimCommand::MoveUnit { unit: a, to: p(6) }]);
+
+    // 編成も前線 (P6) の近くで行う。P4..P6 は占領地なので既定では編成できず、P3 が最も近い。
+    let rules = r#""initial_stockpile": 100, "recruit_cost": 10"#;
+    let w = strip_with_destroyed_bbb(rules);
+    assert_eq!(
+        decide_daily(&w, AAA),
+        vec![SimCommand::RecruitUnit { owner: AAA, province: p(3) }]
+    );
+    // `recruit_in_occupied` なら占領地の P6 で編成する。
+    let w = strip_with_destroyed_bbb(&format!(r#"{rules}, "recruit_in_occupied": true"#));
+    assert_eq!(
+        decide_daily(&w, AAA),
+        vec![SimCommand::RecruitUnit { owner: AAA, province: p(6) }]
+    );
+}
+
+#[test]
+fn ai_stops_recruiting_once_its_army_meets_the_goal() {
+    let recruits = |w: &World| {
+        decide_daily(w, AAA)
+            .iter()
+            .filter(|c| matches!(c, SimCommand::RecruitUnit { .. }))
+            .count()
+    };
+    let rules = r#""initial_stockpile": 1000, "recruit_cost": 10"#;
+    // 平時 (宣戦しない): 目標 = 前線 (P3 の 1 つ) × 兵力上限 100。
+    let mut w = strip_with(rules, None);
+    assert_eq!(recruits(&w), 1);
+    spawn(&mut w, AAA, 1);
+    assert_eq!(recruits(&w), 0, "100 >= 100");
+    // 宣戦できるなら最も弱い隣国 × 1.5 まで (ただし前線 × 兵力上限 × 3 で頭打ち)。
+    let mut w = strip_with(&format!(r#"{rules}, "ai_declare_war": true"#), None);
+    spawn(&mut w, AAA, 1);
+    spawn(&mut w, BBB, 5);
+    assert_eq!(recruits(&w), 1, "100 < 100 × 1.5");
+    for _ in 0..3 {
+        spawn(&mut w, BBB, 5);
+    }
+    spawn(&mut w, AAA, 1);
+    spawn(&mut w, AAA, 1);
+    assert_eq!(recruits(&w), 0, "300 >= min(300, 400 × 1.5)");
+    // 戦時: 目標 = max(前線 × 兵力上限, 敵の総兵力 × ai_attack_ratio 1.2) = 480。
+    let mut w = strip_with(rules, None);
+    war(&mut w, AAA, BBB);
+    for _ in 0..4 {
+        spawn(&mut w, BBB, 6);
+    }
+    for _ in 0..4 {
+        spawn(&mut w, AAA, 1);
+    }
+    assert_eq!(recruits(&w), 1, "400 < 480");
+    spawn(&mut w, AAA, 1);
+    assert_eq!(recruits(&w), 0, "500 >= 480");
+    // 他陣営と接していない (前線が無い) 陣営は編成しない。
+    let mut w = strip_with(rules, None);
+    for prov in 4..=8 {
+        apply(&mut w, SimCommand::SetController { province: p(prov), realm: AAA });
+    }
+    assert_eq!(recruits(&w), 0);
+}
+
+#[test]
+fn ai_attacks_a_winnable_neighbor_instead_of_guarding_against_it() {
+    // AAA の 2 部隊が P3 に、BBB の 1 部隊が P4 に。100 × 1.2 <= 200 なので、P4 の敵は P3 への脅威として
+    // 守るより攻めて抑える (防御に兵力を取られて攻め切れない膠着を防ぐ)。
+    let mut w = strip_with("", None);
+    let a1 = spawn(&mut w, AAA, 3);
+    let a2 = spawn(&mut w, AAA, 3);
+    spawn(&mut w, BBB, 4);
+    war(&mut w, AAA, BBB);
+    assert_eq!(
+        decide_daily(&w, AAA),
+        vec![
+            SimCommand::MoveUnit { unit: a1, to: p(4) },
+            SimCommand::MoveUnit { unit: a2, to: p(4) },
+        ]
+    );
+}
+
+#[test]
+fn ai_waits_next_to_the_target_until_the_attack_is_strong_enough_and_rests_weak_units() {
+    // AAA: P1 に 100 の部隊、P2 に兵力 40 の消耗した部隊。BBB: P4 に 100。
+    // 総兵力 140 >= 120 なので勝算はあるが、動ける兵力 100 < 120 なので突入せず、隣接する P3 で待つ。
+    let mut w = strip_with("", None);
+    let a = spawn(&mut w, AAA, 1);
+    let weak = spawn(&mut w, AAA, 2);
+    spawn(&mut w, BBB, 4);
+    war(&mut w, AAA, BBB);
+    let i = w.units.iter().position(|u| u.id == weak).unwrap();
+    w.units[i].strength = Fixed::from_int(40);
+    assert_eq!(decide_daily(&w, AAA), vec![SimCommand::MoveUnit { unit: a, to: p(3) }]);
+    // 既に隣接地 (P3) にいればその場で待つ (コマンドなし)。
+    let j = w.units.iter().position(|u| u.id == a).unwrap();
+    w.units[j].location = p(3);
+    assert!(decide_daily(&w, AAA).is_empty());
+    // 回復して兵力が上限の半分以上になれば動ける兵力に入り、揃ったので攻撃する。
+    w.units[i].strength = Fixed::from_int(50);
+    assert_eq!(
+        decide_daily(&w, AAA),
+        vec![
+            SimCommand::MoveUnit { unit: a, to: p(4) },
+            SimCommand::MoveUnit { unit: weak, to: p(4) },
+        ]
+    );
+}
+
+#[test]
+fn ai_stops_after_the_match_is_decided() {
+    let rules = r#""victory_land_ratio": "0.3""#; // BBB は陸 3/8 = 0.375 で初日に勝つ
+    let mut w = strip_with(rules, None);
+    let b = spawn(&mut w, BBB, 6);
+    set_ai(&mut w, AAA, true);
+    set_ai(&mut w, BBB, true);
+    let events = steps(&mut w, DAY);
+    assert!(w.match_outcome().is_some());
+    assert!(w.unit(b).unwrap().movement.is_none(), "決着した日から AI は動かない: {events:?}");
+    assert!(!events.iter().any(|e| matches!(e, WorldEvent::UnitMoveOrdered { .. })));
+}
+
+// ---- 日次処理への組み込み ----
+
+#[test]
+fn ai_phase_matches_applying_decide_daily_in_realm_id_order() {
+    // 日の途中で使い回す集計 (AiDay) が、各 Realm ごとに decide_daily を呼んだ結果と一致すること。
+    let mut base = japan_with_rules(MATCH_RULES, 3);
+    all_ai(&mut base);
+    for day in 0..40u64 {
+        let mut ai = base.clone();
+        let mut manual = base.clone();
+        // 日付境界の直前まで進める (この間は日次処理がない)。
+        let to_boundary = ai.clock().ticks_to_next_day();
+        for _ in 1..to_boundary {
+            ai.step();
+            manual.step();
+        }
+        let ai_events = ai.step();
+        assert!(failures(&ai_events).is_empty(), "day {day}: {:?}", failures(&ai_events));
+
+        // AI を外して日次処理 (収入・補充・勝敗) だけ進め、decide_daily を Realm ID 順に適用する。
+        let ai_realms = std::mem::take(&mut manual.ai_realms);
+        manual.step();
+        manual.ai_realms = ai_realms;
+        if manual.match_outcome().is_none() {
+            manual.prune_ai_orders();
+            let tops: Vec<RealmId> = manual
+                .ai_realms()
+                .iter()
+                .copied()
+                .filter(|&r| manual.realm(r).unwrap().parent.is_none())
+                .collect();
+            let mut events = Vec::new();
+            for realm in tops {
+                for cmd in decide_daily(&manual, realm) {
+                    manual.apply_ai_command(realm, cmd, &mut events);
+                }
+            }
+            assert!(failures(&events).is_empty());
+        }
+        assert_eq!(manual.state_hash(), ai.state_hash(), "day {day}");
+        base = ai;
+    }
+}
+
+#[test]
+fn step_n_with_ai_matches_repeated_step() {
+    let mut base = japan_with_rules(MATCH_RULES, 11);
+    all_ai(&mut base);
+    let mut bulk = base.clone();
+    let mut single = base.clone();
+    let n = 10 * DAY as u32 + 7;
+    let bulk_events = bulk.step_n(n).unwrap();
+    let mut single_events = Vec::new();
+    for _ in 0..n {
+        single_events.extend(single.step());
+    }
+    let strip = |v: Vec<WorldEvent>| -> Vec<WorldEvent> {
+        v.into_iter().filter(|e| !matches!(e, WorldEvent::TickAdvanced { .. })).collect()
+    };
+    assert_eq!(bulk.state_hash(), single.state_hash());
+    assert_eq!(strip(bulk_events), strip(single_events));
+}
+
+#[test]
+fn ai_events_are_returned_by_step() {
+    let mut w = strip_with("", None);
+    let a = spawn(&mut w, AAA, 1);
+    set_ai(&mut w, AAA, true);
+    let events = steps(&mut w, DAY);
+    assert!(events.contains(&WorldEvent::UnitMoveOrdered { unit: a, to: p(3), steps: 2 }), "{events:?}");
+}
+
+// ---- 決定論・リプレイ・セーブ ----
+
+/// 3 陣営すべて AI の日本地図の対局を 1 年または決着まで進め、日ごとの state_hash とイベントの集計を返す。
+fn run_match(seed: u64) -> (Vec<u64>, Vec<WorldEvent>, World) {
+    let mut w = japan_with_rules(MATCH_RULES, seed);
+    all_ai(&mut w);
+    let mut hashes = Vec::new();
+    let mut events = Vec::new();
+    for _ in 0..365 {
+        events.extend(w.step_n(DAY as u32).unwrap());
+        hashes.push(w.state_hash());
+        if w.match_outcome().is_some() {
+            break;
+        }
+    }
+    (hashes, events, w)
+}
+
+#[test]
+fn all_ai_match_on_japan_is_deterministic_and_has_no_failed_commands() {
+    let (h1, e1, w1) = run_match(5);
+    let (h2, e2, w2) = run_match(5);
+    assert_eq!(h1, h2, "日ごとの state_hash が一致");
+    assert_eq!(e1, e2);
+    assert!(failures(&e1).is_empty(), "{:?}", failures(&e1));
+    assert!(count(&e1, |e| matches!(e, WorldEvent::WarDeclared { .. })) > 0);
+    assert!(count(&e1, |e| matches!(e, WorldEvent::BattleStarted { .. })) > 0);
+    assert!(count(&e1, |e| matches!(e, WorldEvent::UnitRecruited { .. })) > 0);
+    assert!(w1.match_outcome().is_some(), "1 年以内に決着する");
+    assert_eq!(w1.match_outcome(), w2.match_outcome());
+}
+
+/// 回帰: WJP が陸地とユニットをすべて失った後も、WJP との戦争の記録のせいで EJP が「戦争中」の
+/// まま止まり、前線が消えて後方に編成が積み上がっていた (1 年で UnitRecruited 276)。
+#[test]
+fn ai_keeps_fighting_after_a_side_is_destroyed_and_does_not_recruit_endlessly() {
+    let rules = r#""initial_stockpile": 100, "max_stockpile": 1000,
+        "base_daily_income": 2, "province_daily_income": 1, "reinforce_cost_per_strength": "0.2",
+        "recruit_cost": 60, "recruit_initial_strength": 60, "ai_declare_war": true"#;
+    let mut w = japan_with_rules(rules, 7);
+    all_ai(&mut w);
+    let events = w.step_n(365 * DAY as u32).unwrap();
+    assert!(failures(&events).is_empty(), "{:?}", failures(&events));
+    let recruited = count(&events, |e| matches!(e, WorldEvent::UnitRecruited { .. }));
+    assert!(recruited < 60, "編成が際限なく積み上がらない: {recruited}");
+    // 陸地を持つ陣営どうしはすべて戦争中 (総力戦が止まらない)。1 陣営だけなら全土を支配している。
+    let alive: Vec<RealmId> = [RealmId(1), RealmId(2), RealmId(3)]
+        .into_iter()
+        .filter(|&r| w.side_land_ratio(r) > Fixed::ZERO)
+        .collect();
+    for (i, &a) in alive.iter().enumerate() {
+        for &b in &alive[i + 1..] {
+            assert!(w.at_war(a, b), "{a:?} と {b:?} が戦争していない");
+        }
+    }
+    if let [only] = alive.as_slice() {
+        assert_eq!(w.side_land_ratio(*only), Fixed::ONE);
+    }
+}
+
+#[test]
+fn replay_of_set_realm_ai_only_reproduces_the_ai_match() {
+    let mut w = japan_with_rules(MATCH_RULES, 0);
+    let mut rec = ReplayRecorder::start(&mut w, 9);
+    for r in [RealmId(1), RealmId(2), RealmId(3)] {
+        rec.apply(&mut w, SimCommand::SetRealmAi { realm: r, enabled: true }).unwrap();
+    }
+    for _ in 0..(40 * DAY) {
+        w.step();
+    }
+    // 途中で 1 陣営を AI から外し、また戻す (外部コマンドとして記録される)。
+    rec.apply(&mut w, SimCommand::SetRealmAi { realm: RealmId(2), enabled: false }).unwrap();
+    for _ in 0..(3 * DAY) {
+        w.step();
+    }
+    rec.apply(&mut w, SimCommand::SetRealmAi { realm: RealmId(2), enabled: true }).unwrap();
+    for _ in 0..(20 * DAY) {
+        w.step();
+    }
+    let log = rec.finish(&w);
+    assert_eq!(log.commands.len(), 5, "AI のコマンドは記録しない");
+    let json = log.to_json_pretty();
+    let parsed = ReplayLog::from_json(&json).unwrap();
+    let mut fresh = japan_with_rules(MATCH_RULES, 0);
+    let outcome = ReplayLog::run(&mut fresh, &parsed).unwrap();
+    assert_eq!(outcome.end_state_hash, w.state_hash());
+}
+
+#[test]
+fn save_load_in_the_middle_of_an_ai_war_continues_identically() {
+    let base = japan_with_rules(MATCH_RULES, 2);
+    // AI どうしの戦争が始まって部隊が動いている日 (宣戦は初日) を探してセーブ位置にする。
+    let mut probe = base.clone();
+    all_ai(&mut probe);
+    let mut t = 0;
+    for tick in 1..=(30 * DAY) {
+        probe.step();
+        if !probe.wars().is_empty()
+            && !probe.ai_orders().is_empty()
+            && probe.units().iter().any(|u| u.movement.as_ref().is_some_and(|m| m.progress > Fixed::ZERO))
+        {
+            t = tick;
+            break;
+        }
+    }
+    assert!(t > 0, "AI の戦争中の状態が見つからない");
+    let events = assert_save_load_trajectory_eq(&base, all_ai, t, 3 * DAY);
+    assert!(failures(&events).is_empty());
+    assert!(
+        events.iter().any(|e| matches!(e, WorldEvent::UnitMoveOrdered { .. })),
+        "継続区間で AI が判断している"
+    );
+}
+
+#[test]
+fn save_round_trips_ai_state_and_rejects_invalid_ai_entries() {
+    let mut w = japan_with_rules(MATCH_RULES, 4);
+    all_ai(&mut w);
+    steps(&mut w, 2 * DAY + 5);
+    assert!(!w.ai_orders().is_empty());
+    let save = w.to_save();
+    assert_eq!(save.ai_realms, vec![RealmId(1), RealmId(2), RealmId(3)]);
+    let mut loaded = japan_with_rules(MATCH_RULES, 4);
+    loaded.apply_save(&WorldSave::from_json(&save.to_json_pretty()).unwrap()).unwrap();
+    assert_eq!(loaded.ai_realms(), w.ai_realms());
+    assert_eq!(loaded.ai_orders(), w.ai_orders());
+
+    let before = loaded.state_hash();
+    let tamper = |f: &dyn Fn(&mut WorldSave)| {
+        let mut s = save.clone();
+        f(&mut s);
+        s
+    };
+    for bad in [
+        tamper(&|s| s.ai_realms = vec![RealmId(0)]),
+        tamper(&|s| s.ai_realms = vec![RealmId(2), RealmId(1)]),
+        tamper(&|s| s.ai_realms = vec![RealmId(99)]),
+        tamper(&|s| s.ai_orders[0].target = p(0)),
+        tamper(&|s| s.ai_orders[0].unit = UnitId(9999)),
+    ] {
+        assert!(matches!(loaded.apply_save(&bad), Err(SaveError::Invalid { .. })), "{bad:?}");
+    }
+    // 形が正しい改変は state_hash の不一致で拒否される。
+    let flipped = tamper(&|s| s.ai_orders[0].attack = !s.ai_orders[0].attack);
+    assert!(matches!(loaded.apply_save(&flipped), Err(SaveError::StateHashMismatch { .. })));
+    let fewer = tamper(&|s| s.ai_realms = vec![RealmId(1)]);
+    assert!(matches!(loaded.apply_save(&fewer), Err(SaveError::StateHashMismatch { .. })));
+    assert_eq!(loaded.state_hash(), before, "失敗したロードは World を変えない");
+}
+
+#[test]
+fn existing_assets_have_no_ai_and_behave_as_before() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    let mut w = World::load_from_dir(dir).unwrap();
+    assert!(w.ai_realms().is_empty());
+    let events = w.step_n(3 * DAY as u32).unwrap();
+    assert!(events.iter().all(|e| !matches!(
+        e,
+        WorldEvent::UnitMoveOrdered { .. } | WorldEvent::RealmAiChanged { .. } | WorldEvent::AiCommandFailed { .. }
+    )));
+    assert!(w.ai_orders().is_empty());
+}

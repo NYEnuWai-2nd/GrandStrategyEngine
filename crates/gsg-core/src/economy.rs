@@ -16,6 +16,7 @@
 //! 3. **勝敗判定** (未決着のときだけ): 最上位陣営ごとの陸地の支配率 ([`World::side_land_ratio`])
 //!    → 全滅 → `max_days` の順に判定する。決着したら `MatchEnded` を出して [`World::match_outcome`]
 //!    に記録し、以後は判定しない (シミュレーションは止めない)。
+//! 4. **NPC AI** (未決着のときだけ。M4a Step 4、[`crate::ai`])。
 //!
 //! 陸プロヴィンスは `ProvinceKind::Land` (`ProvinceId(0)` と通行不可は数えない)。支配は `controller`。
 
@@ -132,7 +133,9 @@ impl World {
     /// `RecruitUnit { owner, province }` が今できるか (状態は変えない。GUI のボタンの可否・理由用)。
     ///
     /// 条件: 資源の仕組みが有効・`owner` が実在 (無所属以外)・`province` が陸地で `controller == Some(owner)`
-    /// (直接の支配。宗主の土地では編成できない)・そこで戦闘が起きていない・資源 `>= recruit_cost`。
+    /// (直接の支配。宗主の土地では編成できない)・`rules.recruit_in_occupied` が偽 (既定) なら所有国
+    /// (親ステートの `owner`) も `owner` (占領地では編成できない)・そこで戦闘が起きていない・
+    /// 資源 `>= recruit_cost`。
     pub fn check_recruit(&self, owner: RealmId, province: ProvinceId) -> Result<(), CommandError> {
         if !self.resources_enabled() {
             return Err(CommandError::RecruitDisabled);
@@ -141,6 +144,12 @@ impl World {
         self.check_province(province)?;
         if self.province(province).and_then(|p| p.controller) != Some(owner) {
             return Err(CommandError::ProvinceNotControlled {
+                province,
+                realm: owner,
+            });
+        }
+        if !self.scenario.rules.recruit_in_occupied() && self.province_owner(province) != owner {
+            return Err(CommandError::ProvinceNotOwned {
                 province,
                 realm: owner,
             });
@@ -183,11 +192,12 @@ impl World {
 
     // ---- 日次処理 ----
 
-    /// 1 日ぶんの日次処理: 収入 → 補充 → 勝敗判定 (モジュール説明を参照)。
+    /// 1 日ぶんの日次処理: 収入 → 補充 → 勝敗判定 → NPC AI (モジュール説明と [`crate::ai`] を参照)。
     pub(crate) fn run_daily(&mut self, events: &mut Vec<WorldEvent>) {
         self.collect_income();
         self.recover_units(1);
         self.check_victory(events);
+        self.run_ai(events);
     }
 
     fn collect_income(&mut self) {
