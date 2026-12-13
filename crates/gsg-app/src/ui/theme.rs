@@ -84,6 +84,12 @@ pub const MARKER_TRACK: Color32 = DIVIDER;
 pub const MARKER_DARK: Color32 = HEADER_BG;
 /// 選択中ユニットの四隅の括弧。
 pub const SELECT_RING: Color32 = Color32::from_rgb(0xFA, 0xCC, 0x15);
+/// 範囲選択 (箱選択) の矩形の塗りと 1 px の枠線。長押しの待機完了を示す小さな正方形にも使う。
+pub const BOX_SELECT: Color32 = ACCENT;
+pub const BOX_SELECT_FILL: Color32 = Color32::from_rgba_unmultiplied_const(0x1D, 0x4E, 0xD8, 40);
+pub const BOX_SELECT_STROKE: Stroke = Stroke { width: 1.0, color: BOX_SELECT };
+/// 範囲選択の待機完了を示す正方形の一辺 (4U)。
+pub const BOX_SELECT_ARMED_SIDE: f32 = 4.0 * U;
 /// 戦闘の強調色 (矢印・バッジ)。
 pub const BATTLE: Color32 = DANGER_BG;
 /// 戦場の枠の塗り。

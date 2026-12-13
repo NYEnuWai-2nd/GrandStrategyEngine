@@ -12,14 +12,15 @@ use crate::GsgApp;
 use crate::ui::hud::InspectorTab;
 
 /// 台本の各場面 (保存するファイル名)。
-const SHOTS: [&str; 7] = [
+const SHOTS: [&str; 8] = [
     "01_nation_select",
     "02_play_player_mode",
     "03_inspector_province_battle",
     "04_inspector_unit",
-    "05_menu_open",
-    "06_match_end",
-    "07_developer_mode",
+    "05_inspector_units_multi",
+    "06_menu_open",
+    "07_match_end",
+    "08_developer_mode",
 ];
 
 /// 場面を整えてから撮るまで待つフレーム数 (レイアウトが落ち着くまで)。
@@ -91,15 +92,18 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) {
             app.begin_match(ejp);
             app.run_line("tick 120");
             app.selected = ProvinceId(13);
-            app.selected_unit = None;
+            app.selection.clear();
             app.inspector_tab = InspectorTab::Province;
         }
         // 戦闘中の県のプロヴィンスタブ (戦闘ボックス): 中日本同盟へ宣戦して攻め込む。
         2 => {
             app.run_line("war EJP CJP");
             let unit = app.world.units_at(ProvinceId(13)).next().map(|u| u.id);
-            app.selected_unit = unit;
-            app.order_selected_unit_move(ProvinceId(23));
+            match unit {
+                Some(u) => app.selection.set_single(u),
+                None => app.selection.clear(),
+            }
+            app.order_selected_units_move(ProvinceId(23));
             for _ in 0..400 {
                 if !app.world.battles().is_empty() {
                     break;
@@ -108,7 +112,7 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) {
             }
             let battle_at = app.world.battles().first().map(|b| b.province);
             app.selected = battle_at.unwrap_or(ProvinceId(23));
-            app.selected_unit = None;
+            app.selection.clear();
             app.inspector_tab = InspectorTab::Province;
         }
         // ユニットタブ。
@@ -122,17 +126,26 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) {
                 .copied()
                 .find(|&id| app.world.unit(id).is_some_and(|u| app.is_player_side(u.owner)));
             let any = app.world.units_at(app.selected).next().map(|u| u.id);
-            app.selected_unit = own.or(any);
+            match own.or(any) {
+                Some(u) => app.selection.set_single(u),
+                None => app.selection.clear(),
+            }
+            app.inspector_tab = InspectorTab::Unit;
+        }
+        // 複数選択 (範囲選択の結果): 自陣営のユニットすべて。一覧・合計兵力・「移動先を選ぶ（N 部隊）」。
+        4 => {
+            let own: Vec<_> = app.world.units().iter().filter(|u| app.is_player_side(u.owner)).map(|u| u.id).collect();
+            app.selection.set_many(own);
             app.inspector_tab = InspectorTab::Unit;
         }
         // メニュー (セーブ一覧つき)。
-        4 => {
+        5 => {
             app.quick_save();
             app.menu_open = true;
             app.refresh_saves();
         }
         // 終局: 全ステートを東日本連邦のものにして 1 日進める。
-        5 => {
+        6 => {
             app.menu_open = false;
             if let Some(ejp) = app.player {
                 let states: Vec<_> = app.world.states.iter().map(|s| s.id).filter(|id| id.0 != 0).collect();
@@ -147,7 +160,7 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) {
             app.end_screen = crate::session::EndScreen::Dismissed;
             app.ui_mode = crate::ui::UiMode::Developer;
             app.selected = ProvinceId(23);
-            app.selected_unit = None;
+            app.selection.clear();
             app.inspector_tab = InspectorTab::Province;
         }
     }

@@ -151,7 +151,7 @@ impl GsgApp {
         self.phase = Phase::Playing;
         self.tick_driver.paused = true;
         self.selected = ProvinceId(0);
-        self.selected_unit = None;
+        self.selection.clear();
         self.end_screen = EndScreen::None;
         let text = match self.player.and_then(|p| self.world.realm(p)) {
             Some(r) => format!("{}で対局を開始しました", r.name),
@@ -268,7 +268,7 @@ impl GsgApp {
                 self.camera.set_wrap(self.world.wrap_x, self.world.wrap_y);
                 self.selected = ProvinceId(0);
                 self.hovered = ProvinceId(0);
-                self.selected_unit = None;
+                self.selection.clear();
                 self.active_path = None;
                 self.move_pick = false;
                 self.confirm = None;
@@ -349,6 +349,38 @@ impl GsgApp {
         }
     }
 
+    /// 選択中の命令できるユニットすべての移動を中止する (`StopUnit`)。結果は 1 行にまとめて通知する。
+    pub(crate) fn stop_selected_units(&mut self) {
+        let targets: Vec<UnitId> = self
+            .selection
+            .ids()
+            .iter()
+            .copied()
+            .filter(|&u| self.can_command_unit(u) && self.world.unit(u).is_some_and(|x| x.movement.is_some()))
+            .collect();
+        if targets.is_empty() {
+            self.notify("他国のユニットには命令できません", true);
+            return;
+        }
+        let mut stopped = 0usize;
+        for unit in targets {
+            match self.world.apply_command(SimCommand::StopUnit { unit }) {
+                Ok(result) => {
+                    self.console.push(LogKind::Success, result.message);
+                    stopped += 1;
+                }
+                Err(e) => self.console.push(LogKind::Error, ui::error_chain(&e)),
+            }
+        }
+        if stopped == 0 {
+            self.notify("移動を中止できませんでした", true);
+        } else if stopped == 1 {
+            self.notify("移動を中止しました", false);
+        } else {
+            self.notify(format!("{stopped} 部隊の移動を中止しました"), false);
+        }
+    }
+
     // ---- イベントの通知 ----
 
     /// 自陣営に関係するイベントか (関係しなければ 1 行ログでは優先度を下げる)。
@@ -365,7 +397,7 @@ impl GsgApp {
             held_by_player || unit_of_player || attacking
         };
         let unit_relevant = |id: UnitId| {
-            self.selected_unit == Some(id)
+            self.selection.contains(id)
                 || self.player_units.contains(&id)
                 || self.world.unit(id).is_some_and(|u| realm(u.owner))
         };
@@ -468,16 +500,21 @@ impl GsgApp {
                 InspectorAction::SetTab(tab) => self.inspector_tab = tab,
                 InspectorAction::Close => {
                     self.selected = ProvinceId(0);
-                    self.selected_unit = None;
+                    self.selection.clear();
                     self.move_pick = false;
                 }
                 InspectorAction::Recruit { owner, province } => self.recruit_at(owner, province),
                 InspectorAction::DeclareWar(target) => self.confirm = Some(Confirm::DeclareWar(target)),
                 InspectorAction::PickMoveTarget => {
-                    self.move_pick = self.selected_unit.is_some_and(|u| self.can_command_unit(u));
+                    self.move_pick = self.selection.ids().iter().any(|&u| self.can_command_unit(u));
                 }
                 InspectorAction::CancelMovePick => self.move_pick = false,
                 InspectorAction::StopUnit(unit) => self.stop_unit(unit),
+                InspectorAction::StopSelected => self.stop_selected_units(),
+                InspectorAction::NarrowTo(unit) => {
+                    self.selection.set_single(unit);
+                    self.move_pick = false;
+                }
             }
         }
     }
@@ -530,17 +567,18 @@ impl GsgApp {
             self.log_open = !self.log_open;
         }
 
-        let can_command = self.selected_unit.is_some_and(|u| self.can_command_unit(u));
+        let commandable: Vec<UnitId> =
+            self.selection.ids().iter().copied().filter(|&u| self.can_command_unit(u)).collect();
         let actions = hud::inspector(
             ctx,
             &InspectorCtx {
                 world: &self.world,
                 selected: self.selected,
-                selected_unit: self.selected_unit,
+                selected_units: self.selection.ids(),
                 tab: self.inspector_tab,
                 mode: self.ui_mode,
                 player: self.player,
-                can_command,
+                commandable: &commandable,
                 move_pick: self.move_pick,
             },
         );
@@ -683,7 +721,7 @@ impl GsgApp {
     pub(crate) fn finish_move_pick(&mut self, to: ProvinceId) {
         self.move_pick = false;
         if to.0 != 0 {
-            self.order_selected_unit_move(to);
+            self.order_selected_units_move(to);
         }
     }
 }

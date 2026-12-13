@@ -128,9 +128,9 @@ fn player_cannot_order_other_realms_units_but_developer_can() {
 
     // 他国ユニット: 命令は拒否され、移動の選択モードにも入れない。World は変わらない。
     let hash = app.world.state_hash();
-    app.selected_unit = Some(enemy);
+    app.selection.set_single(enemy);
     let target = land_of(&app, "CJP");
-    app.order_selected_unit_move(target);
+    app.order_selected_units_move(target);
     assert_eq!(app.world.state_hash(), hash);
     assert!(app.last_notice().is_some_and(|n| n.error && n.text.contains("他国")));
     app.apply_inspector_actions(vec![InspectorAction::PickMoveTarget]);
@@ -139,7 +139,7 @@ fn player_cannot_order_other_realms_units_but_developer_can() {
     assert_eq!(app.world.state_hash(), hash);
 
     // 自陣営のユニットなら選択モードに入れる。
-    app.selected_unit = Some(own);
+    app.selection.set_single(own);
     app.apply_inspector_actions(vec![InspectorAction::PickMoveTarget]);
     assert!(app.move_pick);
 
@@ -155,7 +155,7 @@ fn right_click_on_a_foreign_unit_is_ignored_in_player_mode() {
     let mut app = playing_as("rightclick", "EJP");
     run_frame(&ctx, &mut app, vec![]);
     let enemy = unit_of(&app, "CJP");
-    app.selected_unit = Some(enemy);
+    app.selection.set_single(enemy);
     let to = land_of(&app, "CJP");
     let hash = app.world.state_hash();
     let pos = screen_of(&app, to.0);
@@ -180,13 +180,13 @@ fn move_pick_sends_a_move_command_on_the_next_map_click_and_esc_cancels_it() {
         .find(|p| p.id != from && p.id.0 != 0 && p.kind == ProvinceKind::Land && p.controller == Some(ejp))
         .map(|p| p.id)
         .unwrap();
-    app.selected_unit = Some(own);
+    app.selection.set_single(own);
     app.apply_inspector_actions(vec![InspectorAction::PickMoveTarget]);
     assert!(app.move_pick);
 
     run_frame(&ctx, &mut app, vec![key(egui::Key::Escape)]);
     assert!(!app.move_pick, "Esc で移動先の選択をやめる");
-    assert_eq!(app.selected_unit, Some(own), "最初の Esc ではユニット選択は外れない");
+    assert_eq!(app.selection.primary(), Some(own), "最初の Esc ではユニット選択は外れない");
 
     app.apply_inspector_actions(vec![InspectorAction::PickMoveTarget]);
     let pos = screen_of(&app, to.0);
@@ -449,7 +449,7 @@ fn ui_state_never_changes_state_hash() {
     app.log_open = true;
     app.selected = own;
     app.inspector_tab = InspectorTab::Unit;
-    app.selected_unit = Some(unit_of(&app, "EJP"));
+    app.selection.set_single(unit_of(&app, "EJP"));
     run_frame(&ctx, &mut app, vec![]);
     app.apply_inspector_actions(vec![InspectorAction::SetTab(InspectorTab::Province), InspectorAction::PickMoveTarget, InspectorAction::CancelMovePick]);
     app.selected = foe;
@@ -479,7 +479,7 @@ fn player_mode_screens_show_no_internal_ids_rgb_or_dev_tools() {
 
     // 対局中 (自領・他領のインスペクタ、メニュー、確認、ログ履歴)。
     app.begin_match(Some(realm(&app, "EJP")));
-    app.selected_unit = Some(unit_of(&app, "EJP"));
+    app.selection.set_single(unit_of(&app, "EJP"));
     for tab in [InspectorTab::Province, InspectorTab::Unit] {
         for province in [land_of(&app, "EJP"), land_of(&app, "CJP")] {
             app.selected = province;
@@ -572,4 +572,323 @@ fn existing_japan_scenario_without_resources_has_no_recruit_button() {
     run_frame(&ctx, &mut app, vec![]);
     let text = frame_text(&ctx, &mut app, vec![]);
     assert!(!text.contains("部隊編成"), "{text}");
+}
+
+// ---------------------------------------------------------------------------
+// 範囲選択 (箱選択) と複数ユニットの操作
+// ---------------------------------------------------------------------------
+
+use eframe::egui::{Modifiers, Pos2, Rect};
+
+/// 入力時刻 `time` (秒) と修飾キーを指定して 1 フレーム回す。
+fn frame_at(ctx: &egui::Context, app: &mut GsgApp, events: Vec<egui::Event>, time: f64, mods: Modifiers) {
+    // 修飾キーは `ModifiersChanged` イベントで伝える (egui 0.38 の `RawInput` には修飾キーの欄がない)。
+    let mut all = vec![egui::Event::ModifiersChanged(mods)];
+    all.extend(events);
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+        events: all,
+        time: Some(time),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| app.update_frame(ui, std::time::Instant::now()));
+    out.textures_delta.clear();
+}
+
+fn button(pos: Pos2, pressed: bool, mods: Modifiers) -> egui::Event {
+    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: mods }
+}
+
+/// 主ボタンを `start` で押し、`hold` 秒そのまま待ってから `end` までドラッグして離す。
+/// `hold` が 0 なら待たずにすぐドラッグする (パン / Shift + ドラッグ)。`t0` から始め、終了時刻を返す。
+fn drag_gesture(
+    ctx: &egui::Context,
+    app: &mut GsgApp,
+    (start, end): (Pos2, Pos2),
+    t0: f64,
+    hold: f64,
+    (press_mods, release_mods): (Modifiers, Modifiers),
+) -> f64 {
+    let mut t = t0;
+    frame_at(ctx, app, vec![egui::Event::PointerMoved(start), button(start, true, press_mods)], t, press_mods);
+    if hold > 0.0 {
+        t += hold * 0.5;
+        frame_at(ctx, app, vec![], t, press_mods);
+        t += hold * 0.5 + 0.01;
+        frame_at(ctx, app, vec![], t, press_mods);
+    }
+    let mid = start + (end - start) * 0.5;
+    for p in [mid, end] {
+        t += 0.02;
+        frame_at(ctx, app, vec![egui::Event::PointerMoved(p)], t, press_mods);
+    }
+    t += 0.02;
+    frame_at(ctx, app, vec![button(end, false, release_mods)], t, release_mods);
+    t += 0.02;
+    frame_at(ctx, app, vec![], t, release_mods);
+    t
+}
+
+/// 画面上のユニットのマーカー中心を含む、`pad` だけ広げた矩形の両端 (ドラッグの始点・終点)。
+fn box_around(app: &GsgApp, units: &[UnitId], pad: f32) -> (Pos2, Pos2) {
+    let pts: Vec<Pos2> =
+        units.iter().map(|&u| screen_of(app, app.world.unit(u).unwrap().location.0)).collect();
+    let r = pts.iter().fold(Rect::from_min_max(pts[0], pts[0]), |r, &p| r.union(Rect::from_min_max(p, p))).expand(pad);
+    (r.min, r.max)
+}
+
+fn all_units(app: &GsgApp) -> Vec<UnitId> {
+    app.world.units().iter().map(|u| u.id).collect()
+}
+
+fn own_units(app: &GsgApp, tag: &str) -> Vec<UnitId> {
+    let r = realm(app, tag);
+    app.world.units().iter().filter(|u| u.owner == r).map(|u| u.id).collect()
+}
+
+const NONE: Modifiers = Modifiers::NONE;
+
+#[test]
+fn long_press_then_drag_selects_only_own_units_and_does_not_pan() {
+    let ctx = egui::Context::default();
+    let mut app = playing_as("box_long", "EJP");
+    run_frame(&ctx, &mut app, vec![]);
+    run_frame(&ctx, &mut app, vec![]);
+    let own = own_units(&app, "EJP");
+    assert!(own.len() >= 2 && all_units(&app).len() > own.len(), "自軍と他国のユニットがある");
+
+    // 全ユニットを囲む範囲を長押し → ドラッグ: 自陣営だけが選ばれ、地図は動かない。
+    let camera_before = format!("{:?}", app.camera);
+    let span = box_around(&app, &all_units(&app), 14.0);
+    assert!(app.last_map_rect.contains(span.0) && app.last_map_rect.contains(span.1), "範囲は地図の中: {span:?}");
+    let t = drag_gesture(&ctx, &mut app, span, 10.0, 0.6, (NONE, NONE));
+    assert_eq!(app.selection.ids(), own.as_slice(), "プレイヤーモードでは自陣営のユニットだけ");
+    assert_eq!(format!("{:?}", app.camera), camera_before, "範囲選択ではパンしない");
+    assert_eq!(app.box_gesture, crate::ui::selection::BoxGesture::Idle);
+    assert_eq!(app.inspector_tab, InspectorTab::Unit);
+
+    // 1 つのマーカーだけを囲むと置き換え (Shift なし)。何も囲まなければユニット選択を解除する。
+    let one = vec![own[1]];
+    let span = box_around(&app, &one, 14.0);
+    let t = drag_gesture(&ctx, &mut app, span, t + 1.0, 0.6, (NONE, NONE));
+    assert_eq!(app.selection.ids(), one.as_slice());
+    let empty_corner = (app.last_map_rect.min + egui::vec2(3.0, 3.0), app.last_map_rect.min + egui::vec2(40.0, 40.0));
+    let t = drag_gesture(&ctx, &mut app, empty_corner, t + 1.0, 0.6, (NONE, NONE));
+    assert!(app.selection.is_empty(), "空の範囲 + 置き換え = ユニット選択の解除: {:?}", app.selection);
+
+    // 開発者モードでは他国のユニットも選べる。
+    // (開発者モードは上部に 2 段目が出て地図の位置が変わるので、範囲を取り直す。)
+    app.ui_mode = UiMode::Developer;
+    run_frame(&ctx, &mut app, vec![]);
+    run_frame(&ctx, &mut app, vec![]);
+    let span = box_around(&app, &all_units(&app), 14.0);
+    drag_gesture(&ctx, &mut app, span, t + 1.0, 0.6, (NONE, NONE));
+    assert_eq!(app.selection.ids(), all_units(&app).as_slice());
+}
+
+#[test]
+fn dragging_immediately_pans_and_leaves_the_selection_alone() {
+    let ctx = egui::Context::default();
+    let mut app = playing_as("box_pan", "EJP");
+    run_frame(&ctx, &mut app, vec![]);
+    let rect = app.last_map_rect;
+    let size = app.map_size();
+    app.camera.zoom_at(4.0, rect.center(), rect, size);
+    run_frame(&ctx, &mut app, vec![]);
+    let own = own_units(&app, "EJP");
+    app.selection.set_single(own[0]);
+    let before = format!("{:?}", app.camera);
+    // 待たずにドラッグ (長押しの時間 0.4 秒より前に動かす)。
+    let from = rect.center();
+    drag_gesture(&ctx, &mut app, (from, from + egui::vec2(120.0, 60.0)), 10.0, 0.0, (NONE, NONE));
+    assert_ne!(format!("{:?}", app.camera), before, "すぐのドラッグはパン");
+    assert_eq!(app.selection.ids(), [own[0]], "パンでは選択は変わらない");
+}
+
+#[test]
+fn shift_drag_boxes_immediately_and_adds_to_the_selection() {
+    let ctx = egui::Context::default();
+    let mut app = playing_as("box_shift", "EJP");
+    run_frame(&ctx, &mut app, vec![]);
+    run_frame(&ctx, &mut app, vec![]);
+    let own = own_units(&app, "EJP");
+    app.selection.set_single(own[0]);
+    let camera_before = format!("{:?}", app.camera);
+    // Shift を押したまま、待たずにドラッグ: 箱選択で、離すときも Shift なら足される。
+    let shift = Modifiers::SHIFT;
+    let span = box_around(&app, &[own[1]], 14.0);
+    let t = drag_gesture(&ctx, &mut app, span, 10.0, 0.0, (shift, shift));
+    assert_eq!(app.selection.ids(), [own[0], own[1]], "Shift で足す");
+    assert_eq!(format!("{:?}", app.camera), camera_before, "Shift + ドラッグはパンしない");
+    // 押すときだけ Shift (離すときは Shift なし) なら、置き換え。
+    let span = box_around(&app, &[own[2]], 14.0);
+    drag_gesture(&ctx, &mut app, span, t + 1.0, 0.0, (shift, NONE));
+    assert_eq!(app.selection.ids(), [own[2]], "離すときに Shift / Ctrl がなければ置き換え");
+    // Ctrl でも足せる。
+    let ctrl = Modifiers::CTRL;
+    let span = box_around(&app, &[own[0]], 14.0);
+    drag_gesture(&ctx, &mut app, span, 100.0, 0.6, (NONE, ctrl));
+    assert_eq!(app.selection.ids(), [own[0], own[2]], "Ctrl でも足す");
+}
+
+#[test]
+fn esc_clears_the_whole_selection_in_one_step_and_cancels_a_box_in_progress() {
+    let ctx = egui::Context::default();
+    let mut app = playing_as("box_esc", "EJP");
+    run_frame(&ctx, &mut app, vec![]);
+    run_frame(&ctx, &mut app, vec![]);
+    let own = own_units(&app, "EJP");
+    app.selected = land_of(&app, "EJP");
+    app.selection.set_many(own.clone());
+    run_frame(&ctx, &mut app, vec![key(egui::Key::Escape)]);
+    assert!(app.selection.is_empty(), "Esc 1 回で複数選択をすべて解除");
+    assert_ne!(app.selected, ProvinceId(0), "プロヴィンス選択は残る");
+
+    // 範囲選択の途中の Esc は、その範囲選択だけを取りやめる (既存の選択は残る)。
+    app.selection.set_single(own[0]);
+    let (start, end) = box_around(&app, &own, 14.0);
+    let mut t = 10.0;
+    frame_at(&ctx, &mut app, vec![egui::Event::PointerMoved(start), button(start, true, NONE)], t, NONE);
+    for dt in [0.3, 0.6] {
+        frame_at(&ctx, &mut app, vec![], t + dt, NONE);
+    }
+    t += 0.7;
+    frame_at(&ctx, &mut app, vec![egui::Event::PointerMoved(end)], t, NONE);
+    assert!(app.box_gesture.rect().is_some(), "範囲選択中");
+    t += 0.02;
+    frame_at(&ctx, &mut app, vec![key(egui::Key::Escape)], t, NONE);
+    assert_eq!(app.selection.ids(), [own[0]], "最初の Esc は範囲選択だけを取りやめる");
+    t += 0.02;
+    frame_at(&ctx, &mut app, vec![button(end, false, NONE)], t, NONE);
+    assert_eq!(app.selection.ids(), [own[0]], "取りやめたあとに離しても選択は変わらない");
+    assert_eq!(app.box_gesture, crate::ui::selection::BoxGesture::Idle);
+}
+
+#[test]
+fn moving_a_multi_selection_orders_every_commandable_unit_and_aggregates_the_message() {
+    let ctx = egui::Context::default();
+    let mut app = playing_as("multi_move", "EJP");
+    run_frame(&ctx, &mut app, vec![]);
+    let ejp = realm(&app, "EJP");
+    let own = own_units(&app, "EJP");
+    let enemy = unit_of(&app, "CJP");
+    // 全員が行ける自陣営の県 (宣戦なしで通れる自領) を探す。
+    let target = app
+        .world
+        .provinces
+        .iter()
+        .filter(|p| p.id.0 != 0 && p.kind == ProvinceKind::Land && p.controller == Some(ejp))
+        .map(|p| p.id)
+        .find(|&to| {
+            let mut w = app.world.clone();
+            own.iter().all(|&unit| {
+                w.apply_command(SimCommand::MoveUnit { unit, to }).is_ok_and(|_| w.unit(unit).is_some_and(|u| u.movement.is_some()))
+            })
+        })
+        .expect("全員が行ける自領がある");
+
+    // 自陣営 3 部隊 + 他国 1 部隊を選んで右クリック: 自陣営の全員に MoveUnit、他国には送らない。
+    let mut picked = own.clone();
+    picked.push(enemy);
+    app.selection.set_many(picked);
+    let (hash, enemy_before) = (app.world.state_hash(), app.world.unit(enemy).cloned());
+    let log_before = app.console.log_len();
+    let pos = screen_of(&app, target.0);
+    click_at(&ctx, &mut app, pos, egui::PointerButton::Secondary);
+    assert_ne!(app.world.state_hash(), hash);
+    for &u in &own {
+        let unit = app.world.unit(u).unwrap();
+        assert!(unit.movement.as_ref().is_some_and(|m| m.path.last() == Some(&target)), "{u:?} へ MoveUnit が送られる");
+    }
+    assert_eq!(app.world.unit(enemy).cloned(), enemy_before, "他国のユニットは動かさない");
+    let notice = app.last_notice().cloned().expect("通知");
+    assert!(!notice.error, "{notice:?}");
+    let place = crate::ui::province_display(&app.world, target, UiMode::Player);
+    assert_eq!(notice.text, format!("{} 部隊が{place}へ移動を開始（1 部隊は移動不可）", own.len()), "1 行にまとめる");
+    // コンソールにはユニットごとの詳細が残る。
+    assert!(app.console.log_len() >= log_before + own.len(), "ユニットごとのログが残る");
+
+    // 「移動先を選ぶ」 → 地図タップでも全員へ送られる。他国が混ざらなければ「移動不可」は付かない。
+    app.selection.set_many(own.clone());
+    let others = app.world.provinces.iter().find(|p| p.id != target && p.id.0 != 0 && p.kind == ProvinceKind::Land && p.controller == Some(ejp)).map(|p| p.id).unwrap();
+    app.apply_inspector_actions(vec![InspectorAction::PickMoveTarget]);
+    assert!(app.move_pick);
+    let pos = screen_of(&app, others.0);
+    click_at(&ctx, &mut app, pos, egui::PointerButton::Primary);
+    let notice = app.last_notice().cloned().unwrap();
+    assert!(notice.text.contains("部隊が") && !notice.text.contains("移動不可") || notice.error, "{notice:?}");
+}
+
+#[test]
+fn dead_units_are_dropped_from_a_multi_selection() {
+    let ctx = egui::Context::default();
+    let mut app = playing_as("multi_dead", "EJP");
+    run_frame(&ctx, &mut app, vec![]);
+    let own = own_units(&app, "EJP");
+    app.ui_mode = UiMode::Developer;
+    app.selection.set_many(own.clone());
+    run_frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.selection.ids(), own.as_slice());
+    app.run_line(&format!("disband {}", own[1].0));
+    run_frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.selection.ids(), [own[0], own[2]], "解散したユニットだけが外れる");
+    // 主ユニットが消えても、残りの先頭が主になる。
+    app.run_line(&format!("disband {}", own[0].0));
+    run_frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.selection.primary(), Some(own[2]));
+    app.move_pick = true;
+    app.run_line(&format!("disband {}", own[2].0));
+    run_frame(&ctx, &mut app, vec![]);
+    assert!(app.selection.is_empty() && !app.move_pick, "全員いなくなれば「移動先を選ぶ」も終わる");
+}
+
+#[test]
+fn multi_selection_inspector_lists_units_and_a_tap_narrows_to_one() {
+    let ctx = egui::Context::default();
+    let mut app = playing_as("multi_list", "EJP");
+    run_frame(&ctx, &mut app, vec![]);
+    let own = own_units(&app, "EJP");
+    app.selection.set_many(own.clone());
+    app.inspector_tab = InspectorTab::Unit;
+    run_frame(&ctx, &mut app, vec![]);
+    let text = frame_text(&ctx, &mut app, vec![]);
+    for want in ["3 部隊を選択中", "合計兵力（3 部隊）", "待機中", "移動先を選ぶ（3）"] {
+        assert!(text.contains(want), "複数選択のインスペクタに `{want}` がない:\n{text}");
+    }
+    assert!(!text.contains("EJP") && !text.contains("(#"), "プレイヤーモードに内部 ID は出ない:\n{text}");
+
+    // 2 行目をタップ (行の高さ 32 px) → そのユニットだけの選択になる。
+    let area = ctx.memory(|m| m.area_rect(hud::inspector_id())).expect("インスペクタ");
+    let first_row_center = area.top() + 32.0 + 24.0 + 8.0 + 24.0 + 16.0;
+    let row = |k: f32| Pos2::new(area.left() + 80.0, first_row_center + 32.0 * k);
+    click_at(&ctx, &mut app, row(1.0), egui::PointerButton::Primary);
+    assert_eq!(app.selection.ids(), [own[1]], "行のタップでその部隊だけに絞る");
+    // 単独選択の見た目は従来どおり (一覧は出ない)。
+    let single = frame_text(&ctx, &mut app, vec![]);
+    assert!(!single.contains("合計兵力") && single.contains("移動先を選ぶ"), "{single}");
+}
+
+#[test]
+fn long_press_released_without_dragging_acts_as_a_single_click() {
+    let ctx = egui::Context::default();
+    let mut app = playing_as("long_click", "EJP");
+    run_frame(&ctx, &mut app, vec![]);
+    let province = ProvinceId(13);
+    app.run_line("spawn EJP 13");
+    run_frame(&ctx, &mut app, vec![]);
+    let stack: Vec<UnitId> = app.world.units_at(province).map(|u| u.id).collect();
+    assert!(stack.len() >= 2, "同じ県に 2 体以上: {stack:?}");
+    let pos = screen_of(&app, province.0);
+    // 0.6 秒 (egui もクリックとみなす) と 1.2 秒 (egui はクリックとみなさない) のどちらでも、1 回だけクリックとして扱う。
+    for (i, hold) in [0.6, 1.2].into_iter().enumerate() {
+        app.selection.clear();
+        let t = 10.0 + 10.0 * i as f64;
+        frame_at(&ctx, &mut app, vec![egui::Event::PointerMoved(pos), button(pos, true, NONE)], t, NONE);
+        frame_at(&ctx, &mut app, vec![], t + hold * 0.5, NONE);
+        frame_at(&ctx, &mut app, vec![], t + hold, NONE);
+        frame_at(&ctx, &mut app, vec![button(pos, false, NONE)], t + hold + 0.01, NONE);
+        frame_at(&ctx, &mut app, vec![], t + hold + 0.1, NONE);
+        assert_eq!(app.selection.ids(), [stack[0]], "長押し {hold} 秒 → 離したらマーカーのクリック 1 回分 (二重処理しない)");
+        assert_eq!(app.box_gesture, crate::ui::selection::BoxGesture::Idle);
+    }
 }

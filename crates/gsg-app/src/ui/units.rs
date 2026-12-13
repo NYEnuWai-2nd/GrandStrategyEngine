@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use eframe::egui::{self, Pos2, Rect, Stroke};
+use eframe::egui::{self, Color32, Pos2, Rect, Stroke};
 use gsg_core::{ProvinceId, RealmId, UnitId, World};
 
 use super::battles::{format_strength, strength_color, strength_ratio, unit_battle_rows};
@@ -29,7 +29,7 @@ pub struct UnitMarker {
     pub units: Vec<UnitId>,
     /// 表示色の所有国 (選択中ユニットがいればその所有国、なければ先頭ユニットの所有国)。
     pub owner: RealmId,
-    /// 選択中ユニットがこのプロヴィンスにいる。
+    /// 選択中ユニットがこのプロヴィンスに 1 つ以上いる。
     pub selected: bool,
     /// このプロヴィンスのユニットの平均兵力 (上限に対する割合 0.0..=1.0、兵力バー用)。
     pub strength_ratio: f32,
@@ -48,7 +48,9 @@ fn centroid(world: &World, id: ProvinceId) -> Option<[f32; 2]> {
 }
 
 /// 画面内に見えるユニットマーカーを作る (描画とクリック判定で共用)。
-pub fn build_unit_markers(view: &OverlayView<'_>, world: &World, selected: Option<UnitId>) -> Vec<UnitMarker> {
+///
+/// `selected` は選択中のユニット (`UnitId` 昇順)。1 つでも選択中のユニットがいるマーカーは `selected` になる。
+pub fn build_unit_markers(view: &OverlayView<'_>, world: &World, selected: &[UnitId]) -> Vec<UnitMarker> {
     let mut by_province: BTreeMap<ProvinceId, Vec<UnitId>> = BTreeMap::new();
     for u in world.units() {
         by_province.entry(u.location).or_default().push(u.id);
@@ -64,8 +66,9 @@ pub fn build_unit_markers(view: &OverlayView<'_>, world: &World, selected: Optio
         if positions.iter().all(|p| !clip.contains(*p)) {
             continue;
         }
-        let is_selected = selected.is_some_and(|s| units.contains(&s));
-        let owner_unit = if is_selected { selected } else { units.first().copied() };
+        let first_selected = units.iter().copied().find(|id| selected.binary_search(id).is_ok());
+        let is_selected = first_selected.is_some();
+        let owner_unit = first_selected.or_else(|| units.first().copied());
         let owner = owner_unit
             .and_then(|id| world.unit(id))
             .map_or(RealmId(0), |u| u.owner);
@@ -107,6 +110,17 @@ pub fn hit_marker(markers: &[UnitMarker], pos: Pos2) -> Option<&UnitMarker> {
         .min_by(|a, b| a.pos.distance(pos).total_cmp(&b.pos.distance(pos)))
 }
 
+/// 歩兵の兵科記号: 枠付き長方形 (白地 + 暗い枠) の中に陣営色、白い対角線 2 本。
+pub fn paint_unit_symbol(painter: &egui::Painter, rect: Rect, fill: Color32) {
+    painter.rect_filled(rect, theme::CORNER_RADIUS, MARKER_OUTLINE);
+    painter.rect_stroke(rect, theme::CORNER_RADIUS, Stroke::new(1.5, theme::BORDER), egui::StrokeKind::Inside);
+    let inner = rect.shrink(1.5);
+    painter.rect_filled(inner, theme::CORNER_RADIUS, fill);
+    let diag = Stroke::new(1.2, MARKER_OUTLINE);
+    painter.line_segment([inner.left_top(), inner.right_bottom()], diag);
+    painter.line_segment([inner.right_top(), inner.left_bottom()], diag);
+}
+
 /// マーカー群を描く。描いたマーカー数を返す。
 pub fn draw_unit_markers(painter: &egui::Painter, world: &World, markers: &[UnitMarker]) -> usize {
     // 選択中のマーカーを最後 (最前面) に描く。
@@ -114,14 +128,7 @@ pub fn draw_unit_markers(painter: &egui::Painter, world: &World, markers: &[Unit
     for m in order {
         let rect = symbol_rect(m);
         let fill = realm_color(world, m.owner);
-        // 枠付き長方形 (白地 + 暗い枠) の中に陣営色、白い対角線 2 本 (歩兵)。
-        painter.rect_filled(rect, theme::CORNER_RADIUS, MARKER_OUTLINE);
-        painter.rect_stroke(rect, theme::CORNER_RADIUS, Stroke::new(1.5, theme::BORDER), egui::StrokeKind::Inside);
-        let inner = rect.shrink(1.5);
-        painter.rect_filled(inner, theme::CORNER_RADIUS, fill);
-        let diag = Stroke::new(1.2, MARKER_OUTLINE);
-        painter.line_segment([inner.left_top(), inner.right_bottom()], diag);
-        painter.line_segment([inner.right_top(), inner.left_bottom()], diag);
+        paint_unit_symbol(painter, rect, fill);
         // 兵力バー (記号の下、上限に対する割合)。
         let bar = Rect::from_min_size(Pos2::new(rect.left() + 1.0, rect.bottom() + 1.0), egui::vec2(rect.width() - 2.0, 3.0));
         painter.rect_filled(bar, theme::CORNER_RADIUS, MARKER_TRACK);
@@ -158,17 +165,17 @@ pub fn draw_unit_markers(painter: &egui::Painter, world: &World, markers: &[Unit
 
 /// 移動中ユニットの残り経路 (現在地 → path) を折れ線で描く。描いた線分数を返す。
 ///
-/// 選択中ユニットの経路は太く明るい色で最前面に、終点に小円を付ける。
+/// 選択中ユニット (複数可) の経路は太く明るい色で最前面に、終点に小円を付ける。
 pub fn draw_unit_paths(
     painter: &egui::Painter,
     view: &OverlayView<'_>,
     world: &World,
-    selected: Option<UnitId>,
+    selected: &[UnitId],
 ) -> usize {
     let clip = view.rect.expand(16.0);
     let mut drawn = 0;
     let moving = world.units().iter().filter(|u| u.movement.is_some());
-    let (sel, others): (Vec<_>, Vec<_>) = moving.partition(|u| Some(u.id) == selected);
+    let (sel, others): (Vec<_>, Vec<_>) = moving.partition(|u| selected.binary_search(&u.id).is_ok());
     for (u, is_sel) in others.into_iter().map(|u| (u, false)).chain(sel.into_iter().map(|u| (u, true))) {
         let Some(mv) = u.movement.as_ref() else {
             continue;
@@ -311,4 +318,24 @@ pub fn unit_value_rows(world: &World, id: UnitId, mode: UiMode) -> Option<Vec<(S
             })
             .collect(),
     )
+}
+
+/// 一覧の行に出すユニットの状態: 戦闘中 / 移動中 / 待機中。
+pub fn unit_status_label(world: &World, id: UnitId) -> &'static str {
+    if world.attacking_battle(id).is_some() || world.defending_battle(id).is_some() {
+        "戦闘中"
+    } else if world.unit(id).is_some_and(|u| u.movement.is_some()) {
+        "移動中"
+    } else {
+        "待機中"
+    }
+}
+
+/// 一覧の行に出すユニットの名前 (ユニットに名前は無いので所在地で呼ぶ。開発者モードは `#ID` つき)。
+pub fn unit_row_name(world: &World, id: UnitId, mode: UiMode) -> String {
+    let place = world.unit(id).map_or_else(String::new, |u| province_display(world, u.location, mode));
+    match mode {
+        UiMode::Developer => format!("#{id} {place}"),
+        UiMode::Player => place,
+    }
 }

@@ -4,6 +4,7 @@
 //! その上に egui の HUD / コンソールを重ねる。
 
 mod app_command;
+mod box_select;
 mod camera;
 mod capture;
 mod render;
@@ -28,6 +29,7 @@ use saves::SaveEntry;
 use session::{Confirm, EndScreen, Phase};
 use ui::console::{Console, LogKind, PathOverlayCmd, SubmitOutcome};
 use ui::hud::{self, InspectorTab, Notice, OverlayView};
+use ui::selection::{BoxGesture, GestureOutcome, UnitSelection};
 use ui::theme;
 use ui::units::UnitMarker;
 use ui::UiMode;
@@ -337,8 +339,10 @@ struct GsgApp {
     active_path: Option<ActivePathOverlay>,
     /// 現在のマップモード (表示状態。`World` には持たせない)。
     map_mode: MapMode,
-    /// 選択中のユニット (表示状態。プロヴィンス選択とは独立)。
-    selected_unit: Option<UnitId>,
+    /// 選択中のユニット (複数可。表示状態で、プロヴィンス選択とは独立)。
+    selection: UnitSelection,
+    /// マップ上の範囲選択 (長押し + ドラッグ、または Shift + ドラッグ) の途中経過。
+    box_gesture: BoxGesture,
     /// 直近フレームのマップ描画矩形 (テストでスクリーン座標を求めるのに使う)。
     last_map_rect: egui::Rect,
     /// 表示モード (プレイヤー / 開発者)。表示状態であり `World` には持たせない。
@@ -480,7 +484,8 @@ impl GsgApp {
             show_adjacency_overlay: false,
             active_path: None,
             map_mode: MapMode::default(),
-            selected_unit: None,
+            selection: UnitSelection::default(),
+            box_gesture: BoxGesture::default(),
             last_map_rect: egui::Rect::NOTHING,
             ui_mode,
             phase: if has_realms { Phase::NationSelect } else { Phase::Playing },
@@ -723,68 +728,101 @@ impl GsgApp {
         if self.world.province(self.hovered).is_none() {
             self.hovered = ProvinceId(0);
         }
-        self.validate_selected_unit();
+        self.validate_selection();
     }
 
-    /// 解散・リロードで存在しなくなった選択ユニットを解除する。
-    fn validate_selected_unit(&mut self) {
-        if self.selected_unit.is_some_and(|id| self.world.unit(id).is_none()) {
-            self.selected_unit = None;
-        }
-        if self.selected_unit.is_none() {
+    /// 解散・リロードで存在しなくなった選択ユニットを外す。
+    fn validate_selection(&mut self) {
+        let world = &self.world;
+        self.selection.retain(|id| world.unit(id).is_some());
+        if self.selection.is_empty() {
             self.move_pick = false;
         }
     }
 
-    /// マーカーの左クリック: そのプロヴィンスのユニットを選ぶ。選択中のユニットがそこにいれば次の ID へ
-    /// (末尾の次は先頭へ) 切り替える。プロヴィンス選択は変えない。
+    /// マーカーの左クリック: そのプロヴィンスのユニットを 1 つ選ぶ。選択中 (主) のユニットがそこにいれば次の ID へ
+    /// (末尾の次は先頭へ) 切り替える。複数選択はこの 1 つに絞られる。プロヴィンス選択は変えない。
     fn click_unit_marker(&mut self, units: &[UnitId]) {
-        let next = match self.selected_unit.and_then(|s| units.iter().position(|&u| u == s)) {
+        let next = match self.selection.primary().and_then(|s| units.iter().position(|&u| u == s)) {
             Some(i) => units[(i + 1) % units.len()],
             None => units[0],
         };
-        self.selected_unit = Some(next);
+        self.selection.set_single(next);
         self.inspector_tab = InspectorTab::Unit;
     }
 
-    /// ユニットへ移動を命令する (右クリック・「移動先を選ぶ」後のタップ): `SimCommand::MoveUnit` を送る。
-    /// 結果は 1 行ログとコンソール。自陣営でないユニットには命令しない (開発者モードを除く)。
+    /// 選択中のユニットすべてへ移動を命令する (右クリック・「移動先を選ぶ」後のタップ): ユニットごとに
+    /// `SimCommand::MoveUnit` を送る。自陣営でないユニットには命令しない (開発者モードを除く)。
     ///
-    /// コンソールにはコアのメッセージ (内部 ID つき) を、1 行ログは表示モードに合わせた文面を出す。
-    fn order_selected_unit_move(&mut self, to: ProvinceId) {
-        let Some(unit) = self.selected_unit else {
+    /// コンソールにはユニットごとのコアのメッセージ (内部 ID つき) を出す。1 行ログは、1 部隊ならその結果を、
+    /// 複数なら「3 部隊が○○へ移動を開始（1 部隊は移動不可）」のように 1 行にまとめ、表示モードに合わせた文面にする。
+    fn order_selected_units_move(&mut self, to: ProvinceId) {
+        let ids: Vec<UnitId> = self.selection.ids().to_vec();
+        if ids.is_empty() {
             return;
-        };
+        }
         self.move_pick = false;
-        if !self.can_command_unit(unit) {
+        let commandable: Vec<UnitId> = ids.iter().copied().filter(|&u| self.can_command_unit(u)).collect();
+        if commandable.is_empty() {
             self.notify("他国のユニットには命令できません", true);
             return;
         }
         let developer = self.ui_mode.is_developer();
-        match self.world.apply_command(SimCommand::MoveUnit { unit, to }) {
-            Ok(result) => {
-                let eta = self
-                    .world
-                    .unit_eta_ticks(unit)
-                    .map(|n| format!(" — 到着見込み あと {n} tick"))
-                    .unwrap_or_default();
-                let log_text = format!("{}{eta}", result.message);
-                let text = if developer {
-                    log_text.clone()
-                } else if self.world.unit(unit).is_some_and(|u| u.movement.is_some()) {
-                    format!("{}へ移動を開始しました{eta}", ui::province_display(&self.world, to, self.ui_mode))
-                } else {
-                    "移動を中止しました".to_string()
-                };
-                self.console.push(LogKind::Success, log_text);
-                self.notify(text, false);
+        let mut started = 0usize;
+        // 移動を始めなかった数 (命令できない・経路がない・すでにそこにいる)。
+        let mut not_started = ids.len() - commandable.len();
+        let mut first_error: Option<String> = None;
+        let mut last_ok_text: Option<String> = None;
+        for &unit in &commandable {
+            match self.world.apply_command(SimCommand::MoveUnit { unit, to }) {
+                Ok(result) => {
+                    let eta = self
+                        .world
+                        .unit_eta_ticks(unit)
+                        .map(|n| format!(" — 到着見込み あと {n} tick"))
+                        .unwrap_or_default();
+                    let log_text = format!("{}{eta}", result.message);
+                    self.console.push(LogKind::Success, log_text.clone());
+                    if self.world.unit(unit).is_some_and(|u| u.movement.is_some()) {
+                        started += 1;
+                        last_ok_text = Some(if developer {
+                            log_text
+                        } else {
+                            format!("{}へ移動を開始しました{eta}", ui::province_display(&self.world, to, self.ui_mode))
+                        });
+                    } else {
+                        not_started += 1;
+                        last_ok_text = Some(if developer { log_text } else { "移動を中止しました".to_string() });
+                    }
+                }
+                Err(e) => {
+                    let log_text = ui::error_chain(&e);
+                    self.console.push(LogKind::Error, log_text.clone());
+                    not_started += 1;
+                    first_error.get_or_insert(if developer { log_text } else { player_move_error_text(&self.world, &e, to) });
+                }
             }
-            Err(e) => {
-                let log_text = ui::error_chain(&e);
-                let text = if developer { log_text.clone() } else { player_move_error_text(&self.world, &e, to) };
-                self.console.push(LogKind::Error, log_text);
-                self.notify(text, true);
+        }
+        // 1 部隊だけを命令した場合は、従来どおりその結果をそのまま出す。
+        if ids.len() == 1 {
+            match (last_ok_text, first_error) {
+                (Some(text), _) => self.notify(text, false),
+                (None, Some(text)) => self.notify(text, true),
+                (None, None) => {}
             }
+            return;
+        }
+        let place = ui::province_display(&self.world, to, self.ui_mode);
+        if started > 0 {
+            let mut text = format!("{started} 部隊が{place}へ移動を開始");
+            if not_started > 0 {
+                text.push_str(&format!("（{not_started} 部隊は移動不可）"));
+            }
+            self.notify(text, false);
+        } else {
+            let error = first_error.is_some();
+            let reason = first_error.unwrap_or_else(|| "移動を中止しました".to_string());
+            self.notify(format!("{reason}（{not_started} 部隊）"), error);
         }
     }
 
@@ -822,8 +860,11 @@ impl GsgApp {
                 self.log_open = false;
             } else if self.move_pick {
                 self.move_pick = false;
-            } else if self.selected_unit.is_some() {
-                self.selected_unit = None;
+            } else if self.box_gesture != BoxGesture::Idle && self.box_gesture != BoxGesture::Ignored {
+                // 範囲選択の途中の Esc は、その範囲選択だけを取りやめる。
+                self.box_gesture.cancel();
+            } else if !self.selection.is_empty() {
+                self.selection.clear();
             } else {
                 self.selected = ProvinceId(0);
             }
@@ -883,8 +924,13 @@ impl GsgApp {
             let other_widget_using_pointer = ctx.egui_is_using_pointer() && !response.dragged();
             let pointer_on_map = response.hovered() && !other_widget_using_pointer;
 
-            // ドラッグパン (マップ上で開始したドラッグのみ)。
-            if response.dragged() {
+            // 範囲選択 (長押し + ドラッグ / Shift + ドラッグ) のジェスチャを進める。
+            let modal = self.modal_active();
+            let box_enabled = has_map && !modal && !self.move_pick;
+            let gesture = self.step_box_gesture(&ctx, &response, box_enabled);
+
+            // ドラッグパン (マップ上で開始したドラッグのみ。範囲選択の待機完了後・範囲選択中はパンしない)。
+            if response.dragged() && !self.box_gesture.is_armed() {
                 let delta = response.drag_delta();
                 if delta != egui::Vec2::ZERO {
                     self.camera.pan_by_screen_delta(delta, rect.size(), map_size);
@@ -922,7 +968,7 @@ impl GsgApp {
                     rect,
                     map_size,
                 };
-                ui::units::build_unit_markers(&view, &self.world, self.selected_unit)
+                ui::units::build_unit_markers(&view, &self.world, self.selection.ids())
             } else {
                 Vec::new()
             };
@@ -939,12 +985,24 @@ impl GsgApp {
                 Vec::new()
             };
 
+            // 範囲選択が確定したら、枠の中のマーカーのユニットを選ぶ。
+            if let GestureOutcome::Box(selected_rect) = gesture {
+                self.apply_box_selection(&ctx, selected_rect, &markers);
+            }
+
             // 左クリック: 戦闘バッジ上ならその戦場を選択、マーカー上ならユニット選択 (プロヴィンス選択は変えない)。
             // それ以外はプロヴィンス選択 (海域クリックで解除) し、ユニット選択を解除する。
             // 「移動先を選ぶ」の最中は、左クリック / タップした場所 (記号・戦場のバッジ上ならその県) を移動先にする。
-            let modal = self.modal_active();
-            if response.clicked() && has_map && !modal {
-                if let Some(pos) = response.interact_pointer_pos() {
+            // 範囲選択のあとの指離しはクリックにしない。待機完了のあと動かさずに離したときは、egui が (0.8 秒超で)
+            // クリックと見なさなくても、通常のクリックとして扱う。
+            let click_pos = match gesture {
+                GestureOutcome::Box(_) => None,
+                GestureOutcome::ReleasedInPlace(p) if !response.clicked() => Some(p),
+                _ if response.clicked() => response.interact_pointer_pos(),
+                _ => None,
+            };
+            if has_map && !modal {
+                if let Some(pos) = click_pos {
                     if self.move_pick {
                         let to = if let Some(b) = ui::battles::hit_battle_badge(&battle_markers, pos) {
                             b.province
@@ -957,7 +1015,7 @@ impl GsgApp {
                         self.finish_move_pick(to);
                     } else if let Some(b) = ui::battles::hit_battle_badge(&battle_markers, pos) {
                         self.selected = b.province;
-                        self.selected_unit = None;
+                        self.selection.clear();
                         self.inspector_tab = InspectorTab::Province;
                     } else if let Some(m) = ui::units::hit_marker(&markers, pos) {
                         let units = m.units.clone();
@@ -965,7 +1023,7 @@ impl GsgApp {
                     } else {
                         let uv = self.camera.screen_to_uv(pos, rect, map_size);
                         self.selected = self.world.pick_province_uv(uv[0], uv[1]);
-                        self.selected_unit = None;
+                        self.selection.clear();
                         self.inspector_tab = InspectorTab::Province;
                     }
                 }
@@ -974,11 +1032,11 @@ impl GsgApp {
                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
             }
             // 右クリック: ユニット選択中なら移動命令 (画面上のボタン「移動先を選ぶ」でも同じことができる)。
-            if response.secondary_clicked() && has_map && self.selected_unit.is_some() && !modal {
+            if response.secondary_clicked() && has_map && !self.selection.is_empty() && !modal {
                 if let Some(pos) = response.interact_pointer_pos() {
                     let uv = self.camera.screen_to_uv(pos, rect, map_size);
                     let to = self.world.pick_province_uv(uv[0], uv[1]);
-                    self.order_selected_unit_move(to);
+                    self.order_selected_units_move(to);
                 }
             }
 
@@ -1005,6 +1063,8 @@ impl GsgApp {
             if has_map {
                 self.paint_overlays(&ui.painter().with_clip_rect(rect), rect, map_size, &markers, &battle_markers);
             }
+
+            self.paint_box_gesture(&ui.painter().with_clip_rect(rect));
 
             if let Some(pos) = hover_pos.filter(|_| !modal) {
                 hud::hover_tooltip(&ctx, &self.world, self.hovered, pos, self.ui_mode);
@@ -1036,7 +1096,7 @@ impl GsgApp {
             hud::draw_path_overlay(painter, &view, &self.world, result);
         }
         // ユニット: 残り経路 → マーカーの順 (マーカーを経路の上に)。
-        ui::units::draw_unit_paths(painter, &view, &self.world, self.selected_unit);
+        ui::units::draw_unit_paths(painter, &view, &self.world, self.selection.ids());
         // 戦闘: 攻撃矢印 → 戦場の輪 → ユニットマーカー → 剣のバッジ (輪はマーカーの背面、バッジは前面)。
         ui::battles::draw_battle_arrows(painter, &view, &self.world);
         ui::battles::draw_battle_rings(painter, battle_markers);
@@ -1066,7 +1126,7 @@ impl GsgApp {
         //    登録してもレイヤー順で手前に描かれ、ヒットテストでもマップより優先される。
         let outcome = self.console.show(&ctx, &mut self.world, self.selected);
         self.handle_submit_outcome(outcome);
-        self.validate_selected_unit();
+        self.validate_selection();
         self.show_overlays(&ctx);
 
         // 4. ショートカット (コンソール非フォーカス時のみ)。
@@ -1079,7 +1139,7 @@ impl GsgApp {
         self.check_match_end();
 
         // 6. マップ (時間進行で解散・移動したユニットも反映)。
-        self.validate_selected_unit();
+        self.validate_selection();
         self.map_panel(ui);
 
         // 7. 再生中のみ連続再描画。一時停止中は入力イベントが来るまでアイドル。
@@ -1219,7 +1279,8 @@ pub(crate) mod tests {
             show_adjacency_overlay: false,
             active_path: None,
             map_mode: MapMode::default(),
-            selected_unit: None,
+            selection: UnitSelection::default(),
+            box_gesture: BoxGesture::default(),
             last_map_rect: egui::Rect::NOTHING,
             ui_mode: UiMode::default(),
             phase: Phase::Playing,
@@ -1932,7 +1993,7 @@ pub(crate) mod tests {
                 map_size,
             };
             (
-                ui::units::build_unit_markers(&view, &app.world, app.selected_unit),
+                ui::units::build_unit_markers(&view, &app.world, app.selection.ids()),
                 ui::units::marker_radius(&view),
             )
         };
@@ -1955,7 +2016,7 @@ pub(crate) mod tests {
                 map_size,
             };
             drawn.0 = ui::units::draw_unit_markers(&painter, &app.world, &all);
-            drawn.1 = ui::units::draw_unit_paths(&painter, &view, &app.world, None);
+            drawn.1 = ui::units::draw_unit_paths(&painter, &view, &app.world, &[]);
         });
         out.textures_delta.clear();
         assert_eq!(drawn.0, 8);
@@ -1977,7 +2038,7 @@ pub(crate) mod tests {
                 rect: wide,
                 map_size,
             };
-            ui::units::build_unit_markers(&view, &app.world, None).len()
+            ui::units::build_unit_markers(&view, &app.world, &[]).len()
         };
         let plain = count(&cam);
         cam.set_wrap(true, false);
@@ -1997,7 +2058,7 @@ pub(crate) mod tests {
         let p23 = screen_of(&app, 23);
         for expected in [1, 9, 1] {
             click_at(&ctx, &mut app, p23, egui::PointerButton::Primary);
-            assert_eq!(app.selected_unit, Some(UnitId(expected)));
+            assert_eq!(app.selection.primary(), Some(UnitId(expected)));
         }
         assert_eq!(app.selected, ProvinceId(13), "マーカークリックはプロヴィンス選択を変えない");
         assert!(ctx.memory(|m| m.area_rect(hud::inspector_id())).is_some());
@@ -2033,24 +2094,24 @@ pub(crate) mod tests {
 
         // Esc: まずユニット選択だけを解除し、次にプロヴィンス選択を解除する。
         run_frame(&ctx, &mut app, vec![key(egui::Key::Escape)]);
-        assert_eq!(app.selected_unit, None);
+        assert_eq!(app.selection.primary(), None);
         assert_eq!(app.selected, ProvinceId(13));
         run_frame(&ctx, &mut app, vec![key(egui::Key::Escape)]);
         assert_eq!(app.selected, ProvinceId(0));
 
         // マーカー以外の左クリックはプロヴィンス選択 + ユニット選択解除 (24 には到着したユニット 1 がいる)。
-        app.selected_unit = Some(UnitId(9));
+        app.selection.set_single(UnitId(9));
         assert_eq!(app.world.units_at(ProvinceId(26)).count(), 0);
         let p26 = screen_of(&app, 26);
         click_at(&ctx, &mut app, p26, egui::PointerButton::Primary);
         assert_eq!(app.selected, ProvinceId(26));
-        assert_eq!(app.selected_unit, None);
+        assert_eq!(app.selection.primary(), None);
 
         // 解散したユニットの選択は自動で外れる。
-        app.selected_unit = Some(UnitId(9));
+        app.selection.set_single(UnitId(9));
         app.run_line("disband 9");
         run_frame(&ctx, &mut app, vec![]);
-        assert_eq!(app.selected_unit, None);
+        assert_eq!(app.selection.primary(), None);
     }
 
     #[test]
@@ -2060,8 +2121,8 @@ pub(crate) mod tests {
         // (M3c 以降、敵ユニットのいるプロヴィンスへの進入は停止ではなく戦闘になる)。
         let mut app = japan_app();
         app.run_line("war EJP WJP");
-        app.selected_unit = Some(UnitId(1));
-        app.order_selected_unit_move(ProvinceId(39));
+        app.selection.set_single(UnitId(1));
+        app.order_selected_units_move(ProvinceId(39));
         let path = app.world.unit(UnitId(1)).unwrap().movement.clone().unwrap().path;
         assert!(path.contains(&ProvinceId(27)), "{path:?}");
         app.run_line("peace EJP WJP");
@@ -2078,8 +2139,8 @@ pub(crate) mod tests {
         let mut app = japan_app();
         // 愛知 (23) の EJP ユニット 1 が、WJP ユニットのいる大阪 (27) へ攻め込む。
         app.run_line("war EJP WJP");
-        app.selected_unit = Some(UnitId(1));
-        app.order_selected_unit_move(ProvinceId(27));
+        app.selection.set_single(UnitId(1));
+        app.order_selected_units_move(ProvinceId(27));
         app.notices.clear();
         let mut started = false;
         for _ in 0..200 {
@@ -2101,7 +2162,7 @@ pub(crate) mod tests {
         let battle_markers = ui::battles::build_battle_markers(&view, &app.world);
         assert_eq!(battle_markers.len(), 1);
         assert_eq!(battle_markers[0].province, ProvinceId(27));
-        let markers = ui::units::build_unit_markers(&view, &app.world, app.selected_unit);
+        let markers = ui::units::build_unit_markers(&view, &app.world, app.selection.ids());
         let mut arrows = 0;
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let painter = ui.painter().with_clip_rect(rect);
@@ -2116,7 +2177,7 @@ pub(crate) mod tests {
         // 兵力バー: 戦闘が進むと平均兵力の割合が下がる。
         let ratio_of = |app: &GsgApp, id: u16| {
             let view = OverlayView { camera: &app.camera, rect, map_size };
-            ui::units::build_unit_markers(&view, &app.world, None)
+            ui::units::build_unit_markers(&view, &app.world, &[])
                 .into_iter()
                 .find(|m| m.province == ProvinceId(id))
                 .map(|m| m.strength_ratio)
@@ -2138,7 +2199,7 @@ pub(crate) mod tests {
             let badge = bm[0].pos + egui::vec2(-bm[0].radius * 0.9, -bm[0].radius * 0.9 - 2.0);
             click_at(&ctx, &mut app, badge, egui::PointerButton::Primary);
             assert_eq!(app.selected, ProvinceId(27));
-            assert_eq!(app.selected_unit, None);
+            assert_eq!(app.selection.primary(), None);
             run_frame(&ctx, &mut app, vec![]); // 戦闘パネルの描画
         }
 
@@ -2187,7 +2248,7 @@ pub(crate) mod tests {
         app.ui_mode = mode;
         app.run_line("spawn EJP 23");
         app.selected = ProvinceId(13);
-        app.selected_unit = Some(UnitId(1));
+        app.selection.set_single(UnitId(1));
         run_frame(&ctx, &mut app, vec![]);
         let hover = screen_of(&app, 27);
         let moved = || vec![egui::Event::PointerMoved(hover)];
@@ -2317,8 +2378,8 @@ pub(crate) mod tests {
     fn player_mode_notices_do_not_contain_internal_ids() {
         let mut app = japan_app();
         app.run_line("war EJP WJP");
-        app.selected_unit = Some(UnitId(1));
-        app.order_selected_unit_move(ProvinceId(27));
+        app.selection.set_single(UnitId(1));
+        app.order_selected_units_move(ProvinceId(27));
         let toast = app.last_notice().cloned().unwrap();
         assert!(!toast.error && toast.text.contains("大阪府へ移動を開始しました"), "{toast:?}");
         assert!(!toast.text.contains("(27)"), "{toast:?}");
@@ -2326,14 +2387,14 @@ pub(crate) mod tests {
 
         // 経路なし (中立国の領土)。
         app.run_line("peace EJP WJP");
-        app.order_selected_unit_move(ProvinceId(27));
+        app.order_selected_units_move(ProvinceId(27));
         let toast = app.last_notice().cloned().unwrap();
         assert!(toast.error && toast.text.contains("大阪府へは移動できません"), "{toast:?}");
         assert!(!toast.text.contains("ユニット 1") && !toast.text.contains("/ no path"), "{toast:?}");
 
         // 戦闘の開始・決着通知。
         app.run_line("war EJP WJP");
-        app.order_selected_unit_move(ProvinceId(27));
+        app.order_selected_units_move(ProvinceId(27));
         app.notices.clear();
         for _ in 0..200 {
             app.run_line("tick 1");

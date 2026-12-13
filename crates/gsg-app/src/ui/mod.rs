@@ -4,6 +4,7 @@ pub mod battles;
 pub mod console;
 pub mod hud;
 pub mod screens;
+pub mod selection;
 pub mod theme;
 pub mod units;
 pub mod widgets;

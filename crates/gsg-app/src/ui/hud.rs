@@ -629,13 +629,14 @@ pub fn province_action(world: &World, player: Option<RealmId>, prov: ProvinceId)
 pub struct InspectorCtx<'a> {
     pub world: &'a World,
     pub selected: ProvinceId,
-    pub selected_unit: Option<UnitId>,
+    /// 選択中のユニット (`UnitId` 昇順。複数のときは一覧を出す)。
+    pub selected_units: &'a [UnitId],
     pub tab: InspectorTab,
     pub mode: UiMode,
     /// 操作する陣営 (最上位 Realm。`None` = 観戦・未選択)。
     pub player: Option<RealmId>,
-    /// 選択中のユニットに命令できるか (自陣営のユニット、または開発者モード)。
-    pub can_command: bool,
+    /// 選択中のユニットのうち命令できるもの (自陣営のユニット、または開発者モード)。
+    pub commandable: &'a [UnitId],
     /// 移動先を選んでいる最中か (「移動先を選ぶ」を押した後)。
     pub move_pick: bool,
 }
@@ -653,6 +654,10 @@ pub enum InspectorAction {
     PickMoveTarget,
     CancelMovePick,
     StopUnit(UnitId),
+    /// 選択中の命令できるユニットすべての移動を中止する (複数選択用)。
+    StopSelected,
+    /// 複数選択の一覧の行を押した: そのユニットだけの選択にする。
+    NarrowTo(UnitId),
 }
 
 /// 左下のインスペクタ (幅 288 px、ログ帯の直上)。何も選んでいなければ出さない。
@@ -662,18 +667,24 @@ pub enum InspectorAction {
 pub fn inspector(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<InspectorAction> {
     let mut actions = Vec::new();
     let world = c.world;
-    let unit = c.selected_unit.and_then(|id| world.unit(id).map(|u| (id, u)));
+    let units: Vec<UnitId> = c.selected_units.iter().copied().filter(|&id| world.unit(id).is_some()).collect();
+    let multi = units.len() > 1;
     let province = world.province(c.selected).filter(|_| c.selected.0 != 0);
-    if unit.is_none() && province.is_none() {
+    if units.is_empty() && province.is_none() {
         return actions;
     }
-    let tab = resolve_tab(province.is_some(), unit.is_some(), c.tab);
-    let shown_province = province.map(|p| p.id).or_else(|| unit.map(|(_, u)| u.location));
+    let tab = resolve_tab(province.is_some(), !units.is_empty(), c.tab);
+    let shown_province = province
+        .map(|p| p.id)
+        .or_else(|| units.first().and_then(|&id| world.unit(id)).map(|u| u.location));
     let Some(shown) = shown_province.and_then(|id| world.province(id)) else {
         return actions;
     };
     let battle = world.battle_at(shown.id);
-    let here_units = world.units_at(shown.id).count();
+    // タブの括弧の数: 単独選択はその県のユニット数 (従来どおり)、複数選択は選択数。
+    let tab_count = if multi { units.len() } else { world.units_at(shown.id).count() };
+    // 複数選択のユニットタブでは見出しも県名ではなく選択数にする。
+    let multi_title = (multi && tab == InspectorTab::Unit).then(|| format!("{} 部隊を選択中", units.len()));
 
     egui::Area::new(inspector_id())
         .fade_in(false)
@@ -683,22 +694,22 @@ pub fn inspector(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<InspectorActi
             let frame = egui::Frame::NONE.fill(theme::SURFACE_BG).show(ui, |ui| {
                 ui.set_width(theme::INSPECTOR_W);
                 ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-                inspector_header(ui, c, shown, battle.is_some(), &mut actions);
-                inspector_tabs(ui, province.is_some(), unit.is_some(), tab, here_units, &mut actions);
+                inspector_header(ui, c, shown, battle.is_some() && multi_title.is_none(), multi_title.as_deref(), &mut actions);
+                inspector_tabs(ui, province.is_some(), !units.is_empty(), tab, tab_count, &mut actions);
                 let body = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(theme::SPACE_MD as i8, theme::SPACE_SM as i8));
                 body.show(ui, |ui| match tab {
                     InspectorTab::Province => province_body(ui, c, shown),
-                    InspectorTab::Unit => {
-                        if let Some((id, _)) = unit {
-                            unit_body(ui, c, id);
-                        }
-                    }
+                    InspectorTab::Unit => match units.as_slice() {
+                        [] => {}
+                        [id] => unit_body(ui, c, *id),
+                        many => units_list_body(ui, c, many, &mut actions),
+                    },
                 });
                 match tab {
                     InspectorTab::Province => province_footer(ui, c, shown.id, &mut actions),
                     InspectorTab::Unit => {
-                        if let Some((id, _)) = unit {
-                            unit_footer(ui, c, id, &mut actions);
+                        if !units.is_empty() {
+                            unit_footer(ui, c, &mut actions);
                         }
                     }
                 }
@@ -708,12 +719,19 @@ pub fn inspector(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<InspectorActi
     actions
 }
 
-fn inspector_header(ui: &mut egui::Ui, c: &InspectorCtx<'_>, shown: &gsg_core::Province, in_battle: bool, actions: &mut Vec<InspectorAction>) {
+fn inspector_header(
+    ui: &mut egui::Ui,
+    c: &InspectorCtx<'_>,
+    shown: &gsg_core::Province,
+    in_battle: bool,
+    title: Option<&str>,
+    actions: &mut Vec<InspectorAction>,
+) {
     let rect = widgets::full_width_rect(ui, theme::BAR_H);
     ui.painter().rect_filled(rect, theme::CORNER_RADIUS, theme::HEADER_BG);
     widgets::paint_edges(ui.painter(), rect, [false, false, true, false], theme::BORDER);
     let mut x = rect.left() + theme::SPACE_MD;
-    x += widgets::paint_text_left(ui.painter(), rect, x, &shown.name, &theme::large(), theme::HEADER_FG);
+    x += widgets::paint_text_left(ui.painter(), rect, x, title.unwrap_or(&shown.name), &theme::large(), theme::HEADER_FG);
     x += theme::SPACE_SM;
     let chip = |ui: &mut egui::Ui, x: f32, text: &str, fill: Color32, fg: Color32| -> f32 {
         let font = theme::small();
@@ -727,7 +745,7 @@ fn inspector_header(ui: &mut egui::Ui, c: &InspectorCtx<'_>, shown: &gsg_core::P
     if in_battle {
         x += chip(ui, x, "戦闘中", theme::DANGER_BG, theme::DANGER_FG);
     }
-    if is_occupied(c.world, shown) {
+    if title.is_none() && is_occupied(c.world, shown) {
         chip(ui, x, "占領中", theme::PAUSE_BG, theme::PAUSE_FG);
     }
     let close = Rect::from_center_size(Pos2::new(rect.right() - theme::SPACE_SM - theme::ICON_BOX / 2.0, rect.center().y), egui::vec2(theme::ICON_BOX, theme::ICON_BOX));
@@ -747,12 +765,12 @@ fn inspector_tabs(
     has_province: bool,
     has_unit: bool,
     tab: InspectorTab,
-    here_units: usize,
+    unit_count: usize,
     actions: &mut Vec<InspectorAction>,
 ) {
     let rect = widgets::full_width_rect(ui, theme::STRIP_H);
     let half = rect.width() / 2.0;
-    let unit_label = if has_unit { format!("選択ユニット ({here_units})") } else { "選択ユニット".to_string() };
+    let unit_label = if has_unit { format!("選択ユニット ({unit_count})") } else { "選択ユニット".to_string() };
     let tabs = [
         (InspectorTab::Province, "プロヴィンス", has_province, "tab_province"),
         (InspectorTab::Unit, unit_label.as_str(), has_unit, "tab_unit"),
@@ -947,33 +965,105 @@ fn unit_body(ui: &mut egui::Ui, c: &InspectorCtx<'_>, id: UnitId) {
     }
 }
 
-/// 選択ユニットタブの最下部: 「移動先を選ぶ」(自陣営のユニットのみ) と、移動中なら「移動を中止」。
-fn unit_footer(ui: &mut egui::Ui, c: &InspectorCtx<'_>, id: UnitId, actions: &mut Vec<InspectorAction>) {
-    if !c.can_command {
+/// 複数選択の本文: 合計兵力の行と、1 部隊 1 行の一覧 (行を押すとその部隊だけの選択に絞る)。
+///
+/// 行の高さは 32 px (タッチ対象)。6 行を超えたらスクロールする。
+fn units_list_body(ui: &mut egui::Ui, c: &InspectorCtx<'_>, ids: &[UnitId], actions: &mut Vec<InspectorAction>) {
+    let world = c.world;
+    let total: Fixed = ids.iter().filter_map(|&id| world.unit(id)).map(|u| u.strength).sum();
+    let head = widgets::full_width_rect(ui, theme::ROW_H);
+    widgets::paint_text_left(ui.painter(), head, head.left(), &format!("合計兵力（{} 部隊）", ids.len()), &theme::small(), theme::TEXT_SECONDARY);
+    widgets::paint_text_right(ui.painter(), head, head.right(), &format_fixed1(total), &theme::mono(), theme::TEXT_PRIMARY);
+    let list_h = (ids.len().min(LIST_VISIBLE_ROWS) as f32) * theme::BAR_H;
+    egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+        for &id in ids {
+            let Some(u) = world.unit(id) else {
+                continue;
+            };
+            let row = widgets::full_width_rect(ui, theme::BAR_H);
+            let resp = ui.interact(row, ui.scope_id().with(("unit_row", id)), Sense::click());
+            let name = units::unit_row_name(world, id, c.mode);
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.hovered() {
+                ui.painter().rect_filled(row, theme::CORNER_RADIUS, theme::BAR_BG);
+            }
+            let painter = ui.painter();
+            let (sw, sh) = (6.0 * theme::U, 4.0 * theme::U);
+            let symbol = Rect::from_center_size(widgets::snap_pos(Pos2::new(row.left() + sw / 2.0, row.center().y)), egui::vec2(sw, sh));
+            units::paint_unit_symbol(painter, symbol, realm_color(world, u.owner));
+            let strength = format_fixed1(u.strength);
+            widgets::paint_text_right(painter, row, row.right(), &strength, &theme::mono_small(), theme::TEXT_PRIMARY);
+            let status = units::unit_status_label(world, id);
+            let status_right = row.right() - LIST_STRENGTH_W;
+            widgets::paint_text_right(painter, row, status_right, status, &theme::small(), status_color(status));
+            let name_x = row.left() + sw + theme::SPACE_SM;
+            let name_max = (status_right - LIST_STATUS_W - name_x).max(1.0);
+            let galley = widgets::layout_truncated(painter, &name, &theme::small(), theme::TEXT_PRIMARY, name_max);
+            let y = row.center().y - galley.size().y / 2.0;
+            painter.galley(widgets::snap_pos(Pos2::new(name_x, y)), galley, theme::TEXT_PRIMARY);
+            painter.line_segment(
+                [Pos2::new(row.left(), widgets::snap(row.bottom()) - 0.5), Pos2::new(row.right(), widgets::snap(row.bottom()) - 0.5)],
+                theme::DIVIDER_STROKE,
+            );
+            if resp.clicked() {
+                actions.push(InspectorAction::NarrowTo(id));
+            }
+        }
+    });
+}
+
+/// 一覧に同時に出す行数 (これを超えたらスクロール)。
+const LIST_VISIBLE_ROWS: usize = 6;
+/// 一覧の兵力列・状態列の幅 (4U の倍数)。
+const LIST_STRENGTH_W: f32 = 14.0 * theme::U;
+const LIST_STATUS_W: f32 = 16.0 * theme::U;
+
+/// 一覧の状態の文字色 (戦闘中だけ危険色)。
+fn status_color(status: &str) -> Color32 {
+    if status == "戦闘中" {
+        theme::DANGER_TEXT
+    } else {
+        theme::TEXT_SECONDARY
+    }
+}
+
+/// 選択ユニットタブの最下部: 「移動先を選ぶ」(命令できるユニットがあるときのみ) と、移動中なら「移動を中止」。
+/// 命令できるユニットが無いときは、押せないボタンではなく理由を 1 行で出す。
+fn unit_footer(ui: &mut egui::Ui, c: &InspectorCtx<'_>, actions: &mut Vec<InspectorAction>) {
+    if c.commandable.is_empty() {
         footer_note(ui, "他国のユニットです (情報のみ)", theme::BAR_BG, theme::TEXT_SECONDARY);
         return;
     }
-    let moving = c.world.unit(id).is_some_and(|u| u.movement.is_some());
+    let moving: Vec<UnitId> = c.commandable.iter().copied().filter(|&id| c.world.unit(id).is_some_and(|u| u.movement.is_some())).collect();
     let rect = footer_rect(ui);
-    let (pick_rect, stop_rect) = if moving {
+    let (pick_rect, stop_rect) = if moving.is_empty() {
+        (rect, None)
+    } else {
         let half = widgets::snap(rect.width() / 2.0);
         (
             Rect::from_min_size(rect.min, egui::vec2(half, rect.height())),
             Some(Rect::from_min_max(Pos2::new(rect.left() + half, rect.top()), rect.max)),
         )
-    } else {
-        (rect, None)
     };
+    let multi = c.commandable.len() > 1;
     if c.move_pick {
         if widgets::button(ui, pick_rect, "pick", "移動先を選択中 (取消)", ButtonStyle::PRIMARY).clicked() {
             actions.push(InspectorAction::CancelMovePick);
         }
-    } else if widgets::button(ui, pick_rect, "pick", "移動先を選ぶ", ButtonStyle::NORMAL).clicked() {
-        actions.push(InspectorAction::PickMoveTarget);
+    } else {
+        let label = if multi { format!("移動先を選ぶ（{}）", c.commandable.len()) } else { "移動先を選ぶ".to_string() };
+        if widgets::button(ui, pick_rect, "pick", &label, ButtonStyle::NORMAL).clicked() {
+            actions.push(InspectorAction::PickMoveTarget);
+        }
     }
     if let Some(r) = stop_rect {
         if widgets::button(ui, r, "stop", "移動を中止", ButtonStyle::SUBTLE).clicked() {
-            actions.push(InspectorAction::StopUnit(id));
+            match moving.as_slice() {
+                [only] if !multi => actions.push(InspectorAction::StopUnit(*only)),
+                _ => actions.push(InspectorAction::StopSelected),
+            }
         }
     }
     if c.move_pick {
