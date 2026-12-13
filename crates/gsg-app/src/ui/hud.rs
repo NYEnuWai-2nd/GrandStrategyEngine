@@ -1,17 +1,28 @@
-//! HUD: 上部バー、ホバーツールチップ、選択詳細パネル、マップ上のオーバーレイ線分。
+//! HUD (Neon 案): 上部の全幅バー 1 本・左下のインスペクタ・左下の 1 行ログ・右下のマップモード切替、
+//! ホバーツールチップ、マップ上のオーバーレイ線分 (隣接線・経路)。
+//!
+//! 画面に置くのはこの 4 要素だけ (縦長のサイドバー・2 段パネル・見出しの色帯・長い操作ヒントは置かない)。
+//! すべて直角・1 px の線・4 px 格子で、色は [`super::theme`] のトークンだけを使う。
+//! 開発者モードでは上部バーの下に開発用の 2 段目を足す (プレイヤーモードの見た目は変えない)。
+//!
+//! 入力はマウス・タッチのどちらでも成り立つ: ここで出す操作はすべて「押す・タップする」だけで、
+//! ホバー・右クリック・ファンクションキーにしかない操作は作らない。
 
-use eframe::egui::{self, Color32, Pos2, Rect, RichText, Shape, Stroke};
-use gsg_core::{EdgeKind, Labels, MapMode, PathResult, ProvinceId, ProvinceKind, UnitId, World};
+use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Shape, Stroke};
+use gsg_core::{
+    BattleSide, EdgeKind, Fixed, Labels, MapMode, PathResult, ProvinceId, ProvinceKind, RealmId, UnitId, World,
+};
 
 use super::theme::{self, Icon};
+use super::widgets::{self, ButtonStyle, Cell, Edge, Value};
 use super::{
-    color_swatch, is_occupied, occupied_badge, province_kind_label, realm_color, realm_display, short_hash,
-    suzerain_of, UiMode,
+    battles, format_fixed1, is_occupied, province_kind_label, realm_color, realm_display, short_hash, suzerain_of,
+    units, UiMode,
 };
 use crate::camera::Camera2D;
 use crate::render::GpuStats;
 
-/// 上部バーから要求された操作。
+/// 上部バー・開発者 2 段目・マップモード切替から要求された操作。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HudAction {
     SetMapMode(MapMode),
@@ -21,155 +32,463 @@ pub enum HudAction {
     TogglePause,
     SetSpeed(u8),
     ToggleAdjacencyOverlay,
-    /// 開発者モードの表示切替 (開発者モードのときだけ上部バーに出る)。
+    /// 開発者モードの表示切替 (開発者モードのときだけ開発者 2 段目に出る)。
     ToggleDevMode,
+    /// メニューの開閉。
+    ToggleMenu,
 }
 
-/// 上部バーの表示に必要な状態。
-pub struct TopBarState {
-    pub map_mode: MapMode,
+// ---------------------------------------------------------------------------
+// 上部バー
+// ---------------------------------------------------------------------------
+
+/// 上部バーの資源の欄。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResourceBar {
+    /// 資源の呼び名 (`scenario.labels.resource`)。
+    pub label: String,
+    pub stockpile: String,
+    /// `+14.0/日` のような日次収支。
+    pub income: String,
+}
+
+/// 上部バーの支配率の欄。
+#[derive(Clone, Debug, PartialEq)]
+pub struct LandBar {
+    /// 支配県数 / 全県数 (`22/47`)。
+    pub counts: String,
+    /// `46.8%`。
+    pub ratio: String,
+    /// 勝利条件 (`70%`)。勝敗判定が無ければ `None`。
+    pub target: Option<String>,
+    /// 勝利条件までの進み具合 (0.0..=1.0)。
+    pub progress: Option<f32>,
+    /// 期限までの残り日数。
+    pub days_left: Option<u64>,
+}
+
+/// 上部バーに出す、操作する陣営の情報。
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerBar {
+    pub name: String,
+    pub color: Color32,
+    pub resource: Option<ResourceBar>,
+    pub land: LandBar,
+    /// 交戦中の相手 (最上位 Realm の名前)。
+    pub enemies: Vec<String>,
+}
+
+/// 開発者 2 段目に出す情報。
+#[derive(Clone, Debug)]
+pub struct DevBar {
     pub console_open: bool,
+    pub show_adjacency: bool,
     pub zoom: f32,
     pub stats: GpuStats,
-    /// 現在日時 (`1936-01-01 00:00`)。
-    pub datetime_text: String,
-    pub paused: bool,
-    pub speed: u8,
-    pub show_adjacency: bool,
-    /// `scenario.json` の UI ラベル (国家 / 地方 / 県 など)。
-    pub labels: Labels,
-    /// 表示モード。プレイヤーモードでは開発用のボタン・統計を隠す。
-    pub mode: UiMode,
     /// `World::state_hash()` (開発者モードのときだけ `Some`。毎フレーム計算しない)。
     pub state_hash: Option<u64>,
 }
 
-const MAP_MODES: [(MapMode, &str); 3] = [
-    (MapMode::Country, "1"),
-    (MapMode::State, "2"),
-    (MapMode::Province, "3"),
-];
+/// 上部バーの表示に必要な状態。
+pub struct TopBarState {
+    /// 操作する陣営 (`None` = 観戦・未選択)。
+    pub player: Option<PlayerBar>,
+    /// 陣営が無いときに左端へ出す文言 (`観戦` など)。
+    pub no_player_label: &'static str,
+    /// 現在日時 (`1936-01-01 00:00`)。
+    pub datetime_text: String,
+    pub paused: bool,
+    pub speed: u8,
+    pub menu_open: bool,
+    /// 表示モード。プレイヤーモードでは開発用の 2 段目を出さない。
+    pub mode: UiMode,
+    pub dev: DevBar,
+}
 
-/// 上部バーを描き、押された操作を返す。
-///
-/// プレイヤーモードでは リロード・隣接線・コンソール・GPU 統計を出さない (開発者モードでのみ表示)。
+const SPEED_KEYS: [&str; 5] = ["speed1", "speed2", "speed3", "speed4", "speed5"];
+
+/// 上部バーのセル列 (左側)。幅・並びは [`top_bar_right_cells`] と合わせてモックどおり。
+pub fn top_bar_left_cells(state: &TopBarState) -> Vec<Cell> {
+    let mut cells = Vec::new();
+    match &state.player {
+        Some(p) => {
+            cells.push(
+                Cell::new(theme::HEADER_BG)
+                    .swatch(p.color)
+                    .run(&p.name, theme::body(), theme::HEADER_FG)
+                    .min_width(36.0 * theme::U),
+            );
+            if let Some(r) = &p.resource {
+                cells.push(
+                    Cell::new(theme::BAR_BG)
+                        .run(&r.label, theme::small(), theme::TEXT_SECONDARY)
+                        .run(&r.stockpile, theme::mono(), theme::TEXT_PRIMARY)
+                        .run(&r.income, theme::mono_small(), theme::POSITIVE)
+                        .min_width(44.0 * theme::U),
+                );
+            }
+            let mut land = Cell::new(theme::BAR_BG)
+                .run("支配率", theme::small(), theme::TEXT_SECONDARY)
+                .run(&p.land.counts, theme::mono(), theme::TEXT_PRIMARY)
+                .run(&p.land.ratio, theme::mono(), theme::ACCENT)
+                .min_width(46.0 * theme::U);
+            if let Some(target) = &p.land.target {
+                land = land.run(format!("/ {target}"), theme::mono_small(), theme::TEXT_SECONDARY);
+            }
+            if let Some(progress) = p.land.progress {
+                land = land.meter(progress);
+            }
+            cells.push(land);
+            if let Some(days) = p.land.days_left {
+                cells.push(
+                    Cell::new(theme::BAR_BG)
+                        .run("期限まで", theme::small(), theme::TEXT_SECONDARY)
+                        .run(format!("{days} 日"), theme::mono(), theme::TEXT_PRIMARY),
+                );
+            }
+            if !p.enemies.is_empty() {
+                cells.push(
+                    Cell::new(theme::DANGER_BG)
+                        .run(format!("交戦中: {}", p.enemies.join("、")), theme::small(), theme::DANGER_FG)
+                        .min_width(36.0 * theme::U)
+                        .centered(),
+                );
+            }
+        }
+        None => {
+            cells.push(
+                Cell::new(theme::HEADER_BG)
+                    .run(state.no_player_label, theme::body(), theme::HEADER_FG)
+                    .min_width(36.0 * theme::U),
+            );
+        }
+    }
+    cells
+}
+
+/// 上部バーのセル列 (右端): 日時・再生・速度 1〜5・一時停止表示・メニュー。
+pub fn top_bar_right_cells(state: &TopBarState) -> Vec<Cell> {
+    let mut cells = Vec::new();
+    cells.push(
+        Cell::new(theme::SURFACE_BG)
+            .run(&state.datetime_text, theme::mono(), theme::TEXT_PRIMARY)
+            .min_width(38.0 * theme::U)
+            .centered()
+            .edge(Edge::Left),
+    );
+    let (icon, tip) = if state.paused { (Icon::Play, "再生 (Space)") } else { (Icon::Pause, "一時停止 (Space)") };
+    cells.push(
+        Cell::new(theme::SURFACE_BG)
+            .icon(icon, theme::TEXT_PRIMARY)
+            .min_width(8.0 * theme::U)
+            .centered()
+            .edge(Edge::Left)
+            .key("pause")
+            .tooltip(tip),
+    );
+    for speed in 1..=5u8 {
+        let selected = state.speed == speed;
+        let (fill, fg) = if selected { (theme::HEADER_BG, theme::HEADER_FG) } else { (theme::SURFACE_BG, theme::TEXT_PRIMARY) };
+        cells.push(
+            Cell::new(fill)
+                .run(speed.to_string(), theme::mono(), fg)
+                .min_width(7.0 * theme::U)
+                .centered()
+                .edge(Edge::Left)
+                .key(SPEED_KEYS[usize::from(speed - 1)])
+                .tooltip(format!("{speed}速 (+ / - で増減)")),
+        );
+    }
+    let chip = if state.paused {
+        Cell::new(theme::PAUSE_BG).run("一時停止", theme::small(), theme::PAUSE_FG)
+    } else {
+        Cell::new(theme::SURFACE_BG).run("進行中", theme::small(), theme::TEXT_SECONDARY)
+    };
+    cells.push(
+        chip.min_width(18.0 * theme::U)
+            .centered()
+            .edge(Edge::Left)
+            .key("pause_chip")
+            .tooltip(if state.paused { "再生 (Space)" } else { "一時停止 (Space)" }),
+    );
+    let (fill, fg) = if state.menu_open { (theme::HEADER_BG, theme::HEADER_FG) } else { (theme::SUBTLE_BG, theme::TEXT_PRIMARY) };
+    cells.push(
+        Cell::new(fill)
+            .run("メニュー", theme::small(), fg)
+            .min_width(18.0 * theme::U)
+            .centered()
+            .edge(Edge::Left)
+            .key("menu")
+            .tooltip("セーブ・ロード・やり直し・表示モード"),
+    );
+    cells
+}
+
+/// 上部バーを描き、押された操作を返す。プレイヤーモードでは開発者 2 段目を出さない。
 pub fn top_bar(ui: &mut egui::Ui, state: &TopBarState) -> Vec<HudAction> {
     let mut actions = Vec::new();
-    let developer = state.mode.is_developer();
-    egui::Panel::top("gsg_top_bar").show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            // ---- 時間 ----
-            ui.label(
-                RichText::new(&state.datetime_text)
-                    .monospace()
-                    .strong()
-                    .size(theme::TEXT_LARGE),
-            );
-            let (icon, tip) = if state.paused {
-                (Icon::Play, "再生 (Space)")
-            } else {
-                (Icon::Pause, "一時停止 (Space)")
-            };
-            let resp = theme::icon_button(ui, icon, 24.0).on_hover_text(tip);
-            if resp.clicked() {
-                // ボタンにフォーカスを残すと直後の Space がボタン押下と二重発火するため手放す。
-                resp.surrender_focus();
+    egui::Panel::top("gsg_top_bar")
+        .exact_size(theme::BAR_H)
+        .show_separator_line(false)
+        .frame(egui::Frame::NONE.fill(theme::BAR_BG))
+        .show(ui, |ui| {
+            let rect = widgets::full_width_rect(ui, theme::BAR_H);
+            widgets::paint_edges(ui.painter(), rect, [false, false, true, false], theme::BORDER);
+            let h = theme::BAR_H - 1.0;
+            widgets::layout_cells_left(ui, rect.left(), rect.top(), h, &top_bar_left_cells(state));
+            let right = widgets::layout_cells_right(ui, rect.right(), rect.top(), h, &top_bar_right_cells(state));
+            // 右側のセル: [日時][再生][1..5][一時停止表示][メニュー]。
+            let clicked = |i: usize| right.get(i).and_then(Option::as_ref).is_some_and(|r| r.clicked());
+            if clicked(1) || clicked(7) {
                 actions.push(HudAction::TogglePause);
             }
             for speed in 1..=5u8 {
-                let resp = ui
-                    .selectable_label(state.speed == speed, speed.to_string())
-                    .on_hover_text(format!("{speed}速 (+ / - で増減)"));
-                if resp.clicked() {
-                    resp.surrender_focus();
-                    if state.speed != speed {
-                        actions.push(HudAction::SetSpeed(speed));
-                    }
+                if clicked(1 + usize::from(speed)) && state.speed != speed {
+                    actions.push(HudAction::SetSpeed(speed));
                 }
             }
-            if state.paused {
-                ui.label(RichText::new("一時停止中").color(theme::WARNING));
+            if clicked(8) {
+                actions.push(HudAction::ToggleMenu);
             }
-            ui.separator();
-            ui.label(RichText::new("マップモード").strong());
-            for (mode, key) in MAP_MODES {
-                // ラベルは scenario.labels の日本語だけ (「国家 (Country)」のような日英併記はしない)。
-                let label = match mode {
-                    MapMode::Country => &state.labels.realm,
-                    MapMode::State => &state.labels.state,
-                    MapMode::Province => &state.labels.province,
-                };
-                let resp = ui
-                    .selectable_label(state.map_mode == mode, label)
-                    .on_hover_text(format!("ショートカット: {key}"));
-                if resp.clicked() && state.map_mode != mode {
-                    actions.push(HudAction::SetMapMode(mode));
-                }
-            }
-            ui.separator();
-            if developer
-                && ui
-                    .selectable_label(state.console_open, "コンソール (F1)")
-                    .on_hover_text("F1 または ` で開閉")
-                    .clicked()
-            {
-                actions.push(HudAction::ToggleConsole);
-            }
-            if developer
-                && ui
-                    .button("リロード")
-                    .on_hover_text("assets/ を再読み込み (失敗時は現状維持)")
-                    .clicked()
-            {
-                actions.push(HudAction::Reload);
-            }
-            if ui
-                .button("カメラリセット")
-                .on_hover_text("Home / R")
-                .clicked()
-            {
-                actions.push(HudAction::ResetCamera);
-            }
-            if developer {
-                let resp = ui
-                    .selectable_label(state.show_adjacency, "隣接線")
-                    .on_hover_text("選択中プロヴィンスの隣接先を線で表示 (緑=陸路 / シアン破線=海峡)");
-                if resp.clicked() {
-                    resp.surrender_focus();
-                    actions.push(HudAction::ToggleAdjacencyOverlay);
-                }
-                if ui
-                    .selectable_label(true, state.mode.label())
-                    .on_hover_text("クリックまたは F12 でプレイヤーモードに戻る")
-                    .clicked()
-                {
-                    actions.push(HudAction::ToggleDevMode);
-                }
-            }
-            ui.separator();
-            // 途中で折り返さず、幅が足りなければ行ごと次の段へ回す。
-            let stats = if developer {
-                let hash = state.state_hash.map_or_else(String::new, |h| format!("   状態ハッシュ {}", short_hash(h)));
-                format!(
-                    "ズーム ×{:.2}   LUT転送 {}   ID転送 {}   ({}×{}){hash}",
-                    state.zoom,
-                    state.stats.lut_upload_count,
-                    state.stats.id_upload_count,
-                    state.stats.id_tex_size.0,
-                    state.stats.id_tex_size.1,
-                )
-            } else {
-                format!("ズーム ×{:.2}", state.zoom)
-            };
-            ui.add(egui::Label::new(RichText::new(stats).monospace().color(theme::TEXT_SECONDARY)).extend());
         });
-    });
+    if state.mode.is_developer() {
+        dev_bar(ui, state, &mut actions);
+    }
     actions
 }
 
+/// 開発者モードの 2 段目 (コンソール・リロード・隣接線・GPU 統計・状態ハッシュ)。
+fn dev_bar(ui: &mut egui::Ui, state: &TopBarState, actions: &mut Vec<HudAction>) {
+    let dev = &state.dev;
+    egui::Panel::top("gsg_dev_bar")
+        .exact_size(theme::STRIP_H)
+        .show_separator_line(false)
+        .frame(egui::Frame::NONE.fill(theme::BAR_BG))
+        .show(ui, |ui| {
+            let rect = widgets::full_width_rect(ui, theme::STRIP_H);
+            widgets::paint_edges(ui.painter(), rect, [false, false, true, false], theme::BORDER);
+            let h = theme::STRIP_H - 1.0;
+            let toggle = |on: bool| {
+                if on {
+                    (theme::HEADER_BG, theme::HEADER_FG)
+                } else {
+                    (theme::SURFACE_BG, theme::TEXT_PRIMARY)
+                }
+            };
+            let (c_fill, c_fg) = toggle(dev.console_open);
+            let (a_fill, a_fg) = toggle(dev.show_adjacency);
+            let mut cells = vec![
+                Cell::new(theme::PAUSE_BG)
+                    .run(UiMode::Developer.label(), theme::small(), theme::PAUSE_FG)
+                    .key("devmode")
+                    .tooltip("クリックまたは F12 でプレイヤーモードに戻る"),
+                Cell::new(c_fill)
+                    .run("コンソール (F1)", theme::small(), c_fg)
+                    .key("console")
+                    .tooltip("F1 または ` で開閉"),
+                Cell::new(theme::SURFACE_BG)
+                    .run("リロード", theme::small(), theme::TEXT_PRIMARY)
+                    .key("reload")
+                    .tooltip("assets/ を再読み込み (失敗時は現状維持)"),
+                Cell::new(a_fill)
+                    .run("隣接線", theme::small(), a_fg)
+                    .key("adjacency")
+                    .tooltip("選択中プロヴィンスの隣接先を線で表示 (緑=陸路 / シアン破線=海峡)"),
+            ];
+            let stat = |text: String| Cell::new(theme::BAR_BG).run(text, theme::mono_small(), theme::TEXT_SECONDARY).edge(Edge::None);
+            cells.push(stat(format!("ズーム ×{:.2}", dev.zoom)));
+            cells.push(stat(format!("LUT転送 {}", dev.stats.lut_upload_count)));
+            cells.push(stat(format!("ID転送 {}", dev.stats.id_upload_count)));
+            cells.push(stat(format!("画像 {}×{}", dev.stats.id_tex_size.0, dev.stats.id_tex_size.1)));
+            if let Some(hash) = dev.state_hash {
+                cells.push(stat(format!("状態ハッシュ {}", short_hash(hash))));
+            }
+            let (responses, _) = widgets::layout_cells_left(ui, rect.left(), rect.top(), h, &cells);
+            let clicked = |i: usize| responses.get(i).and_then(Option::as_ref).is_some_and(|r| r.clicked());
+            if clicked(0) {
+                actions.push(HudAction::ToggleDevMode);
+            }
+            if clicked(1) {
+                actions.push(HudAction::ToggleConsole);
+            }
+            if clicked(2) {
+                actions.push(HudAction::Reload);
+            }
+            if clicked(3) {
+                actions.push(HudAction::ToggleAdjacencyOverlay);
+            }
+        });
+}
+
+// ---------------------------------------------------------------------------
+// 右下: マップモード切替
+// ---------------------------------------------------------------------------
+
+/// マップモード切替の表示に必要な状態。
+pub struct MapStripState {
+    pub map_mode: MapMode,
+    /// `scenario.json` の UI ラベル (国家 / 地方 / 県 など)。
+    pub labels: Labels,
+}
+
+const MAP_MODES: [(MapMode, &str); 3] = [
+    (MapMode::Country, "mm_country"),
+    (MapMode::State, "mm_state"),
+    (MapMode::Province, "mm_province"),
+];
+
+/// 右下端の連結セグメント `[国家][地方][県][初期化]` (初期化 = カメラのリセット)。
+pub fn map_mode_strip(ctx: &egui::Context, state: &MapStripState) -> Vec<HudAction> {
+    let mut actions = Vec::new();
+    let mut cells = Vec::new();
+    for (mode, key) in MAP_MODES {
+        // ラベルは scenario.labels の日本語だけ (日英併記はしない)。
+        let label = match mode {
+            MapMode::Country => &state.labels.realm,
+            MapMode::State => &state.labels.state,
+            MapMode::Province => &state.labels.province,
+        };
+        let (fill, fg) = if state.map_mode == mode {
+            (theme::HEADER_BG, theme::HEADER_FG)
+        } else {
+            (theme::SURFACE_BG, theme::TEXT_PRIMARY)
+        };
+        cells.push(
+            Cell::new(fill)
+                .run(label, theme::small(), fg)
+                .min_width(12.0 * theme::U)
+                .centered()
+                .edge(Edge::Left)
+                .key(key)
+                .tooltip(format!("マップモード: {label}")),
+        );
+    }
+    cells.push(
+        Cell::new(theme::SUBTLE_BG)
+            .run("初期化", theme::small(), theme::TEXT_PRIMARY)
+            .min_width(14.0 * theme::U)
+            .centered()
+            .edge(Edge::Left)
+            .key("mm_reset")
+            .tooltip("カメラを初期位置に戻す (Home / R)"),
+    );
+    egui::Area::new(egui::Id::unique("gsg_map_mode_strip"))
+        .fade_in(false)
+        .order(egui::Order::Middle)
+        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            let total: f32 = cells.iter().map(|c| widgets::cell_width(ui.painter(), c)).sum();
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(total, theme::STRIP_H), Sense::hover());
+            widgets::paint_edges(ui.painter(), rect, [true, false, false, false], theme::BORDER);
+            let responses = widgets::layout_cells_left(ui, rect.left(), rect.top() + 1.0, theme::STRIP_H - 1.0, &cells).0;
+            let clicked = |i: usize| responses.get(i).and_then(Option::as_ref).is_some_and(|r| r.clicked());
+            for (i, (mode, _)) in MAP_MODES.iter().enumerate() {
+                if clicked(i) && state.map_mode != *mode {
+                    actions.push(HudAction::SetMapMode(*mode));
+                }
+            }
+            if clicked(3) {
+                actions.push(HudAction::ResetCamera);
+            }
+        });
+    actions
+}
+
+// ---------------------------------------------------------------------------
+// 左下: 1 行ログ
+// ---------------------------------------------------------------------------
+
+/// 1 行ログ・履歴に出す 1 件の出来事。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    /// `01-03 12:00` (発生時の日時)。
+    pub stamp: String,
+    pub text: String,
+    /// 危険色で出す (戦闘・宣戦・エラーなど)。
+    pub error: bool,
+    /// 発生した tick (優先度の判定用)。
+    pub tick: u64,
+    /// プレイヤーに直接関係しない (AI 同士の出来事など)。優先度が低く、関係するものがあればそちらを出す。
+    pub minor: bool,
+}
+
+/// 1 行ログの履歴に出す件数。
+pub const LOG_HISTORY_ROWS: usize = 10;
+
+pub fn log_strip_id() -> egui::Id {
+    egui::Id::unique("gsg_log_strip")
+}
+
+/// 左下端の 1 行ログ。クリックで直近の履歴を開閉する。`true` を返したら開閉を要求している。
+pub fn log_strip(ctx: &egui::Context, latest: Option<&Notice>, history: &[&Notice], open: bool) -> bool {
+    let mut toggle = false;
+    if open {
+        egui::Area::new(egui::Id::unique("gsg_log_history"))
+        .fade_in(false)
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(0.0, -theme::STRIP_H))
+            .show(ctx, |ui| {
+                let h = theme::STRIP_H * history.len().max(1) as f32;
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(theme::LOG_W, h), Sense::click());
+                ui.painter().rect_filled(rect, theme::CORNER_RADIUS, theme::SURFACE_BG);
+                widgets::paint_edges(ui.painter(), rect, [true, true, false, false], theme::BORDER);
+                if history.is_empty() {
+                    let row = Rect::from_min_size(rect.min, egui::vec2(rect.width(), theme::STRIP_H));
+                    widgets::paint_text_left(ui.painter(), row, row.left() + theme::SPACE_SM, "まだ出来事はありません", &theme::small(), theme::TEXT_SECONDARY);
+                }
+                for (i, n) in history.iter().enumerate() {
+                    let row = Rect::from_min_size(rect.min + egui::vec2(0.0, i as f32 * theme::STRIP_H), egui::vec2(rect.width(), theme::STRIP_H));
+                    paint_notice_row(ui.painter(), row, n);
+                    if i + 1 < history.len() {
+                        let y = row.bottom() - 0.5;
+                        ui.painter().line_segment([Pos2::new(row.left(), y), Pos2::new(row.right(), y)], theme::DIVIDER_STROKE);
+                    }
+                }
+            });
+    }
+    egui::Area::new(log_strip_id())
+        .fade_in(false)
+        .order(egui::Order::Middle)
+        .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(theme::LOG_W, theme::STRIP_H), Sense::click());
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "ログ"));
+            let fill = if response.hovered() { theme::SUBTLE_BG } else { theme::BAR_BG };
+            ui.painter().rect_filled(rect, theme::CORNER_RADIUS, fill);
+            widgets::paint_edges(ui.painter(), rect, [true, true, false, false], theme::BORDER);
+            match latest {
+                Some(n) => paint_notice_row(ui.painter(), rect, n),
+                None => {
+                    widgets::paint_text_left(ui.painter(), rect, rect.left() + theme::SPACE_SM, "新しい出来事はありません", &theme::small(), theme::TEXT_SECONDARY);
+                }
+            }
+            if response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("クリックで履歴を開閉").clicked() {
+                toggle = true;
+            }
+        });
+    toggle
+}
+
+/// `[MM-DD HH:00] メッセージ` を 1 行に描く。
+fn paint_notice_row(painter: &egui::Painter, row: Rect, n: &Notice) {
+    let color = if n.error { theme::DANGER_TEXT } else { theme::TEXT_PRIMARY };
+    let x = row.left() + theme::SPACE_SM;
+    let stamp = format!("[{}]", n.stamp);
+    let used = widgets::paint_text_left(painter, row, x, &stamp, &theme::mono_small(), theme::TEXT_SECONDARY);
+    let text_x = x + used + theme::SPACE_SM;
+    let galley = widgets::layout_truncated(painter, &n.text, &theme::small(), color, (row.right() - theme::SPACE_SM - text_x).max(1.0));
+    let y = row.center().y - galley.size().y / 2.0;
+    painter.galley(widgets::snap_pos(Pos2::new(text_x, y)), galley, color);
+}
+
+// ---------------------------------------------------------------------------
+// ホバーツールチップ
+// ---------------------------------------------------------------------------
+
 /// マップ上のプロヴィンスにホバー中のコンパクトなツールチップ。
 ///
-/// 内部 ID・RGB・国タグはプレイヤーモードでは出さない。
+/// 内部 ID・RGB・国タグはプレイヤーモードでは出さない。ここに出す情報はインスペクタでも見られる
+/// (タッチ操作ではツールチップが出ない)。
 pub fn hover_tooltip(ctx: &egui::Context, world: &World, prov: ProvinceId, pointer: egui::Pos2, mode: UiMode) {
     if prov.0 == 0 {
         return;
@@ -178,13 +497,11 @@ pub fn hover_tooltip(ctx: &egui::Context, world: &World, prov: ProvinceId, point
         return;
     };
     let owner = world.province_owner(prov);
-    let state_name = p
-        .state_id
-        .and_then(|sid| world.state(sid))
-        .map(|s| s.name.as_str());
+    let state_name = p.state_id.and_then(|sid| world.state(sid)).map(|s| s.name.as_str());
     egui::Area::new(egui::Id::unique("gsg_hover_tooltip"))
+        .fade_in(false)
         .order(egui::Order::Tooltip)
-        .fixed_pos(pointer + egui::vec2(18.0, 18.0))
+        .fixed_pos(pointer + egui::vec2(theme::SPACE_MD, theme::SPACE_MD))
         .constrain(true)
         .interactable(false)
         .show(ctx, |ui| {
@@ -202,28 +519,25 @@ pub fn hover_tooltip(ctx: &egui::Context, world: &World, prov: ProvinceId, point
                 });
                 if !p.kind.is_water() && (p.kind == ProvinceKind::Land || owner.0 != 0) {
                     ui.horizontal(|ui| {
-                        color_swatch(ui, realm_color(world, owner));
+                        super::color_swatch(ui, realm_color(world, owner));
                         ui.label(format!("所有: {}", realm_display(world, owner, mode)));
                     });
                     if let Some(top) = suzerain_of(world, owner) {
                         ui.horizontal(|ui| {
-                            color_swatch(ui, realm_color(world, top));
+                            super::color_swatch(ui, realm_color(world, top));
                             ui.label(format!("宗主: {}", realm_display(world, top, mode)));
                         });
                     }
                 }
                 if p.kind == ProvinceKind::Impassable {
-                    ui.label(
-                        RichText::new(format!("種別: {}", province_kind_label(p.kind)))
-                            .color(theme::TEXT_SECONDARY),
-                    );
+                    ui.label(RichText::new(format!("種別: {}", province_kind_label(p.kind))).color(theme::TEXT_SECONDARY));
                 }
                 if is_occupied(world, p) {
                     if let Some(ctl) = p.controller {
                         ui.horizontal(|ui| {
-                            color_swatch(ui, realm_color(world, ctl));
+                            super::color_swatch(ui, realm_color(world, ctl));
                             ui.label(format!("占領: {}", realm_display(world, ctl, mode)));
-                            occupied_badge(ui);
+                            super::occupied_badge(ui);
                         });
                     }
                 }
@@ -231,232 +545,443 @@ pub fn hover_tooltip(ctx: &egui::Context, world: &World, prov: ProvinceId, point
         });
 }
 
-/// 選択パネルの egui `Area` ID (テストからも参照)。
-pub fn selection_panel_id() -> egui::Id {
-    egui::Id::unique("gsg_selection_panel")
+// ---------------------------------------------------------------------------
+// 左下: インスペクタ
+// ---------------------------------------------------------------------------
+
+/// インスペクタの egui `Area` ID (テストからも参照)。
+pub fn inspector_id() -> egui::Id {
+    egui::Id::unique("gsg_inspector")
 }
 
-/// 選択パネルで押された閉じるボタン。
+/// インスペクタのタブ。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SelectionPanelAction {
-    /// プロヴィンス選択の閉じるボタン。
-    pub close_province: bool,
-    /// ユニット選択の閉じるボタン。
-    pub close_unit: bool,
+pub enum InspectorTab {
+    #[default]
+    Province,
+    Unit,
 }
 
-/// 選択中ユニット・プロヴィンス / ステート / 国家の詳細パネル (右下の半透明オーバーレイ)。
-///
-/// 左下のコンソール (F1) と重ならないよう右下に固定する。ユニット選択中は上段にユニット情報を出し、
-/// プロヴィンスも選択中なら下段に続けて出す (それぞれ独立に閉じられる)。
-/// プレイヤーモードでは `ProvinceId` / `StateId` / `UnitId` / RGB を出さない。
-pub fn selection_panel(
-    ctx: &egui::Context,
-    world: &World,
-    selected: ProvinceId,
-    selected_unit: Option<UnitId>,
-    mode: UiMode,
-) -> SelectionPanelAction {
-    let mut action = SelectionPanelAction::default();
-    let unit_rows =
-        selected_unit.and_then(|id| super::units::unit_info_rows(world, id, mode).map(|r| (id, r)));
-    let province = world.province(selected).filter(|_| selected.0 != 0);
-    if unit_rows.is_none() && province.is_none() {
-        return action;
+/// 実際に表示するタブ: ユニットが無ければプロヴィンス、プロヴィンスが無ければユニット、両方あれば要求どおり。
+pub fn resolve_tab(has_province: bool, has_unit: bool, requested: InspectorTab) -> InspectorTab {
+    match (has_province, has_unit) {
+        (_, false) => InspectorTab::Province,
+        (false, true) => InspectorTab::Unit,
+        (true, true) => requested,
     }
+}
 
-    egui::Area::new(selection_panel_id())
+/// インスペクタの最下部に出す、文脈に合う操作 (プロヴィンス選択時)。
+#[derive(Clone, Debug, PartialEq)]
+pub enum ProvinceAction {
+    /// 出す操作がない。
+    None,
+    /// 自陣営の支配地: 編成ボタン (`blocked` が `Some` なら押せないので、ボタンではなく理由を 1 行で出す)。
+    Recruit { owner: RealmId, cost: Fixed, blocked: Option<String> },
+    /// 戦争中でない他の最上位陣営の土地: 宣戦布告ボタン (押すと確認を出す)。
+    DeclareWar { target: RealmId },
+    /// 交戦中の陣営の土地: 「〜と交戦中」の表示。
+    AtWar { with: RealmId },
+}
+
+/// 選んだプロヴィンスに対して、操作する陣営 (`player`) に出す操作を決める。
+///
+/// 陸地だけが対象。支配している最上位陣営 (支配者がいなければ所有国) が自陣営なら編成、他陣営なら宣戦布告 /
+/// 交戦中の表示。操作する陣営が無いとき (観戦・未選択) は何も出さない。
+pub fn province_action(world: &World, player: Option<RealmId>, prov: ProvinceId) -> ProvinceAction {
+    use gsg_core::CommandError;
+    let Some(player) = player.filter(|p| p.0 != 0) else {
+        return ProvinceAction::None;
+    };
+    let Some(p) = world.province(prov).filter(|p| p.id.0 != 0 && p.kind == ProvinceKind::Land) else {
+        return ProvinceAction::None;
+    };
+    let holder = p.controller.unwrap_or_else(|| world.province_owner(prov));
+    if holder.0 == 0 {
+        return ProvinceAction::None;
+    }
+    if world.same_top_realm(holder, player) {
+        if !world.resources_enabled() {
+            return ProvinceAction::None;
+        }
+        let cost = world.scenario().rules.recruit_cost();
+        let resource = &world.scenario().labels.resource;
+        let blocked = match world.check_recruit(holder, prov) {
+            Ok(()) => None,
+            Err(CommandError::InsufficientStockpile { need, have, .. }) => {
+                Some(format!("{resource}が足りません (必要 {} / 現在 {})", format_fixed1(need), format_fixed1(have)))
+            }
+            Err(CommandError::BattleInProgress(_)) => Some("戦闘中のため編成できません".to_string()),
+            Err(CommandError::ProvinceNotOwned { .. }) => Some("占領地では編成できません".to_string()),
+            Err(_) => Some("ここでは編成できません".to_string()),
+        };
+        return ProvinceAction::Recruit { owner: holder, cost, blocked };
+    }
+    let target = world.top_realm(holder);
+    if world.at_war(player, target) {
+        ProvinceAction::AtWar { with: target }
+    } else {
+        ProvinceAction::DeclareWar { target }
+    }
+}
+
+/// インスペクタの描画に必要な状態。
+pub struct InspectorCtx<'a> {
+    pub world: &'a World,
+    pub selected: ProvinceId,
+    pub selected_unit: Option<UnitId>,
+    pub tab: InspectorTab,
+    pub mode: UiMode,
+    /// 操作する陣営 (最上位 Realm。`None` = 観戦・未選択)。
+    pub player: Option<RealmId>,
+    /// 選択中のユニットに命令できるか (自陣営のユニット、または開発者モード)。
+    pub can_command: bool,
+    /// 移動先を選んでいる最中か (「移動先を選ぶ」を押した後)。
+    pub move_pick: bool,
+}
+
+/// インスペクタから要求された操作。
+#[derive(Clone, Debug, PartialEq)]
+pub enum InspectorAction {
+    SetTab(InspectorTab),
+    /// 閉じる (プロヴィンスとユニットの選択を解除)。
+    Close,
+    Recruit { owner: RealmId, province: ProvinceId },
+    /// 宣戦布告 (押すと確認を出す)。
+    DeclareWar(RealmId),
+    /// 「移動先を選ぶ」: 次のタップ / クリックを移動先にする。
+    PickMoveTarget,
+    CancelMovePick,
+    StopUnit(UnitId),
+}
+
+/// 左下のインスペクタ (幅 288 px、ログ帯の直上)。何も選んでいなければ出さない。
+///
+/// `プロヴィンス` / `選択ユニット` の 2 タブを 1 つの枠の中で切り替える。戦闘中は枠内に戦闘ボックス、
+/// 最下部には文脈に合う操作だけを出す。プレイヤーモードでは `ProvinceId` / `StateId` / `UnitId` / RGB を出さない。
+pub fn inspector(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<InspectorAction> {
+    let mut actions = Vec::new();
+    let world = c.world;
+    let unit = c.selected_unit.and_then(|id| world.unit(id).map(|u| (id, u)));
+    let province = world.province(c.selected).filter(|_| c.selected.0 != 0);
+    if unit.is_none() && province.is_none() {
+        return actions;
+    }
+    let tab = resolve_tab(province.is_some(), unit.is_some(), c.tab);
+    let shown_province = province.map(|p| p.id).or_else(|| unit.map(|(_, u)| u.location));
+    let Some(shown) = shown_province.and_then(|id| world.province(id)) else {
+        return actions;
+    };
+    let battle = world.battle_at(shown.id);
+    let here_units = world.units_at(shown.id).count();
+
+    egui::Area::new(inspector_id())
+        .fade_in(false)
         .order(egui::Order::Middle)
-        .anchor(
-            egui::Align2::RIGHT_BOTTOM,
-            egui::vec2(-theme::SCREEN_MARGIN, -theme::SCREEN_MARGIN),
-        )
+        .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(0.0, -theme::STRIP_H))
         .show(ctx, |ui| {
-            egui::Frame::window(ui.style())
-                .fill(theme::OVERLAY_BG)
-                .stroke(Stroke::new(1.0, theme::BORDER))
-                .show(ui, |ui| {
-                    ui.set_min_width(260.0);
-                    ui.set_max_width(400.0);
-                    if let Some((id, rows)) = &unit_rows {
-                        if unit_section(ui, world, *id, rows, mode) {
-                            action.close_unit = true;
-                        }
-                        if province.is_some() {
-                            ui.add_space(theme::SPACE_MD);
-                            ui.separator();
-                        }
-                    }
-                    if let Some(p) = province {
-                        if province_section(ui, world, p, mode) {
-                            action.close_province = true;
-                        }
-                        // 戦場プロヴィンスなら戦闘パネル (両陣営のユニット・総兵力・経過時間)。
-                        if let Some(battle) = world.battle_at(p.id) {
-                            ui.add_space(theme::SPACE_MD);
-                            ui.separator();
-                            super::battles::battle_section(ui, world, battle, mode);
+            let frame = egui::Frame::NONE.fill(theme::SURFACE_BG).show(ui, |ui| {
+                ui.set_width(theme::INSPECTOR_W);
+                ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                inspector_header(ui, c, shown, battle.is_some(), &mut actions);
+                inspector_tabs(ui, province.is_some(), unit.is_some(), tab, here_units, &mut actions);
+                let body = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(theme::SPACE_MD as i8, theme::SPACE_SM as i8));
+                body.show(ui, |ui| match tab {
+                    InspectorTab::Province => province_body(ui, c, shown),
+                    InspectorTab::Unit => {
+                        if let Some((id, _)) = unit {
+                            unit_body(ui, c, id);
                         }
                     }
                 });
+                match tab {
+                    InspectorTab::Province => province_footer(ui, c, shown.id, &mut actions),
+                    InspectorTab::Unit => {
+                        if let Some((id, _)) = unit {
+                            unit_footer(ui, c, id, &mut actions);
+                        }
+                    }
+                }
+            });
+            widgets::paint_edges(ui.painter(), frame.response.rect, [true, true, false, false], theme::BORDER);
         });
-    action
+    actions
 }
 
-/// ユニット情報 (選択パネル上段)。閉じるボタンが押されたら `true`。
-fn unit_section(ui: &mut egui::Ui, world: &World, id: UnitId, rows: &[(String, String)], mode: UiMode) -> bool {
-    let mut close = false;
-    let owner = world.unit(id).map(|u| u.owner);
-    ui.horizontal(|ui| {
-        if let Some(owner) = owner {
-            color_swatch(ui, realm_color(world, owner));
+fn inspector_header(ui: &mut egui::Ui, c: &InspectorCtx<'_>, shown: &gsg_core::Province, in_battle: bool, actions: &mut Vec<InspectorAction>) {
+    let rect = widgets::full_width_rect(ui, theme::BAR_H);
+    ui.painter().rect_filled(rect, theme::CORNER_RADIUS, theme::HEADER_BG);
+    widgets::paint_edges(ui.painter(), rect, [false, false, true, false], theme::BORDER);
+    let mut x = rect.left() + theme::SPACE_MD;
+    x += widgets::paint_text_left(ui.painter(), rect, x, &shown.name, &theme::large(), theme::HEADER_FG);
+    x += theme::SPACE_SM;
+    let chip = |ui: &mut egui::Ui, x: f32, text: &str, fill: Color32, fg: Color32| -> f32 {
+        let font = theme::small();
+        let w = widgets::text_width(ui.painter(), text, &font) + 2.0 * theme::SPACE_SM;
+        let r = Rect::from_min_size(widgets::snap_pos(Pos2::new(x, rect.center().y - 2.0 * theme::U)), egui::vec2(widgets::snap(w), 4.0 * theme::U));
+        ui.painter().rect_filled(r, theme::CORNER_RADIUS, fill);
+        widgets::paint_edges(ui.painter(), r, [true, true, true, true], theme::HEADER_FG);
+        widgets::paint_text_center(ui.painter(), r, text, &font, fg);
+        r.width() + theme::SPACE_SM
+    };
+    if in_battle {
+        x += chip(ui, x, "戦闘中", theme::DANGER_BG, theme::DANGER_FG);
+    }
+    if is_occupied(c.world, shown) {
+        chip(ui, x, "占領中", theme::PAUSE_BG, theme::PAUSE_FG);
+    }
+    let close = Rect::from_center_size(Pos2::new(rect.right() - theme::SPACE_SM - theme::ICON_BOX / 2.0, rect.center().y), egui::vec2(theme::ICON_BOX, theme::ICON_BOX));
+    let resp = ui.interact(close, ui.scope_id().with("inspector_close"), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, Icon::Close.name()));
+    if resp.hovered() {
+        ui.painter().rect_filled(close, theme::CORNER_RADIUS, theme::TEXT_SECONDARY);
+    }
+    theme::paint_icon(ui.painter(), close, Icon::Close, theme::HEADER_FG);
+    if resp.on_hover_text("選択を解除 (Esc)").clicked() {
+        actions.push(InspectorAction::Close);
+    }
+}
+
+fn inspector_tabs(
+    ui: &mut egui::Ui,
+    has_province: bool,
+    has_unit: bool,
+    tab: InspectorTab,
+    here_units: usize,
+    actions: &mut Vec<InspectorAction>,
+) {
+    let rect = widgets::full_width_rect(ui, theme::STRIP_H);
+    let half = rect.width() / 2.0;
+    let unit_label = if has_unit { format!("選択ユニット ({here_units})") } else { "選択ユニット".to_string() };
+    let tabs = [
+        (InspectorTab::Province, "プロヴィンス", has_province, "tab_province"),
+        (InspectorTab::Unit, unit_label.as_str(), has_unit, "tab_unit"),
+    ];
+    for (i, (which, label, enabled, key)) in tabs.into_iter().enumerate() {
+        let r = Rect::from_min_size(Pos2::new(rect.left() + half * i as f32, rect.top()), egui::vec2(half, rect.height()));
+        let active = tab == which;
+        let (fill, fg) = if active {
+            (theme::SURFACE_BG, theme::TEXT_PRIMARY)
+        } else {
+            (theme::SUBTLE_BG, theme::TEXT_SECONDARY)
+        };
+        ui.painter().rect_filled(r, theme::CORNER_RADIUS, fill);
+        widgets::paint_edges(ui.painter(), r, [false, i == 0, !active, false], theme::BORDER);
+        widgets::paint_text_center(ui.painter(), r, label, &theme::small(), if enabled { fg } else { theme::TEXT_SECONDARY });
+        if enabled {
+            let resp = ui.interact(r, ui.scope_id().with(key), Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Tab, true, label));
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !active {
+                actions.push(InspectorAction::SetTab(which));
+            }
         }
-        ui.label(RichText::new(super::units::unit_title(world, id, mode)).heading().strong());
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if theme::icon_button(ui, Icon::Close, 20.0)
-                .on_hover_text("ユニットの選択を解除 (Esc)")
-                .clicked()
-            {
-                close = true;
-            }
-        });
-    });
-    ui.label(
-        RichText::new("右クリックで移動先を指定")
-            .small()
-            .color(theme::TEXT_SECONDARY),
-    );
-    egui::Grid::new("gsg_unit_grid")
-        .num_columns(2)
-        .spacing(theme::GRID_SPACING)
-        .show(ui, |ui| {
-            for (label, value) in rows {
-                ui.label(label);
-                ui.label(value);
-                ui.end_row();
-            }
-        });
-    close
+    }
 }
 
-/// プロヴィンス / ステート / 国家の詳細 (選択パネル)。閉じるボタンが押されたら `true`。
-fn province_section(ui: &mut egui::Ui, world: &World, p: &gsg_core::Province, mode: UiMode) -> bool {
-    let selected = p.id;
-    let owner = world.province_owner(selected);
-    let state = p.state_id.and_then(|sid| world.state(sid));
-    let labels = &world.scenario().labels;
+/// プロヴィンスタブの本文 (表と戦闘ボックス)。
+fn province_body(ui: &mut egui::Ui, c: &InspectorCtx<'_>, p: &gsg_core::Province) {
+    let world = c.world;
+    let mode = c.mode;
     let developer = mode.is_developer();
-    let mut close = false;
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(&p.name).heading().strong());
-        if is_occupied(world, p) {
-            occupied_badge(ui);
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if theme::icon_button(ui, Icon::Close, 20.0)
-                .on_hover_text("選択を解除 (Esc)")
-                .clicked()
-            {
-                close = true;
-            }
-        });
-    });
-    ui.separator();
-    egui::Grid::new("gsg_selection_grid")
-        .num_columns(2)
-        .spacing(theme::GRID_SPACING)
-        .show(ui, |ui| {
-            // 内部 ID と RGB (マップ画像上の識別色) は開発者モードだけ。
-            if developer {
-                if p.kind.is_water() {
-                    ui.label("プロヴィンス");
+    let labels = &world.scenario().labels;
+    let owner = world.province_owner(p.id);
+    let state = p.state_id.and_then(|sid| world.state(sid));
+    let mut rows: Vec<(String, Value)> = Vec::new();
+    // 内部 ID と RGB (マップ画像上の識別色) は開発者モードだけ。
+    if developer {
+        let swatch = Color32::from_rgb(p.rgb[0], p.rgb[1], p.rgb[2]);
+        let name = if p.kind.is_water() { "プロヴィンス" } else { labels.province.as_str() };
+        rows.push((name.to_string(), Value::swatch(format!("ID {}  {}", p.id, gsg_core::format_rgb_hex(&p.rgb)), swatch)));
+    }
+    rows.push(("種別".into(), Value::text(province_kind_label(p.kind))));
+    if !p.kind.is_water() {
+        let state_row = match state {
+            Some(s) => {
+                let swatch = Color32::from_rgb(s.color[0], s.color[1], s.color[2]);
+                let text = if developer {
+                    format!("{} (ID {}, {} {})", s.name, s.id, s.provinces.len(), labels.province)
                 } else {
-                    ui.label(&labels.province);
-                }
-                ui.horizontal(|ui| {
-                    color_swatch(ui, Color32::from_rgb(p.rgb[0], p.rgb[1], p.rgb[2]));
-                    ui.label(format!(
-                        "ID {}  {}",
-                        p.id,
-                        gsg_core::format_rgb_hex(&p.rgb)
-                    ));
-                });
-                ui.end_row();
+                    format!("{}（{} {}）", s.name, s.provinces.len(), labels.province)
+                };
+                Value::swatch(text, swatch)
             }
-
-            ui.label("種別");
-            ui.label(province_kind_label(p.kind));
-            ui.end_row();
-
-            if !p.kind.is_water() {
-                ui.label(&labels.state);
-                match state {
-                    Some(s) => {
-                        ui.horizontal(|ui| {
-                            color_swatch(ui, Color32::from_rgb(s.color[0], s.color[1], s.color[2]));
-                            if developer {
-                                ui.label(format!(
-                                    "{} (ID {}, {} {})",
-                                    s.name,
-                                    s.id,
-                                    s.provinces.len(),
-                                    labels.province
-                                ));
-                            } else {
-                                ui.label(format!("{} ({} {})", s.name, s.provinces.len(), labels.province));
-                            }
-                        });
-                    }
-                    None => {
-                        ui.label("なし");
-                    }
-                }
-                ui.end_row();
-
-                if p.kind == ProvinceKind::Land || owner.0 != 0 {
-                    ui.label(format!("所有{}", labels.realm));
-                    ui.horizontal(|ui| {
-                        color_swatch(ui, realm_color(world, owner));
-                        ui.label(realm_display(world, owner, mode));
-                    });
-                    ui.end_row();
-
-                    if let Some(top) = suzerain_of(world, owner) {
-                        ui.label(format!("宗主{} (最上位)", labels.realm));
-                        ui.horizontal(|ui| {
-                            color_swatch(ui, realm_color(world, top));
-                            ui.label(realm_display(world, top, mode));
-                        });
-                        ui.end_row();
-                    }
-                }
-
-                if let Some(ctl) = p.controller {
-                    ui.label(format!("占領{}", labels.realm));
-                    ui.horizontal(|ui| {
-                        color_swatch(ui, realm_color(world, ctl));
-                        ui.label(realm_display(world, ctl, mode));
-                    });
-                    ui.end_row();
-                }
-
-                if owner.0 != 0 {
-                    let owned_states = world.states.iter().filter(|s| s.owner == owner).count();
-                    let controlled = world
-                        .provinces
-                        .iter()
-                        .filter(|q| q.id.0 != 0 && q.controller == Some(owner))
-                        .count();
-                    ui.label(format!("{}規模", labels.realm));
-                    ui.label(format!(
-                        "{} {owned_states} / 支配{} {controlled}",
-                        labels.state, labels.province
-                    ));
-                    ui.end_row();
-                }
+            None => Value::text("なし"),
+        };
+        rows.push((labels.state.clone(), state_row));
+        if p.kind == ProvinceKind::Land || owner.0 != 0 {
+            rows.insert(0, (format!("所有{}", labels.realm), Value::swatch(realm_display(world, owner, mode), realm_color(world, owner))));
+            if let Some(top) = suzerain_of(world, owner) {
+                rows.push((format!("宗主{}", labels.realm), Value::swatch(realm_display(world, top, mode), realm_color(world, top))));
             }
-        });
-    close
+        }
+        if let Some(ctl) = p.controller.filter(|_| is_occupied(world, p)) {
+            rows.push((format!("占領{}", labels.realm), Value::swatch(realm_display(world, ctl, mode), realm_color(world, ctl))));
+        }
+        if owner.0 != 0 {
+            let owned_states = world.states.iter().filter(|s| s.owner == owner).count();
+            let controlled = world.provinces.iter().filter(|q| q.id.0 != 0 && q.controller == Some(owner)).count();
+            rows.push((
+                format!("{}規模", labels.realm),
+                Value::number(format!("{} {owned_states} / 支配{} {controlled}", labels.state, labels.province)),
+            ));
+        }
+    }
+    let n = rows.len();
+    for (i, (label, value)) in rows.iter().enumerate() {
+        widgets::kv_row(ui, label, value, i + 1 == n);
+    }
+    if let Some(battle) = world.battle_at(p.id) {
+        ui.add_space(theme::SPACE_SM);
+        battle_box(ui, world, battle, mode);
+    }
+}
+
+/// 戦闘ボックス: 危険色の見出し (経過時間と攻撃側 vs 防御側の総兵力) + 攻撃側 / 防御側の 2 列。
+fn battle_box(ui: &mut egui::Ui, world: &World, battle: &gsg_core::Battle, mode: UiMode) {
+    let now = world.clock().tick;
+    let elapsed = battles::format_elapsed_short(world, now.saturating_sub(battle.start_tick));
+    let head = widgets::full_width_rect(ui, theme::STRIP_H);
+    ui.painter().rect_filled(head, theme::CORNER_RADIUS, theme::DANGER_BG);
+    let title = match mode {
+        UiMode::Developer => format!("{}（{elapsed}）", battles::battle_title(battle.id, mode)),
+        UiMode::Player => format!("戦闘（{elapsed}）"),
+    };
+    widgets::paint_text_left(ui.painter(), head, head.left() + theme::SPACE_SM, &title, &theme::small(), theme::DANGER_FG);
+    let atk = battles::total_strength(world, &battle.attackers);
+    let def = battles::total_strength(world, &battle.defenders);
+    widgets::paint_text_right(
+        ui.painter(),
+        head,
+        head.right() - theme::SPACE_SM,
+        &format!("{} vs {}", format_fixed1(atk), format_fixed1(def)),
+        &theme::mono_small(),
+        theme::DANGER_FG,
+    );
+    let sides = [(BattleSide::Attacker, "攻撃側", &battle.attackers), (BattleSide::Defender, "防御側", &battle.defenders)];
+    let groups: Vec<Vec<(RealmId, usize, Fixed)>> = sides.iter().map(|(_, _, ids)| battles::group_by_realm(world, ids)).collect();
+    let rows = groups.iter().map(Vec::len).max().unwrap_or(0).max(1);
+    let h = theme::STRIP_H + rows as f32 * 5.0 * theme::U;
+    let body = widgets::full_width_rect(ui, h);
+    ui.painter().rect_filled(body, theme::CORNER_RADIUS, theme::DANGER_SOFT_BG);
+    let half = body.width() / 2.0;
+    for (i, ((_, title, ids), group)) in sides.iter().zip(&groups).enumerate() {
+        let col = Rect::from_min_size(Pos2::new(body.left() + half * i as f32, body.top()), egui::vec2(half, body.height()));
+        let head_row = Rect::from_min_size(col.min, egui::vec2(col.width(), theme::STRIP_H));
+        widgets::paint_text_left(ui.painter(), head_row, col.left() + theme::SPACE_SM, &format!("{title} ({})", ids.len()), &theme::small(), theme::TEXT_SECONDARY);
+        for (j, (realm, _, strength)) in group.iter().enumerate() {
+            let row = Rect::from_min_size(col.min + egui::vec2(0.0, theme::STRIP_H + j as f32 * 5.0 * theme::U), egui::vec2(col.width(), 5.0 * theme::U));
+            let mut x = col.left() + theme::SPACE_SM;
+            widgets::paint_swatch(ui.painter(), widgets::swatch_rect(row, x), realm_color(world, *realm), theme::BORDER);
+            x += theme::SWATCH + theme::SPACE_XS;
+            let name = world.realm(*realm).map_or("?", |r| r.name.as_str());
+            let value = format_fixed1(*strength);
+            let value_w = widgets::text_width(ui.painter(), &value, &theme::mono_small());
+            let name_max = (col.right() - theme::SPACE_SM - value_w - theme::SPACE_SM - x).max(1.0);
+            let name_galley = widgets::layout_truncated(ui.painter(), name, &theme::small(), theme::TEXT_PRIMARY, name_max);
+            let y = row.center().y - name_galley.size().y / 2.0;
+            ui.painter().galley(widgets::snap_pos(Pos2::new(x, y)), name_galley, theme::TEXT_PRIMARY);
+            widgets::paint_text_right(ui.painter(), row, col.right() - theme::SPACE_SM, &value, &theme::mono_small(), theme::TEXT_PRIMARY);
+        }
+    }
+    let mid = body.left() + half;
+    ui.painter().line_segment([Pos2::new(widgets::snap(mid) + 0.5, body.top()), Pos2::new(widgets::snap(mid) + 0.5, body.bottom())], theme::BORDER_STROKE);
+    widgets::paint_frame(ui.painter(), Rect::from_min_max(head.min, body.max));
+}
+
+/// プロヴィンスタブの最下部: 文脈に合う操作 1 つ、または押せない理由 1 行。
+fn province_footer(ui: &mut egui::Ui, c: &InspectorCtx<'_>, prov: ProvinceId, actions: &mut Vec<InspectorAction>) {
+    let world = c.world;
+    let name = |r: RealmId| realm_display(world, r, c.mode);
+    match province_action(world, c.player, prov) {
+        ProvinceAction::None => {}
+        ProvinceAction::Recruit { owner, cost, blocked: None } => {
+            let rect = footer_rect(ui);
+            let label = format!("部隊編成（コスト {}）", format_fixed1(cost));
+            if widgets::button(ui, rect, "recruit", &label, ButtonStyle::PRIMARY).clicked() {
+                actions.push(InspectorAction::Recruit { owner, province: prov });
+            }
+        }
+        ProvinceAction::Recruit { blocked: Some(reason), .. } => {
+            footer_note(ui, &reason, theme::BAR_BG, theme::TEXT_SECONDARY);
+        }
+        ProvinceAction::DeclareWar { target } => {
+            let rect = footer_rect(ui);
+            if widgets::button(ui, rect, "declare", "宣戦布告", ButtonStyle::DANGER).clicked() {
+                actions.push(InspectorAction::DeclareWar(target));
+            }
+        }
+        ProvinceAction::AtWar { with } => {
+            footer_note(ui, &format!("{}と交戦中", name(with)), theme::DANGER_SOFT_BG, theme::DANGER_TEXT);
+        }
+    }
+}
+
+/// 操作欄の矩形 (高さ 32 px)。
+fn footer_rect(ui: &mut egui::Ui) -> Rect {
+    widgets::full_width_rect(ui, theme::BAR_H)
+}
+
+/// 操作欄の 1 行の注記 (押せない理由・交戦中の表示)。
+fn footer_note(ui: &mut egui::Ui, text: &str, fill: Color32, fg: Color32) {
+    let rect = footer_rect(ui);
+    ui.painter().rect_filled(rect, theme::CORNER_RADIUS, fill);
+    widgets::paint_edges(ui.painter(), rect, [true, false, false, false], theme::BORDER);
+    widgets::paint_text_center(ui.painter(), rect, text, &theme::small(), fg);
+}
+
+/// 選択ユニットタブの本文。
+fn unit_body(ui: &mut egui::Ui, c: &InspectorCtx<'_>, id: UnitId) {
+    let world = c.world;
+    let Some(u) = world.unit(id) else {
+        return;
+    };
+    let title = units::unit_title(world, id, c.mode);
+    let rect = widgets::full_width_rect(ui, theme::ROW_H);
+    let x = rect.left();
+    widgets::paint_swatch(ui.painter(), widgets::swatch_rect(rect, x), realm_color(world, u.owner), theme::BORDER);
+    widgets::paint_text_left(ui.painter(), rect, x + theme::SWATCH + theme::SPACE_SM, &title, &theme::large(), theme::TEXT_PRIMARY);
+    let rows = units::unit_value_rows(world, id, c.mode).unwrap_or_default();
+    let n = rows.len();
+    for (i, (label, value)) in rows.iter().enumerate() {
+        widgets::kv_row(ui, label, value, i + 1 == n);
+    }
+}
+
+/// 選択ユニットタブの最下部: 「移動先を選ぶ」(自陣営のユニットのみ) と、移動中なら「移動を中止」。
+fn unit_footer(ui: &mut egui::Ui, c: &InspectorCtx<'_>, id: UnitId, actions: &mut Vec<InspectorAction>) {
+    if !c.can_command {
+        footer_note(ui, "他国のユニットです (情報のみ)", theme::BAR_BG, theme::TEXT_SECONDARY);
+        return;
+    }
+    let moving = c.world.unit(id).is_some_and(|u| u.movement.is_some());
+    let rect = footer_rect(ui);
+    let (pick_rect, stop_rect) = if moving {
+        let half = widgets::snap(rect.width() / 2.0);
+        (
+            Rect::from_min_size(rect.min, egui::vec2(half, rect.height())),
+            Some(Rect::from_min_max(Pos2::new(rect.left() + half, rect.top()), rect.max)),
+        )
+    } else {
+        (rect, None)
+    };
+    if c.move_pick {
+        if widgets::button(ui, pick_rect, "pick", "移動先を選択中 (取消)", ButtonStyle::PRIMARY).clicked() {
+            actions.push(InspectorAction::CancelMovePick);
+        }
+    } else if widgets::button(ui, pick_rect, "pick", "移動先を選ぶ", ButtonStyle::NORMAL).clicked() {
+        actions.push(InspectorAction::PickMoveTarget);
+    }
+    if let Some(r) = stop_rect {
+        if widgets::button(ui, r, "stop", "移動を中止", ButtonStyle::SUBTLE).clicked() {
+            actions.push(InspectorAction::StopUnit(id));
+        }
+    }
+    if c.move_pick {
+        // 地図のタップを待っていることを 1 行で伝える。
+        let hint = widgets::full_width_rect(ui, theme::STRIP_H);
+        ui.painter().rect_filled(hint, theme::CORNER_RADIUS, theme::PAUSE_BG);
+        widgets::paint_text_center(ui.painter(), hint, "地図で行き先をタップ / クリック (Esc で取消)", &theme::small(), theme::PAUSE_FG);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -516,9 +1041,11 @@ fn styled_segment(painter: &egui::Painter, p0: Pos2, p1: Pos2, color: Color32, w
     }
 }
 
+/// 経路・隣接線の端点マーカー (正方形)。
 fn marker(painter: &egui::Painter, p: Pos2, radius: f32, fill: Color32) {
-    painter.circle(p, radius, fill, Stroke::new(1.8, MARKER_OUTLINE));
-    painter.circle_stroke(p, radius + 1.2, Stroke::new(1.0, HALO));
+    let r = Rect::from_center_size(p, egui::vec2(radius * 2.0, radius * 2.0));
+    painter.rect_filled(r, theme::CORNER_RADIUS, fill);
+    painter.rect_stroke(r, theme::CORNER_RADIUS, Stroke::new(1.5, MARKER_OUTLINE), egui::StrokeKind::Inside);
 }
 
 /// 隣接線の (色, 幅, 破線か)。
@@ -552,11 +1079,11 @@ pub fn draw_adjacency_overlay(
             drawn += 1;
         }
         for p in view.points(to) {
-            painter.circle(p, 3.0, color, Stroke::new(1.2, HALO));
+            marker(painter, p, 2.5, color);
         }
     }
     for p in view.points(from) {
-        marker(painter, p, 4.5, LAND_COLOR);
+        marker(painter, p, 4.0, LAND_COLOR);
     }
     drawn
 }
@@ -575,18 +1102,18 @@ pub fn draw_path_overlay(painter: &egui::Painter, view: &OverlayView<'_>, world:
     for &(p0, p1) in &segs {
         painter.line_segment([p0, p1], Stroke::new(3.2, PATH_COLOR));
     }
-    // 経由点の小円で折れ線の継ぎ目も埋める。
+    // 経由点の小さな四角で折れ線の継ぎ目も埋める。
     for &uv in &uvs[1..uvs.len().saturating_sub(1)] {
         for p in view.points(uv) {
-            painter.circle(p, 2.8, PATH_COLOR, Stroke::new(1.0, HALO));
+            marker(painter, p, 2.0, PATH_COLOR);
         }
     }
     for p in view.points(uvs[0]) {
-        marker(painter, p, 5.5, START_COLOR);
+        marker(painter, p, 5.0, START_COLOR);
     }
     if let Some(&last) = uvs.last().filter(|_| uvs.len() > 1) {
         for p in view.points(last) {
-            marker(painter, p, 6.5, GOAL_COLOR);
+            marker(painter, p, 6.0, GOAL_COLOR);
         }
     }
     segs.len()

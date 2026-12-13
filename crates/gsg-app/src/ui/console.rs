@@ -33,8 +33,8 @@ impl LogKind {
     fn color(self) -> Color32 {
         match self {
             LogKind::Input => theme::TEXT_SECONDARY,
-            LogKind::Success => theme::SUCCESS,
-            LogKind::Error => theme::DANGER,
+            LogKind::Success => theme::SUCCESS_TEXT,
+            LogKind::Error => theme::DANGER_TEXT,
             LogKind::Help => theme::ACCENT,
             LogKind::Info => theme::TEXT_PRIMARY,
         }
@@ -412,7 +412,7 @@ impl Console {
             .collapsible(false)
             .frame(
                 egui::Frame::window(&ctx.global_style())
-                    .fill(theme::CONSOLE_BG)
+                    .fill(theme::SURFACE_BG)
                     .stroke(egui::Stroke::new(1.0, theme::BORDER)),
             )
             .show(ctx, |ui| {
@@ -428,7 +428,7 @@ impl Console {
                     });
                 ui.separator();
                 if let Some(hint) = &self.hint {
-                    ui.label(RichText::new(hint).small().color(theme::WARNING));
+                    ui.label(RichText::new(hint).small().color(theme::WARNING_TEXT));
                 }
                 let output = egui::TextEdit::singleline(&mut self.input)
                     .id(input_id)

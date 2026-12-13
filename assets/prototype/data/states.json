@@ -1,0 +1,10 @@
+[
+  { "id": 1, "name": "北海道", "owner": "EJP", "color": [110, 150, 210] },
+  { "id": 2, "name": "東北", "owner": "EJP", "color": [130, 175, 195] },
+  { "id": 3, "name": "関東", "owner": "EJP", "color": [95, 145, 205] },
+  { "id": 4, "name": "中部", "owner": "CJP", "color": [224, 172, 82] },
+  { "id": 5, "name": "近畿", "owner": "CJP", "color": [206, 142, 68] },
+  { "id": 6, "name": "中国", "owner": "WJP", "color": [200, 118, 102] },
+  { "id": 7, "name": "四国", "owner": "WJP", "color": [222, 138, 114] },
+  { "id": 8, "name": "九州・沖縄", "owner": "WJP", "color": [182, 92, 84] }
+]

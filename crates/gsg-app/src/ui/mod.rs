@@ -3,14 +3,16 @@
 pub mod battles;
 pub mod console;
 pub mod hud;
+pub mod screens;
 pub mod theme;
 pub mod units;
+pub mod widgets;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eframe::egui;
-use gsg_core::{format_rgb_hex, EdgeKind, ProvinceId, ProvinceKind, RealmId, World};
+use gsg_core::{format_rgb_hex, EdgeKind, Fixed, ProvinceId, ProvinceKind, RealmId, World};
 
 /// UI の表示モード。アプリ層の表示状態で、`World` には持たせない (`state_hash` にも入らない)。
 ///
@@ -44,6 +46,28 @@ impl UiMode {
             UiMode::Player => "プレイヤーモード",
             UiMode::Developer => "開発者モード",
         }
+    }
+}
+
+/// 小数 1 桁 (0 方向切り捨て) で整形する (`85.1`)。資源・兵力などの表示用。
+pub fn format_fixed1(v: Fixed) -> String {
+    let tenths = v.raw() / (Fixed::SCALE / 10);
+    let sign = if tenths < 0 && tenths / 10 == 0 { "-" } else { "" };
+    format!("{sign}{}.{}", tenths / 10, (tenths % 10).abs())
+}
+
+/// 割合を百分率の小数 1 桁で整形する (`46.8%`。0 方向切り捨て)。
+pub fn format_percent1(ratio: Fixed) -> String {
+    let tenths = ratio.raw() * 1000 / Fixed::SCALE;
+    format!("{}.{}%", tenths / 10, (tenths % 10).abs())
+}
+
+/// 現在の日時を `MM-DD HH:00` (日単位の暦なら `MM-DD`) で返す (ログの `[01-03 12:00]` 用)。
+pub fn stamp(world: &World) -> String {
+    let d = world.clock().current_date();
+    match world.clock().tick_unit {
+        gsg_core::TickUnit::Hour => format!("{:02}-{:02} {:02}:00", d.month, d.day, d.hour),
+        gsg_core::TickUnit::Day => format!("{:02}-{:02}", d.month, d.day),
     }
 }
 
@@ -226,26 +250,20 @@ pub fn adjacency_lines(world: &World, id: ProvinceId) -> Option<Vec<String>> {
     Some(lines)
 }
 
-/// 色見本 (小さな角丸の四角) を 1 つ描く。
+/// 色見本 (直角の四角と 1 px の枠) を 1 つ描く。
 pub fn color_swatch(ui: &mut egui::Ui, color: egui::Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-    ui.painter().rect_filled(rect, theme::CORNER_SMALL, color);
-    ui.painter().rect_stroke(
-        rect,
-        theme::CORNER_SMALL,
-        egui::Stroke::new(1.0, egui::Color32::from_black_alpha(160)),
-        egui::StrokeKind::Inside,
-    );
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(theme::SWATCH, theme::SWATCH), egui::Sense::hover());
+    widgets::paint_swatch(ui.painter(), rect, color, theme::BORDER);
 }
 
-/// 「占領中」バッジ。
+/// 「占領中」バッジ (直角・1 px の枠)。
 pub fn occupied_badge(ui: &mut egui::Ui) {
     egui::Frame::new()
-        .fill(theme::BADGE_DANGER_BG)
-        .corner_radius(theme::CORNER)
-        .inner_margin(egui::Margin::symmetric(4, 0))
+        .fill(theme::PAUSE_BG)
+        .stroke(theme::BORDER_STROKE)
+        .inner_margin(egui::Margin::symmetric(theme::SPACE_XS as i8, 0))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new("占領中").color(theme::BADGE_TEXT).small().strong());
+            ui.label(egui::RichText::new("占領中").color(theme::PAUSE_FG).small());
         });
 }
 
@@ -259,6 +277,16 @@ mod tests {
         assert_eq!(UiMode::Player.toggled(), UiMode::Developer);
         assert_eq!(UiMode::Developer.toggled(), UiMode::Player);
         assert!(!UiMode::Player.is_developer() && UiMode::Developer.is_developer());
+    }
+
+    #[test]
+    fn fixed_and_percent_formatting_truncate_toward_zero() {
+        assert_eq!(format_fixed1(Fixed::from_milli(142_599)), "142.5");
+        assert_eq!(format_fixed1(Fixed::from_int(60)), "60.0");
+        assert_eq!(format_fixed1(Fixed::from_milli(-250)), "-0.2");
+        assert_eq!(format_percent1(Fixed::from_milli(468)), "46.8%");
+        assert_eq!(format_percent1(Fixed::from_milli(700)), "70.0%");
+        assert_eq!(format_percent1(Fixed::ZERO), "0.0%");
     }
 
     #[test]

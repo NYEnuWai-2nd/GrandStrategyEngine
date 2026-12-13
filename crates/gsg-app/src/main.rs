@@ -5,20 +5,29 @@
 
 mod app_command;
 mod camera;
+mod capture;
 mod render;
+mod saves;
+mod session;
 mod ui;
 
+#[cfg(test)]
+mod flow_tests;
+
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use gsg_core::{MapMode, PathResult, Pathfinder, ProvinceId, SimCommand, TickUnit, UnitId, World};
+use gsg_core::{MapMode, PathResult, Pathfinder, ProvinceId, RealmId, SimCommand, TickUnit, UnitId, World};
 
 use app_command::{AppCommand, DEFAULT_SPEED, MAX_SPEED, MIN_SPEED};
 use camera::Camera2D;
 use render::GpuStats;
+use saves::SaveEntry;
+use session::{Confirm, EndScreen, Phase};
 use ui::console::{Console, LogKind, PathOverlayCmd, SubmitOutcome};
-use ui::hud::{self, HudAction, OverlayView, TopBarState};
+use ui::hud::{self, InspectorTab, Notice, OverlayView};
 use ui::theme;
 use ui::units::UnitMarker;
 use ui::UiMode;
@@ -218,14 +227,14 @@ fn find_assets_dir(cli: Option<&Path>, cwd: &Path, exe: Option<&Path>) -> Result
 /// ワールドイベントの通知文 (コンソール・HUD 共通)。
 ///
 /// 文末は「〜しました」「〜されました」に揃える。開発者モードは内部 ID (`ユニット #1` / `大阪 (27)` /
-/// `戦闘 #3`) を含め、プレイヤーモードは含めない (ユニット通知は選択中のものだけなので「選択中のユニット」)。
+/// `戦闘 #3`) を含め、プレイヤーモードは含めない (ユニットは単に「ユニット」と呼ぶ)。
 fn event_note(world: &World, e: &gsg_core::WorldEvent, mode: UiMode) -> Option<String> {
     use gsg_core::{BattleSide, MatchEndReason, MoveBlockReason, WorldEvent};
     let place = |p: ProvinceId| ui::province_display(world, p, mode);
     let realm = |r: gsg_core::RealmId| ui::realm_display(world, r, mode);
     let unit = |id: UnitId| match mode {
         UiMode::Developer => format!("ユニット #{id}"),
-        UiMode::Player => "選択中のユニット".to_string(),
+        UiMode::Player => "ユニット".to_string(),
     };
     let battle = |id| ui::battles::battle_title(id, mode);
     Some(match *e {
@@ -313,18 +322,6 @@ fn player_move_error_text(world: &World, e: &gsg_core::CommandError, to: Provinc
     }
 }
 
-/// HUD 上部中央に一定時間だけ出す通知 (右クリック移動の結果など)。
-#[derive(Clone, Debug, PartialEq)]
-struct HudToast {
-    text: String,
-    error: bool,
-    /// 表示開始時刻 (`None` = 次のフレームで開始時刻を記録する)。
-    shown_at: Option<Instant>,
-}
-
-/// 通知の表示時間。
-const TOAST_DURATION: Duration = Duration::from_secs(4);
-
 struct GsgApp {
     world: World,
     assets_dir: Option<PathBuf>,
@@ -342,12 +339,49 @@ struct GsgApp {
     map_mode: MapMode,
     /// 選択中のユニット (表示状態。プロヴィンス選択とは独立)。
     selected_unit: Option<UnitId>,
-    /// HUD 通知。
-    toast: Option<HudToast>,
     /// 直近フレームのマップ描画矩形 (テストでスクリーン座標を求めるのに使う)。
     last_map_rect: egui::Rect,
     /// 表示モード (プレイヤー / 開発者)。表示状態であり `World` には持たせない。
     ui_mode: UiMode,
+    /// 対局の進行フェーズ (国選択 / プレイ)。表示状態。
+    phase: Phase,
+    /// 操作する陣営 (最上位 Realm。`None` = 観戦・未選択)。AI 担当かどうかは `World` の `ai_realms` が持つ。
+    player: Option<RealmId>,
+    /// 国選択画面で選んでいる陣営。
+    nation_choice: Option<RealmId>,
+    /// 1 行ログと履歴に出す通知 (古い順)。
+    notices: VecDeque<Notice>,
+    /// 1 行ログの履歴を開いているか。
+    log_open: bool,
+    /// インスペクタで選んでいるタブ。
+    inspector_tab: InspectorTab,
+    /// メニューを開いているか。
+    menu_open: bool,
+    /// メニューに出すセーブ一覧 (開いたときと保存したときに更新)。
+    menu_saves: Vec<SaveEntry>,
+    /// 確認ダイアログ (宣戦布告・やり直し)。
+    confirm: Option<Confirm>,
+    /// 終局画面の状態。
+    end_screen: EndScreen,
+    /// 「移動先を選ぶ」の最中か (次の左クリック / タップを移動先にする)。
+    move_pick: bool,
+    /// 時間を進める直前に控えた、自陣営のユニット ID (壊滅の通知が自陣営のものか判定する)。
+    player_units: BTreeSet<UnitId>,
+    /// セーブファイルを置くフォルダ (`saves/`)。
+    saves_dir: PathBuf,
+    /// 画面キャプチャ (`--capture-dir`) の進行。
+    capture: Option<capture::Capture>,
+}
+
+/// 起動時の引数から決まる設定。
+#[derive(Clone, Debug, Default)]
+struct Startup {
+    /// `--player <TAG>`: 国選択を飛ばして、その陣営で始める。
+    player_tag: Option<String>,
+    /// セーブフォルダ (`<cwd>/saves`)。
+    saves_dir: PathBuf,
+    /// `--capture-dir <dir>`: 主要画面の PNG をそのフォルダへ書き出して終了する (レビュー用)。
+    capture_dir: Option<PathBuf>,
 }
 
 impl GsgApp {
@@ -356,6 +390,7 @@ impl GsgApp {
         assets: Result<PathBuf, String>,
         initial_selected: Option<ProvinceId>,
         ui_mode: UiMode,
+        startup: Startup,
     ) -> Self {
         // ホワイトベースのライトテーマとデザイントークンを適用 (OS のダークモード設定に左右されない)。
         theme::apply(&cc.egui_ctx);
@@ -429,7 +464,9 @@ impl GsgApp {
             .filter(|&id| id.0 != 0 && world.province(id).is_some())
             .unwrap_or(ProvinceId(0));
 
-        Self {
+        // 陣営が 1 つも読めなかった (データ不備) ときは国選択を出さず、開発者モードの空の地図で起動する。
+        let has_realms = world.realms.iter().any(|r| r.id.0 != 0 && r.parent.is_none());
+        let mut app = Self {
             world,
             assets_dir,
             camera,
@@ -444,10 +481,34 @@ impl GsgApp {
             active_path: None,
             map_mode: MapMode::default(),
             selected_unit: None,
-            toast: None,
             last_map_rect: egui::Rect::NOTHING,
             ui_mode,
+            phase: if has_realms { Phase::NationSelect } else { Phase::Playing },
+            player: None,
+            nation_choice: None,
+            notices: VecDeque::new(),
+            log_open: false,
+            inspector_tab: InspectorTab::default(),
+            menu_open: false,
+            menu_saves: Vec::new(),
+            confirm: None,
+            end_screen: EndScreen::None,
+            move_pick: false,
+            player_units: BTreeSet::new(),
+            saves_dir: startup.saves_dir,
+            capture: startup.capture_dir.map(capture::Capture::new),
+        };
+        app.nation_choice = app.top_realms().first().copied();
+        if let Some(tag) = startup.player_tag {
+            match app.find_top_realm(&tag) {
+                Some(realm) => app.begin_match(Some(realm)),
+                None => {
+                    app.console.push(LogKind::Error, format!("`--player` の国タグ `{tag}` は存在しません"));
+                    app.notify(format!("指定した陣営 ({tag}) が見つかりません。陣営を選んでください"), true);
+                }
+            }
         }
+        app
     }
 
     fn map_size(&self) -> (u32, u32) {
@@ -562,6 +623,7 @@ impl GsgApp {
                 if n == 0 {
                     return Ok("0 ティック (変更なし)".to_string());
                 }
+                self.snapshot_player_units();
                 let events = self.world.step_n(n).map_err(|e| e.to_string())?;
                 self.report_tick_events(&events);
                 Ok(format!(
@@ -574,53 +636,10 @@ impl GsgApp {
             AppCommand::ToggleDevMode => {
                 self.ui_mode = self.ui_mode.toggled();
                 let text = format!("{}に切り替えました", self.ui_mode.label());
-                self.show_toast(text.clone(), false);
+                self.notify(text.clone(), false);
                 Ok(text)
             }
         }
-    }
-
-    /// tick 処理のイベントのうち、止められた移動と戦闘 (開始・決着・壊滅・退却) をコンソールへ出し、
-    /// HUD にも通知する (移動停止・壊滅・退却は選択中ユニットのみ。戦闘の開始と決着は常に)。
-    /// 同じ呼び出しで複数あれば 1 つの通知に最大 4 行まとめる (古い順に落とす)。
-    ///
-    /// コンソールは常に内部 ID つきの文面、HUD 通知は現在の表示モードの文面にする。
-    fn report_tick_events(&mut self, events: &[gsg_core::WorldEvent]) {
-        use gsg_core::WorldEvent;
-        let mut lines: Vec<(String, bool)> = Vec::new();
-        for e in events {
-            let (kind, error, unit) = match *e {
-                WorldEvent::UnitMoveBlocked { unit, .. } => (LogKind::Error, true, Some(unit)),
-                WorldEvent::BattleStarted { .. } => (LogKind::Error, true, None),
-                WorldEvent::BattleEnded { .. } => (LogKind::Success, false, None),
-                WorldEvent::UnitDestroyed { unit, .. } => (LogKind::Error, true, Some(unit)),
-                WorldEvent::UnitExpelled { unit, .. } => (LogKind::Info, false, Some(unit)),
-                WorldEvent::UnitRetreated { unit, .. } => (LogKind::Error, true, Some(unit)),
-                // 編成はコンソールにだけ出す (AI の編成で HUD 通知が埋まらないように。通知の優先度は Step 5)。
-                WorldEvent::UnitRecruited { unit, .. } => (LogKind::Info, false, Some(unit)),
-                WorldEvent::MatchEnded { .. } => (LogKind::Success, false, None),
-                // AI の宣戦はコンソールにも HUD にも出す (外部コマンドの宣戦はコンソールの結果文で出る)。
-                WorldEvent::WarDeclared { .. } => (LogKind::Error, true, None),
-                // AI 担当の切り替えは外部コマンドの結果文で分かるので、ここでは扱わない。
-                WorldEvent::AiCommandFailed { .. } => (LogKind::Error, false, None),
-                _ => continue,
-            };
-            if let Some(text) = event_note(&self.world, e, UiMode::Developer) {
-                self.console.push(kind, text);
-            }
-            if unit.is_none_or(|u| self.selected_unit == Some(u)) {
-                if let Some(text) = event_note(&self.world, e, self.ui_mode) {
-                    lines.push((text, error));
-                }
-            }
-        }
-        if lines.is_empty() {
-            return;
-        }
-        let error = lines.iter().any(|(_, e)| *e);
-        let skip = lines.len().saturating_sub(4);
-        let text = lines.into_iter().skip(skip).map(|(t, _)| t).collect::<Vec<_>>().join("\n");
-        self.show_toast(text, error);
     }
 
     fn set_paused(&mut self, paused: bool) -> String {
@@ -712,14 +731,9 @@ impl GsgApp {
         if self.selected_unit.is_some_and(|id| self.world.unit(id).is_none()) {
             self.selected_unit = None;
         }
-    }
-
-    fn show_toast(&mut self, text: impl Into<String>, error: bool) {
-        self.toast = Some(HudToast {
-            text: text.into(),
-            error,
-            shown_at: None,
-        });
+        if self.selected_unit.is_none() {
+            self.move_pick = false;
+        }
     }
 
     /// マーカーの左クリック: そのプロヴィンスのユニットを選ぶ。選択中のユニットがそこにいれば次の ID へ
@@ -730,15 +744,22 @@ impl GsgApp {
             None => units[0],
         };
         self.selected_unit = Some(next);
+        self.inspector_tab = InspectorTab::Unit;
     }
 
-    /// ユニット選択中の右クリック: `SimCommand::MoveUnit` を送る (結果は HUD 通知とコンソール)。
+    /// ユニットへ移動を命令する (右クリック・「移動先を選ぶ」後のタップ): `SimCommand::MoveUnit` を送る。
+    /// 結果は 1 行ログとコンソール。自陣営でないユニットには命令しない (開発者モードを除く)。
     ///
-    /// コンソールにはコアのメッセージ (内部 ID つき) を、HUD 通知は表示モードに合わせた文面を出す。
+    /// コンソールにはコアのメッセージ (内部 ID つき) を、1 行ログは表示モードに合わせた文面を出す。
     fn order_selected_unit_move(&mut self, to: ProvinceId) {
         let Some(unit) = self.selected_unit else {
             return;
         };
+        self.move_pick = false;
+        if !self.can_command_unit(unit) {
+            self.notify("他国のユニットには命令できません", true);
+            return;
+        }
         let developer = self.ui_mode.is_developer();
         match self.world.apply_command(SimCommand::MoveUnit { unit, to }) {
             Ok(result) => {
@@ -748,7 +769,7 @@ impl GsgApp {
                     .map(|n| format!(" — 到着見込み あと {n} tick"))
                     .unwrap_or_default();
                 let log_text = format!("{}{eta}", result.message);
-                let toast_text = if developer {
+                let text = if developer {
                     log_text.clone()
                 } else if self.world.unit(unit).is_some_and(|u| u.movement.is_some()) {
                     format!("{}へ移動を開始しました{eta}", ui::province_display(&self.world, to, self.ui_mode))
@@ -756,17 +777,13 @@ impl GsgApp {
                     "移動を中止しました".to_string()
                 };
                 self.console.push(LogKind::Success, log_text);
-                self.show_toast(toast_text, false);
+                self.notify(text, false);
             }
             Err(e) => {
                 let log_text = ui::error_chain(&e);
-                let toast_text = if developer {
-                    log_text.clone()
-                } else {
-                    player_move_error_text(&self.world, &e, to)
-                };
+                let text = if developer { log_text.clone() } else { player_move_error_text(&self.world, &e, to) };
                 self.console.push(LogKind::Error, log_text);
-                self.show_toast(toast_text, true);
+                self.notify(text, true);
             }
         }
     }
@@ -786,13 +803,34 @@ impl GsgApp {
             )
         });
         let space = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space));
-        // Esc: ユニット選択があればそれだけ解除し、なければプロヴィンス選択を解除する。
+        // F5 / F9 (クイックセーブ / クイックロード。どちらもメニューのボタンと同じ操作)。
+        let f5 = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5));
+        let f9 = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F9));
+        if f5 && self.phase == Phase::Playing {
+            self.quick_save();
+        }
+        if f9 {
+            self.quick_load();
+        }
+        // Esc: 確認 → メニュー → 履歴 → 移動先の選択 → ユニット選択 → プロヴィンス選択の順に 1 段だけ戻す。
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            if self.selected_unit.is_some() {
+            if self.confirm.is_some() {
+                self.confirm = None;
+            } else if self.menu_open {
+                self.menu_open = false;
+            } else if self.log_open {
+                self.log_open = false;
+            } else if self.move_pick {
+                self.move_pick = false;
+            } else if self.selected_unit.is_some() {
                 self.selected_unit = None;
             } else {
                 self.selected = ProvinceId(0);
             }
+        }
+        // 国選択・終局画面・確認の間は、時間とマップモードのショートカットを受け付けない。
+        if self.modal_active() {
+            return;
         }
         // `+` / `-` は配列非依存に検出する (JIS: Shift+; / US: Shift+= / テンキー)。
         // 同一押下で Key と Text の両方が来ても 1 フレーム 1 段階だけ変える。
@@ -903,11 +941,24 @@ impl GsgApp {
 
             // 左クリック: 戦闘バッジ上ならその戦場を選択、マーカー上ならユニット選択 (プロヴィンス選択は変えない)。
             // それ以外はプロヴィンス選択 (海域クリックで解除) し、ユニット選択を解除する。
-            if response.clicked() && has_map {
+            // 「移動先を選ぶ」の最中は、左クリック / タップした場所 (記号・戦場のバッジ上ならその県) を移動先にする。
+            let modal = self.modal_active();
+            if response.clicked() && has_map && !modal {
                 if let Some(pos) = response.interact_pointer_pos() {
-                    if let Some(b) = ui::battles::hit_battle_badge(&battle_markers, pos) {
+                    if self.move_pick {
+                        let to = if let Some(b) = ui::battles::hit_battle_badge(&battle_markers, pos) {
+                            b.province
+                        } else if let Some(m) = ui::units::hit_marker(&markers, pos) {
+                            m.province
+                        } else {
+                            let uv = self.camera.screen_to_uv(pos, rect, map_size);
+                            self.world.pick_province_uv(uv[0], uv[1])
+                        };
+                        self.finish_move_pick(to);
+                    } else if let Some(b) = ui::battles::hit_battle_badge(&battle_markers, pos) {
                         self.selected = b.province;
                         self.selected_unit = None;
+                        self.inspector_tab = InspectorTab::Province;
                     } else if let Some(m) = ui::units::hit_marker(&markers, pos) {
                         let units = m.units.clone();
                         self.click_unit_marker(&units);
@@ -915,11 +966,15 @@ impl GsgApp {
                         let uv = self.camera.screen_to_uv(pos, rect, map_size);
                         self.selected = self.world.pick_province_uv(uv[0], uv[1]);
                         self.selected_unit = None;
+                        self.inspector_tab = InspectorTab::Province;
                     }
                 }
             }
-            // 右クリック: ユニット選択中なら移動命令。
-            if response.secondary_clicked() && has_map && self.selected_unit.is_some() {
+            if self.move_pick && pointer_on_map {
+                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+            }
+            // 右クリック: ユニット選択中なら移動命令 (画面上のボタン「移動先を選ぶ」でも同じことができる)。
+            if response.secondary_clicked() && has_map && self.selected_unit.is_some() && !modal {
                 if let Some(pos) = response.interact_pointer_pos() {
                     let uv = self.camera.screen_to_uv(pos, rect, map_size);
                     let to = self.world.pick_province_uv(uv[0], uv[1]);
@@ -951,7 +1006,7 @@ impl GsgApp {
                 self.paint_overlays(&ui.painter().with_clip_rect(rect), rect, map_size, &markers, &battle_markers);
             }
 
-            if let Some(pos) = hover_pos {
+            if let Some(pos) = hover_pos.filter(|_| !modal) {
                 hud::hover_tooltip(&ctx, &self.world, self.hovered, pos, self.ui_mode);
             }
         });
@@ -989,52 +1044,6 @@ impl GsgApp {
         ui::battles::draw_battle_badges(painter, battle_markers);
     }
 
-    /// HUD 通知 (上部中央)。表示時間を過ぎたら消す。
-    fn show_toast_area(&mut self, ctx: &egui::Context, now: Instant) {
-        let Some(toast) = self.toast.as_mut() else {
-            return;
-        };
-        let shown_at = *toast.shown_at.get_or_insert(now);
-        let elapsed = now.saturating_duration_since(shown_at);
-        if elapsed >= TOAST_DURATION {
-            self.toast = None;
-            return;
-        }
-        ctx.request_repaint_after(TOAST_DURATION - elapsed);
-        let (fill, text_color) = if toast.error {
-            (theme::DANGER_BG, theme::DANGER)
-        } else {
-            (theme::SUCCESS_BG, theme::SUCCESS)
-        };
-        egui::Area::new(hud_toast_id())
-            .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 48.0))
-            .interactable(false)
-            .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).fill(fill).show(ui, |ui| {
-                    ui.set_max_width(560.0);
-                    ui.label(egui::RichText::new(&toast.text).color(text_color).strong());
-                });
-            });
-    }
-
-    fn top_bar_state(&self) -> TopBarState {
-        TopBarState {
-            map_mode: self.map_mode,
-            console_open: self.console.open,
-            zoom: self.camera.zoom,
-            stats: self.gpu_stats,
-            datetime_text: self.world.format_datetime(),
-            paused: self.tick_driver.paused,
-            speed: self.tick_driver.speed,
-            show_adjacency: self.show_adjacency_overlay,
-            labels: self.world.scenario().labels.clone(),
-            mode: self.ui_mode,
-            // `state_hash` は全状態を走査するので、表示する開発者モードのときだけ計算する。
-            state_hash: self.ui_mode.is_developer().then(|| self.world.state_hash()),
-        }
-    }
-
     /// 1 フレーム分の UI・入力・時間進行 (GPU 同期以外)。テストからも直接呼ぶ。
     fn update_frame(&mut self, ui: &mut egui::Ui, now: Instant) {
         let ctx = ui.ctx().clone();
@@ -1049,49 +1058,29 @@ impl GsgApp {
             self.console.handle_toggle_keys(&ctx);
         }
 
-        // 2. 上部バー。
+        // 2. 上部バー (開発者モードでは 2 段目つき)。
         let actions = hud::top_bar(ui, &self.top_bar_state());
-        for action in actions {
-            match action {
-                HudAction::SetMapMode(mode) => self.set_map_mode(mode),
-                HudAction::ToggleConsole => self.console.toggle(&ctx),
-                HudAction::Reload => self.run_line("reload"),
-                HudAction::ResetCamera => self.camera.reset(),
-                HudAction::TogglePause => self.run_app_command(AppCommand::TogglePause, false),
-                HudAction::SetSpeed(speed) => self.run_app_command(AppCommand::SetSpeed(speed), false),
-                HudAction::ToggleAdjacencyOverlay => {
-                    self.show_adjacency_overlay = !self.show_adjacency_overlay;
-                }
-                HudAction::ToggleDevMode => {
-                    self.run_app_command(AppCommand::ToggleDevMode, false);
-                    self.close_console_unless_developer(&ctx);
-                }
-            }
-        }
+        self.apply_hud_actions(&ctx, actions);
 
-        // 3. オーバーレイ (コンソール・選択パネル)。CentralPanel より先に登録しても
-        //    レイヤー順で手前に描かれ、ヒットテストでもマップより優先される。
+        // 3. オーバーレイ (コンソール・インスペクタ・ログ・メニュー・国選択・終局画面)。CentralPanel より先に
+        //    登録してもレイヤー順で手前に描かれ、ヒットテストでもマップより優先される。
         let outcome = self.console.show(&ctx, &mut self.world, self.selected);
         self.handle_submit_outcome(outcome);
         self.validate_selected_unit();
-        let panel = hud::selection_panel(&ctx, &self.world, self.selected, self.selected_unit, self.ui_mode);
-        if panel.close_province {
-            self.selected = ProvinceId(0);
-        }
-        if panel.close_unit {
-            self.selected_unit = None;
-        }
+        self.show_overlays(&ctx);
 
         // 4. ショートカット (コンソール非フォーカス時のみ)。
         self.handle_shortcuts(&ctx);
 
-        // 5. 時間進行 (一時停止切替の反映後)。
-        self.step_clock(now);
+        // 5. 時間進行 (一時停止切替の反映後。国選択・終局画面の間は進めない)。
+        if !self.modal_active() {
+            self.step_clock(now);
+        }
+        self.check_match_end();
 
         // 6. マップ (時間進行で解散・移動したユニットも反映)。
         self.validate_selected_unit();
         self.map_panel(ui);
-        self.show_toast_area(&ctx, now);
 
         // 7. 再生中のみ連続再描画。一時停止中は入力イベントが来るまでアイドル。
         if !self.tick_driver.paused {
@@ -1102,6 +1091,14 @@ impl GsgApp {
 
 impl eframe::App for GsgApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // 画面キャプチャ (`--capture-dir`) の台本を 1 コマ進める。通常起動では None。
+        if let Some(mut cap) = self.capture.take() {
+            let done = cap.drive(self, ui.ctx());
+            if done {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            self.capture = Some(cap);
+        }
         self.update_frame(ui, Instant::now());
 
         // このフレームで発生した変更を GPU へ (dirty のときのみ)。
@@ -1112,10 +1109,6 @@ impl eframe::App for GsgApp {
     }
 }
 
-fn hud_toast_id() -> egui::Id {
-    egui::Id::unique("gsg_hud_toast")
-}
-
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -1123,12 +1116,21 @@ fn main() -> eframe::Result {
     let assets = find_assets_dir(parse_assets_arg(&args).as_deref(), &cwd, exe.as_deref());
     let initial_selected = parse_select_arg(&args);
     let ui_mode = if parse_dev_arg(&args) { UiMode::Developer } else { UiMode::Player };
+    let startup = Startup {
+        player_tag: parse_flag_value(&args, "--player").map(str::to_owned),
+        saves_dir: cwd.join("saves"),
+        capture_dir: parse_flag_value(&args, "--capture-dir").map(PathBuf::from),
+    };
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("GrandStrategyEngine")
+        .with_inner_size([1440.0, 900.0])
+        .with_min_inner_size([640.0, 400.0]);
+    if startup.capture_dir.is_some() {
+        viewport = viewport.with_inner_size([1600.0, 900.0]);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("GrandStrategyEngine")
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([640.0, 400.0]),
+        viewport,
         renderer: eframe::Renderer::Wgpu,
         multisampling: 1,
         depth_buffer: 0,
@@ -1137,12 +1139,17 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "GrandStrategyEngine",
         options,
-        Box::new(move |cc| Ok(Box::new(GsgApp::new(cc, assets, initial_selected, ui_mode)))),
+        Box::new(move |cc| {
+            if startup.capture_dir.is_some() {
+                cc.egui_ctx.set_pixels_per_point(1.0);
+            }
+            Ok(Box::new(GsgApp::new(cc, assets, initial_selected, ui_mode, startup)))
+        }),
     )
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1185,7 +1192,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    fn make_test_app() -> GsgApp {
+    pub(crate) fn make_test_app() -> GsgApp {
         let mut world = World::empty([18, 38, 64]);
         world.map_width = 4;
         world.map_height = 4;
@@ -1213,14 +1220,27 @@ mod tests {
             active_path: None,
             map_mode: MapMode::default(),
             selected_unit: None,
-            toast: None,
             last_map_rect: egui::Rect::NOTHING,
             ui_mode: UiMode::default(),
+            phase: Phase::Playing,
+            player: None,
+            nation_choice: None,
+            notices: VecDeque::new(),
+            log_open: false,
+            inspector_tab: InspectorTab::default(),
+            menu_open: false,
+            menu_saves: Vec::new(),
+            confirm: None,
+            end_screen: EndScreen::None,
+            move_pick: false,
+            player_units: BTreeSet::new(),
+            saves_dir: std::env::temp_dir().join("gsg_test_saves_unused"),
+            capture: None,
         }
     }
 
     /// 実アプリと同じ `update_frame` を 1 フレーム回す (GPU 同期のみ省略)。
-    fn run_frame_at(ctx: &egui::Context, app: &mut GsgApp, events: Vec<egui::Event>, now: Instant) {
+    pub(crate) fn run_frame_at(ctx: &egui::Context, app: &mut GsgApp, events: Vec<egui::Event>, now: Instant) {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -1233,11 +1253,11 @@ mod tests {
         out.textures_delta.clear();
     }
 
-    fn run_frame(ctx: &egui::Context, app: &mut GsgApp, events: Vec<egui::Event>) {
+    pub(crate) fn run_frame(ctx: &egui::Context, app: &mut GsgApp, events: Vec<egui::Event>) {
         run_frame_at(ctx, app, events, Instant::now());
     }
 
-    fn key(key: egui::Key) -> egui::Event {
+    pub(crate) fn key(key: egui::Key) -> egui::Event {
         egui::Event::Key {
             key,
             physical_key: None,
@@ -1247,7 +1267,7 @@ mod tests {
         }
     }
 
-    fn text(t: &str) -> egui::Event {
+    pub(crate) fn text(t: &str) -> egui::Event {
         egui::Event::Text(t.into())
     }
 
@@ -1361,7 +1381,7 @@ mod tests {
             before,
             "マップモード・速度・一時停止を変えても World は変化しない"
         );
-        assert_eq!(app.top_bar_state().map_mode, MapMode::Province);
+        assert_eq!(app.map_mode, MapMode::Province);
         assert_eq!(app.top_bar_state().speed, 5);
         assert!(app.top_bar_state().paused);
 
@@ -1550,7 +1570,7 @@ mod tests {
         app.selected = ProvinceId(43);
         run_frame(&ctx, &mut app, vec![]);
         run_frame(&ctx, &mut app, vec![]);
-        assert!(ctx.memory(|m| m.area_rect(hud::selection_panel_id())).is_some());
+        assert!(ctx.memory(|m| m.area_rect(hud::inspector_id())).is_some());
     }
 
     // ---- ショートカット ----
@@ -1612,27 +1632,29 @@ mod tests {
     // ---- HUD ----
 
     #[test]
-    fn selection_panel_is_anchored_bottom_right() {
+    fn inspector_is_anchored_bottom_left_above_the_log_strip() {
         let ctx = egui::Context::default();
         let mut app = make_test_app();
         app.selected = ProvinceId(1);
         run_frame(&ctx, &mut app, vec![]);
         run_frame(&ctx, &mut app, vec![]);
         let rect = ctx
-            .memory(|m| m.area_rect(hud::selection_panel_id()))
+            .memory(|m| m.area_rect(hud::inspector_id()))
             .expect("選択パネルが表示されること");
-        assert!((rect.right() - (1280.0 - 12.0)).abs() < 1.0, "{rect:?}");
-        assert!((rect.bottom() - (800.0 - 12.0)).abs() < 1.0, "{rect:?}");
-        assert!(rect.left() > 640.0, "右側に寄っていること: {rect:?}");
+        assert!(rect.left().abs() < 1.0, "左端に接すること: {rect:?}");
+        assert!((rect.bottom() - (800.0 - theme::STRIP_H)).abs() < 1.0, "1 行ログの真上: {rect:?}");
+        assert!((rect.width() - theme::INSPECTOR_W).abs() < 1.0, "{rect:?}");
     }
 
     // ---- 経路 / 隣接 ----
 
-    fn japan_app() -> GsgApp {
+    pub(crate) fn japan_app() -> GsgApp {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
         let mut app = make_test_app();
         app.world = gsg_core::load_from_dir(&dir).expect("assets を読み込めること");
         app.assets_dir = Some(dir);
+        // 実データ (東日本連邦 = プレイヤー) のテスト用に、操作する陣営を設定する。
+        app.player = app.find_top_realm("EJP");
         app
     }
 
@@ -1866,7 +1888,7 @@ mod tests {
         app.selected = ProvinceId(2);
         run_frame(&ctx, &mut app, vec![]);
         run_frame(&ctx, &mut app, vec![]);
-        assert!(ctx.memory(|m| m.area_rect(hud::selection_panel_id())).is_some());
+        assert!(ctx.memory(|m| m.area_rect(hud::inspector_id())).is_some());
 
         let lines = ui::province_info_lines(&app.world, ProvinceId(2)).unwrap();
         assert!(lines.iter().any(|l| l.contains("海域")), "{lines:?}");
@@ -1880,12 +1902,12 @@ mod tests {
         app.world.adjacency().centroids[usize::from(id)]
     }
 
-    fn screen_of(app: &GsgApp, id: u16) -> egui::Pos2 {
+    pub(crate) fn screen_of(app: &GsgApp, id: u16) -> egui::Pos2 {
         app.camera.uv_to_screen(uv_of(app, id), app.last_map_rect, app.map_size())
     }
 
     /// 押下とリリースを別フレームで送る (egui のクリック判定)。
-    fn click_at(ctx: &egui::Context, app: &mut GsgApp, pos: egui::Pos2, button: egui::PointerButton) {
+    pub(crate) fn click_at(ctx: &egui::Context, app: &mut GsgApp, pos: egui::Pos2, button: egui::PointerButton) {
         let ev = |pressed| egui::Event::PointerButton {
             pos,
             button,
@@ -1978,21 +2000,21 @@ mod tests {
             assert_eq!(app.selected_unit, Some(UnitId(expected)));
         }
         assert_eq!(app.selected, ProvinceId(13), "マーカークリックはプロヴィンス選択を変えない");
-        assert!(ctx.memory(|m| m.area_rect(hud::selection_panel_id())).is_some());
+        assert!(ctx.memory(|m| m.area_rect(hud::inspector_id())).is_some());
 
         // 中立国 (戦争前の WJP) の領土へは経路が無い → HUD にエラー、World は無変更。
         let p24 = screen_of(&app, 24);
         let before = format!("{:?}", app.world);
         click_at(&ctx, &mut app, p24, egui::PointerButton::Secondary);
         assert_eq!(format!("{:?}", app.world), before);
-        let toast = app.toast.clone().expect("エラー通知");
+        let toast = app.last_notice().cloned().expect("エラー通知");
         assert!(toast.error, "{toast:?}");
         assert_eq!(app.console.last_log().unwrap().kind, LogKind::Error);
 
         // 宣戦後は右クリックで MoveUnit が送られる。
         app.run_line("war EJP WJP");
         click_at(&ctx, &mut app, p24, egui::PointerButton::Secondary);
-        let toast = app.toast.clone().unwrap();
+        let toast = app.last_notice().cloned().unwrap();
         assert!(!toast.error, "{toast:?}");
         let mv = app.world.unit(UnitId(1)).unwrap().movement.clone().expect("移動中");
         assert_eq!(mv.path.last(), Some(&ProvinceId(24)));
@@ -2043,10 +2065,10 @@ mod tests {
         let path = app.world.unit(UnitId(1)).unwrap().movement.clone().unwrap().path;
         assert!(path.contains(&ProvinceId(27)), "{path:?}");
         app.run_line("peace EJP WJP");
-        app.toast = None;
+        app.notices.clear();
         app.run_line("tick 400");
         assert!(app.world.unit(UnitId(1)).unwrap().movement.is_none());
-        let toast = app.toast.clone().expect("選択中ユニットの停止は HUD に出る");
+        let toast = app.last_notice().cloned().expect("選択中ユニットの停止は HUD に出る");
         assert!(toast.error && toast.text.contains("進入できません"), "{toast:?}");
     }
 
@@ -2058,7 +2080,7 @@ mod tests {
         app.run_line("war EJP WJP");
         app.selected_unit = Some(UnitId(1));
         app.order_selected_unit_move(ProvinceId(27));
-        app.toast = None;
+        app.notices.clear();
         let mut started = false;
         for _ in 0..200 {
             app.run_line("tick 1");
@@ -2069,7 +2091,7 @@ mod tests {
         }
         assert!(started, "戦闘が始まること");
         // 開始通知 (選択中ユニットかどうかによらず常に出る)。
-        let toast = app.toast.clone().expect("戦闘開始は HUD に出る");
+        let toast = app.last_notice().cloned().expect("戦闘開始は HUD に出る");
         assert!(toast.text.contains("開始") && toast.text.contains("大阪"), "{toast:?}");
 
         // 戦闘マーカー・矢印・兵力バーを描いても落ちず、戦場ごとに 1 つ作られる。
@@ -2121,7 +2143,7 @@ mod tests {
         }
 
         // 決着まで進める: 決着の通知が出る。
-        app.toast = None;
+        app.notices.clear();
         let mut ended = false;
         for _ in 0..2000 {
             app.run_line("tick 1");
@@ -2131,14 +2153,14 @@ mod tests {
             }
         }
         assert!(ended, "戦闘が決着すること");
-        let toast = app.toast.clone().expect("決着は HUD に出る");
+        let toast = app.last_notice().cloned().expect("決着は HUD に出る");
         assert!(toast.text.contains("決着"), "{toast:?}");
     }
 
     // ---- 表示モード (M4a Step 2) ----
 
     /// 1 フレーム回し、描かれたすべてのテキストを改行区切りで返す。
-    fn frame_text(ctx: &egui::Context, app: &mut GsgApp, events: Vec<egui::Event>) -> String {
+    pub(crate) fn frame_text(ctx: &egui::Context, app: &mut GsgApp, events: Vec<egui::Event>) -> String {
         fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
             match shape {
                 egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
@@ -2159,7 +2181,7 @@ mod tests {
     }
 
     /// 選択パネル・ホバーツールチップが出る状態にして、3 フレーム目のテキストを返す。
-    fn panel_text(mode: UiMode) -> (GsgApp, String) {
+    pub(crate) fn panel_text(mode: UiMode) -> (GsgApp, String) {
         let ctx = egui::Context::default();
         let mut app = japan_app();
         app.ui_mode = mode;
@@ -2170,9 +2192,13 @@ mod tests {
         let hover = screen_of(&app, 27);
         let moved = || vec![egui::Event::PointerMoved(hover)];
         run_frame(&ctx, &mut app, moved());
-        let text = frame_text(&ctx, &mut app, moved());
+        let province_tab = frame_text(&ctx, &mut app, moved());
         assert_eq!(app.hovered, ProvinceId(27), "ツールチップが出る位置にポインタがあること");
-        (app, text)
+        // ユニットタブも描く (どちらのタブにも内部 ID は出さない)。
+        app.inspector_tab = InspectorTab::Unit;
+        run_frame(&ctx, &mut app, moved());
+        let unit_tab = frame_text(&ctx, &mut app, moved());
+        (app, format!("{province_tab}\n{unit_tab}"))
     }
 
     #[test]
@@ -2236,7 +2262,7 @@ mod tests {
         for hidden in ["リロード", "隣接線", "LUT転送", "ID転送", "コンソール", "状態ハッシュ", "開発者モード"] {
             assert!(!player.contains(hidden), "プレイヤーモードに `{hidden}` が出ている:\n{player}");
         }
-        for shown in ["カメラリセット", "マップモード", "ズーム"] {
+        for shown in ["初期化", "支配率", "メニュー"] {
             assert!(player.contains(shown), "`{shown}` がない:\n{player}");
         }
         // 日英併記をやめ、scenario.labels の日本語だけ。
@@ -2293,7 +2319,7 @@ mod tests {
         app.run_line("war EJP WJP");
         app.selected_unit = Some(UnitId(1));
         app.order_selected_unit_move(ProvinceId(27));
-        let toast = app.toast.clone().unwrap();
+        let toast = app.last_notice().cloned().unwrap();
         assert!(!toast.error && toast.text.contains("大阪府へ移動を開始しました"), "{toast:?}");
         assert!(!toast.text.contains("(27)"), "{toast:?}");
         assert!(app.console.last_log().unwrap().text.contains("ユニット 1"), "コンソールは内部 ID つきのまま");
@@ -2301,21 +2327,21 @@ mod tests {
         // 経路なし (中立国の領土)。
         app.run_line("peace EJP WJP");
         app.order_selected_unit_move(ProvinceId(27));
-        let toast = app.toast.clone().unwrap();
+        let toast = app.last_notice().cloned().unwrap();
         assert!(toast.error && toast.text.contains("大阪府へは移動できません"), "{toast:?}");
         assert!(!toast.text.contains("ユニット 1") && !toast.text.contains("/ no path"), "{toast:?}");
 
         // 戦闘の開始・決着通知。
         app.run_line("war EJP WJP");
         app.order_selected_unit_move(ProvinceId(27));
-        app.toast = None;
+        app.notices.clear();
         for _ in 0..200 {
             app.run_line("tick 1");
             if !app.world.battles().is_empty() {
                 break;
             }
         }
-        let toast = app.toast.clone().expect("戦闘開始の通知");
+        let toast = app.last_notice().cloned().expect("戦闘開始の通知");
         assert_eq!(toast.text, "大阪府で戦闘が開始されました", "{toast:?}");
         let battle = app.world.battles()[0].id;
         let dev_text = event_note(
@@ -2357,7 +2383,7 @@ mod tests {
         let mut app = japan_app();
         let ejp = app.world.realm_by_tag("EJP").unwrap();
         app.report_tick_events(&[WorldEvent::MatchEnded { winner: Some(ejp), reason: MatchEndReason::LandControl }]);
-        let toast = app.toast.clone().expect("決着の通知");
+        let toast = app.last_notice().cloned().expect("決着の通知");
         assert!(!toast.error && toast.text.contains("東日本連邦の勝利"), "{toast:?}");
         assert!(app.console.last_log().unwrap().text.contains("(EJP)"));
     }
@@ -2387,14 +2413,14 @@ mod tests {
 
         // AI の宣戦 (step の戻り値) は HUD とコンソールに出る。
         app.ui_mode = UiMode::Player;
-        app.toast = None;
+        app.notices.clear();
         app.report_tick_events(&[war]);
-        let toast = app.toast.clone().expect("宣戦の通知");
+        let toast = app.last_notice().cloned().expect("宣戦の通知");
         assert!(toast.error && toast.text == "東日本連邦と西日本連合が戦争状態に入りました", "{toast:?}");
         assert!(app.console.last_log().unwrap().text.contains("(EJP)"));
-        app.toast = None;
+        app.notices.clear();
         app.report_tick_events(&[failed]);
-        assert!(app.toast.is_none(), "プレイヤーモードでは AI の不具合を通知しない");
+        assert!(app.last_notice().is_none(), "プレイヤーモードでは AI の不具合を通知しない");
         assert!(app.console.last_log().unwrap().text.contains("拒否"));
     }
 

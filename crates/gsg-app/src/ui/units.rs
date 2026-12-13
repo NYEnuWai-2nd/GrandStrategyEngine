@@ -1,6 +1,7 @@
 //! ユニットのマップ表示 (マーカー・残り経路) と、選択パネル用のユニット情報。
 //!
-//! - マーカーは所在プロヴィンスの重心に 1 つ (同じプロヴィンスに複数いれば個数バッジ)。
+//! - マーカーは所在プロヴィンスの重心に 1 つ (同じプロヴィンスに複数いれば個数バッジ)。記号は「枠付き長方形に対角線 2 本」
+//!   (歩兵の兵科記号) を陣営色で描き、下に兵力バー。選択中は四隅の括弧で囲む。
 //! - 画面外 (ビューポートをマーカー半径ぶん広げた矩形の外) のマーカー・線分は作らない。
 //!   [`Camera2D::project_uv_point`] は不可視の周期コピーを返さないので、1 万プロヴィンス規模でも
 //!   コストは「ユニットのいるプロヴィンス数」に比例する。
@@ -9,12 +10,13 @@
 
 use std::collections::BTreeMap;
 
-use eframe::egui::{self, FontId, Pos2, Stroke};
+use eframe::egui::{self, Pos2, Rect, Stroke};
 use gsg_core::{ProvinceId, RealmId, UnitId, World};
 
 use super::battles::{format_strength, strength_color, strength_ratio, unit_battle_rows};
 use super::hud::OverlayView;
-use super::theme::{HALO, MARKER_DARK, MARKER_OUTLINE, SELECT_RING, UNIT_PATH, UNIT_PATH_SELECTED};
+use super::theme::{self, HALO, MARKER_DARK, MARKER_OUTLINE, MARKER_TRACK, SELECT_RING, UNIT_PATH, UNIT_PATH_SELECTED};
+use super::widgets::{self, Value};
 use super::{province_display, realm_color, realm_display, UiMode};
 
 /// 画面上の 1 つのマーカー (1 プロヴィンスの 1 周期コピー)。
@@ -85,11 +87,23 @@ pub fn build_unit_markers(view: &OverlayView<'_>, world: &World, selected: Optio
     out
 }
 
-/// `pos` に最も近いマーカー (半径 + 3pt 以内)。
+/// ユニット記号 (長方形) の大きさ `(幅, 高さ)`。モックの 28 × 20 を最大に、ズームで小さくなる (幅は偶数)。
+pub fn symbol_size(radius: f32) -> (f32, f32) {
+    let w = ((radius * 2.6).clamp(14.0, 28.0) / 2.0).round() * 2.0;
+    (w, (w * 5.0 / 7.0).round())
+}
+
+/// 記号の矩形 (兵力バーは含まない)。
+fn symbol_rect(m: &UnitMarker) -> Rect {
+    let (w, h) = symbol_size(m.radius);
+    Rect::from_center_size(widgets::snap_pos(m.pos), egui::vec2(w, h))
+}
+
+/// `pos` に最も近いマーカー (記号の矩形を 3pt 広げた範囲)。
 pub fn hit_marker(markers: &[UnitMarker], pos: Pos2) -> Option<&UnitMarker> {
     markers
         .iter()
-        .filter(|m| m.pos.distance(pos) <= m.radius + 3.0)
+        .filter(|m| symbol_rect(m).expand(3.0).contains(pos))
         .min_by(|a, b| a.pos.distance(pos).total_cmp(&b.pos.distance(pos)))
 }
 
@@ -98,30 +112,46 @@ pub fn draw_unit_markers(painter: &egui::Painter, world: &World, markers: &[Unit
     // 選択中のマーカーを最後 (最前面) に描く。
     let order = markers.iter().filter(|m| !m.selected).chain(markers.iter().filter(|m| m.selected));
     for m in order {
+        let rect = symbol_rect(m);
         let fill = realm_color(world, m.owner);
-        if m.selected {
-            painter.circle_stroke(m.pos, m.radius + 3.2, Stroke::new(3.0, HALO));
-            painter.circle_stroke(m.pos, m.radius + 3.2, Stroke::new(2.0, SELECT_RING));
-        }
-        painter.circle_stroke(m.pos, m.radius + 1.2, Stroke::new(1.4, HALO));
-        painter.circle(m.pos, m.radius, fill, Stroke::new(1.6, MARKER_OUTLINE));
+        // 枠付き長方形 (白地 + 暗い枠) の中に陣営色、白い対角線 2 本 (歩兵)。
+        painter.rect_filled(rect, theme::CORNER_RADIUS, MARKER_OUTLINE);
+        painter.rect_stroke(rect, theme::CORNER_RADIUS, Stroke::new(1.5, theme::BORDER), egui::StrokeKind::Inside);
+        let inner = rect.shrink(1.5);
+        painter.rect_filled(inner, theme::CORNER_RADIUS, fill);
+        let diag = Stroke::new(1.2, MARKER_OUTLINE);
+        painter.line_segment([inner.left_top(), inner.right_bottom()], diag);
+        painter.line_segment([inner.right_top(), inner.left_bottom()], diag);
+        // 兵力バー (記号の下、上限に対する割合)。
+        let bar = Rect::from_min_size(Pos2::new(rect.left() + 1.0, rect.bottom() + 1.0), egui::vec2(rect.width() - 2.0, 3.0));
+        painter.rect_filled(bar, theme::CORNER_RADIUS, MARKER_TRACK);
+        let gauge = Rect::from_min_size(bar.min, egui::vec2((bar.width() * m.strength_ratio).round(), bar.height()));
+        painter.rect_filled(gauge, theme::CORNER_RADIUS, strength_color(world, m.strength_ratio));
         if m.units.len() > 1 {
             let text = m.units.len().to_string();
-            let size = (m.radius * 1.05).clamp(8.0, 12.0);
-            let badge = m.pos + egui::vec2(m.radius * 0.85, -m.radius * 0.85);
-            let br = size * 0.62 + if text.len() > 1 { 2.0 } else { 0.0 };
-            painter.circle(badge, br, MARKER_DARK, Stroke::new(1.0, MARKER_OUTLINE));
-            painter.text(badge, egui::Align2::CENTER_CENTER, text, FontId::proportional(size), MARKER_OUTLINE);
+            let side = 12.0;
+            let badge = Rect::from_min_size(Pos2::new(rect.right() - side / 2.0, rect.top() - side / 2.0), egui::vec2(side, side));
+            painter.rect_filled(badge, theme::CORNER_RADIUS, MARKER_DARK);
+            painter.rect_stroke(badge, theme::CORNER_RADIUS, Stroke::new(1.0, MARKER_OUTLINE), egui::StrokeKind::Inside);
+            widgets::paint_text_center(painter, badge, &text, &theme::mono_small(), MARKER_OUTLINE);
         }
-        // 兵力バー (マーカーの下、上限に対する割合)。
-        let bar_w = (m.radius * 2.0).max(10.0);
-        let bar = egui::Rect::from_center_size(
-            m.pos + egui::vec2(0.0, m.radius + 6.5),
-            egui::vec2(bar_w, 4.0),
-        );
-        painter.rect_filled(bar.expand(1.0), 1.5, MARKER_DARK);
-        let fill = egui::Rect::from_min_size(bar.min, egui::vec2(bar_w * m.strength_ratio, bar.height()));
-        painter.rect_filled(fill, 1.0, strength_color(world, m.strength_ratio));
+        if m.selected {
+            // 四隅の括弧 (黒の太線の上に黄色の線)。
+            let r = rect.expand(4.0);
+            let len = 7.0;
+            let corners = [
+                (r.left_top(), egui::vec2(1.0, 0.0), egui::vec2(0.0, 1.0)),
+                (r.right_top(), egui::vec2(-1.0, 0.0), egui::vec2(0.0, 1.0)),
+                (r.left_bottom() + egui::vec2(0.0, 4.0), egui::vec2(1.0, 0.0), egui::vec2(0.0, -1.0)),
+                (r.right_bottom() + egui::vec2(0.0, 4.0), egui::vec2(-1.0, 0.0), egui::vec2(0.0, -1.0)),
+            ];
+            for stroke in [Stroke::new(3.5, theme::BORDER), Stroke::new(2.0, SELECT_RING)] {
+                for (corner, dx, dy) in corners {
+                    painter.line_segment([corner, corner + dx * len], stroke);
+                    painter.line_segment([corner, corner + dy * len], stroke);
+                }
+            }
+        }
     }
     markers.len()
 }
@@ -244,7 +274,10 @@ pub fn unit_info_rows(world: &World, id: UnitId, mode: UiMode) -> Option<Vec<(St
                 Some(_) if world.attacking_battle(id).is_some() => "戦闘中のため停止 (勝てば進軍)".into(),
                 Some(n) => {
                     let at = world.clock().tick.saturating_add(n);
-                    format!("tick {at} (あと {n} tick, {})", format_tick_datetime(world, at))
+                    match mode {
+                        UiMode::Developer => format!("tick {at} (あと {n} tick, {})", format_tick_datetime(world, at)),
+                        UiMode::Player => format!("あと {n} tick ({})", format_tick_datetime(world, at)),
+                    }
                 }
                 None => "不明".into(),
             };
@@ -254,7 +287,28 @@ pub fn unit_info_rows(world: &World, id: UnitId, mode: UiMode) -> Option<Vec<(St
     }
     let here = world.units_at(u.location).count();
     if here > 1 {
-        rows.push(("同じ場所".into(), format!("{here} 体 (マーカーのクリックで切替)")));
+        rows.push(("同じ場所".into(), format!("{here} 体 (マーカーを選び直すと切替)")));
     }
     Some(rows)
+}
+
+/// インスペクタの表に出すユニット情報の行 (ラベル, 値の種類)。兵力は数値 (右揃え)、所有国は色見本つき。
+pub fn unit_value_rows(world: &World, id: UnitId, mode: UiMode) -> Option<Vec<(String, Value)>> {
+    let owner = world.unit(id)?.owner;
+    let rows = unit_info_rows(world, id, mode)?;
+    let owner_label = format!("所有{}", world.scenario().labels.realm);
+    Some(
+        rows.into_iter()
+            .map(|(k, v)| {
+                let value = if k == "兵力" {
+                    Value::number(v)
+                } else if k == owner_label {
+                    Value::swatch(v, realm_color(world, owner))
+                } else {
+                    Value::text(v)
+                };
+                (k, value)
+            })
+            .collect(),
+    )
 }

@@ -1,0 +1,580 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<style>
+  @page {
+    size: 1600px 900px;
+    margin: 0;
+  }
+  * {
+    box-sizing: border-box;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+  }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 1600px;
+    height: 900px;
+    overflow: hidden;
+    background: #BAD4E8;
+    font-family: "Noto Sans CJK JP", "Noto Sans JP", "DejaVu Sans", sans-serif;
+    color: #0B0F14;
+    font-size: 12px;
+    line-height: 1.35;
+  }
+
+  .canvas {
+    position: relative;
+    width: 1600px;
+    height: 900px;
+    background: #BAD4E8;
+    border: 1px solid #0B0F14;
+  }
+
+  .map-img {
+    position: absolute;
+    left: 290px;
+    top: -56px;
+    width: 1040px;
+    height: 1040px;
+    image-rendering: pixelated;
+  }
+
+  .map-svg {
+    position: absolute;
+    left: 0;
+    top: 0;
+  }
+
+  .mono {
+    font-family: "DejaVu Sans Mono", "Noto Sans Mono", monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ===== 1. SINGLE PARADOX-STYLE TOP BAR (H=34px, full width, zero side accents) ===== */
+  .topbar {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 1598px;
+    height: 34px;
+    background: #F4F5F7;
+    border-bottom: 1px solid #0B0F14;
+    display: flex;
+    align-items: stretch;
+  }
+  .tb-cell {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    padding: 0 12px;
+    border-right: 1px solid #0B0F14;
+    white-space: nowrap;
+    gap: 7px;
+  }
+  .tb-nation {
+    background: #111827;
+    color: #FFFFFF;
+    font-size: 13px;
+    font-weight: 700;
+    width: 146px;
+  }
+  .swatch-sm {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border: 1px solid #FFFFFF;
+    flex-shrink: 0;
+  }
+  .swatch-dark {
+    display: inline-block;
+    width: 9px;
+    height: 9px;
+    border: 1px solid #0B0F14;
+    margin-right: 6px;
+    vertical-align: middle;
+  }
+  .tb-k {
+    font-size: 11px;
+    font-weight: 700;
+    color: #334155;
+  }
+  .tb-v {
+    font-size: 13px;
+    font-weight: 700;
+    color: #0B0F14;
+  }
+  .tb-pos {
+    font-size: 11px;
+    font-weight: 700;
+    color: #0F6B3A;
+  }
+  .tb-war {
+    background: #B91C1C;
+    color: #FFFFFF;
+    font-size: 11px;
+    font-weight: 700;
+    width: 144px;
+    justify-content: center;
+  }
+  .tb-spacer {
+    flex: 0 0 472px;
+    width: 472px;
+  }
+  .tb-r-cell {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-left: 1px solid #0B0F14;
+    white-space: nowrap;
+  }
+  .tb-clock {
+    background: #FFFFFF;
+    font-size: 13px;
+    font-weight: 700;
+    color: #0B0F14;
+    width: 152px;
+  }
+  .spd-btn {
+    flex: 0 0 28px;
+    width: 28px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-left: 1px solid #0B0F14;
+    background: #FFFFFF;
+    color: #0B0F14;
+    font-size: 12px;
+    font-weight: 700;
+  }
+  .spd-btn.active {
+    background: #111827;
+    color: #FFFFFF;
+  }
+  .tb-pause {
+    background: #FEF3C7;
+    color: #92400E;
+    font-size: 11px;
+    font-weight: 700;
+    width: 72px;
+  }
+  .tb-menu {
+    background: #E5E8EE;
+    color: #0B0F14;
+    font-size: 11px;
+    font-weight: 700;
+    width: 72px;
+  }
+
+  /* ===== 2. PARADOX-STYLE SINGLE CONTEXT INSPECTOR (Bottom-Left docked flush, W=288px, NO side color stripe) ===== */
+  .inspector {
+    position: absolute;
+    left: 0;
+    bottom: 26px; /* sits cleanly above 1-line classic log bar */
+    width: 288px;
+    background: #FFFFFF;
+    border-top: 1px solid #0B0F14;
+    border-right: 1px solid #0B0F14;
+  }
+  .ins-head {
+    height: 28px;
+    background: #111827;
+    color: #FFFFFF;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 8px 0 10px;
+    border-bottom: 1px solid #0B0F14;
+  }
+  .ins-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    white-space: nowrap;
+  }
+  .ins-title {
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+  }
+  .badge-red {
+    background: #B91C1C;
+    color: #FFFFFF;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border: 1px solid #FFFFFF;
+  }
+  .x-btn {
+    width: 18px;
+    height: 18px;
+    border: 1px solid #94A3B8;
+    color: #FFFFFF;
+    font-size: 11px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* Tab switch for Unit vs Province in same single slot (Paradox simplification) */
+  .ins-tabs {
+    display: flex;
+    height: 24px;
+    border-bottom: 1px solid #0B0F14;
+    background: #E5E8EE;
+  }
+  .ins-tab {
+    flex: 1 1 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 700;
+    color: #334155;
+    border-right: 1px solid #0B0F14;
+  }
+  .ins-tab:last-child {
+    border-right: none;
+  }
+  .ins-tab.active {
+    background: #FFFFFF;
+    color: #0B0F14;
+  }
+
+  .ins-body {
+    padding: 10px 12px;
+  }
+
+  .kv-table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+  .kv-table tr {
+    border-bottom: 1px solid #CBD5E1;
+  }
+  .kv-table tr:last-child {
+    border-bottom: none;
+  }
+  .kv-table th {
+    text-align: left;
+    font-weight: 700;
+    color: #334155;
+    padding: 5px 0;
+    width: 76px;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+  .kv-table td {
+    color: #0B0F14;
+    font-weight: 700;
+    padding: 5px 0;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  /* Compact High-Contrast Combat Box */
+  .combat-frame {
+    margin-top: 10px;
+    border: 1px solid #0B0F14;
+    background: #FEF2F2;
+  }
+  .combat-head {
+    background: #B91C1C;
+    color: #FFFFFF;
+    padding: 4px 8px;
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    font-weight: 700;
+    border-bottom: 1px solid #0B0F14;
+  }
+  .combat-grid {
+    display: flex;
+  }
+  .combat-side {
+    flex: 1 1 0;
+    padding: 6px 8px;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+  .combat-side:first-child {
+    border-right: 1px solid #0B0F14;
+  }
+  .c-role {
+    font-size: 10px;
+    font-weight: 700;
+    color: #334155;
+    margin-bottom: 2px;
+  }
+  .c-val {
+    font-weight: 700;
+    color: #0B0F14;
+  }
+
+  /* Context-only single action footer (no disabled clutter) */
+  .ins-action {
+    height: 30px;
+    border-top: 1px solid #0B0F14;
+    background: #FEE2E2;
+    color: #991B1B;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 700;
+  }
+
+  /* ===== 3. CLASSIC 1-LINE BOTTOM LOG (Bottom-Left flush, H=26px) ===== */
+  .log-strip {
+    position: absolute;
+    left: 0;
+    bottom: 0;
+    width: 460px;
+    height: 26px;
+    background: #F4F5F7;
+    border-top: 1px solid #0B0F14;
+    border-right: 1px solid #0B0F14;
+    display: flex;
+    align-items: center;
+    padding: 0 10px;
+    gap: 8px;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+  .log-tag {
+    font-weight: 700;
+    color: #334155;
+  }
+  .log-msg {
+    font-weight: 700;
+    color: #991B1B;
+  }
+
+  /* ===== 4. HOI4-STYLE COMPACT BOTTOM-RIGHT MAP MODE (Flush to corner, H=26px) ===== */
+  .br-mapmode {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    height: 26px;
+    display: flex;
+    align-items: stretch;
+    border-top: 1px solid #0B0F14;
+    border-left: 1px solid #0B0F14;
+    background: #FFFFFF;
+  }
+  .mm-btn {
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 700;
+    color: #0B0F14;
+    border-right: 1px solid #0B0F14;
+    white-space: nowrap;
+  }
+  .mm-btn:last-child {
+    border-right: none;
+  }
+  .mm-btn.active {
+    background: #111827;
+    color: #FFFFFF;
+  }
+  .mm-btn.reset {
+    background: #E5E8EE;
+  }
+</style>
+</head>
+<body>
+<div class="canvas">
+  <img class="map-img" src="data:image/png;base64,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" alt="Japan Map">
+  <svg class="map-svg" width="1600" height="900" viewBox="0 0 1600 900" xmlns="http://www.w3.org/2000/svg">
+  <g>
+    <rect x="782.5" y="515.4" width="36" height="36" fill="rgba(185,28,28,0.16)" stroke="#991B1B" stroke-width="1.5" stroke-dasharray="4 3"/>
+    <line x1="834.0" y1="507.4" x2="800.5" y2="533.4" stroke="#B91C1C" stroke-width="3"/>
+    <polygon points="800.5,533.4 810.5,526.4 805.5,521.4" fill="#B91C1C"/>
+  </g>
+
+          <g stroke="#0B0F14" stroke-width="3.5" fill="none">
+            <polyline points="815.024,499.36799999999994 815.024,492.36799999999994 822.024,492.36799999999994"/>
+            <polyline points="846.024,492.36799999999994 853.024,492.36799999999994 853.024,499.36799999999994"/>
+            <polyline points="815.024,515.3679999999999 815.024,522.3679999999999 822.024,522.3679999999999"/>
+            <polyline points="846.024,522.3679999999999 853.024,522.3679999999999 853.024,515.3679999999999"/>
+          </g>
+          <g stroke="#FACC15" stroke-width="2" fill="none">
+            <polyline points="815.024,499.36799999999994 815.024,492.36799999999994 822.024,492.36799999999994"/>
+            <polyline points="846.024,492.36799999999994 853.024,492.36799999999994 853.024,499.36799999999994"/>
+            <polyline points="815.024,515.3679999999999 815.024,522.3679999999999 822.024,522.3679999999999"/>
+            <polyline points="846.024,522.3679999999999 853.024,522.3679999999999 853.024,515.3679999999999"/>
+          </g>
+        
+      <g>
+        <rect x="820.0" y="497.4" width="28" height="20" fill="#FFFFFF" stroke="#0B0F14" stroke-width="1.5"/>
+        <rect x="821.5" y="498.9" width="25" height="14" fill="rgb(68,122,188)"/>
+        <line x1="821.5" y1="498.9" x2="846.5" y2="512.9" stroke="#FFFFFF" stroke-width="1.2"/>
+        <line x1="846.5" y1="498.9" x2="821.5" y2="512.9" stroke="#FFFFFF" stroke-width="1.2"/>
+        <rect x="821.0" y="513.4" width="26" height="3" fill="#CBD5E1"/>
+        <rect x="821.0" y="513.4" width="20.4" height="3" fill="#15803D"/>
+      </g>
+    
+      <g>
+        <rect x="912.8" y="483.6" width="28" height="20" fill="#FFFFFF" stroke="#0B0F14" stroke-width="1.5"/>
+        <rect x="914.3" y="485.1" width="25" height="14" fill="rgb(68,122,188)"/>
+        <line x1="914.3" y1="485.1" x2="939.3" y2="499.1" stroke="#FFFFFF" stroke-width="1.2"/>
+        <line x1="939.3" y1="485.1" x2="914.3" y2="499.1" stroke="#FFFFFF" stroke-width="1.2"/>
+        <rect x="913.8" y="499.6" width="26" height="3" fill="#CBD5E1"/>
+        <rect x="913.8" y="499.6" width="26.0" height="3" fill="#15803D"/>
+      </g>
+    
+      <g>
+        <rect x="970.1" y="327.0" width="28" height="20" fill="#FFFFFF" stroke="#0B0F14" stroke-width="1.5"/>
+        <rect x="971.6" y="328.5" width="25" height="14" fill="rgb(68,122,188)"/>
+        <line x1="971.6" y1="328.5" x2="996.6" y2="342.5" stroke="#FFFFFF" stroke-width="1.2"/>
+        <line x1="996.6" y1="328.5" x2="971.6" y2="342.5" stroke="#FFFFFF" stroke-width="1.2"/>
+        <rect x="971.1" y="343.0" width="26" height="3" fill="#CBD5E1"/>
+        <rect x="971.1" y="343.0" width="26.0" height="3" fill="#15803D"/>
+      </g>
+    
+      <g>
+        <rect x="751.1" y="518.9" width="28" height="20" fill="#FFFFFF" stroke="#0B0F14" stroke-width="1.5"/>
+        <rect x="752.6" y="520.4" width="25" height="14" fill="rgb(198,88,76)"/>
+        <line x1="752.6" y1="520.4" x2="777.6" y2="534.4" stroke="#FFFFFF" stroke-width="1.2"/>
+        <line x1="777.6" y1="520.4" x2="752.6" y2="534.4" stroke="#FFFFFF" stroke-width="1.2"/>
+        <rect x="752.1" y="534.9" width="26" height="3" fill="#CBD5E1"/>
+        <rect x="752.1" y="534.9" width="22.4" height="3" fill="#15803D"/>
+      </g>
+    
+      <g>
+        <rect x="723.9" y="496.7" width="28" height="20" fill="#FFFFFF" stroke="#0B0F14" stroke-width="1.5"/>
+        <rect x="725.4" y="498.2" width="25" height="14" fill="rgb(198,88,76)"/>
+        <line x1="725.4" y1="498.2" x2="750.4" y2="512.2" stroke="#FFFFFF" stroke-width="1.2"/>
+        <line x1="750.4" y1="498.2" x2="725.4" y2="512.2" stroke="#FFFFFF" stroke-width="1.2"/>
+        <rect x="724.9" y="512.7" width="26" height="3" fill="#CBD5E1"/>
+        <rect x="724.9" y="512.7" width="26.0" height="3" fill="#15803D"/>
+      </g>
+    
+      <g>
+        <rect x="641.8" y="518.4" width="28" height="20" fill="#FFFFFF" stroke="#0B0F14" stroke-width="1.5"/>
+        <rect x="643.3" y="519.9" width="25" height="14" fill="rgb(198,88,76)"/>
+        <line x1="643.3" y1="519.9" x2="668.3" y2="533.9" stroke="#FFFFFF" stroke-width="1.2"/>
+        <line x1="668.3" y1="519.9" x2="643.3" y2="533.9" stroke="#FFFFFF" stroke-width="1.2"/>
+        <rect x="642.8" y="534.4" width="26" height="3" fill="#CBD5E1"/>
+        <rect x="642.8" y="534.4" width="26.0" height="3" fill="#15803D"/>
+      </g>
+    
+      <g>
+        <rect x="556.1" y="572.4" width="28" height="20" fill="#FFFFFF" stroke="#0B0F14" stroke-width="1.5"/>
+        <rect x="557.6" y="573.9" width="25" height="14" fill="rgb(92,164,104)"/>
+        <line x1="557.6" y1="573.9" x2="582.6" y2="587.9" stroke="#FFFFFF" stroke-width="1.2"/>
+        <line x1="582.6" y1="573.9" x2="557.6" y2="587.9" stroke="#FFFFFF" stroke-width="1.2"/>
+        <rect x="557.1" y="588.4" width="26" height="3" fill="#CBD5E1"/>
+        <rect x="557.1" y="588.4" width="26.0" height="3" fill="#15803D"/>
+      </g>
+    
+      <g>
+        <rect x="559.3" y="618.1" width="28" height="20" fill="#FFFFFF" stroke="#0B0F14" stroke-width="1.5"/>
+        <rect x="560.8" y="619.6" width="25" height="14" fill="rgb(92,164,104)"/>
+        <line x1="560.8" y1="619.6" x2="585.8" y2="633.6" stroke="#FFFFFF" stroke-width="1.2"/>
+        <line x1="585.8" y1="619.6" x2="560.8" y2="633.6" stroke="#FFFFFF" stroke-width="1.2"/>
+        <rect x="560.3" y="634.1" width="26" height="3" fill="#CBD5E1"/>
+        <rect x="560.3" y="634.1" width="26.0" height="3" fill="#15803D"/>
+      </g>
+    
+  <g transform="translate(805.3,506.4)">
+    <polygon points="0,-10 10,0 0,10 -10,0" fill="#B91C1C" stroke="#0B0F14" stroke-width="1.5"/>
+    <line x1="-4" y1="-4" x2="4" y2="4" stroke="#FFFFFF" stroke-width="1.8"/>
+    <line x1="4" y1="-4" x2="-4" y2="4" stroke="#FFFFFF" stroke-width="1.8"/>
+  </g>
+</svg>
+
+  <!-- 1. PARADOX-STYLE SINGLE TOP BAR -->
+  <div class="topbar">
+    <div class="tb-cell tb-nation">
+      <span class="swatch-sm" style="background:#447ABC;"></span>
+      <span>東日本連邦</span>
+    </div>
+    <div class="tb-cell" style="width:182px;">
+      <span class="tb-k">物資</span>
+      <span class="tb-v mono">142.5</span>
+      <span class="tb-pos mono">+14.0/日</span>
+    </div>
+    <div class="tb-cell" style="width:190px;">
+      <span class="tb-k">支配率</span>
+      <span class="tb-v mono">22/47</span>
+      <span class="tb-v mono" style="color:#1D4ED8;">46.8%</span>
+    </div>
+    <div class="tb-cell tb-war">交戦中: 西日本連合</div>
+
+    <div class="tb-spacer"></div>
+
+    <div class="tb-r-cell tb-clock mono">1936-01-03 12:00</div>
+    <div class="spd-btn">▶</div>
+    <div class="spd-btn mono">1</div>
+    <div class="spd-btn mono">2</div>
+    <div class="spd-btn mono active">3</div>
+    <div class="spd-btn mono">4</div>
+    <div class="spd-btn mono">5</div>
+    <div class="tb-r-cell tb-pause">一時停止</div>
+    <div class="tb-r-cell tb-menu">メニュー</div>
+  </div>
+
+  <!-- 2. SINGLE CONTEXT INSPECTOR (NO SIDE COLOR STRIPES, TABS FOR PROVINCE/UNIT) -->
+  <div class="inspector">
+    <div class="ins-head">
+      <div class="ins-title-wrap">
+        <span class="ins-title">三重県</span>
+        <span class="badge-red">戦闘中</span>
+      </div>
+      <div class="x-btn">×</div>
+    </div>
+    <div class="ins-tabs">
+      <div class="ins-tab active">プロヴィンス</div>
+      <div class="ins-tab">選択ユニット (1)</div>
+    </div>
+    <div class="ins-body">
+      <table class="kv-table">
+        <tr><th>所有国家</th><td><span class="swatch-dark" style="background:#C6584C;"></span>西日本連合</td></tr>
+        <tr><th>地方</th><td><span class="swatch-dark" style="background:#D77869;"></span>近畿（7 県）</td></tr>
+        <tr><th>種別</th><td>陸地</td></tr>
+        <tr><th>国家規模</th><td class="mono">地方 3 / 支配県 16</td></tr>
+      </table>
+
+      <div class="combat-frame">
+        <div class="combat-head">
+          <span>戦闘（24h）</span>
+          <span class="mono">78.5 vs 86.0</span>
+        </div>
+        <div class="combat-grid">
+          <div class="combat-side">
+            <div class="c-role">攻撃側 (1)</div>
+            <div class="c-val"><span class="swatch-dark" style="background:#447ABC;"></span>東日本 <span class="mono">78.5</span></div>
+          </div>
+          <div class="combat-side">
+            <div class="c-role">防御側 (1)</div>
+            <div class="c-val"><span class="swatch-dark" style="background:#C6584C;"></span>西日本 <span class="mono">86.0</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="ins-action">西日本連合と交戦中</div>
+  </div>
+
+  <!-- 3. CLASSIC 1-LINE BOTTOM LOG -->
+  <div class="log-strip">
+    <span class="log-tag mono">01-03 12:00</span>
+    <span class="log-msg">三重県で戦闘中（攻撃 78.5 vs 防御 86.0）</span>
+  </div>
+
+  <!-- 4. HOI4-STYLE COMPACT BOTTOM-RIGHT MAP MODE -->
+  <div class="br-mapmode">
+    <div class="mm-btn active">国家</div>
+    <div class="mm-btn">地方</div>
+    <div class="mm-btn">県</div>
+    <div class="mm-btn reset">初期化</div>
+  </div>
+</div>
+</body>
+</html>
