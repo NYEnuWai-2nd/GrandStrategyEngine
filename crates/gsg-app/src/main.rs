@@ -314,6 +314,27 @@ fn event_note(world: &World, e: &gsg_core::WorldEvent, mode: UiMode) -> Option<S
         WorldEvent::RealmEliminated { realm: r } => {
             format!("{}はすべての領土と部隊を失い、脱落しました", realm(r))
         }
+        WorldEvent::EventFired { realm: r, event: ref id, .. } => {
+            let title = world.scripted().event_index(id).map_or(id.as_str(), |i| world.scripted().events[i].title.as_str());
+            format!("{}に出来事「{title}」が起きました", realm(r))
+        }
+        WorldEvent::EventOptionChosen { realm: r, event: ref id, option, timeout, .. } => {
+            let data = world.scripted();
+            let ev = data.event_index(id).map(|i| &data.events[i]);
+            let title = ev.map_or(id.as_str(), |e| e.title.as_str());
+            let choice = ev.and_then(|e| e.options.get(usize::from(option))).map_or("?", |o| o.name.as_str());
+            let how = if timeout { "期限切れで" } else { "" };
+            format!("{}は出来事「{title}」で{how}「{choice}」を選びました", realm(r))
+        }
+        WorldEvent::DecisionTaken { realm: r, decision: ref id } => {
+            let data = world.scripted();
+            let name = data.decision_index(id).map_or(id.as_str(), |i| data.decisions[i].name.as_str());
+            format!("{}は政策「{name}」を実行しました", realm(r))
+        }
+        WorldEvent::ScriptEffectFailed { realm: r, ref source, ref reason } => match mode {
+            UiMode::Developer => format!("{}の効果 ({source}) を飛ばしました: {reason}", realm(r)),
+            UiMode::Player => return None,
+        },
         WorldEvent::RealmAiChanged { realm: r, enabled } => {
             let state = if enabled { "AI が担当するようになりました" } else { "AI の担当から外れました" };
             format!("{}は{state}", realm(r))
@@ -400,6 +421,16 @@ struct GsgApp {
     army_panel_open: bool,
     /// 外交ポップアップを開いているか。
     diplomacy_open: bool,
+    /// M4b-2: 政策 (決定) ポップアップを開いているか。
+    decisions_open: bool,
+    /// M4b-2: 対局のリプレイの記録 (外部から入ったコマンドだけを載せる)。
+    replay: Option<gsg_core::ReplayRecorder>,
+    /// 記録を始めた (区切った) ときの `data_hash`。再読み込みで変わったら記録を区切る。
+    replay_data_hash: u64,
+    /// 区切る前の記録。
+    replay_previous: Option<gsg_core::ReplayLog>,
+    /// M4b-2: 「あとで決める」にした出来事 (保留 ID)。
+    events_later: std::collections::BTreeSet<u32>,
     /// メニューを開いているか。
     menu_open: bool,
     /// メニューに出すセーブ一覧 (開いたときと保存したときに更新)。
@@ -564,6 +595,11 @@ impl GsgApp {
             log_open: false,
             army_panel_open: false,
             diplomacy_open: false,
+            decisions_open: false,
+            replay: None,
+            replay_data_hash: 0,
+            replay_previous: None,
+            events_later: std::collections::BTreeSet::new(),
             menu_open: false,
             menu_saves: Vec::new(),
             confirm: None,
@@ -600,7 +636,7 @@ impl GsgApp {
 
     /// コマンド実行 (HUD ボタン / ショートカット共通)。結果はコンソールへログ。
     fn run_line(&mut self, line: &str) {
-        let outcome = self.console.submit(line, &mut self.world, self.selected);
+        let outcome = self.console.submit_recording(line, &mut self.world, self.selected, self.replay.as_mut());
         self.handle_submit_outcome(outcome);
     }
 
@@ -716,6 +752,7 @@ impl GsgApp {
                 ))
             }
             AppCommand::ReloadData => self.reload_data(),
+            AppCommand::SaveReplay => self.save_replay(),
             AppCommand::ToggleDevMode => {
                 self.ui_mode = self.ui_mode.toggled();
                 let text = format!("{}に切り替えました", self.ui_mode.label());
@@ -763,6 +800,10 @@ impl GsgApp {
                 }
                 self.validate_ids();
                 self.recompute_active_path();
+                // M4b-2: データが変わったら同じログでは再生できないので、記録を区切る。
+                if self.replay.is_some() && self.world.data_hash() != self.replay_data_hash {
+                    self.cut_replay("データ (data_hash) が変わった");
+                }
                 Ok("データを再読み込みしました".to_string())
             }
             Err(e) => Err(format!("再読み込みに失敗しました: {}", ui::error_chain(&e))),
@@ -864,7 +905,7 @@ impl GsgApp {
         let mut first_error: Option<String> = None;
         let mut last_ok_text: Option<String> = None;
         for &unit in &commandable {
-            match self.world.apply_command(SimCommand::MoveUnit { unit, to }) {
+            match self.apply_sim(SimCommand::MoveUnit { unit, to }) {
                 Ok(result) => {
                     let eta_ticks = self.world.unit_eta_ticks(unit);
                     let dev_eta = eta_ticks
@@ -965,6 +1006,8 @@ impl GsgApp {
                 self.menu_open = false;
             } else if self.diplomacy_open {
                 self.diplomacy_open = false;
+            } else if self.decisions_open {
+                self.decisions_open = false;
             } else if self.log_open {
                 self.log_open = false;
             } else if self.move_pick {
@@ -1509,6 +1552,11 @@ pub(crate) mod tests {
             log_open: false,
             army_panel_open: false,
             diplomacy_open: false,
+            decisions_open: false,
+            replay: None,
+            replay_data_hash: 0,
+            replay_previous: None,
+            events_later: std::collections::BTreeSet::new(),
             menu_open: false,
             menu_saves: Vec::new(),
             confirm: None,

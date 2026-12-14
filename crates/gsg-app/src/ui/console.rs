@@ -10,7 +10,7 @@
 use eframe::egui::{self, Color32, Key, Modifiers, RichText};
 
 use super::theme;
-use gsg_core::{ProvinceId, Query, RealmId, World};
+use gsg_core::{ProvinceId, Query, RealmId, ReplayRecorder, World};
 
 use crate::app_command::{autocomplete_candidates, help_text, parse_input, AppCommand, ConsoleInput};
 
@@ -196,7 +196,19 @@ impl Console {
     }
 
     /// 1 行を実行する。`SimCommand` はここで適用し、`AppCommand` / 経路問い合わせは結果に載せて返す。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn submit(&mut self, line: &str, world: &mut World, selected: ProvinceId) -> SubmitOutcome {
+        self.submit_recording(line, world, selected, None)
+    }
+
+    /// [`Console::submit`] と同じ。M4b-2: `recorder` があれば `SimCommand` をリプレイに記録しながら適用する。
+    pub fn submit_recording(
+        &mut self,
+        line: &str,
+        world: &mut World,
+        selected: ProvinceId,
+        recorder: Option<&mut ReplayRecorder>,
+    ) -> SubmitOutcome {
         let line = line.trim();
         if line.is_empty() {
             return SubmitOutcome::default();
@@ -302,7 +314,10 @@ impl Console {
                 }
                 SubmitOutcome::default()
             }
-            Ok(ConsoleInput::Sim(cmd)) => match world.apply_command(cmd) {
+            Ok(ConsoleInput::Sim(cmd)) => match match recorder {
+                Some(rec) => rec.apply(world, cmd),
+                None => world.apply_command(cmd),
+            } {
                 Ok(result) => {
                     self.push(LogKind::Success, result.message);
                     SubmitOutcome {

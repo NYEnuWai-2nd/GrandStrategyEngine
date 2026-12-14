@@ -42,6 +42,8 @@ pub enum HudAction {
     ToggleMenu,
     ToggleArmyPanel,
     ToggleDiplomacy,
+    /// M4b-2: 政策と出来事のポップアップ。
+    ToggleDecisions,
     ToggleLog,
     FocusBattle,
     FocusCapital,
@@ -116,6 +118,10 @@ pub struct TopBarState {
     pub dev: DevBar,
     pub army_visible: bool,
     pub diplomacy_open: bool,
+    /// M4b-2: 政策ポップアップを開いているか。
+    pub decisions_open: bool,
+    /// M4b-2: `events.json` があるシナリオなら自陣営の決めていない出来事の数 (無ければ `None` でボタンを出さない)。
+    pub decisions: Option<usize>,
     pub log_open: bool,
     pub total_battles: usize,
     /// 圧縮レイアウト (`w < 960 || h < 540`)。
@@ -426,6 +432,25 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                 dip.active = state.diplomacy_open;
                 if status_cell(ui, &atlas, "tl_dip", dip) {
                     actions.push(HudAction::ToggleDiplomacy);
+                }
+                if let Some(waiting) = state.decisions {
+                    let mut tip = HoiTooltip::new("政策と出来事")
+                        .icon(Picto::Flag, theme::TEXT_PRIMARY)
+                        .line("政策 (決定) の実行と、決めていない出来事の確認を行います")
+                        .hint("タップで一覧を開閉");
+                    if waiting > 0 {
+                        tip = tip.summary(format!("決めていない出来事 {waiting} 件"), theme::DANGER);
+                    }
+                    let label = if waiting > 0 { format!("政策 ({waiting})") } else { "政策".to_string() };
+                    let color = if waiting > 0 { theme::DANGER } else { theme::TEXT_PRIMARY };
+                    let mut cell = StatusCell::new(TouchKind::Action, tip)
+                        .glyph(Glyph::Picto(Picto::Flag), color)
+                        .seg(Seg::new(label, theme::body(), color));
+                    cell.active = state.decisions_open;
+                    cell.danger = waiting > 0;
+                    if status_cell(ui, &atlas, "tl_decisions", cell) {
+                        actions.push(HudAction::ToggleDecisions);
+                    }
                 }
                 let mut log = StatusCell::new(
                     TouchKind::Action,

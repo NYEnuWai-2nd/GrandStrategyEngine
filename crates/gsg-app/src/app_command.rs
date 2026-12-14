@@ -37,6 +37,8 @@ pub enum AppCommand {
     ReloadData,
     /// `n` ティック進める (`World::step_n`)。一時停止中でも実行できる。
     Tick(u32),
+    /// M4b-2: 記録中のリプレイを saves フォルダへ書き出す。
+    SaveReplay,
     /// 表示モード (プレイヤー / 開発者) の切替。`F12` と開発者モードの上部バーから発行する
     /// (表示状態なので `World` には触れない。コンソールからは使わない)。
     ToggleDevMode,
@@ -90,7 +92,7 @@ impl fmt::Display for ConsoleParseError {
 impl std::error::Error for ConsoleParseError {}
 
 /// アプリ側の正規コマンド名 (ソート済み)。
-const APP_COMMAND_NAMES: &[&str] = &["clear", "help", "mapmode", "pause", "reload", "speed", "tick"];
+const APP_COMMAND_NAMES: &[&str] = &["clear", "help", "mapmode", "pause", "reload", "replay", "speed", "tick"];
 const SPEED_NAMES: &[&str] = &["1", "2", "3", "4", "5"];
 const MAP_MODE_NAMES: &[&str] = &["country", "state", "province"];
 
@@ -100,6 +102,7 @@ fn canonical_app_command(name: &str) -> Option<&'static str> {
         "clear" | "cls" => Some("clear"),
         "mapmode" | "map_mode" => Some("mapmode"),
         "reload" => Some("reload"),
+        "replay" => Some("replay"),
         "pause" => Some("pause"),
         "speed" => Some("speed"),
         "tick" => Some("tick"),
@@ -183,6 +186,10 @@ pub fn parse_input(world: &World, input: &str) -> Result<ConsoleInput, ConsolePa
             expect_max(command, &args, 0)?;
             Ok(ConsoleInput::App(AppCommand::TogglePause))
         }
+        "replay" => {
+            expect_max(command, &args, 0)?;
+            Ok(ConsoleInput::App(AppCommand::SaveReplay))
+        }
         "speed" => {
             expect_max(command, &args, 1)?;
             let n = parse_u32(command, "speed", required(command, &args, 0, "speed")?)?;
@@ -259,6 +266,7 @@ const APP_HELP: &str = "表示・再生制御 / Display & playback:\n\
      \x20 mapmode <country|state|province>   マップモードを切替 / switch map mode\n\
      \x20   (alias: map_mode)\n\
      \x20 reload                              assets を再読み込み / reload assets\n\
+     \x20 replay                              記録中のリプレイを保存 / save the recorded replay\n\
      \x20 pause                               一時停止/再生を切替 / toggle pause\n\
      \x20 speed <1..5>                        ゲーム速度を変更 / set game speed\n\
      \x20 tick <N>                            N ティック進める / advance N ticks";
@@ -332,6 +340,7 @@ mod tests {
             ConsoleInput::App(AppCommand::SetMapMode(MapMode::Province))
         );
         assert_eq!(p("reload"), ConsoleInput::App(AppCommand::ReloadData));
+        assert_eq!(p("replay"), ConsoleInput::App(AppCommand::SaveReplay));
         assert_eq!(p("help"), ConsoleInput::Help);
         assert_eq!(p("?"), ConsoleInput::Help);
         assert_eq!(p("CLS"), ConsoleInput::Clear);
@@ -416,7 +425,7 @@ mod tests {
             vec![
                 "adj", "ai", "annex", "battles", "choose", "clear", "decide", "decisions",
                 "disband", "eval", "hash", "help", "info", "mapmode",
-                "move", "path", "pause", "peace", "realms", "recruit", "reload", "setcontroller",
+                "move", "path", "pause", "peace", "realms", "recruit", "reload", "replay", "setcontroller",
                 "setowner", "setparent", "setstrength",
                 "setvar", "spawn", "speed", "stop", "tick", "units",
                 "war"

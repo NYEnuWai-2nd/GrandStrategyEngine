@@ -14,7 +14,7 @@ use crate::ui::hud::{
     self, DevBar, InspectorAction, InspectorCtx, LandBar, LeftFocus, MapStripState, Notice, PlayerBar, ResourceBar,
     ToastAction, ToastView,
 };
-use crate::ui::screens::{self, ConfirmResult, EndAction, MenuAction, MenuCtx, NationAction};
+use crate::ui::screens::{self, ConfirmResult, DecisionAction, EndAction, EventAction, MenuAction, MenuCtx, NationAction};
 use crate::ui::{self, theme, widgets, UiMode};
 use crate::{event_note, saves, AppCommand, GsgApp};
 
@@ -23,6 +23,7 @@ use crate::{event_note, saves, AppCommand, GsgApp};
 enum Popup {
     Menu,
     Diplomacy,
+    Decisions,
     Log,
 }
 
@@ -126,7 +127,7 @@ impl GsgApp {
         for id in ids {
             let want_ai = side.is_none_or(|s| self.world.top_realm(id) != s);
             if self.world.is_ai(id) != want_ai {
-                let _ = self.world.apply_command(SimCommand::SetRealmAi { realm: id, enabled: want_ai });
+                let _ = self.apply_sim(SimCommand::SetRealmAi { realm: id, enabled: want_ai });
             }
         }
         self.player = side;
@@ -168,6 +169,8 @@ impl GsgApp {
     }
 
     pub(crate) fn begin_match(&mut self, player: Option<RealmId>) {
+        // M4b-2: 対局の開始からリプレイを記録する (陣営の割り当ても記録に入れる)。
+        self.start_replay();
         self.assign_player(player);
         self.phase = Phase::Playing;
         self.tick_driver.paused = true;
@@ -287,6 +290,8 @@ impl GsgApp {
     }
 
     fn after_load(&mut self) {
+        // セーブの続きは再生で検証できないので、記録だけ取り直す (`ReplayRecorder::resume`)。
+        self.cut_replay("セーブを読み込んだ");
         self.validate_ids();
         self.active_path = None;
         self.move_pick = false;
@@ -295,6 +300,8 @@ impl GsgApp {
         self.log_open = false;
         self.army_panel_open = false;
         self.diplomacy_open = false;
+        self.decisions_open = false;
+        self.events_later.clear();
         self.phase = Phase::Playing;
         self.tick_driver.paused = true;
         self.player_units.clear();
@@ -332,8 +339,12 @@ impl GsgApp {
                 self.log_open = false;
                 self.army_panel_open = false;
                 self.diplomacy_open = false;
+                self.decisions_open = false;
                 self.end_screen = EndScreen::None;
                 self.player = None;
+                self.replay = None;
+                self.replay_previous = None;
+                self.events_later.clear();
                 self.player_units.clear();
                 self.notices.clear();
                 self.toast = None;
@@ -350,12 +361,105 @@ impl GsgApp {
         }
     }
 
+    // ---- リプレイの記録 (M4b-2) ----
+
+    /// シミュレーションのコマンドを適用する。記録中ならリプレイにも載せる (成功したものだけ)。
+    pub(crate) fn apply_sim(&mut self, cmd: SimCommand) -> Result<gsg_core::CommandResult, CommandError> {
+        match self.replay.as_mut() {
+            Some(rec) => rec.apply(&mut self.world, cmd),
+            None => self.world.apply_command(cmd),
+        }
+    }
+
+    /// 対局の開始で記録を始める。tick 0 なら `reseed(scenario.seed)` は読み込み直後と同じ乱数の状態なので、
+    /// 記録したログは `gsg-cli replay` で検証できる。途中からは reseed しない (`resume`)。
+    pub(crate) fn start_replay(&mut self) {
+        self.replay_previous = None;
+        self.replay_data_hash = self.world.data_hash();
+        self.replay = Some(if self.world.clock().tick == 0 {
+            let seed = self.world.scenario().seed;
+            gsg_core::ReplayRecorder::start(&mut self.world, seed)
+        } else {
+            gsg_core::ReplayRecorder::resume(&self.world, self.world.scenario().seed)
+        });
+    }
+
+    /// 記録をここで区切る (それまでの記録は `replay_previous` に残す)。データの再読み込みで
+    /// `data_hash` が変わったときと、セーブを読み込んだときに呼ぶ。
+    pub(crate) fn cut_replay(&mut self, why: &str) {
+        let Some(rec) = self.replay.take() else {
+            return;
+        };
+        let log = rec.finish(&self.world);
+        let count = log.commands.len();
+        self.replay_previous = Some(log);
+        self.replay_data_hash = self.world.data_hash();
+        self.replay = Some(gsg_core::ReplayRecorder::resume(&self.world, self.world.scenario().seed));
+        self.console.push(
+            LogKind::Info,
+            format!("{why}ため、リプレイの記録をここで区切りました (それまでのコマンド {count} 件は `replay` で保存できます)"),
+        );
+    }
+
+    /// `replay` コマンド: 記録中のログ (と区切った前のログ) を saves フォルダへ書き出す。
+    pub(crate) fn save_replay(&mut self) -> Result<String, String> {
+        let Some(rec) = self.replay.clone() else {
+            return Err("リプレイを記録していません (対局を始めると記録します)".to_string());
+        };
+        std::fs::create_dir_all(&self.saves_dir).map_err(|e| e.to_string())?;
+        let log = rec.finish(&self.world);
+        let path = self.saves_dir.join("replay_current.json");
+        std::fs::write(&path, log.to_json_pretty()).map_err(|e| e.to_string())?;
+        let mut text = format!("リプレイ ({} コマンド) を保存しました: {}", log.commands.len(), path.display());
+        if let Some(prev) = &self.replay_previous {
+            let prev_path = self.saves_dir.join("replay_previous.json");
+            std::fs::write(&prev_path, prev.to_json_pretty()).map_err(|e| e.to_string())?;
+            text.push_str(&format!(" / 区切る前の記録: {}", prev_path.display()));
+        }
+        Ok(text)
+    }
+
+    // ---- 決定とイベント (M4b-2) ----
+
+    pub(crate) fn execute_decision(&mut self, decision: String) {
+        let Some(player) = self.player else {
+            return;
+        };
+        match self.apply_sim(SimCommand::ExecuteDecision { realm: player, decision }) {
+            Ok(result) => {
+                self.console.push(LogKind::Success, result.message.clone());
+                self.notify(result.message, false);
+                self.report_tick_events(&result.events);
+            }
+            Err(e) => {
+                self.console.push(LogKind::Error, ui::error_chain(&e));
+                self.notify("実行できませんでした", true);
+            }
+        }
+    }
+
+    pub(crate) fn choose_event_option(&mut self, pending: u32, option: u8) {
+        let Some(player) = self.player else {
+            return;
+        };
+        match self.apply_sim(SimCommand::ChooseEventOption { realm: player, pending, option }) {
+            Ok(result) => {
+                self.console.push(LogKind::Success, result.message);
+                self.report_tick_events(&result.events);
+            }
+            Err(e) => {
+                self.console.push(LogKind::Error, ui::error_chain(&e));
+                self.notify("選択できませんでした", true);
+            }
+        }
+    }
+
     // ---- 編成・宣戦・ユニット命令 ----
 
     pub(crate) fn recruit_at(&mut self, owner: RealmId, province: ProvinceId, unit_type: Option<UnitTypeId>) {
         // 種類はコマンドに id 文字列で載せる (リプレイと同じ形)。
         let unit_type = unit_type.map(|t| self.world.catalog.unit_type(t).id.clone());
-        match self.world.apply_command(SimCommand::RecruitUnit { owner, province, unit_type }) {
+        match self.apply_sim(SimCommand::RecruitUnit { owner, province, unit_type }) {
             Ok(result) => {
                 self.console.push(LogKind::Success, result.message);
                 self.report_tick_events(&result.events);
@@ -388,7 +492,7 @@ impl GsgApp {
         let Some(player) = self.player else {
             return;
         };
-        match self.world.apply_command(SimCommand::DeclareWar { a: player, b: target }) {
+        match self.apply_sim(SimCommand::DeclareWar { a: player, b: target }) {
             Ok(result) => {
                 self.console.push(LogKind::Success, result.message);
                 self.report_tick_events(&result.events);
@@ -405,7 +509,7 @@ impl GsgApp {
             self.notify("他国のユニットには命令できません", true);
             return;
         }
-        match self.world.apply_command(SimCommand::StopUnit { unit }) {
+        match self.apply_sim(SimCommand::StopUnit { unit }) {
             Ok(result) => {
                 self.console.push(LogKind::Success, result.message);
                 self.notify("移動を中止しました", false);
@@ -431,7 +535,7 @@ impl GsgApp {
         }
         let mut stopped = 0usize;
         for unit in targets {
-            match self.world.apply_command(SimCommand::StopUnit { unit }) {
+            match self.apply_sim(SimCommand::StopUnit { unit }) {
                 Ok(result) => {
                     self.console.push(LogKind::Success, result.message);
                     stopped += 1;
@@ -532,6 +636,25 @@ impl GsgApp {
                 WorldEvent::WarDeclared { .. } => (LogKind::Error, true, false),
                 WorldEvent::AiCommandFailed { .. } => (LogKind::Error, false, false),
                 WorldEvent::RealmEliminated { .. } => (LogKind::Error, true, false),
+                // M4b-2: 自陣営の出来事・政策だけ通知する (他国の分は開発者モードのコンソールだけ)。
+                WorldEvent::EventFired { realm, .. } | WorldEvent::DecisionTaken { realm, .. }
+                | WorldEvent::EventOptionChosen { realm, .. } => {
+                    if let Some(text) = event_note(&self.world, e, UiMode::Developer) {
+                        self.console.push(LogKind::Info, text);
+                    }
+                    if self.is_player_side(realm) && !matches!(e, WorldEvent::DecisionTaken { .. }) {
+                        if let Some(text) = event_note(&self.world, e, self.ui_mode) {
+                            self.push_notice(text, false, false);
+                        }
+                    }
+                    continue;
+                }
+                WorldEvent::ScriptEffectFailed { .. } => {
+                    if let Some(text) = event_note(&self.world, e, UiMode::Developer) {
+                        self.console.push(LogKind::Error, text);
+                    }
+                    continue;
+                }
                 _ => continue,
             };
             if let Some(text) = event_note(&self.world, e, UiMode::Developer) {
@@ -559,6 +682,7 @@ impl GsgApp {
             && events.iter().any(|e| match *e {
                 WorldEvent::WarDeclared { a, b } => self.is_player_side(a) || self.is_player_side(b),
                 WorldEvent::BattleStarted { .. } => self.event_relevant(e),
+                WorldEvent::EventFired { realm, .. } => self.is_player_side(realm),
                 WorldEvent::ProvinceControllerChanged {
                     old_controller,
                     new_controller,
@@ -619,6 +743,12 @@ impl GsgApp {
                     self.diplomacy_open = !self.diplomacy_open;
                     if self.diplomacy_open {
                         self.close_other_popups_if_compact(ctx, Popup::Diplomacy);
+                    }
+                }
+                HudAction::ToggleDecisions => {
+                    self.decisions_open = !self.decisions_open;
+                    if self.decisions_open {
+                        self.close_other_popups_if_compact(ctx, Popup::Decisions);
                     }
                 }
                 HudAction::ToggleLog => {
@@ -793,6 +923,7 @@ impl GsgApp {
         }
         self.menu_open &= keep == Popup::Menu;
         self.diplomacy_open &= keep == Popup::Diplomacy;
+        self.decisions_open &= keep == Popup::Decisions;
         self.log_open &= keep == Popup::Log;
     }
 
@@ -881,6 +1012,36 @@ impl GsgApp {
             self.diplomacy_open = false;
         }
         self.apply_inspector_actions(dip_actions);
+
+        // M4b-2: 政策ポップアップと出来事の窓。
+        for a in screens::decisions_popup(ctx, &self.world, self.player, self.decisions_open, compact) {
+            match a {
+                DecisionAction::Close => self.decisions_open = false,
+                DecisionAction::Execute(id) => self.execute_decision(id),
+                DecisionAction::OpenEvent(id) => {
+                    self.events_later.remove(&id);
+                }
+            }
+        }
+        // 後回しにしたものは窓を出さない (期限が過ぎて消えたものは忘れる)。
+        let live: std::collections::BTreeSet<u32> = self.world.pending_events().iter().map(|p| p.id).collect();
+        self.events_later.retain(|id| live.contains(id));
+        let next_event = self.player.and_then(|me| {
+            self.world
+                .pending_events()
+                .iter()
+                .find(|p| p.realm == me && !self.events_later.contains(&p.id))
+                .copied()
+        });
+        if let Some(pending) = next_event.filter(|_| !self.modal_active() && !self.menu_open) {
+            match screens::event_modal(ctx, &self.world, pending) {
+                Some(EventAction::Choose { pending, option }) => self.choose_event_option(pending, option),
+                Some(EventAction::Later(id)) => {
+                    self.events_later.insert(id);
+                }
+                None => {}
+            }
+        }
 
         self.track_left_focus();
         let commandable: Vec<UnitId> =
@@ -1093,6 +1254,11 @@ impl GsgApp {
             mode: self.ui_mode,
             army_visible: self.army_panel_open || !self.selection.is_empty(),
             diplomacy_open: self.diplomacy_open,
+            decisions_open: self.decisions_open,
+            decisions: self.world.scripted().is_present().then(|| {
+                self.player
+                    .map_or(0, |p| self.world.pending_events().iter().filter(|e| e.realm == p).count())
+            }),
             log_open: self.log_open,
             total_battles: self.world.battles().len(),
             compact: false,

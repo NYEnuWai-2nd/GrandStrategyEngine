@@ -593,6 +593,175 @@ pub fn confirm_dialog(ctx: &egui::Context, title: &str, message: &str, yes_label
     result
 }
 
+// ---------------------------------------------------------------------------
+// M4b-2: 政策 (決定) の一覧と、出来事 (イベント) の選択窓
+// ---------------------------------------------------------------------------
+
+/// 政策ポップアップから返る操作。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecisionAction {
+    Close,
+    Execute(String),
+    /// 後回しにした出来事を開き直す (保留 ID)。
+    OpenEvent(u32),
+}
+
+/// 出来事の窓から返る操作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventAction {
+    Choose { pending: u32, option: u8 },
+    /// 「あとで決める」。期限までは政策ポップアップから開き直せる。
+    Later(u32),
+}
+
+/// 折り返した文を全幅の行として描く (左右に `SPACE_MD` の余白)。
+fn wrapped_text(ui: &mut egui::Ui, text: &str, font: egui::FontId, color: Color32) {
+    if text.is_empty() {
+        return;
+    }
+    let width = ui.available_width() - 2.0 * theme::SPACE_MD;
+    let galley = ui.painter().layout(text.to_owned(), font, color, width.max(1.0));
+    let rect = widgets::full_width_rect(ui, galley.size().y + theme::SPACE_XS);
+    ui.painter().galley(widgets::snap_pos(rect.min + egui::vec2(theme::SPACE_MD, 0.0)), galley, color);
+}
+
+/// 費用の表示 (`物資 40`、複数資源は `・` でつなぐ。0 なら「無料」)。
+pub fn cost_text(world: &World, cost: &[Fixed]) -> String {
+    let parts: Vec<String> = cost
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| **v > Fixed::ZERO)
+        .map(|(i, &v)| {
+            let name = if i == 0 {
+                world.scenario().labels.resource.clone()
+            } else {
+                world.catalog.resources.get(i).map_or_else(String::new, |r| r.name.clone())
+            };
+            format!("{name} {}", format_fixed1(v))
+        })
+        .collect();
+    if parts.is_empty() {
+        "無料".to_string()
+    } else {
+        parts.join("・")
+    }
+}
+
+/// `[政策]` で開く一覧 (`open == true` のときのみ表示)。自陣営から見える決定と、後回しにした出来事を並べる。
+pub fn decisions_popup(ctx: &egui::Context, world: &World, player: Option<RealmId>, open: bool, compact: bool) -> Vec<DecisionAction> {
+    let mut actions = Vec::new();
+    if !open {
+        return actions;
+    }
+    let left = if compact { theme::TL_ROW_LEFT_COMPACT } else { theme::TL_ROW_LEFT };
+    let screen = ctx.content_rect();
+    let width = widgets::ceil4((screen.width() - theme::MODAL_SCREEN_PAD).min(96.0 * theme::U));
+    let max_h = (screen.height() - theme::TOP_BAR_H - theme::WIN_HEAD_H - theme::SPACE_LG).max(theme::NATION_ROW_H * 2.0);
+    panel(ctx, "gsg_decisions_popup", egui::Order::Foreground, egui::Align2::LEFT_TOP, egui::vec2(left, theme::LEFT_TOP), width, |ui| {
+        if header(ui, theme::HEADER_BG, theme::HEADER_FG, "政策と出来事", true) {
+            actions.push(DecisionAction::Close);
+        }
+        let Some(player) = player else {
+            wrapped_text(ui, "観戦中は政策を実行できません。", theme::body(), theme::TEXT_SECONDARY);
+            return;
+        };
+        let data = world.scripted();
+        egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(0.0, theme::SPACE_XS);
+            let pending: Vec<_> = world.pending_events().iter().filter(|p| p.realm == player).copied().collect();
+            if !pending.is_empty() {
+                wrapped_text(ui, "決めていない出来事", theme::body(), theme::TEXT_PRIMARY);
+                for p in pending {
+                    let ev = &data.events[usize::from(p.event)];
+                    let left_days = (p.day + u64::from(ev.timeout_days)).saturating_sub(world.clock().day_index());
+                    let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::NATION_ROW_H));
+                    widgets::paint_bw_cell(ui.painter(), row, theme::DANGER, 1.5);
+                    let label = format!("{} (あと {left_days} 日)", ev.title);
+                    widgets::paint_text_left(ui.painter(), row, row.left() + theme::SPACE_MD, &label, &theme::body(), theme::TEXT_PRIMARY);
+                    let bw = 20.0 * theme::U;
+                    let b = Rect::from_min_max(Pos2::new(row.right() - bw - theme::SPACE_XS, row.top() + 4.0), Pos2::new(row.right() - theme::SPACE_XS, row.bottom() - 4.0));
+                    if widgets::button(ui, b, ("dec_open_event", p.id), "開く", ButtonStyle::PRIMARY).clicked() {
+                        actions.push(DecisionAction::OpenEvent(p.id));
+                    }
+                }
+            }
+            let mut any = false;
+            for (k, d) in data.decisions.iter().enumerate() {
+                if !world.decision_visible(player, k) {
+                    continue;
+                }
+                any = true;
+                let check = world.decision_check(player, k);
+                let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::NATION_ROW_H));
+                widgets::paint_bw_cell(ui.painter(), row, theme::BORDER, 1.0);
+                widgets::paint_text_left(ui.painter(), row, row.left() + theme::SPACE_MD, &d.name, &theme::body(), theme::TEXT_PRIMARY);
+                let bw = 20.0 * theme::U;
+                let b = Rect::from_min_max(Pos2::new(row.right() - bw - theme::SPACE_XS, row.top() + 4.0), Pos2::new(row.right() - theme::SPACE_XS, row.bottom() - 4.0));
+                widgets::paint_text_right(ui.painter(), row, b.left() - theme::SPACE_SM, &cost_text(world, &d.cost), &theme::mono_small(), theme::TEXT_SECONDARY);
+                match &check {
+                    Ok(()) => {
+                        if widgets::button(ui, b, ("dec_exec", k), "実行", ButtonStyle::PRIMARY).clicked() {
+                            actions.push(DecisionAction::Execute(d.id.clone()));
+                        }
+                    }
+                    Err(_) => {
+                        widgets::paint_bw_cell(ui.painter(), b, theme::BORDER, 1.0);
+                        widgets::paint_text_center(ui.painter(), b, "不可", &theme::small(), theme::TEXT_SECONDARY);
+                    }
+                }
+                wrapped_text(ui, &d.desc, theme::small(), theme::TEXT_SECONDARY);
+                if let Err(reason) = check {
+                    wrapped_text(ui, &format!("実行できない理由: {reason}"), theme::small(), theme::DANGER);
+                }
+            }
+            if !any {
+                wrapped_text(ui, "いま実行できる政策はありません。", theme::body(), theme::TEXT_SECONDARY);
+            }
+        });
+    });
+    actions
+}
+
+/// 出来事の選択窓 (画面中央)。`pending` は自陣営の保留中の出来事。
+pub fn event_modal(ctx: &egui::Context, world: &World, pending: gsg_core::PendingEvent) -> Option<EventAction> {
+    let data = world.scripted();
+    let ev = data.events.get(usize::from(pending.event))?;
+    let mut result = None;
+    let width = modal_width(ctx, 112.0 * theme::U);
+    panel(ctx, "gsg_event_modal", egui::Order::Foreground, egui::Align2::CENTER_CENTER, Vec2::ZERO, width, |ui| {
+        if header(ui, theme::HEADER_BG, theme::HEADER_FG, &ev.title, true) {
+            result = Some(EventAction::Later(pending.id));
+        }
+        ui.add_space(theme::SPACE_SM);
+        wrapped_text(ui, &ev.desc, theme::body(), theme::TEXT_PRIMARY);
+        let left_days = (pending.day + u64::from(ev.timeout_days)).saturating_sub(world.clock().day_index());
+        let first = ev.options.first().map_or("", |o| o.name.as_str());
+        wrapped_text(
+            ui,
+            &format!("あと {left_days} 日で期限です。期限までに決めないと「{first}」になります。"),
+            theme::small(),
+            theme::TEXT_SECONDARY,
+        );
+        ui.add_space(theme::SPACE_SM);
+        for (i, o) in ev.options.iter().enumerate() {
+            let row = widgets::full_width_rect(ui, theme::MODAL_BTN_H + theme::SPACE_XS);
+            let b = row.shrink2(egui::vec2(theme::SPACE_MD, theme::SPACE_XS * 0.5));
+            let style = if i == 0 { ButtonStyle::PRIMARY } else { ButtonStyle::NORMAL };
+            if widgets::button(ui, b, ("event_option", pending.id, i), &o.name, style).clicked() {
+                result = Some(EventAction::Choose { pending: pending.id, option: i as u8 });
+            }
+        }
+        let foot = widgets::full_width_rect(ui, theme::MODAL_BTN_H + 2.0 * theme::SPACE_SM);
+        let inner = foot.shrink2(egui::vec2(theme::SPACE_MD, theme::SPACE_SM));
+        let bw = 32.0 * theme::U;
+        let later = Rect::from_min_size(Pos2::new(inner.right() - bw, inner.top()), egui::vec2(bw, inner.height()));
+        if widgets::button(ui, later, ("event_later", pending.id), "あとで決める", ButtonStyle::SUBTLE).clicked() {
+            result = Some(EventAction::Later(pending.id));
+        }
+    });
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

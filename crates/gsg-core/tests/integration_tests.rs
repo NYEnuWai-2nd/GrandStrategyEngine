@@ -1796,3 +1796,67 @@ fn fictional_continent_ai_game_is_deterministic_and_recruits_several_types() {
         assert_eq!(first.state_hash(), loaded.state_hash());
     }
 }
+
+fn prototype_dir() -> PathBuf {
+    assets_dir().join("prototype")
+}
+
+/// M4b-2 DoD: 決定・イベントを使う試作シナリオで、リプレイとセーブ → ロードの続きが一致する。
+#[test]
+fn prototype_events_and_decisions_are_used_and_deterministic() {
+    use gsg_core::WorldEvent;
+    let mut w = World::load_from_dir(prototype_dir()).unwrap();
+    assert!(w.scripted().is_present());
+    let mut rec = gsg_core::ReplayRecorder::start(&mut w, 11);
+    // KYU だけプレイヤー (イベントは期限切れで選択肢 0 になる)。ほかは AI。
+    for tag in ["EJP", "CJP", "WJP"] {
+        let realm = w.realm_by_tag(tag).unwrap();
+        rec.apply(&mut w, SimCommand::SetRealmAi { realm, enabled: true }).unwrap();
+    }
+    let kyu = w.realm_by_tag("KYU").unwrap();
+    let ejp = w.realm_by_tag("EJP").unwrap();
+    rec.apply(&mut w, SimCommand::DeclareWar { a: kyu, b: ejp }).unwrap();
+    let mut taken = 0;
+    let mut fired = 0;
+    for day in 0..300u64 {
+        for e in (0..24).flat_map(|_| w.step()) {
+            match e {
+                WorldEvent::DecisionTaken { .. } => taken += 1,
+                WorldEvent::EventFired { .. } => fired += 1,
+                _ => {}
+            }
+        }
+        if day == 5 {
+            rec.apply(
+                &mut w,
+                SimCommand::ExecuteDecision { realm: kyu, decision: "mobilization".into() },
+            )
+            .unwrap();
+        }
+        if w.match_outcome().is_some() {
+            break;
+        }
+    }
+    assert!(taken > 3 && fired > 0, "決定 {taken} / イベント {fired}");
+    let log = rec.finish(&w);
+    let mut again = World::load_from_dir(prototype_dir()).unwrap();
+    gsg_core::ReplayLog::run(&mut again, &log).unwrap();
+    assert_eq!(again.state_hash(), w.state_hash());
+
+    // 決定の使用記録と変数が入った時点でセーブして読み直しても、続きの軌跡は同じ
+    // (保留イベントを含むセーブは scripted_tests で検査している)。
+    let mut first = World::load_from_dir(prototype_dir()).unwrap();
+    ai_all(&mut first);
+    for _ in 0..(150 * 24) {
+        first.step();
+    }
+    let save = first.to_save().to_json_pretty();
+    assert!(save.contains("decision_uses") && save.contains("war_weariness"), "決定が使われていない");
+    let mut loaded = World::load_from_dir(prototype_dir()).unwrap();
+    loaded.apply_save(&gsg_core::WorldSave::from_json(&save).unwrap()).unwrap();
+    for _ in 0..(30 * 24) {
+        first.step();
+        loaded.step();
+        assert_eq!(first.state_hash(), loaded.state_hash());
+    }
+}
