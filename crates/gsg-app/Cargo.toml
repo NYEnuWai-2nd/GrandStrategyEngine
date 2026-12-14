@@ -3,6 +3,8 @@ name = "gsg-app"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.95"
+license.workspace = true
+repository.workspace = true
 description = "GrandStrategyEngine app: wgpu map renderer, 2D camera, egui HUD and console"
 
 [dependencies]
@@ -19,6 +21,6 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4.80"
 js-sys = "0.3.107"
-web-sys = { version = "0.3.107", features = ["Window", "Document", "Element", "HtmlCanvasElement", "Location", "Response", "Storage"] }
+web-sys = { version = "0.3.107", features = ["Window", "Document", "Element", "HtmlCanvasElement", "Location", "Response", "Storage", "console"] }
 # std::time::Instant は wasm32-unknown-unknown で panic するため。
 web-time = "1.1.0"

@@ -2,6 +2,8 @@
 name = "gsg-mcp"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
+repository.workspace = true
 description = "GrandStrategyEngine MCP server (stdio, JSON-RPC 2.0): validation, simulation and long-run observation for AI agents"
 
 [dependencies]

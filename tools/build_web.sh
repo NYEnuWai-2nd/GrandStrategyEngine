@@ -16,9 +16,30 @@ cargo build --manifest-path "$root/Cargo.toml" -p gsg-app --release --target was
 mkdir -p "$out"
 wasm-bindgen --target web --no-typescript --out-dir "$out" \
   "$target/wasm32-unknown-unknown/release/gsg-app.wasm"
+if [ "${GSG_SKIP_WASM_OPT:-0}" != "1" ] && command -v wasm-opt >/dev/null 2>&1; then
+  if wasm-opt -Os \
+    --enable-bulk-memory \
+    --enable-nontrapping-float-to-int \
+    --enable-sign-ext \
+    --enable-multivalue \
+    --enable-reference-types \
+    "$out/gsg-app_bg.wasm" -o "$out/gsg-app_bg.wasm.opt"; then
+    mv -f "$out/gsg-app_bg.wasm.opt" "$out/gsg-app_bg.wasm"
+  else
+    echo "wasm-opt による圧縮をスキップしました" >&2
+    rm -f "$out/gsg-app_bg.wasm.opt"
+  fi
+fi
 cp "$root/crates/gsg-app/web/index.html" "$out/"
+if [ -f "$root/crates/gsg-app/assets/app_icon.png" ]; then
+  cp "$root/crates/gsg-app/assets/app_icon.png" "$out/favicon.png"
+fi
+: > "$out/.nojekyll"
 mkdir -p "$out/fonts"
 cp "$font" "$out/fonts/ja.otf"
+if [ -f "$root/fonts/LICENSE-NotoSansCJK.txt" ]; then
+  cp "$root/fonts/LICENSE-NotoSansCJK.txt" "$out/fonts/LICENSE-NotoSansCJK.txt"
+fi
 for scen in assets/prototype assets/examples/fictional_continent; do
   mkdir -p "$out/$scen"
   cp -r "$root/$scen/." "$out/$scen/"

@@ -198,6 +198,27 @@ fn standings_table(
     clicked
 }
 
+/// Web 版で切り替え可能な同梱シナリオ。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebScenario {
+    Prototype,
+    Fictional,
+}
+
+/// Web 版の URL ハッシュを切り替える（`dev` / `webgl` フラグは保持する）。
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn build_web_scenario_hash(current_hash: &str, fictional: bool) -> String {
+    let h = current_hash.to_ascii_lowercase();
+    let mut parts = vec![if fictional { "fictional" } else { "prototype" }];
+    if h.contains("dev") {
+        parts.push("dev");
+    }
+    if h.contains("webgl") {
+        parts.push("webgl");
+    }
+    parts.join(",")
+}
+
 // ---------------------------------------------------------------------------
 // 国選択
 // ---------------------------------------------------------------------------
@@ -207,9 +228,16 @@ pub enum NationAction {
     Choose(RealmId),
     Start(RealmId),
     Spectate,
+    SwitchScenario(WebScenario),
 }
 
-pub fn nation_select(ctx: &egui::Context, world: &World, choice: Option<RealmId>, mode: UiMode) -> Vec<NationAction> {
+pub fn nation_select(
+    ctx: &egui::Context,
+    world: &World,
+    choice: Option<RealmId>,
+    mode: UiMode,
+    web_scenario: Option<WebScenario>,
+) -> Vec<NationAction> {
     let mut actions = Vec::new();
     let rows = standings(world);
     panel(
@@ -232,6 +260,50 @@ pub fn nation_select(ctx: &egui::Context, world: &World, choice: Option<RealmId>
                 &theme::small(),
                 theme::TEXT_SECONDARY,
             );
+            if let Some(current) = web_scenario {
+                let bar = widgets::full_width_rect(ui, theme::MIN_TOUCH + 2.0 * theme::SPACE_XS);
+                ui.painter().rect_filled(bar, CornerRadius::ZERO, theme::SURFACE_BG);
+                widgets::paint_edges(ui.painter(), bar, [false, false, true, false], theme::BORDER);
+                widgets::paint_text_left(
+                    ui.painter(),
+                    bar,
+                    bar.left() + theme::SPACE_MD,
+                    "シナリオ",
+                    &theme::small(),
+                    theme::TEXT_SECONDARY,
+                );
+                let inner = bar.shrink2(egui::vec2(theme::SPACE_MD, theme::SPACE_XS));
+                let bw = 28.0 * theme::U;
+                let gap = theme::SPACE_XS;
+                let proto_r = Rect::from_min_size(
+                    Pos2::new(inner.right() - 2.0 * bw - gap, inner.top()),
+                    egui::vec2(bw, inner.height()),
+                );
+                let fict_r = Rect::from_min_size(
+                    Pos2::new(inner.right() - bw, inner.top()),
+                    egui::vec2(bw, inner.height()),
+                );
+                let proto_style = if current == WebScenario::Prototype {
+                    ButtonStyle::PRIMARY
+                } else {
+                    ButtonStyle::NORMAL
+                };
+                let fict_style = if current == WebScenario::Fictional {
+                    ButtonStyle::PRIMARY
+                } else {
+                    ButtonStyle::NORMAL
+                };
+                if widgets::button(ui, proto_r, "nation_scen_proto", "試作シナリオ", proto_style).clicked()
+                    && current != WebScenario::Prototype
+                {
+                    actions.push(NationAction::SwitchScenario(WebScenario::Prototype));
+                }
+                if widgets::button(ui, fict_r, "nation_scen_fictional", "架空の大陸", fict_style).clicked()
+                    && current != WebScenario::Fictional
+                {
+                    actions.push(NationAction::SwitchScenario(WebScenario::Fictional));
+                }
+            }
             if rows.is_empty() {
                 let r = widgets::full_width_rect(ui, theme::BAR_H);
                 widgets::paint_text_left(ui.painter(), r, r.left() + theme::SPACE_MD, "選べる陣営がありません", &theme::body(), theme::TEXT_SECONDARY);
@@ -403,6 +475,7 @@ pub enum MenuAction {
     Close,
     Spectate,
     PlayAs(RealmId),
+    SwitchScenario(WebScenario),
 }
 
 pub struct MenuCtx<'a> {
@@ -414,6 +487,7 @@ pub struct MenuCtx<'a> {
     pub ui_scale: UiScale,
     pub auto_pause: bool,
     pub top_offset: f32,
+    pub web_scenario: Option<WebScenario>,
 }
 
 fn menu_row(ui: &mut egui::Ui, key: &str, label: &str, hint: &str, enabled: bool, selected: bool) -> bool {
@@ -499,8 +573,12 @@ pub fn menu(ctx: &egui::Context, c: &MenuCtx<'_>) -> Vec<MenuAction> {
                 .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 menu_section(ui, "セーブ・ロード");
-                if menu_row(ui, "quick_save", "クイックセーブ", "F5", true, false) {
+                let quick_hint = if c.web_scenario.is_some() { "メニュー操作" } else { "F5" };
+                if menu_row(ui, "quick_save", "クイックセーブ", quick_hint, true, false) {
                     actions.push(MenuAction::QuickSave);
+                }
+                if c.web_scenario.is_some() {
+                    menu_note(ui, "※F5はブラウザ更新のためここから保存");
                 }
                 if c.has_quicksave {
                     if menu_row(ui, "quick_load", "クイックロード", "F9", true, false) {
@@ -534,8 +612,31 @@ pub fn menu(ctx: &egui::Context, c: &MenuCtx<'_>) -> Vec<MenuAction> {
                 if menu_row(ui, "restart", "最初からやり直す", "", true, false) {
                     actions.push(MenuAction::Restart);
                 }
-                if menu_row(ui, "quit", "ゲームを終了", "", true, false) {
+                if c.web_scenario.is_none() && menu_row(ui, "quit", "ゲームを終了", "", true, false) {
                     actions.push(MenuAction::Quit);
+                }
+                if let Some(current) = c.web_scenario {
+                    menu_section(ui, "シナリオ");
+                    if menu_row(
+                        ui,
+                        "web_scen_prototype",
+                        "試作シナリオ（日本）",
+                        if current == WebScenario::Prototype { "選択中" } else { "切替" },
+                        current != WebScenario::Prototype,
+                        current == WebScenario::Prototype,
+                    ) {
+                        actions.push(MenuAction::SwitchScenario(WebScenario::Prototype));
+                    }
+                    if menu_row(
+                        ui,
+                        "web_scen_fictional",
+                        "架空の大陸",
+                        if current == WebScenario::Fictional { "選択中" } else { "切替" },
+                        current != WebScenario::Fictional,
+                        current == WebScenario::Fictional,
+                    ) {
+                        actions.push(MenuAction::SwitchScenario(WebScenario::Fictional));
+                    }
                 }
                 if c.mode.is_developer() {
                     menu_section(ui, "開発者モード");
@@ -803,5 +904,92 @@ mod tests {
         assert_eq!(end_headline(&world, &out(Some(RealmId(2))), Some(RealmId(1))).0, "敗北");
         assert_eq!(end_headline(&world, &out(Some(RealmId(2))), None).0, "決着");
         assert_eq!(end_headline(&world, &out(None), Some(RealmId(1))).0, "勝者なし");
+    }
+
+    fn render_texts(ctx: &egui::Context, draw: impl FnMut(&egui::Context)) -> String {
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        let mut draw = draw;
+        let raw = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let mut first = ctx.run_ui(raw(), |ui| draw(ui.ctx()));
+        first.textures_delta.clear();
+        let mut out = ctx.run_ui(raw(), |ui| draw(ui.ctx()));
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        out.shapes.iter().for_each(|cs| collect(&cs.shape, &mut texts));
+        texts.join("\n")
+    }
+
+    #[test]
+    fn build_web_scenario_hash_preserves_flags() {
+        assert_eq!(build_web_scenario_hash("", true), "fictional");
+        assert_eq!(build_web_scenario_hash("", false), "prototype");
+        assert_eq!(build_web_scenario_hash("#fictional", false), "prototype");
+        assert_eq!(build_web_scenario_hash("#webgl", true), "fictional,webgl");
+        assert_eq!(build_web_scenario_hash("#fictional,dev,webgl", false), "prototype,dev,webgl");
+    }
+
+    #[test]
+    fn web_menu_hides_quit_shows_f5_note_and_scenario_rows() {
+        let world = World::empty([0, 0, 0]);
+        let run_menu = |web_scenario| {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            render_texts(&ctx, |c| {
+                let _ = menu(
+                    c,
+                    &MenuCtx {
+                        world: &world,
+                        mode: UiMode::Player,
+                        player: None,
+                        saves: &[],
+                        has_quicksave: false,
+                        ui_scale: UiScale::default(),
+                        auto_pause: true,
+                        top_offset: 64.0,
+                        web_scenario,
+                    },
+                );
+            })
+        };
+
+        let web_text = run_menu(Some(WebScenario::Prototype));
+        assert!(!web_text.contains("ゲームを終了"), "Web メニューに終了は出さない:\n{web_text}");
+        assert!(web_text.contains("※F5はブラウザ更新のためここから保存"), "{web_text}");
+        assert!(web_text.contains("架空の大陸"), "{web_text}");
+        assert!(web_text.contains("試作シナリオ（日本）"), "{web_text}");
+
+        let native_text = run_menu(None);
+        assert!(native_text.contains("ゲームを終了"), "{native_text}");
+        assert!(native_text.contains("F5"), "{native_text}");
+        assert!(!native_text.contains("架空の大陸"), "{native_text}");
+    }
+
+    #[test]
+    fn web_nation_select_shows_scenario_toggle() {
+        let world = World::empty([0, 0, 0]);
+        let run_select = |web_scenario| {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            render_texts(&ctx, |c| {
+                let _ = nation_select(c, &world, None, UiMode::Player, web_scenario);
+            })
+        };
+
+        let web_text = run_select(Some(WebScenario::Prototype));
+        assert!(web_text.contains("シナリオ"), "{web_text}");
+        assert!(web_text.contains("試作シナリオ"), "{web_text}");
+        assert!(web_text.contains("架空の大陸"), "{web_text}");
+
+        let native_text = run_select(None);
+        assert!(!native_text.contains("架空の大陸"), "{native_text}");
     }
 }

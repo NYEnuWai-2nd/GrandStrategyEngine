@@ -14,7 +14,9 @@ use crate::ui::hud::{
     self, DevBar, InspectorAction, InspectorCtx, LandBar, LeftFocus, MapStripState, Notice, PlayerBar, ResourceBar,
     ToastAction, ToastView,
 };
-use crate::ui::screens::{self, ConfirmResult, DecisionAction, EndAction, EventAction, MenuAction, MenuCtx, NationAction};
+use crate::ui::screens::{
+    self, ConfirmResult, DecisionAction, EndAction, EventAction, MenuAction, MenuCtx, NationAction, WebScenario,
+};
 use crate::ui::{self, theme, widgets, UiMode};
 use crate::{event_note, saves, AppCommand, GsgApp};
 
@@ -264,9 +266,15 @@ impl GsgApp {
     fn save_to(&mut self, path: &Path, ok_text: &str) {
         match saves::write_save(&self.world, path) {
             Ok(()) => {
+                self.refresh_saves();
+                #[cfg(target_arch = "wasm32")]
+                if let Some(warn) = crate::web::take_storage_warning() {
+                    self.console.push(LogKind::Error, warn.clone());
+                    self.notify(warn, true);
+                    return;
+                }
                 self.console.push(LogKind::Success, format!("セーブしました: {}", path.display()));
                 self.notify(ok_text, false);
-                self.refresh_saves();
             }
             Err(e) => {
                 self.console.push(LogKind::Error, format!("セーブに失敗しました: {e}"));
@@ -885,6 +893,36 @@ impl GsgApp {
         }
     }
 
+    pub(crate) fn web_scenario(&self) -> Option<WebScenario> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let fictional = self
+                .assets_dir
+                .as_deref()
+                .is_some_and(|p| p.to_string_lossy().contains("fictional_continent"));
+            Some(if fictional {
+                WebScenario::Fictional
+            } else {
+                WebScenario::Prototype
+            })
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            None
+        }
+    }
+
+    pub(crate) fn switch_web_scenario(&mut self, target: WebScenario) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::web::switch_scenario(target == WebScenario::Fictional);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = target;
+        }
+    }
+
     pub(crate) fn apply_menu_actions(&mut self, actions: Vec<MenuAction>) {
         for action in actions {
             match action {
@@ -906,6 +944,7 @@ impl GsgApp {
                 MenuAction::Close => self.menu_open = false,
                 MenuAction::Spectate => self.begin_match(None),
                 MenuAction::PlayAs(realm) => self.begin_match(Some(realm)),
+                MenuAction::SwitchScenario(target) => self.switch_web_scenario(target),
             }
         }
     }
@@ -983,12 +1022,13 @@ impl GsgApp {
         self.apply_hud_actions(ctx, dev_actions);
 
         if self.phase == Phase::NationSelect {
-            let actions = screens::nation_select(ctx, &self.world, self.nation_choice, self.ui_mode);
+            let actions = screens::nation_select(ctx, &self.world, self.nation_choice, self.ui_mode, self.web_scenario());
             for a in actions {
                 match a {
                     NationAction::Choose(r) => self.nation_choice = Some(r),
                     NationAction::Start(r) => self.begin_match(Some(r)),
                     NationAction::Spectate => self.begin_match(None),
+                    NationAction::SwitchScenario(target) => self.switch_web_scenario(target),
                 }
             }
             return;
@@ -1077,6 +1117,7 @@ impl GsgApp {
                     ui_scale: self.ui_scale,
                     auto_pause: self.auto_pause,
                     top_offset: theme::TR_ROW2_TOP + theme::TR_ROW_H + theme::SPACE_XS,
+                    web_scenario: self.web_scenario(),
                 },
             );
             self.apply_menu_actions(actions);

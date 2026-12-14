@@ -3,8 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>GrandStrategyEngine Web 試作</title>
-<meta name="claude:search" content="GrandStrategyEngine の Web 試作版。Rust と WebAssembly で動く地図型の大戦略ゲームで、日本を四つの陣営に分けた試作シナリオか架空の大陸を選んで遊べる。地図の上で部隊を動かし、政策や出来事を選ぶ。">
+<title>GrandStrategyEngine — Web デモ</title>
+<meta name="description" content="GrandStrategyEngine の Web デモ版。Rust と WebAssembly で動く決定論的 2D グランドストラテジーエンジン。日本を 4 陣営に分けた試作シナリオと架空の大陸シナリオをブラウザで試遊できます。">
+<link rel="icon" type="image/png" href="favicon.png">
 <style>
 html,body{margin:0;height:100%;overflow:hidden;background:#f4f2ec;font:15px/1.5 system-ui,sans-serif;color:#1d2330}
 #gsg_canvas{position:absolute;inset:0;width:100%;height:100%;display:block;outline:none}
@@ -20,7 +21,7 @@ html,body{margin:0;height:100%;overflow:hidden;background:#f4f2ec;font:15px/1.5 
   <h1>GrandStrategyEngine</h1>
   <p>技術デモです。勝敗のバランスは未調整です。</p>
   <p id="gsg_status">読み込んでいます</p>
-  <nav><a href="#">試作シナリオ</a><a href="#fictional">架空の大陸</a><a href="#webgl">WebGL2 で描く</a></nav>
+  <nav><a href="#prototype">試作シナリオ</a><a href="#fictional">架空の大陸</a><a href="#webgl">WebGL2 で描く</a></nav>
 </div>
 <script type="module">
 import init from "./gsg-app.js";

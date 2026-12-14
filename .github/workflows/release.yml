@@ -7,6 +7,8 @@ name: Release (Windows package)
 #   GrandStrategyEngine-<ref>-windows-x64/
 #     gsg-app.exe
 #     gsg-cli.exe
+#     LICENSE-MIT
+#     LICENSE-APACHE
 #     assets/            (data/, map/, shaders/)
 # gsg-app / gsg-cli は実行ファイルの親フォルダの `assets/` を自動探索するため、
 # このレイアウトなら引数なしで起動できる (crates/gsg-app/src/main.rs の find_assets_dir と
@@ -67,6 +69,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item target/release/gsg-app.exe -Destination $stage
           Copy-Item target/release/gsg-cli.exe -Destination $stage
+          Copy-Item LICENSE-MIT -Destination $stage
+          Copy-Item LICENSE-APACHE -Destination $stage
           Copy-Item assets -Destination $stage -Recurse
           $zip = "$name.zip"
           Remove-Item -Force $zip -ErrorAction SilentlyContinue

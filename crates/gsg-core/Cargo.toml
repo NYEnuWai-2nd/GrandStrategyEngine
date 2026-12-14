@@ -2,6 +2,8 @@
 name = "gsg-core"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
+repository.workspace = true
 description = "GrandStrategyEngine core: pure-Rust world model, loader, commands and console parser (no UI/GPU dependencies)"
 
 [dependencies]

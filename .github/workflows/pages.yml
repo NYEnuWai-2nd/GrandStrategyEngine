@@ -1,0 +1,95 @@
+name: Deploy Web Demo to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build WebAssembly demo
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install font and wasm optimization packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            fonts-noto-cjk \
+            python3-fonttools \
+            binaryen
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Read wasm-bindgen version from Cargo.lock
+        id: bindgen_ver
+        run: |
+          ver="$(awk -F'"' '$0 == "name = \"wasm-bindgen\"" { getline; print $2; exit }' Cargo.lock)"
+          test -n "$ver"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Cache wasm-bindgen-cli
+        id: bindgen_cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: wasm-bindgen-cli-${{ runner.os }}-${{ steps.bindgen_ver.outputs.version }}
+
+      - name: Install wasm-bindgen-cli
+        if: steps.bindgen_cache.outputs.cache-hit != 'true'
+        run: cargo install --locked wasm-bindgen-cli --version "${{ steps.bindgen_ver.outputs.version }}"
+
+      - name: Subset Japanese web font
+        run: python3 tools/subset_web_font.py --out "$RUNNER_TEMP/ja.otf"
+
+      - name: Build static web bundle
+        run: bash tools/build_web.sh dist "$RUNNER_TEMP/ja.otf"
+
+      - name: Verify web bundle contents
+        run: |
+          for req in index.html gsg-app.js gsg-app_bg.wasm favicon.png .nojekyll fonts/ja.otf fonts/LICENSE-NotoSansCJK.txt manifest.txt; do
+            test -f "dist/$req" || { echo "Missing dist/$req" >&2; exit 1; }
+          done
+          while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            case "$line" in \#*) continue ;; esac
+            test -f "dist/$line" || { echo "Missing manifest file: dist/$line" >&2; exit 1; }
+          done < dist/manifest.txt
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

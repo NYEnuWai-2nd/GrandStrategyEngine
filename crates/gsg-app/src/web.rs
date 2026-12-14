@@ -9,6 +9,7 @@
 //!    - `#fictional` を含む: 架空の大陸 (`assets/examples/fictional_continent`)。無ければ試作シナリオ。
 //!    - `#dev` を含む: 開発者モード。`#webgl` を含む: WebGPU を使わず WebGL2 で描く。
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -20,6 +21,20 @@ use super::{find_assets_dir, GsgApp, Startup, UiMode};
 const CANVAS_ID: &str = "gsg_canvas";
 const STORAGE_PREFIX: &str = "gsg:";
 const SAVES_DIR: &str = "saves";
+
+thread_local! {
+    static STORAGE_WARNING: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn set_storage_warning(user_msg: String, console_detail: String) {
+    web_sys::console::warn_1(&JsValue::from_str(&format!("[gsg] {console_detail}")));
+    STORAGE_WARNING.with(|slot| *slot.borrow_mut() = Some(user_msg));
+}
+
+/// localStorage への永続化失敗があれば 1 回だけ取り出す (HUD トースト・コンソール表示用)。
+pub fn take_storage_warning() -> Option<String> {
+    STORAGE_WARNING.with(|slot| slot.borrow_mut().take())
+}
 
 fn status(text: &str) {
     if let Some(el) = web_sys::window()
@@ -79,6 +94,18 @@ fn local_storage() -> Option<web_sys::Storage> {
 /// localStorage のセーブを vfs へ戻し、以後の書き込みを localStorage へ写す。
 fn connect_storage() {
     let Some(storage) = local_storage() else {
+        web_sys::console::warn_1(&JsValue::from_str(
+            "[gsg] localStorage is unavailable; saves exist in memory only",
+        ));
+        gsg_core::vfs::set_write_hook(Box::new(|path, bytes| {
+            if !path.starts_with(SAVES_DIR) || path.ends_with(".tmp") || bytes.is_none() {
+                return;
+            }
+            set_storage_warning(
+                "ブラウザの localStorage が使えないため、このタブを閉じるとセーブは消えます".to_string(),
+                format!("localStorage unavailable while writing '{path}'"),
+            );
+        }));
         return;
     };
     let len = storage.length().unwrap_or(0);
@@ -95,13 +122,25 @@ fn connect_storage() {
         }
         let Some(storage) = local_storage() else { return };
         let key = format!("{STORAGE_PREFIX}{path}");
-        let _ = match bytes {
-            Some(b) => match std::str::from_utf8(b) {
-                Ok(text) => storage.set_item(&key, text),
-                Err(_) => Ok(()),
-            },
-            None => storage.remove_item(&key),
-        };
+        match bytes {
+            Some(b) => {
+                if let Ok(text) = std::str::from_utf8(b) {
+                    if let Err(e) = storage.set_item(&key, text) {
+                        set_storage_warning(
+                            "ブラウザの保存容量 (localStorage) 上限のため永続化できませんでした（このタブを閉じると失われます）".to_string(),
+                            format!("localStorage.setItem('{key}', {} KiB) failed: {e:?}", text.len() / 1024),
+                        );
+                    }
+                }
+            }
+            None => {
+                if let Err(e) = storage.remove_item(&key) {
+                    web_sys::console::warn_1(&JsValue::from_str(&format!(
+                        "[gsg] localStorage.removeItem('{key}') failed: {e:?}"
+                    )));
+                }
+            }
+        }
     }));
 }
 
@@ -110,6 +149,14 @@ fn hash() -> String {
         .and_then(|w| w.location().hash().ok())
         .unwrap_or_default()
         .to_ascii_lowercase()
+}
+
+/// URL ハッシュを切り替えてシナリオを再読み込みする (`index.html` の `hashchange` で再起動)。
+pub fn switch_scenario(fictional: bool) {
+    let next = crate::ui::screens::build_web_scenario_hash(&hash(), fictional);
+    if let Some(w) = web_sys::window() {
+        let _ = w.location().set_hash(&next);
+    }
 }
 
 /// wasm-bindgen が読み込み直後に呼ぶ入口。

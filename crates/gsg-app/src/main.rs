@@ -1337,6 +1337,12 @@ impl GsgApp {
     fn update_frame(&mut self, ui: &mut egui::Ui, now: Instant) {
         let ctx = ui.ctx().clone();
 
+        #[cfg(target_arch = "wasm32")]
+        if let Some(warn) = crate::web::take_storage_warning() {
+            self.console.push(LogKind::Error, warn.clone());
+            self.notify(warn, true);
+        }
+
         // 0. UI 倍率 (メニューで変えたときだけ反映)。終了要求が承認されていればウィンドウを閉じる。
         if self.applied_ui_scale != Some(self.ui_scale) {
             ctx.set_zoom_factor(self.ui_scale.factor());

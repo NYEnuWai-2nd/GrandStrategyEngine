@@ -8,6 +8,10 @@ members = [
     "crates/gsg-mcp",
 ]
 
+[workspace.package]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/NYEnuWai-2nd/GrandStrategyEngine"
+
 [profile.dev]
 debug = "line-tables-only"
 

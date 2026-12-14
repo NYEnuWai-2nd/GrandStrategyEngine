@@ -1,14 +1,27 @@
 # GrandStrategyEngine
 
-完全決定論・AI エージェント連携を前提にした、Rust 製の 2D グランドストラテジーエンジンです。既定では 4 陣営（`assets/prototype/`）の最小プロトタイプを起動し、陣営選択から決着・敗北までを一通り試遊できます。
+外部クレート最小・完全決定論・AI エージェント連携を前提にした、Rust 製の 2D グランドストラテジーエンジンです（**M4 到達版・技術プレビュー / 勝敗バランス未調整**）。
+
+![GrandStrategyEngine ゲーム画面（試作シナリオ）](docs/screenshot_prototype.png)
+
+- **Web デモ（GitHub Pages）**: https://nyenuwai-2nd.github.io/GrandStrategyEngine/
+  - 日本 4 陣営の試作シナリオ（既定）のほか、画面内のメニュー／陣営選択画面または URL 末尾の `#fictional` で第 2 シナリオ（架空の大陸）、`#webgl` で WebGL2 バックエンドに切り替えられます（技術デモのため勝敗バランスは未調整です）。
 
 ## プロジェクト概要
 
-設計は 3 層に分かれています。詳細は [docs/architecture.md](docs/architecture.md) を参照してください。
+設計は **「完全決定論コアの UI/GPU 非依存」** と **「外部クレート最小」** を軸に 3 層へ分離しています。詳細は [docs/architecture.md](docs/architecture.md) を参照してください。
 
-- **データ層** (`assets/prototype/` / `assets/`): シナリオ・暦・マップ・ユニットなどの JSON と画像。`assets/prototype/` は 47 プロヴィンス・8 ステート・4 陣営（東日本連邦・中日本同盟・西日本連合・九州連合）の試遊用プロトタイプ、`assets/` は 3 陣営の M3 回帰テスト用ベースラインです。
-- **シミュレーションコア** (`crates/gsg-core`): UI と GPU に依存しない純 Rust の世界モデル。コマンド・時間・経路探索・決定論ハッシュ・NPC AI を持つ。
-- **フロントエンド / ツール**: デスクトップ GUI (`crates/gsg-app`、eframe + wgpu + egui)、ヘッドレス CLI (`crates/gsg-cli`)、マップ生成ツール (`crates/gsg-mapgen`)。いずれもコアの薄いクライアント。
+- **設計思想**: コアのシミュレーションではランタイム浮動小数点を排した固定小数点（`Fixed`）・決定論順序（`BTreeMap`・ID 昇順）・乱数シードと状態ハッシュ検証（`data_hash` / `state_hash`）を徹底し、ネイティブ／CLI／MCP／WebAssembly で同じ手順から同じ結果を再現できます。
+- **データ層** (`assets/prototype/` / `assets/examples/fictional_continent/` / `assets/`): シナリオ・暦・マップ・部隊種類・資源・イベント・決定などの JSON と画像。
+  - `assets/prototype/`: 47 プロヴィンス・8 ステート・4 陣営（東日本連邦・中日本同盟・西日本連合・九州連合）の試遊用プロトタイプ。
+  - `assets/examples/fictional_continent/`: 複数兵科・複数資源・地形・画像アセット・地域語表を含めたデータ駆動の第 2 シナリオ（架空の大陸）。
+  - `assets/`: 3 陣営の M3 回帰テスト用ベースライン。
+- **シミュレーションコア** (`crates/gsg-core`): UI・GPU・通信に依存しない純 Rust の世界モデル（依存は `serde` / `serde_json` / `image`(png のみ) / `thiserror` のみ）。コマンド・時間・経路探索・決定論ハッシュ・式評価／イベント・NPC AI・VFS を持ちます。
+- **フロントエンド / ツール**:
+  - デスクトップ／Web GUI (`crates/gsg-app`: eframe + wgpu + egui)
+  - ヘッドレス CLI (`crates/gsg-cli`: 検証・再生・長期オブザーバー `observe`)
+  - AI エージェント向け MCP サーバ (`crates/gsg-mcp`: stdio JSON-RPC 2.0、詳細は [crates/gsg-mcp/README.md](crates/gsg-mcp/README.md) と [docs/agent_skills/gsg-balance/SKILL.md](docs/agent_skills/gsg-balance/SKILL.md))
+  - マップ生成ツール (`crates/gsg-mapgen`)
 
 ## 必要環境
 
@@ -20,7 +33,7 @@
   sudo apt-get install -y pkg-config libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev
   ```
 
-## ビルドと起動
+## クイックスタート
 
 リポジトリのルートで実行します。
 
@@ -28,11 +41,20 @@
 # GUI の起動（既定の探索で assets/prototype/ を読み込みます）
 cargo run --release -p gsg-app
 
+# 第 2 シナリオ（架空の大陸）で GUI を起動する
+cargo run --release -p gsg-app -- --assets assets/examples/fictional_continent
+
 # M3 ベースラインデータ（資源・勝敗なし）を明示する
 cargo run --release -p gsg-app -- --assets assets
 
 # 開発者モード + 起動時に指定プロヴィンスを選択しておく
 cargo run --release -p gsg-app -- --dev --select 13
+
+# ヘッドレス AI 長期オブザーバー（シード 1〜30 の決着統計）
+cargo run --release -p gsg-cli -- observe --assets assets/prototype --seeds 1..30
+
+# AI エージェント向け MCP サーバをビルドする（target/release/gsg-mcp）
+cargo build --release -p gsg-mcp
 ```
 
 `--assets <dir>` を省略した場合、次の順に `data/realms.json`（旧名 `countries.json` も可）があるアセットを探します（各階層で `assets/prototype/` を優先し、無ければ `assets/` を読み込みます）。
@@ -59,7 +81,7 @@ cargo run --release -p gsg-app -- --dev --select 13
 | `+` / `-` | ゲーム速度を 1〜5 で上げ下げする。 |
 | `1` / `2` / `3` | マップモードを 国 / 地方 / 県 に切り替える。 |
 | `Home` / `R` | カメラを初期位置に戻す。 |
-| `F5` / `F9` | クイックセーブ / クイックロード（右上メニュー `☰` からは自動一時停止「重要イベントで自動一時停止」のオン・オフ切替も可能）。 |
+| `F5` / `F9` | クイックセーブ / クイックロード（右上メニュー `☰` からは自動一時停止「重要イベントで自動一時停止」のオン・オフ切替も可能。Web 版ではブラウザ更新と重なるためメニューの「クイックセーブ」から保存）。 |
 | `F12`（または `--dev`） | 開発者モードのオン・オフを切り替える。 |
 | `F1`（または `` ` ``） | コンソールを開閉する（**開発者モードでのみ有効**）。 |
 
@@ -88,7 +110,7 @@ cargo run --release -p gsg-app -- --dev --select 13
 
 `setstrength` はデバッグ用に兵力を直接設定します。
 
-## gsg-cli（ヘッドレス CLI）
+## gsg-cli と gsg-mcp
 
 `gsg-cli` は GUI なしでシミュレーションを進めたり、データを検査したりします。`--assets` の扱いは `gsg-app` と同じです。
 
@@ -119,18 +141,19 @@ cargo run --release -p gsg-cli -- run --assets assets/prototype --ticks 2400 --a
 - `validate`: `--json`。
 - `observe`: `--seeds <a>..<b>`（必須）、`--days <n>`（1 局の最大日数）、`--json`（同じシード群なら出力が一致）、`--timing`（実行時間と ms/year）。各局は全陣営を AI 担当にして決着した日で止め、`run --seed <s> --ai-all --ticks <end_tick>` と同じ `end_state_hash` になります。
   M4c-2 で `--years <n>`（100 年オブザーバーは `--years 100`）、`--jobs <n>`（並列。結果は変わらない）、`--timeline <日>`（陣営ごとの陸地の推移）、`--max-win-share <‰>`・`--max-undecided <‰>`・`--max-errors <n>`（バランスの基準。外れたら終了コード 4）を足しました。イベントと決定の回数、効果の失敗も数えます。
-- `gsg-mcp`（M4c-2）: AI エージェント向けの MCP サーバーです（`cargo build --release -p gsg-mcp`）。道具と使い方は `crates/gsg-mcp/README.md` と `docs/agent_skills/gsg-balance/SKILL.md` にあります。
+- `gsg-mcp`（M4c-2）: AI エージェント向けの stdio MCP サーバー（`validate_assets` / `simulate` / `observe` / `list_decisions`）です。詳細は [crates/gsg-mcp/README.md](crates/gsg-mcp/README.md) と [docs/agent_skills/gsg-balance/SKILL.md](docs/agent_skills/gsg-balance/SKILL.md) を参照してください。
 
-`--cmd` には状態を変えるコマンドだけを指定できます。`hash` / `units` / `path` などの問い合わせは GUI のコンソールで使います。CLI で一覧を見たい場合は `run --dump-units` / `--dump-battles` を、式の値は `run --eval` を使ってください。変数・式・AI 方針（`data/variables.json`・`ai_profiles`）の書き方は `docs/m4b1_reference.md` に、部隊の種類・地形・複数資源・文言の表の書き方は `docs/m4d_reference.md` に、イベントと決定（政策）の書き方は `docs/m4b2_reference.md` にあります。データだけで作った第二シナリオ（架空の大陸）は `--assets assets/examples/fictional_continent` で起動できます。
+`--cmd` には状態を変えるコマンドだけを指定できます。`hash` / `units` / `path` などの問い合わせは GUI のコンソールで使います。CLI で一覧を見たい場合は `run --dump-units` / `--dump-battles` を、式の値は `run --eval` を使ってください。変数・式・AI 方針（`data/variables.json`・`ai_profiles`）の書き方は [docs/m4b1_reference.md](docs/m4b1_reference.md)、部隊の種類・地形・複数資源・文言の表の書き方は [docs/m4d_reference.md](docs/m4d_reference.md)、イベントと決定（政策）の書き方は [docs/m4b2_reference.md](docs/m4b2_reference.md) にあります。データだけで作った第 2 シナリオ（架空の大陸）は `--assets assets/examples/fictional_continent` で起動できます。
 
 ## テストと clippy
 
 ```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p gsg-app -p gsg-core --target wasm32-unknown-unknown -- -D warnings
 ```
 
-GitHub Actions では、push（`main`）と pull_request で上の 2 つを Linux ランナー（`ubuntu-latest`）で実行します（`.github/workflows/ci.yml`）。
+GitHub Actions では、push（`main`）と pull_request で上のテストおよびネイティブ・`wasm32-unknown-unknown` 両方の clippy を Linux ランナー（`ubuntu-latest`）で実行します（`.github/workflows/ci.yml`）。
 
 ## 配布パッケージ（Windows）
 
@@ -140,23 +163,36 @@ GitHub Actions では、push（`main`）と pull_request で上の 2 つを Linu
 GrandStrategyEngine-<ref>-windows-x64/
   gsg-app.exe
   gsg-cli.exe
+  LICENSE-MIT
+  LICENSE-APACHE
   assets/
 ```
 
 展開後、フォルダ内で引数なしに `gsg-app.exe` を起動すれば、隣の `assets/` が使われます。
 
-## Web 版（試作）
+## Web 版（WebAssembly デモ）
 
-`gsg-app` は WebAssembly（`wasm32-unknown-unknown`）にも書き出せます。描画はブラウザの WebGPU を優先し、使えなければ WebGL2 に切り替わります。
+`gsg-app` は WebAssembly（`wasm32-unknown-unknown`）向けに書き出せます。描画はブラウザの WebGPU を優先し、利用できない環境では WebGL2 に自動で切り替わります（GitHub Pages へは `.github/workflows/pages.yml` で自動ビルド・配信されます）。
 
 ```bash
 rustup target add wasm32-unknown-unknown
-cargo install wasm-bindgen-cli --version 0.2.130   # Cargo.lock の wasm-bindgen と同じ版
-tools/build_web.sh web_out path/to/NotoSansJP.otf  # 日本語フォントは別に用意する
-python3 -m http.server -d web_out 8000             # http://localhost:8000/ を開く
+cargo install --locked wasm-bindgen-cli --version 0.2.130   # Cargo.lock の wasm-bindgen と同じ版
+python3 tools/subset_web_font.py --out web_font.otf        # Noto Sans CJK を JIS X 0208 + 使用文字へ軽量化（任意で --font 指定）
+tools/build_web.sh web_out web_font.otf                    # 静的ファイル一式を生成
+python3 -m http.server -d web_out 8000                     # http://localhost:8000/ を開く
 ```
 
-ページは起動時に `manifest.txt` に並んだアセットとフォントを取得します。URL の末尾に `#fictional` を付けると架空の大陸、`#dev` で開発者モード、`#webgl` で WebGL2 での描画になります。セーブはブラウザの localStorage に保存されます。ブラウザでは F5 がページの再読み込みになるため、クイックセーブはメニューから行ってください。
+- ページは起動時に `manifest.txt` に並んだアセットと日本語フォントを取得します。
+- 陣営選択画面や右上のメニュー `☰` から「試作シナリオ（日本）」と「架空の大陸」を切り替えられるほか、URL 末尾のハッシュ（`#prototype` / `#fictional` / `#dev` / `#webgl`、コンマ区切りで併用可）でも指定できます。
+- セーブやリプレイはブラウザの `localStorage` に永続化されます（約 5 MB の容量上限に達した場合はコンソールおよび画面通知で警告します）。ブラウザでは `F5` がページ再読み込みになるため、クイックセーブはメニュー `☰` の「クイックセーブ」から行ってください（`F9` でロードできます）。
+
+## 今後のロードマップ（M5 方針）
+
+M4 で決定論コア・データ駆動イベント／決定・`gsg-cli observe`・`gsg-mcp` が揃ったため、M5 ではコアの簡潔さと決定論を保ったまま次の順で表現力を拡張する予定です（詳細は [docs/architecture.md](docs/architecture.md)）。
+
+1. **M5a — 共通土台の構築**: 修正値（Modifier）レイヤー（`Fixed` 加算／乗算・出典と期限・UI 内訳 API）、最小 `on_actions` フック、構造化診断ログ（JSONL と `gsg-mcp` 連携）。
+2. **M5b — スコープと盤面表現の拡張**: スコープ拡張（Province / Unit / TargetRealm・基本反復子）、地図階層の整理（State / Region）、データ駆動マップモードと国名配置（B1）。
+3. **M5c — 外交最小形と画面カスタマイズ**: 対の値（関係値・減衰）、不可侵・同盟・戦争目標・講和要求などの外交最小形、画面・アイコン構成のデータ化。
 
 ## ローカル専用データ
 
@@ -167,11 +203,11 @@ python3 -m http.server -d web_out 8000             # http://localhost:8000/ を�
 - [docs/architecture.md](docs/architecture.md): 全体アーキテクチャ・開発ロードマップ・将来の方針（計画の正本）
 - [docs/m4b1_reference.md](docs/m4b1_reference.md) / [docs/m4d_reference.md](docs/m4d_reference.md) / [docs/m4b2_reference.md](docs/m4b2_reference.md): M4b-1・M4d・M4b-2 のデータ形式の手引き
 - [docs/roadmap_proposal.md](docs/roadmap_proposal.md): ロードマップの改訂提案（改訂の経緯と各段階の範囲・DoD の詳細。改訂 2.1 まで）
-- [docs/milestone2_plan.md](docs/milestone2_plan.md): M2 の計画
-- [docs/milestone2_5_instructions.md](docs/milestone2_5_instructions.md): M2.5 の実装指示
-- [docs/milestone3a_instructions.md](docs/milestone3a_instructions.md) / [docs/milestone3b_instructions.md](docs/milestone3b_instructions.md) / [docs/milestone3c_instructions.md](docs/milestone3c_instructions.md): M3a〜M3c の実装指示
-- [docs/milestone4a_instructions.md](docs/milestone4a_instructions.md): M4a の実装指示（Step 7: 仕上げを含む）
+- [crates/gsg-mcp/README.md](crates/gsg-mcp/README.md) / [docs/agent_skills/gsg-balance/SKILL.md](docs/agent_skills/gsg-balance/SKILL.md): AI エージェント向け MCP サーバ・バランス調整手順
+- [docs/milestone2_plan.md](docs/milestone2_plan.md) / [docs/milestone2_5_instructions.md](docs/milestone2_5_instructions.md) / [docs/milestone3a_instructions.md](docs/milestone3a_instructions.md) / [docs/milestone3b_instructions.md](docs/milestone3b_instructions.md) / [docs/milestone3c_instructions.md](docs/milestone3c_instructions.md) / [docs/milestone4a_instructions.md](docs/milestone4a_instructions.md): 各マイルストーンの計画・実装記録
 
 ## ライセンス
 
-未定（現在は非公開）。
+本リポジトリのソースコードは **MIT License** または **Apache License, Version 2.0**（`MIT OR Apache-2.0`）のデュアルライセンスで公開しています。詳細は [LICENSE-MIT](LICENSE-MIT) および [LICENSE-APACHE](LICENSE-APACHE) を参照してください。
+
+Web デモに同梱する日本語サブセットフォント（Noto Sans CJK JP ベース）は **SIL Open Font License 1.1** の下で提供されます。ライセンス本文は [fonts/LICENSE-NotoSansCJK.txt](fonts/LICENSE-NotoSansCJK.txt) を参照してください。

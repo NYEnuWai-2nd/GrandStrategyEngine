@@ -796,7 +796,11 @@ pub fn top_right_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudAct
                     rect,
                     state.menu_open,
                     HoiTooltip::new("メニュー")
-                        .line("セーブ／ロード・表示倍率・対局のやり直し・終了を開きます")
+                        .line(if cfg!(target_arch = "wasm32") {
+                            "セーブ／ロード・表示倍率・シナリオ切替・やり直しを開きます"
+                        } else {
+                            "セーブ／ロード・表示倍率・対局のやり直し・終了を開きます"
+                        })
                         .hint("Esc で閉じる"),
                     widgets::paint_menu_icon,
                 ) {
