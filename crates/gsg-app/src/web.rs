@@ -24,6 +24,7 @@ const SAVES_DIR: &str = "saves";
 
 thread_local! {
     static STORAGE_WARNING: RefCell<Option<String>> = const { RefCell::new(None) };
+    static SHARE_FEEDBACK: RefCell<Option<(String, bool)>> = const { RefCell::new(None) };
 }
 
 fn set_storage_warning(user_msg: String, console_detail: String) {
@@ -34,6 +35,148 @@ fn set_storage_warning(user_msg: String, console_detail: String) {
 /// localStorage への永続化失敗があれば 1 回だけ取り出す (HUD トースト・コンソール表示用)。
 pub fn take_storage_warning() -> Option<String> {
     STORAGE_WARNING.with(|slot| slot.borrow_mut().take())
+}
+
+fn set_share_feedback(msg: String, is_err: bool) {
+    SHARE_FEEDBACK.with(|slot| *slot.borrow_mut() = Some((msg, is_err)));
+}
+
+/// 結果共有カード処理の非同期通知を取り出す。
+pub fn take_share_feedback() -> Option<(String, bool)> {
+    SHARE_FEEDBACK.with(|slot| slot.borrow_mut().take())
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = ["window", "__gsgShare"], js_name = canNativeShare)]
+    fn js_can_native_share() -> bool;
+
+    #[wasm_bindgen(js_namespace = ["window", "__gsgShare"], js_name = openUrl)]
+    fn js_open_url(url: &str);
+
+    #[wasm_bindgen(js_namespace = ["window", "__gsgShare"], js_name = copyCard)]
+    fn js_copy_card(
+        card_json: &str,
+        map_w: u32,
+        map_h: u32,
+        map_rgba: &[u8],
+        flag_png: &[u8],
+    ) -> js_sys::Promise;
+
+    #[wasm_bindgen(js_namespace = ["window", "__gsgShare"], js_name = downloadCard)]
+    fn js_download_card(
+        card_json: &str,
+        map_w: u32,
+        map_h: u32,
+        map_rgba: &[u8],
+        flag_png: &[u8],
+        filename: &str,
+    ) -> js_sys::Promise;
+
+    #[wasm_bindgen(js_namespace = ["window", "__gsgShare"], js_name = nativeShareCard)]
+    fn js_native_share_card(
+        card_json: &str,
+        map_w: u32,
+        map_h: u32,
+        map_rgba: &[u8],
+        flag_png: &[u8],
+        post_text: &str,
+        demo_url: &str,
+    ) -> js_sys::Promise;
+}
+
+pub fn can_native_share() -> bool {
+    js_can_native_share()
+}
+
+pub fn open_url(url: &str) {
+    js_open_url(url);
+}
+
+fn handle_share_promise(
+    ctx: eframe::egui::Context,
+    promise: js_sys::Promise,
+    ok_msg: &'static str,
+    unsupported_msg: &'static str,
+    fail_prefix: &'static str,
+) {
+    wasm_bindgen_futures::spawn_local(async move {
+        match JsFuture::from(promise).await {
+            Ok(v) => match v.as_string().as_deref() {
+                Some("OK") => set_share_feedback(ok_msg.to_string(), false),
+                Some("ABORTED") => set_share_feedback("共有をキャンセルしました".to_string(), false),
+                Some("UNSUPPORTED") => set_share_feedback(unsupported_msg.to_string(), true),
+                Some(err) => set_share_feedback(format!("{fail_prefix}: {err}"), true),
+                None => set_share_feedback(ok_msg.to_string(), false),
+            },
+            Err(e) => set_share_feedback(format!("{fail_prefix}: {e:?}"), true),
+        }
+        ctx.request_repaint();
+    });
+}
+
+pub fn copy_result_card(
+    ctx: &eframe::egui::Context,
+    summary: &crate::share::ShareSummary,
+    map: &crate::share::MapSnapshot,
+    flag_png: &[u8],
+) {
+    let promise = js_copy_card(&summary.to_card_json(), map.width, map.height, &map.rgba, flag_png);
+    handle_share_promise(
+        ctx.clone(),
+        promise,
+        "画像をコピーしました（X 投稿欄に Ctrl+V で貼り付けできます）",
+        "このブラウザは画像のクリップボードコピーに未対応です（「画像を保存」をご利用ください）",
+        "画像をコピーできませんでした",
+    );
+}
+
+pub fn download_result_card(
+    ctx: &eframe::egui::Context,
+    summary: &crate::share::ShareSummary,
+    map: &crate::share::MapSnapshot,
+    flag_png: &[u8],
+    filename: &str,
+) {
+    let promise = js_download_card(
+        &summary.to_card_json(),
+        map.width,
+        map.height,
+        &map.rgba,
+        flag_png,
+        filename,
+    );
+    handle_share_promise(
+        ctx.clone(),
+        promise,
+        "結果カード画像 (PNG) をダウンロードしました",
+        "画像のダウンロードに未対応です",
+        "画像を保存できませんでした",
+    );
+}
+
+pub fn native_share_result_card(
+    ctx: &eframe::egui::Context,
+    summary: &crate::share::ShareSummary,
+    map: &crate::share::MapSnapshot,
+    flag_png: &[u8],
+) {
+    let promise = js_native_share_card(
+        &summary.to_card_json(),
+        map.width,
+        map.height,
+        &map.rgba,
+        flag_png,
+        &summary.post_text(),
+        &summary.demo_url,
+    );
+    handle_share_promise(
+        ctx.clone(),
+        promise,
+        "共有しました",
+        "このブラウザは画像付きネイティブ共有に未対応です",
+        "共有できませんでした",
+    );
 }
 
 fn status(text: &str) {

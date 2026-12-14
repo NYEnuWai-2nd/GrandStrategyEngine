@@ -5,6 +5,15 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>GrandStrategyEngine — Web デモ</title>
 <meta name="description" content="GrandStrategyEngine の Web デモ版。Rust と WebAssembly で動く決定論的 2D グランドストラテジーエンジン。日本を 4 陣営に分けた試作シナリオと架空の大陸シナリオをブラウザで試遊できます。">
+<meta property="og:type" content="website">
+<meta property="og:title" content="GrandStrategyEngine — Web デモ">
+<meta property="og:description" content="Rust と WebAssembly で動く決定論的 2D グランドストラテジーエンジン。日本を 4 陣営に分けた試作シナリオと架空の大陸シナリオをブラウザで試遊できます。">
+<meta property="og:url" content="https://nyenuwai-2nd.github.io/GrandStrategyEngine/">
+<meta property="og:image" content="https://nyenuwai-2nd.github.io/GrandStrategyEngine/ogp.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="GrandStrategyEngine — Web デモ">
+<meta name="twitter:description" content="Rust と WebAssembly で動く決定論的 2D グランドストラテジーエンジン。">
+<meta name="twitter:image" content="https://nyenuwai-2nd.github.io/GrandStrategyEngine/ogp.png">
 <link rel="icon" type="image/png" href="favicon.png">
 <style>
 html,body{margin:0;height:100%;overflow:hidden;background:#f4f2ec;font:15px/1.5 system-ui,sans-serif;color:#1d2330}
@@ -25,6 +34,221 @@ html,body{margin:0;height:100%;overflow:hidden;background:#f4f2ec;font:15px/1.5 
 </div>
 <script type="module">
 import init from "./gsg-app.js";
+
+const FONT_STACK = '"Noto Sans CJK JP", "Hiragino Sans", "Yu Gothic UI", system-ui, sans-serif';
+
+async function decodeFlagBitmap(flagBytes) {
+  if (!flagBytes || flagBytes.length === 0) return null;
+  try {
+    const blob = new Blob([flagBytes], { type: "image/png" });
+    return await createImageBitmap(blob);
+  } catch {
+    return null;
+  }
+}
+
+async function renderCardBlob(cardJson, mapW, mapH, mapRgbaCopy, flagBytesCopy) {
+  const data = JSON.parse(cardJson);
+  const flagBmp = await decodeFlagBitmap(flagBytesCopy);
+
+  const canvas = document.createElement("canvas");
+  canvas.width = 1200;
+  canvas.height = 630;
+  const ctx = canvas.getContext("2d");
+
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, 1200, 630);
+
+  // 上部見出し帯
+  ctx.fillStyle = data.accent || "#111111";
+  ctx.fillRect(0, 0, 1200, 112);
+
+  let textX = 36;
+  if (flagBmp) {
+    ctx.drawImage(flagBmp, textX, 24, 54, 36);
+    ctx.strokeStyle = "#111111";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(textX, 24, 54, 36);
+    flagBmp.close();
+    textX += 70;
+  }
+
+  ctx.fillStyle = "#ffffff";
+  ctx.textBaseline = "middle";
+  ctx.font = `700 36px ${FONT_STACK}`;
+  ctx.fillText(data.headline || "終局", textX, 42);
+
+  ctx.textAlign = "right";
+  ctx.font = `600 20px ${FONT_STACK}`;
+  ctx.fillText(data.scenario_name || "", 1164, 42);
+
+  ctx.textAlign = "left";
+  ctx.font = `500 20px ${FONT_STACK}`;
+  ctx.fillText(data.subtitle || "", 36, 86, 1128);
+
+  // 左ペイン: 最終勢力図
+  const mapX = 36;
+  const mapY = 136;
+  const mapBoxW = 640;
+  const mapBoxH = 400;
+  ctx.fillStyle = "#8ea4b8";
+  ctx.fillRect(mapX, mapY, mapBoxW, mapBoxH);
+
+  if (mapW > 0 && mapH > 0 && mapRgbaCopy.length === mapW * mapH * 4) {
+    const tmp = document.createElement("canvas");
+    tmp.width = mapW;
+    tmp.height = mapH;
+    const tctx = tmp.getContext("2d");
+    tctx.putImageData(new ImageData(mapRgbaCopy, mapW, mapH), 0, 0);
+    const scale = Math.min((mapBoxW - 8) / mapW, (mapBoxH - 8) / mapH);
+    const dw = Math.round(mapW * scale);
+    const dh = Math.round(mapH * scale);
+    const dx = mapX + Math.round((mapBoxW - dw) / 2);
+    const dy = mapY + Math.round((mapBoxH - dh) / 2);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(tmp, dx, dy, dw, dh);
+  }
+
+  ctx.strokeStyle = "#111111";
+  ctx.lineWidth = 2;
+  ctx.strokeRect(mapX, mapY, mapBoxW, mapBoxH);
+
+  ctx.fillStyle = "#4a5263";
+  ctx.font = `500 18px ${FONT_STACK}`;
+  ctx.textBaseline = "top";
+  ctx.fillText(`最終勢力図 · ${data.final_date || ""}（経過 ${data.elapsed_days ?? 0} 日）`, mapX, mapY + mapBoxH + 12);
+
+  // 右ペイン: 勢力順位表
+  const listX = 708;
+  const listY = 136;
+  const listW = 456;
+  ctx.fillStyle = "#4a5263";
+  ctx.font = `700 18px ${FONT_STACK}`;
+  ctx.fillText("勢力順位", listX, listY);
+  ctx.fillStyle = "#111111";
+  ctx.fillRect(listX, listY + 28, listW, 2);
+
+  const rows = Array.isArray(data.standings) ? data.standings.slice(0, 5) : [];
+  let rowY = listY + 48;
+  for (const s of rows) {
+    ctx.fillStyle = s.color || "#555555";
+    ctx.fillRect(listX, rowY + 4, 18, 18);
+    ctx.strokeStyle = "#111111";
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(listX, rowY + 4, 18, 18);
+
+    ctx.fillStyle = "#111111";
+    ctx.font = `${s.is_player ? 700 : 500} 22px ${FONT_STACK}`;
+    ctx.textAlign = "left";
+    ctx.fillText(s.is_player ? `${s.name} ★` : s.name, listX + 28, rowY, 270);
+
+    ctx.textAlign = "right";
+    ctx.font = `600 20px monospace, ${FONT_STACK}`;
+    ctx.fillText(s.ratio_text || "", listX + listW, rowY + 2);
+    ctx.textAlign = "left";
+
+    const barY = rowY + 34;
+    ctx.fillStyle = "#e6e6e6";
+    ctx.fillRect(listX, barY, listW, 10);
+    const frac = Math.max(0.01, Math.min(1, Number(s.ratio_01) || 0));
+    ctx.fillStyle = s.color || "#111111";
+    ctx.fillRect(listX, barY, Math.round(listW * frac), 10);
+    rowY += 72;
+  }
+
+  // 下部フッター & 外枠
+  ctx.fillStyle = "#d0d0d0";
+  ctx.fillRect(0, 576, 1200, 1);
+  ctx.fillStyle = "#4a5263";
+  ctx.font = `500 18px monospace, ${FONT_STACK}`;
+  ctx.textBaseline = "middle";
+  ctx.fillText(data.demo_url || "", 36, 603);
+  ctx.textAlign = "right";
+  ctx.fillStyle = "#111111";
+  ctx.font = `700 18px ${FONT_STACK}`;
+  ctx.fillText("#GrandStrategyEngine", 1164, 603);
+  ctx.textAlign = "left";
+
+  ctx.strokeStyle = "#111111";
+  ctx.lineWidth = 4;
+  ctx.strokeRect(2, 2, 1196, 626);
+
+  return await new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (b) => (b ? resolve(b) : reject(new Error("Canvas PNG conversion failed"))),
+      "image/png",
+    );
+  });
+}
+
+window.__gsgShare = {
+  canNativeShare() {
+    return typeof navigator.share === "function" && typeof navigator.canShare === "function";
+  },
+  openUrl(url) {
+    window.open(url, "_blank", "noopener,noreferrer");
+  },
+  copyCard(cardJson, mapW, mapH, mapRgba, flagPng) {
+    // 非同期完了後に wasm メモリが変わっても安全なよう、await 前に即時コピーする。
+    const mapCopy = new Uint8ClampedArray(mapRgba);
+    const flagCopy = flagPng && flagPng.length > 0 ? new Uint8Array(flagPng) : null;
+    if (typeof ClipboardItem !== "function" || !navigator.clipboard || typeof navigator.clipboard.write !== "function") {
+      return Promise.resolve("UNSUPPORTED");
+    }
+    try {
+      const blobPromise = renderCardBlob(cardJson, mapW, mapH, mapCopy, flagCopy);
+      return navigator.clipboard
+        .write([new ClipboardItem({ "image/png": blobPromise })])
+        .then(() => "OK")
+        .catch((e) => (e && e.name === "NotAllowedError" ? "UNSUPPORTED" : String(e)));
+    } catch (e) {
+      return Promise.resolve(String(e));
+    }
+  },
+  async downloadCard(cardJson, mapW, mapH, mapRgba, flagPng, filename) {
+    const mapCopy = new Uint8ClampedArray(mapRgba);
+    const flagCopy = flagPng && flagPng.length > 0 ? new Uint8Array(flagPng) : null;
+    try {
+      const blob = await renderCardBlob(cardJson, mapW, mapH, mapCopy, flagCopy);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename || "gsg_result.png";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      return "OK";
+    } catch (e) {
+      return String(e);
+    }
+  },
+  async nativeShareCard(cardJson, mapW, mapH, mapRgba, flagPng, postText, demoUrl) {
+    const mapCopy = new Uint8ClampedArray(mapRgba);
+    const flagCopy = flagPng && flagPng.length > 0 ? new Uint8Array(flagPng) : null;
+    if (typeof navigator.share !== "function" || typeof navigator.canShare !== "function") {
+      return "UNSUPPORTED";
+    }
+    try {
+      const blob = await renderCardBlob(cardJson, mapW, mapH, mapCopy, flagCopy);
+      const file = new File([blob], "gsg_result.png", { type: "image/png" });
+      if (!navigator.canShare({ files: [file] })) {
+        return "UNSUPPORTED";
+      }
+      await navigator.share({
+        title: "GrandStrategyEngine",
+        text: postText,
+        url: demoUrl,
+        files: [file],
+      });
+      return "OK";
+    } catch (e) {
+      if (e && e.name === "AbortError") return "ABORTED";
+      return String(e);
+    }
+  },
+};
+
 const st = document.getElementById("gsg_status");
 addEventListener("hashchange", () => location.reload());
 init().catch(e => { st.textContent = "起動できませんでした: " + e; });

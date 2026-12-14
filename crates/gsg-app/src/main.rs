@@ -10,6 +10,7 @@ mod capture;
 mod render;
 mod saves;
 mod session;
+mod share;
 mod ui;
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -477,6 +478,8 @@ struct GsgApp {
     auto_pause: bool,
     /// 「ゲームを終了」が承認された (`update_frame` が `ViewportCommand::Close` を送る)。
     quit_requested: bool,
+    /// 終局・敗北時の「結果を共有」モーダル状態。
+    share_card: Option<share::ShareCardState>,
 }
 
 /// 起動時の引数から決まる設定。
@@ -631,6 +634,7 @@ impl GsgApp {
             left_seen: (ProvinceId(0), Vec::new()),
             auto_pause: true,
             quit_requested: false,
+            share_card: None,
         };
         app.nation_choice = app.top_realms().first().copied();
         if let Some(tag) = startup.player_tag {
@@ -1018,6 +1022,8 @@ impl GsgApp {
                 ui::widgets::close_pinned(ctx);
             } else if self.confirm.is_some() {
                 self.confirm = None;
+            } else if self.share_card.is_some() {
+                self.share_card = None;
             } else if self.menu_open {
                 self.menu_open = false;
             } else if self.diplomacy_open {
@@ -1342,6 +1348,16 @@ impl GsgApp {
             self.console.push(LogKind::Error, warn.clone());
             self.notify(warn, true);
         }
+        #[cfg(target_arch = "wasm32")]
+        if let Some((msg, is_err)) = crate::web::take_share_feedback() {
+            if let Some(card) = &mut self.share_card {
+                card.status = Some((msg, is_err));
+            } else {
+                self.notify(msg, is_err);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_share_screenshot();
 
         // 0. UI 倍率 (メニューで変えたときだけ反映)。終了要求が承認されていればウィンドウを閉じる。
         if self.applied_ui_scale != Some(self.ui_scale) {
@@ -1384,6 +1400,32 @@ impl GsgApp {
         // 7. 再生中のみ連続再描画。一時停止中は入力イベントが来るまでアイドル。
         if !self.tick_driver.paused {
             ctx.request_repaint();
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_share_screenshot(&mut self) {
+        let taken = self.share_card.as_mut().and_then(|c| {
+            let (slot, rect, ppp) = c.pending_shot.as_ref()?;
+            let img = slot.lock().ok().and_then(|mut g| g.take())?;
+            Some((img, *rect, *ppp))
+        });
+        let Some((img, rect, ppp)) = taken else {
+            return;
+        };
+        let result = (|| -> Result<PathBuf, String> {
+            let png = share::crop_and_encode_png(&img, rect, ppp)?;
+            std::fs::create_dir_all(&self.saves_dir).map_err(|e| format!("フォルダを作成できません: {e}"))?;
+            let path = self.saves_dir.join(format!("result_{}.png", self.world.clock().tick));
+            std::fs::write(&path, png).map_err(|e| format!("画像を書き込めません: {e}"))?;
+            Ok(path)
+        })();
+        if let Some(card) = &mut self.share_card {
+            card.pending_shot = None;
+            card.status = Some(match result {
+                Ok(path) => (format!("結果画像を保存しました: {}", path.display()), false),
+                Err(e) => (e, true),
+            });
         }
     }
 }
@@ -1606,6 +1648,7 @@ pub(crate) mod tests {
             left_seen: (ProvinceId(0), Vec::new()),
             auto_pause: true,
             quit_requested: false,
+            share_card: None,
         }
     }
 

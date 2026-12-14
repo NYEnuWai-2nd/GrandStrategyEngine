@@ -346,6 +346,7 @@ pub fn nation_select(
 pub enum EndAction {
     Restart,
     Continue,
+    Share,
 }
 
 pub fn reason_text(reason: MatchEndReason) -> &'static str {
@@ -407,12 +408,27 @@ fn render_end_modal(
             widgets::paint_text_left(ui.painter(), info, info.left() + theme::SPACE_MD, "経過日数", &theme::small(), theme::TEXT_SECONDARY);
             widgets::paint_text_right(ui.painter(), info, info.right() - theme::SPACE_MD, &format!("{days} 日"), &theme::mono(), theme::TEXT_PRIMARY);
             scrolled_standings(ui, |ui| standings_table(ui, world, &rows, None, false));
+            let inner_w = ui.available_width() - 2.0 * theme::SPACE_MD;
+            let (restart_w, cont_w) = (40.0 * theme::U, 32.0 * theme::U);
+            let share_space = inner_w - restart_w - cont_w - 2.0 * theme::SPACE_SM;
+            let inline_share = share_space >= 22.0 * theme::U;
+            if !inline_share {
+                let row = widgets::full_width_rect(ui, theme::MODAL_BTN_H + theme::SPACE_SM);
+                ui.painter().rect_filled(row, CornerRadius::ZERO, theme::SURFACE_BG);
+                widgets::paint_edges(ui.painter(), row, [true, false, false, false], theme::BORDER);
+                let b = row.shrink2(egui::vec2(theme::SPACE_MD, theme::SPACE_XS));
+                if widgets::button(ui, b, "end_share", "結果を共有", ButtonStyle::NORMAL)
+                    .on_hover_text("戦果カードの確認・X 投稿・画像保存を開きます")
+                    .clicked()
+                {
+                    actions.push(EndAction::Share);
+                }
+            }
             let foot = widgets::full_width_rect(ui, theme::MODAL_BTN_H + 2.0 * theme::SPACE_SM);
             ui.painter().rect_filled(foot, CornerRadius::ZERO, theme::SURFACE_BG);
             widgets::paint_edges(ui.painter(), foot, [true, false, false, false], theme::BORDER);
             let inner = foot.shrink2(egui::vec2(theme::SPACE_MD, theme::SPACE_SM));
             // Rev3: 左 = 通常 (最初からやり直す → 確認ダイアログ) / 右 = 主操作 (観戦を続ける)。
-            let (restart_w, cont_w) = (40.0 * theme::U, 32.0 * theme::U);
             let restart = Rect::from_min_size(inner.min, egui::vec2(restart_w, inner.height()));
             let cont = Rect::from_min_size(
                 Pos2::new(inner.right() - cont_w, inner.top()),
@@ -420,6 +436,18 @@ fn render_end_modal(
             );
             if widgets::button(ui, restart, "end_restart", "最初からやり直す", ButtonStyle::NORMAL).clicked() {
                 actions.push(EndAction::Restart);
+            }
+            if inline_share {
+                let share_r = Rect::from_center_size(
+                    Pos2::new((restart.right() + cont.left()) * 0.5, inner.center().y),
+                    egui::vec2(share_space, inner.height()),
+                );
+                if widgets::button(ui, share_r, "end_share", "結果を共有", ButtonStyle::NORMAL)
+                    .on_hover_text("戦果カードの確認・X 投稿・画像保存を開きます")
+                    .clicked()
+                {
+                    actions.push(EndAction::Share);
+                }
             }
             if widgets::button(ui, cont, "end_continue", "観戦を続ける", ButtonStyle::PRIMARY).clicked() {
                 actions.push(EndAction::Continue);
@@ -890,6 +918,298 @@ pub fn event_modal(ctx: &egui::Context, world: &World, pending: gsg_core::Pendin
     result
 }
 
+// ---------------------------------------------------------------------------
+// 結果共有モーダル (X 投稿・投稿文コピー・戦果カード PNG)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShareAction {
+    Close,
+    OpenX,
+    CopyText,
+    CopyImage,
+    SaveImage,
+    NativeShare,
+}
+
+pub struct ShareModalOut {
+    pub actions: Vec<ShareAction>,
+    pub card_rect: Option<Rect>,
+}
+
+fn paint_share_map(
+    ui: &mut egui::Ui,
+    summary: &crate::share::ShareSummary,
+    map_tex: Option<&egui::TextureHandle>,
+    col_w: f32,
+) {
+    let map_h = (col_w * 0.68).clamp(136.0, 232.0);
+    let (map_r, _) = ui.allocate_exact_size(egui::vec2(col_w, map_h), Sense::hover());
+    let map_r = widgets::snap_rect(map_r);
+    ui.painter().rect_filled(map_r, CornerRadius::ZERO, Color32::from_rgb(142, 164, 184));
+    if let Some(tex) = map_tex {
+        gfx::paint_contain(ui.painter(), tex, map_r.shrink(2.0));
+    }
+    ui.painter().rect_stroke(map_r, CornerRadius::ZERO, theme::CELL_STROKE, StrokeKind::Inside);
+
+    let cap = widgets::full_width_rect(ui, theme::STRIP_H);
+    widgets::paint_text_left(
+        ui.painter(),
+        cap,
+        cap.left(),
+        &format!("最終勢力図 · {}（{}日）", summary.final_date, summary.elapsed_days),
+        &theme::small(),
+        theme::TEXT_SECONDARY,
+    );
+}
+
+fn paint_share_standings(ui: &mut egui::Ui, summary: &crate::share::ShareSummary) {
+    let head = widgets::full_width_rect(ui, theme::STRIP_H);
+    widgets::paint_text_left(ui.painter(), head, head.left(), "勢力順位", &theme::small(), theme::TEXT_SECONDARY);
+    let y = head.bottom() - 0.5;
+    ui.painter()
+        .line_segment([Pos2::new(head.left(), y), Pos2::new(head.right(), y)], theme::CELL_STROKE);
+
+    for s in summary.standings.iter().take(5) {
+        let row = widgets::full_width_rect(ui, theme::NATION_ROW_H - theme::SPACE_XS);
+        let p = ui.painter();
+        let color = Color32::from_rgb(s.color[0], s.color[1], s.color[2]);
+        let swatch = Rect::from_center_size(Pos2::new(row.left() + 6.0, row.center().y - 3.0), Vec2::splat(10.0));
+        widgets::paint_swatch(p, swatch, color, theme::TEXT_PRIMARY);
+        let label = if s.is_player {
+            format!("{} ★", s.name)
+        } else {
+            s.name.clone()
+        };
+        widgets::paint_text_left(
+            p,
+            Rect::from_min_max(row.min, Pos2::new(row.right(), row.bottom() - 6.0)),
+            swatch.right() + theme::SPACE_SM,
+            &label,
+            &theme::body(),
+            theme::TEXT_PRIMARY,
+        );
+        widgets::paint_text_right(
+            p,
+            Rect::from_min_max(row.min, Pos2::new(row.right(), row.bottom() - 6.0)),
+            row.right(),
+            &s.ratio_text,
+            &theme::mono_small(),
+            theme::TEXT_PRIMARY,
+        );
+        let bar_bg = Rect::from_min_max(
+            Pos2::new(row.left(), row.bottom() - 5.0),
+            Pos2::new(row.right(), row.bottom() - 1.0),
+        );
+        p.rect_filled(bar_bg, CornerRadius::ZERO, Color32::from_rgb(232, 232, 232));
+        let fill_w = (bar_bg.width() * s.ratio_01.clamp(0.0, 1.0)).max(2.0);
+        let bar_fg = Rect::from_min_size(bar_bg.min, egui::vec2(fill_w, bar_bg.height()));
+        p.rect_filled(bar_fg, CornerRadius::ZERO, color);
+    }
+}
+
+fn paint_share_card(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    summary: &crate::share::ShareSummary,
+    map_tex: Option<&egui::TextureHandle>,
+) -> Rect {
+    let gfx = gfx::current(ctx);
+    let accent = Color32::from_rgb(summary.accent[0], summary.accent[1], summary.accent[2]);
+    let resp = egui::Frame::new()
+        .fill(theme::SURFACE_BG)
+        .stroke(theme::PANEL_STROKE)
+        .inner_margin(0.0)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let banner = widgets::full_width_rect(ui, 14.0 * theme::U);
+            ui.painter().rect_filled(banner, CornerRadius::ZERO, accent);
+            let top_band = Rect::from_min_max(banner.min, Pos2::new(banner.right(), banner.top() + 8.0 * theme::U));
+            let sub_band = Rect::from_min_max(Pos2::new(banner.left(), top_band.bottom()), banner.max);
+            let mut left_x = banner.left() + theme::SPACE_MD;
+            if let Some(tag) = &summary.player_tag {
+                if let Some(flag) = gfx.flag(tag) {
+                    let flag_r = Rect::from_center_size(
+                        Pos2::new(left_x + 12.0, top_band.center().y),
+                        Vec2::new(24.0, 16.0),
+                    );
+                    gfx::paint_flag_in_box(ui.painter(), flag, flag_r);
+                    left_x = flag_r.right() + theme::SPACE_SM;
+                }
+            }
+            widgets::paint_text_left(ui.painter(), top_band, left_x, &summary.headline, &theme::large(), theme::HEADER_FG);
+            widgets::paint_text_right(
+                ui.painter(),
+                top_band,
+                banner.right() - theme::SPACE_MD,
+                &summary.scenario_name,
+                &theme::small(),
+                theme::HEADER_FG,
+            );
+            widgets::paint_text_left(
+                ui.painter(),
+                sub_band,
+                banner.left() + theme::SPACE_MD,
+                &summary.subtitle,
+                &theme::small(),
+                theme::HEADER_FG,
+            );
+
+            ui.add_space(theme::SPACE_SM);
+            let avail = (ui.available_width() - 2.0 * theme::SPACE_MD).max(160.0);
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(theme::SPACE_MD as i8, 0))
+                .show(ui, |ui| {
+                    ui.set_width(avail);
+                    if avail >= 460.0 {
+                        let gap = theme::SPACE_MD;
+                        let left_w = ((avail - gap) * 0.56).floor();
+                        let right_w = (avail - gap - left_w).max(120.0);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(gap, 0.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(left_w, 10.0),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| paint_share_map(ui, summary, map_tex, left_w),
+                            );
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(right_w, 10.0),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| paint_share_standings(ui, summary),
+                            );
+                        });
+                    } else {
+                        paint_share_map(ui, summary, map_tex, avail);
+                        ui.add_space(theme::SPACE_XS);
+                        paint_share_standings(ui, summary);
+                    }
+                });
+            ui.add_space(theme::SPACE_XS);
+
+            let foot = widgets::full_width_rect(ui, theme::STRIP_H);
+            ui.painter().rect_filled(foot, CornerRadius::ZERO, theme::SURFACE_BG);
+            widgets::paint_edges(ui.painter(), foot, [true, false, false, false], theme::BORDER);
+            widgets::paint_text_left(
+                ui.painter(),
+                foot,
+                foot.left() + theme::SPACE_MD,
+                "GrandStrategyEngine",
+                &theme::mono_small(),
+                theme::TEXT_SECONDARY,
+            );
+            widgets::paint_text_right(
+                ui.painter(),
+                foot,
+                foot.right() - theme::SPACE_MD,
+                "#GrandStrategyEngine",
+                &theme::mono_small(),
+                theme::TEXT_SECONDARY,
+            );
+        });
+    resp.response.rect
+}
+
+/// 終局・敗北後の「結果を共有」モーダル。
+pub fn share_modal(
+    ctx: &egui::Context,
+    _world: &World,
+    summary: &crate::share::ShareSummary,
+    map_tex: Option<&egui::TextureHandle>,
+    status: Option<&(String, bool)>,
+    is_web: bool,
+    can_native_share: bool,
+) -> ShareModalOut {
+    let mut actions = Vec::new();
+    let mut card_rect = None;
+    let width = modal_width(ctx, 168.0 * theme::U);
+    let max_h = (ctx.content_rect().height() - 120.0).max(200.0);
+
+    panel(
+        ctx,
+        "gsg_share_modal",
+        egui::Order::Foreground,
+        egui::Align2::CENTER_CENTER,
+        Vec2::ZERO,
+        width,
+        |ui| {
+            if header(ui, theme::HEADER_BG, theme::HEADER_FG, "結果を共有", true) {
+                actions.push(ShareAction::Close);
+            }
+            egui::ScrollArea::vertical()
+                .max_height(max_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                    ui.add_space(theme::SPACE_SM);
+                    let margin_w = (ui.available_width() - 2.0 * theme::SPACE_MD).max(160.0);
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(theme::SPACE_MD as i8, 0))
+                        .show(ui, |ui| {
+                            ui.set_width(margin_w);
+                            card_rect = Some(paint_share_card(ui, ctx, summary, map_tex));
+                        });
+                    ui.add_space(theme::SPACE_SM);
+
+                    let preview_box = egui::Frame::new()
+                        .fill(theme::SURFACE_BG)
+                        .stroke(theme::CELL_STROKE)
+                        .inner_margin(egui::Margin::same(theme::SPACE_SM as i8));
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(theme::SPACE_MD as i8, 0))
+                        .show(ui, |ui| {
+                            ui.set_width(margin_w);
+                            preview_box.show(ui, |ui| {
+                                ui.set_width((margin_w - 2.0 * theme::SPACE_SM - 2.0).max(120.0));
+                                wrapped_text(ui, &summary.copy_bundle_text(), theme::small(), theme::TEXT_PRIMARY);
+                            });
+                        });
+                    ui.add_space(theme::SPACE_XS);
+
+                    if let Some((msg, is_err)) = status {
+                        let color = if *is_err { theme::DANGER } else { theme::POSITIVE };
+                        wrapped_text(ui, msg, theme::small(), color);
+                    }
+                });
+
+            let mut buttons = vec![
+                ("X で投稿", ShareAction::OpenX, ButtonStyle::PRIMARY, "share_open_x"),
+                ("文をコピー", ShareAction::CopyText, ButtonStyle::NORMAL, "share_copy_text"),
+            ];
+            if is_web {
+                buttons.push(("画像をコピー", ShareAction::CopyImage, ButtonStyle::NORMAL, "share_copy_img"));
+            }
+            buttons.push(("画像を保存", ShareAction::SaveImage, ButtonStyle::NORMAL, "share_save_img"));
+            if is_web && can_native_share {
+                buttons.push(("画像ごと共有", ShareAction::NativeShare, ButtonStyle::NORMAL, "share_native"));
+            }
+
+            let cols = if ui.available_width() >= 440.0 { 3 } else { 2 };
+            let foot_border = widgets::full_width_rect(ui, 1.0);
+            ui.painter().rect_filled(foot_border, CornerRadius::ZERO, theme::BORDER);
+            for chunk in buttons.chunks(cols) {
+                let row = widgets::full_width_rect(ui, theme::MODAL_BTN_H + theme::SPACE_SM);
+                ui.painter().rect_filled(row, CornerRadius::ZERO, theme::SURFACE_BG);
+                let inner = row.shrink2(egui::vec2(theme::SPACE_MD, theme::SPACE_XS));
+                let n = chunk.len() as f32;
+                let gap = theme::SPACE_SM;
+                let bw = ((inner.width() - (n - 1.0) * gap) / n).max(60.0);
+                for (i, (label, act, style, key)) in chunk.iter().enumerate() {
+                    let r = Rect::from_min_size(
+                        Pos2::new(inner.left() + i as f32 * (bw + gap), inner.top()),
+                        egui::vec2(bw, inner.height()),
+                    );
+                    if widgets::button(ui, r, key, label, *style).clicked() {
+                        actions.push(*act);
+                    }
+                }
+            }
+            ui.add_space(theme::SPACE_XS);
+        },
+    );
+
+    ShareModalOut { actions, card_rect }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -905,6 +1225,10 @@ mod tests {
         assert_eq!(end_headline(&world, &out(Some(RealmId(2))), None).0, "決着");
         assert_eq!(end_headline(&world, &out(None), Some(RealmId(1))).0, "勝者なし");
     }
+
+    // ---------------------------------------------------------------------------
+    // 結果共有モーダル用の純粋関数テストは下にまとめて置く。
+    // ---------------------------------------------------------------------------
 
     fn render_texts(ctx: &egui::Context, draw: impl FnMut(&egui::Context)) -> String {
         fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
@@ -991,5 +1315,44 @@ mod tests {
 
         let native_text = run_select(None);
         assert!(!native_text.contains("架空の大陸"), "{native_text}");
+    }
+
+    #[test]
+    fn end_screen_has_share_button_and_share_modal_renders_summary() {
+        let mut world = World::empty([10, 20, 30]);
+        world.realms.push(gsg_core::Realm {
+            id: RealmId(1),
+            tag: "EJP".into(),
+            name: "東日本連邦".into(),
+            color: [40, 100, 200],
+            parent: None,
+        });
+        let outcome = MatchOutcome {
+            winner: Some(RealmId(1)),
+            reason: MatchEndReason::LandControl,
+            tick: 24 * 5,
+        };
+        let summary = crate::share::ShareSummary::from_world(
+            &world,
+            Some(&outcome),
+            Some(RealmId(1)),
+            Some(std::path::Path::new("assets/prototype")),
+        );
+
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let end_text = render_texts(&ctx, |c| {
+            let _ = end_screen(c, &world, &outcome, Some(RealmId(1)));
+        });
+        assert!(end_text.contains("結果を共有"), "{end_text}");
+
+        let share_text = render_texts(&ctx, |c| {
+            let out = share_modal(c, &world, &summary, None, None, true, false);
+            assert!(out.card_rect.is_some());
+        });
+        assert!(share_text.contains("勝利"), "{share_text}");
+        assert!(share_text.contains("X で投稿"), "{share_text}");
+        assert!(share_text.contains("画像をコピー"), "{share_text}");
+        assert!(share_text.contains("#GrandStrategyEngine"), "{share_text}");
     }
 }

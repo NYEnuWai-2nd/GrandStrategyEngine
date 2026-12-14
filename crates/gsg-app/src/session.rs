@@ -181,6 +181,7 @@ impl GsgApp {
         self.army_panel_open = false;
         self.diplomacy_open = false;
         self.end_screen = EndScreen::None;
+        self.share_card = None;
         if let Some(side) = self.player {
             self.focus_realm_camera(side);
         } else {
@@ -243,6 +244,7 @@ impl GsgApp {
     pub(crate) fn modal_active(&self) -> bool {
         self.phase == Phase::NationSelect
             || matches!(self.end_screen, EndScreen::Shown | EndScreen::PlayerDefeated)
+            || self.share_card.is_some()
             || self.confirm.is_some()
     }
 
@@ -309,6 +311,7 @@ impl GsgApp {
         self.army_panel_open = false;
         self.diplomacy_open = false;
         self.decisions_open = false;
+        self.share_card = None;
         self.events_later.clear();
         self.phase = Phase::Playing;
         self.tick_driver.paused = true;
@@ -349,6 +352,7 @@ impl GsgApp {
                 self.diplomacy_open = false;
                 self.decisions_open = false;
                 self.end_screen = EndScreen::None;
+                self.share_card = None;
                 self.player = None;
                 self.replay = None;
                 self.replay_previous = None;
@@ -1126,27 +1130,31 @@ impl GsgApp {
         if self.end_screen == EndScreen::Shown {
             if let Some(outcome) = self.world.match_outcome().copied() {
                 let actions = screens::end_screen(ctx, &self.world, &outcome, self.player);
-                // 確認ダイアログが開いている間は、背後の終局画面の操作を受け付けない。
-                if self.confirm.is_none() {
+                // 確認・共有ダイアログが開いている間は、背後の終局画面の操作を受け付けない。
+                if self.confirm.is_none() && self.share_card.is_none() {
                     for a in actions {
                         match a {
                             EndAction::Restart => self.confirm = Some(Confirm::Restart),
                             EndAction::Continue => self.end_screen = EndScreen::Dismissed,
+                            EndAction::Share => self.open_share_card(Some(outcome)),
                         }
                     }
                 }
             }
         } else if self.end_screen == EndScreen::PlayerDefeated {
             let actions = screens::defeat_screen(ctx, &self.world, self.player);
-            if self.confirm.is_none() {
+            if self.confirm.is_none() && self.share_card.is_none() {
                 for a in actions {
                     match a {
                         EndAction::Restart => self.confirm = Some(Confirm::Restart),
                         EndAction::Continue => self.end_screen = EndScreen::PlayerDefeatedDismissed,
+                        EndAction::Share => self.open_share_card(None),
                     }
                 }
             }
         }
+
+        self.show_share_modal(ctx);
 
         if let Some(confirm) = self.confirm {
             let (title, message, yes, danger) = match confirm {
@@ -1198,6 +1206,106 @@ impl GsgApp {
             Confirm::DeclareWar(target) => self.declare_war_on(target),
             Confirm::Restart => self.restart(),
             Confirm::Quit => self.quit_requested = true,
+        }
+    }
+
+    fn open_share_card(&mut self, outcome: Option<gsg_core::MatchOutcome>) {
+        self.share_card = Some(crate::share::ShareCardState::new(
+            &self.world,
+            outcome.as_ref(),
+            self.player,
+            self.assets_dir.as_deref(),
+        ));
+    }
+
+    fn show_share_modal(&mut self, ctx: &egui::Context) {
+        let Some(card) = self.share_card.as_mut() else {
+            return;
+        };
+        if card.map_tex.is_none() {
+            let size = [card.map.width as usize, card.map.height as usize];
+            let img = egui::ColorImage::from_rgba_unmultiplied(size, &card.map.rgba);
+            card.map_tex = Some(ctx.load_texture("gsg_share_map", img, egui::TextureOptions::LINEAR));
+        }
+        let is_web = cfg!(target_arch = "wasm32");
+        #[cfg(target_arch = "wasm32")]
+        let can_native = crate::web::can_native_share();
+        #[cfg(not(target_arch = "wasm32"))]
+        let can_native = false;
+
+        let out = screens::share_modal(
+            ctx,
+            &self.world,
+            &card.summary,
+            card.map_tex.as_ref(),
+            card.status.as_ref(),
+            is_web,
+            can_native,
+        );
+        card.card_rect = out.card_rect;
+
+        for action in out.actions {
+            match action {
+                screens::ShareAction::Close => {
+                    self.share_card = None;
+                    return;
+                }
+                screens::ShareAction::OpenX => {
+                    let url = card.summary.x_intent_url();
+                    #[cfg(target_arch = "wasm32")]
+                    crate::web::open_url(&url);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    ctx.open_url(egui::OpenUrl::new_tab(url));
+                    card.status = Some((
+                        "X の投稿画面を開きました（画像を貼り付けて投稿できます）".to_string(),
+                        false,
+                    ));
+                }
+                screens::ShareAction::CopyText => {
+                    ctx.copy_text(card.summary.copy_bundle_text());
+                    card.status = Some(("投稿文とリンクをコピーしました".to_string(), false));
+                }
+                screens::ShareAction::CopyImage => {
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let flag = read_share_flag_bytes(self.assets_dir.as_deref(), card.summary.player_tag.as_deref());
+                        card.status = Some(("画像をクリップボードへコピーしています...".to_string(), false));
+                        crate::web::copy_result_card(ctx, &card.summary, &card.map, &flag);
+                    }
+                }
+                screens::ShareAction::SaveImage => {
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let flag = read_share_flag_bytes(self.assets_dir.as_deref(), card.summary.player_tag.as_deref());
+                        let name = format!("gsg_result_{}.png", self.world.clock().tick);
+                        card.status = Some(("結果カード画像を保存しています...".to_string(), false));
+                        crate::web::download_result_card(ctx, &card.summary, &card.map, &flag, &name);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let rect = card.card_rect.unwrap_or_else(|| ctx.content_rect());
+                        let ppp = ctx.pixels_per_point();
+                        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+                        let cb_slot = slot.clone();
+                        ctx.request_screenshot(move |img| {
+                            if let Ok(mut g) = cb_slot.lock() {
+                                *g = Some(img);
+                            }
+                        });
+                        card.pending_shot = Some((slot, rect, ppp));
+                        card.status = Some(("結果画像を書き出しています...".to_string(), false));
+                        ctx.request_repaint();
+                    }
+                }
+                screens::ShareAction::NativeShare => {
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let flag = read_share_flag_bytes(self.assets_dir.as_deref(), card.summary.player_tag.as_deref());
+                        card.status = Some(("共有シートを開いています...".to_string(), false));
+                        crate::web::native_share_result_card(ctx, &card.summary, &card.map, &flag);
+                    }
+                }
+            }
         }
     }
 
@@ -1323,4 +1431,13 @@ impl GsgApp {
             self.order_selected_units_move(to);
         }
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn read_share_flag_bytes(assets_dir: Option<&Path>, tag: Option<&str>) -> Vec<u8> {
+    let (Some(dir), Some(tag)) = (assets_dir, tag) else {
+        return Vec::new();
+    };
+    let path = dir.join("gfx").join("flags").join(format!("{tag}.png"));
+    gsg_core::vfs::read(&path).unwrap_or_default()
 }

@@ -34,6 +34,9 @@ cp "$root/crates/gsg-app/web/index.html" "$out/"
 if [ -f "$root/crates/gsg-app/assets/app_icon.png" ]; then
   cp "$root/crates/gsg-app/assets/app_icon.png" "$out/favicon.png"
 fi
+if [ -f "$root/docs/screenshot_prototype.png" ]; then
+  cp "$root/docs/screenshot_prototype.png" "$out/ogp.png"
+fi
 : > "$out/.nojekyll"
 mkdir -p "$out/fonts"
 cp "$font" "$out/fonts/ja.otf"

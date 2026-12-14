@@ -67,7 +67,7 @@ jobs:
 
       - name: Verify web bundle contents
         run: |
-          for req in index.html gsg-app.js gsg-app_bg.wasm favicon.png .nojekyll fonts/ja.otf fonts/LICENSE-NotoSansCJK.txt manifest.txt; do
+          for req in index.html gsg-app.js gsg-app_bg.wasm favicon.png ogp.png .nojekyll fonts/ja.otf fonts/LICENSE-NotoSansCJK.txt manifest.txt; do
             test -f "dist/$req" || { echo "Missing dist/$req" >&2; exit 1; }
           done
           while IFS= read -r line; do
