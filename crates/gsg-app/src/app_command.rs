@@ -414,15 +414,17 @@ mod tests {
         assert_eq!(
             autocomplete_candidates(&w, ""),
             vec![
-                "adj", "ai", "annex", "battles", "clear", "disband", "hash", "help", "info", "mapmode",
+                "adj", "ai", "annex", "battles", "clear", "disband",
+                "eval", "hash", "help", "info", "mapmode",
                 "move", "path", "pause", "peace", "realms", "recruit", "reload", "setcontroller",
-                "setowner", "setparent", "setstrength", "spawn", "speed", "stop", "tick", "units",
+                "setowner", "setparent", "setstrength",
+                "setvar", "spawn", "speed", "stop", "tick", "units",
                 "war"
             ]
         );
         assert_eq!(
             autocomplete_candidates(&w, "s"),
-            vec!["setcontroller", "setowner", "setparent", "setstrength", "spawn", "speed", "stop"]
+            vec!["setcontroller", "setowner", "setparent", "setstrength", "setvar", "spawn", "speed", "stop"]
         );
         assert_eq!(autocomplete_candidates(&w, "p"), vec!["path", "pause", "peace"]);
         assert_eq!(autocomplete_candidates(&w, "a"), vec!["adj", "ai", "annex"]);

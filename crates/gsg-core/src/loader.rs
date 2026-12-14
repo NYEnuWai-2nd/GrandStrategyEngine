@@ -530,6 +530,18 @@ fn check_realm_stockpiles(world: &World) -> Result<(), LoadError> {
     Ok(())
 }
 
+/// M4b-1: `variables.json` (任意) を読み、変数スキーマと式を検証して `world` に入れる。
+fn load_variables(world: &mut World, dir: &Path) -> Result<(), LoadError> {
+    let path = dir.join(crate::script::VARIABLES_FILE);
+    let Some(file) = read_optional_json::<crate::script::VariablesFile>(&path)? else {
+        return Ok(());
+    };
+    crate::script::install(world, file).map_err(|errors| LoadError::Script {
+        file: path.display().to_string(),
+        errors,
+    })
+}
+
 /// `assets_dir` から [`World`] を読み込み・検証する。
 pub fn load_from_dir(assets_dir: impl AsRef<Path>) -> Result<World, LoadError> {
     load_from_dir_with_warnings(assets_dir).map(|(world, _warnings)| world)
@@ -557,6 +569,7 @@ pub fn load_from_dir_with_warnings(
     world.init_stockpiles();
     world.init_ai();
     load_units(&mut world, dir)?;
+    load_variables(&mut world, dir)?;
     load_id_grid(&mut world, &dir.join(MAP_FILE))?;
     let extra: Vec<AdjacencyEntry> =
         read_optional_json(&dir.join(ADJACENCIES_FILE))?.unwrap_or_default();

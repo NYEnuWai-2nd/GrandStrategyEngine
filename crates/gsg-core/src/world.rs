@@ -6,6 +6,7 @@
 //! - `RealmId(0)` = 無所属 (`tag: "NONE"`, `name: "無所属"`)
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use crate::adjacency::AdjacencyGraph;
 use crate::ai::AiOrder;
@@ -13,6 +14,7 @@ use crate::clock::{GameClock, MAX_ADVANCE_TICKS};
 use crate::fixed::Fixed;
 use crate::rng::SimRng;
 use crate::scenario::Scenario;
+use crate::script::{ScopeKey, Script, Value};
 use crate::types::{
     Battle, CommandError, MapMode, MatchOutcome, Province, ProvinceId, ProvinceKind, Realm,
     RealmId, State, StateId, Unit, UnitId, WorldEvent,
@@ -114,6 +116,11 @@ pub struct World {
     /// M4a Step 7: `RealmEliminated` を出し済みの最上位陣営 (動的状態。イベントを 1 回だけにする印)。
     /// `state_hash` と `WorldSave` の対象。
     pub(crate) eliminated_realms: BTreeSet<RealmId>,
+    /// M4b-1: 変数スキーマ・Token・式で定義する値 (`data/variables.json`。静的データ)。
+    /// ファイルがあるときだけ `data_hash` の対象。
+    pub(crate) script: Arc<Script>,
+    /// M4b-1: カスタム変数の値 (動的状態。既定値と同じ値は持たない)。`state_hash` と `WorldSave` の対象。
+    pub(crate) variables: BTreeMap<(u32, ScopeKey), Value>,
     /// ロード直後 (アセットそのもの) の `data_hash`。`None` = ローダーを通していない World。
     /// `data_hash` は所有・占領・宗主も対象にするのでプレイ中に変わる。セーブの照合にはこちらを使う。
     pub(crate) asset_data_hash: Option<u64>,
@@ -176,6 +183,8 @@ impl World {
             ai_realms: BTreeSet::new(),
             ai_orders: BTreeMap::new(),
             eliminated_realms: BTreeSet::new(),
+            script: Arc::new(Script::default()),
+            variables: BTreeMap::new(),
             asset_data_hash: None,
         }
     }

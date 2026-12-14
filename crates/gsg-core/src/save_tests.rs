@@ -260,6 +260,7 @@ fn json_has_only_dynamic_fields_and_hex_hashes() {
         "ai_realms",
         "ai_orders",
         "eliminated_realms",
+        "variables",
     ];
     let mut keys_sorted = keys.clone();
     keys_sorted.sort_unstable();

@@ -344,6 +344,13 @@ pub(crate) fn compute(world: &World) -> u64 {
             h.u8(u8::from(ai));
         }
     }
+    // M4b-1: `variables.json` があるときだけ (無いアセットのハッシュは変えない)。
+    if world.script.present {
+        h.string("variables");
+        let bytes = world.script.canonical_bytes();
+        h.u64(bytes.len() as u64);
+        h.write(&bytes);
+    }
 
     h.0
 }
@@ -360,7 +367,9 @@ pub(crate) fn compute(world: &World) -> u64 {
 /// v5 (M4a Step 4): v4 に続けて、AI 担当の Realm `ai_realms` (昇順の ID 列) と AI の目標の記憶
 /// `ai_orders` (`UnitId` 昇順に unit・target・attack・battle (有無と ID)) を追記。
 /// v6 (M4a Step 7): v5 に続けて、`RealmEliminated` を出し済みの陣営 `eliminated_realms` (昇順の ID 列) を追記。
-pub const STATE_HASH_VERSION: u32 = 6;
+/// v7 (M4b-1): v6 に続けて、カスタム変数の値 `variables` (件数、`(変数の添字, 持ち主)` 昇順に
+/// 添字・持ち主・値の正規の並び) を追記。
+pub const STATE_HASH_VERSION: u32 = 7;
 
 fn opt_id(h: &mut Fnv1a, id: Option<u16>) {
     match id {
@@ -486,6 +495,18 @@ pub(crate) fn compute_state(world: &World) -> u64 {
     h.u64(world.eliminated_realms().len() as u64);
     for r in world.eliminated_realms() {
         h.u16(r.0);
+    }
+
+    // v7: カスタム変数。
+    h.u64(world.variables.len() as u64);
+    let mut buf = Vec::new();
+    for (&(var, key), value) in &world.variables {
+        buf.clear();
+        h.u32(var);
+        key.encode(&mut buf);
+        value.encode(&mut buf);
+        h.u64(buf.len() as u64);
+        h.write(&buf);
     }
 
     h.0

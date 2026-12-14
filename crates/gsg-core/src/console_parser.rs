@@ -53,6 +53,11 @@ pub enum Query {
     Battles,
     /// `realms`: Realm ごとの資源・支配地・陣営の支配率と、決着の有無。
     Realms,
+    /// `eval [@TAG:] <式>` (M4b-1): 式を評価して表示する。`@TAG:` を付けると `realm` にその陣営を束縛する。
+    Eval {
+        realm: Option<RealmId>,
+        expr: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +75,7 @@ const COMMAND_NAMES: &[&str] = &[
     "annex",
     "battles",
     "disband",
+    "eval",
     "hash",
     "info",
     "move",
@@ -81,6 +87,7 @@ const COMMAND_NAMES: &[&str] = &[
     "setowner",
     "setparent",
     "setstrength",
+    "setvar",
     "spawn",
     "stop",
     "units",
@@ -117,6 +124,8 @@ fn canonical_command(name: &str) -> Option<&'static str> {
         "recruit" => Some("recruit"),
         "realms" => Some("realms"),
         "ai" | "setai" | "set_ai" => Some("ai"),
+        "eval" => Some("eval"),
+        "setvar" | "set_var" => Some("setvar"),
         _ => None,
     }
 }
@@ -184,6 +193,8 @@ pub fn help_text() -> &'static str {
      \x20 setparent KYU WJP\n\
      \x20 war EJP WJP\n\
      \x20 move 1 24\n\
+     \x20 eval @EJP: realm.strength / max(realm.land_count, 1)\n\
+     \x20 setvar realm.morale EJP realm.morale + 0.1\n\
      \x20 path 1 47"
 }
 
@@ -275,6 +286,18 @@ fn unit_arg(command: &str, args: &[&str], world: &World) -> Result<UnitId, Parse
 
 fn province_id_arg(command: &str, args: &[&str], world: &World) -> Result<ProvinceId, ParseError> {
     province_arg(command, args, 0, "province_id", world)
+}
+
+/// 先頭から `n` 語を飛ばした残り (式の中の空白をそのまま残す)。
+fn rest_after(input: &str, n: usize) -> &str {
+    let mut rest = input.trim_start();
+    for _ in 0..n {
+        rest = match rest.find(char::is_whitespace) {
+            Some(i) => rest[i..].trim_start(),
+            None => "",
+        };
+    }
+    rest.trim()
 }
 
 /// 1 行の入力をパースする。コア側コマンド以外は `UnknownCommand` (app 側コマンドは呼び出し側が先に処理する)。
@@ -443,6 +466,57 @@ pub fn parse_console_line(world: &World, input: &str) -> Result<ConsoleAction, P
                 }
             };
             Ok(ConsoleAction::Sim(SimCommand::SetRealmAi { realm, enabled }))
+        }
+        "eval" => {
+            let rest = rest_after(input, 1);
+            let (realm, expr) = match rest.split_once(char::is_whitespace) {
+                Some((head, tail)) if head.starts_with('@') && head.ends_with(':') => {
+                    let tag = &head[1..head.len() - 1];
+                    let id = world
+                        .realm_by_tag(tag)
+                        .filter(|r| r.0 != 0)
+                        .ok_or_else(|| ParseError::UnknownRealmTag(tag.to_string()))?;
+                    (Some(id), tail.trim())
+                }
+                _ => (None, rest),
+            };
+            if expr.is_empty() {
+                return Err(ParseError::MissingArgument {
+                    command: command.to_string(),
+                    argument: "expr",
+                });
+            }
+            Ok(ConsoleAction::Query(Query::Eval {
+                realm,
+                expr: expr.to_string(),
+            }))
+        }
+        "setvar" => {
+            let variable = arg(command, &args, 0, "variable")?.to_string();
+            let target_text = arg(command, &args, 1, "target")?;
+            let value = rest_after(input, 3);
+            if value.is_empty() {
+                return Err(ParseError::MissingArgument {
+                    command: command.to_string(),
+                    argument: "expr",
+                });
+            }
+            let target = if target_text == "-" {
+                None
+            } else if let Ok(n) = target_text.parse::<u32>() {
+                Some(n)
+            } else {
+                let id = world
+                    .realm_by_tag(target_text)
+                    .filter(|r| r.0 != 0)
+                    .ok_or_else(|| ParseError::UnknownRealmTag(target_text.to_string()))?;
+                Some(u32::from(id.0))
+            };
+            Ok(ConsoleAction::Sim(SimCommand::SetVariable {
+                variable,
+                target,
+                value: value.to_string(),
+            }))
         }
         "setstrength" => {
             expect_max(command, &args, 2)?;
@@ -694,14 +768,14 @@ mod tests {
         assert_eq!(
             autocomplete_candidates(&w, ""),
             vec![
-                "adj", "ai", "annex", "battles", "disband", "hash", "info", "move", "path", "peace",
-                "realms", "recruit", "setcontroller", "setowner", "setparent", "setstrength",
-                "spawn", "stop", "units", "war"
+                "adj", "ai", "annex", "battles", "disband", "eval", "hash", "info", "move", "path",
+                "peace", "realms", "recruit", "setcontroller", "setowner", "setparent",
+                "setstrength", "setvar", "spawn", "stop", "units", "war"
             ]
         );
         assert_eq!(
             autocomplete_candidates(&w, "se"),
-            vec!["setcontroller", "setowner", "setparent", "setstrength"]
+            vec!["setcontroller", "setowner", "setparent", "setstrength", "setvar"]
         );
         assert_eq!(
             autocomplete_candidates(&w, "set_owner 1 b"),

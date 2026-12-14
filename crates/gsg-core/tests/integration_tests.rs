@@ -607,6 +607,7 @@ fn autocomplete_first_token_offers_canonical_commands_only() {
         "annex",
         "battles",
         "disband",
+        "eval",
         "hash",
         "info",
         "move",
@@ -618,6 +619,7 @@ fn autocomplete_first_token_offers_canonical_commands_only() {
         "setowner",
         "setparent",
         "setstrength",
+        "setvar",
         "spawn",
         "stop",
         "units",
@@ -627,7 +629,7 @@ fn autocomplete_first_token_offers_canonical_commands_only() {
     assert_eq!(autocomplete_candidates(&world, "   "), all);
     assert_eq!(
         autocomplete_candidates(&world, "se"),
-        vec!["setcontroller", "setowner", "setparent", "setstrength"]
+        vec!["setcontroller", "setowner", "setparent", "setstrength", "setvar"]
     );
     assert_eq!(
         autocomplete_candidates(&world, "setc"),
@@ -635,7 +637,7 @@ fn autocomplete_first_token_offers_canonical_commands_only() {
     );
     assert_eq!(
         autocomplete_candidates(&world, "s"),
-        vec!["setcontroller", "setowner", "setparent", "setstrength", "spawn", "stop"]
+        vec!["setcontroller", "setowner", "setparent", "setstrength", "setvar", "spawn", "stop"]
     );
     assert_eq!(autocomplete_candidates(&world, "m"), vec!["move"]);
     assert!(autocomplete_candidates(&world, "zzz").is_empty());

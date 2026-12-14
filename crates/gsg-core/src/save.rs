@@ -38,7 +38,8 @@
 //!   "match_outcome": null,
 //!   "ai_realms": [2, 3],
 //!   "ai_orders": [{ "unit": 4, "target": 27, "attack": true, "battle": null }],
-//!   "eliminated_realms": [4]
+//!   "eliminated_realms": [4],
+//!   "variables": [{ "variable": "realm.morale", "target": 1, "value": { "fixed": "1.2" } }]
 //! }
 //! ```
 //!
@@ -49,7 +50,11 @@
 //! v1 → v2 (M4a Step 3): realms[].stockpile と match_outcome を追加
 //! v2 → v3 (M4a Step 4): ai_realms と ai_orders を追加
 //! v3 → v4 (M4a Step 7): eliminated_realms を追加
+//! v4 → v5 (M4b-1): variables (カスタム変数のうち既定値と違う値) を追加
 //! ```
+//!
+//! `variables` の値は型の名前をキーにした 1 要素のオブジェクト (`{"fixed": "1.5"}`・`{"bool": true}`・
+//! `{"token": "war"}`・`{"realm": 2}` など)。Token は名前で持つので、`tokens` の宣言順を変えても読める。
 
 use std::collections::BTreeSet;
 
@@ -65,12 +70,14 @@ use crate::types::{
     Battle, BattleId, MatchOutcome, Movement, ProvinceId, ProvinceKind, RealmId, StateId, Unit,
     UnitId,
 };
+use crate::script::Value;
 use crate::world::World;
 
 /// 現行のセーブ形式。
 /// v1: M4a Step 1。v2: M4a Step 3 (`realms[].stockpile` と `match_outcome`)。
 /// v3: M4a Step 4 (`ai_realms` と `ai_orders`)。v4: M4a Step 7 (`eliminated_realms`)。
-pub const SAVE_FORMAT_VERSION: u32 = 4;
+/// v5: M4b-1 (`variables`)。
+pub const SAVE_FORMAT_VERSION: u32 = 5;
 
 /// `[u64; 4]` (PRNG の状態語) を `"0x..."` 文字列 4 個の配列で (de)serialize する serde 補助。
 mod hex_u64_array4 {
@@ -212,6 +219,32 @@ pub struct WorldSave {
     pub ai_orders: Vec<SavedAiOrder>,
     /// `RealmEliminated` を出し済みの陣営 (ID 昇順)。
     pub eliminated_realms: Vec<RealmId>,
+    /// カスタム変数のうち既定値と違う値 (`(変数の宣言順, 持ち主)` 昇順)。
+    pub variables: Vec<SavedVariable>,
+}
+
+/// セーブのカスタム変数 1 件。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedVariable {
+    /// 完全な名前 (`realm.morale`)。
+    pub variable: String,
+    /// 持ち主の ID (global は `null`)。
+    pub target: Option<u32>,
+    pub value: SavedValue,
+}
+
+/// セーブの値 (Token は名前で持つ)。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedValue {
+    Fixed(Fixed),
+    Bool(bool),
+    Token(String),
+    Realm(RealmId),
+    Province(ProvinceId),
+    State(StateId),
+    Unit(UnitId),
 }
 
 /// [`World::apply_save`] の失敗。どの失敗でも `World` は変更されない。
@@ -332,6 +365,25 @@ impl World {
                 })
                 .collect(),
             eliminated_realms: self.eliminated_realms.iter().copied().collect(),
+            variables: self
+                .variables
+                .iter()
+                .map(|(&(var, key), &value)| SavedVariable {
+                    variable: self.script.vars[var as usize].name.clone(),
+                    target: key.id(),
+                    value: match value {
+                        Value::Fixed(v) => SavedValue::Fixed(v),
+                        Value::Bool(b) => SavedValue::Bool(b),
+                        Value::Token(t) => SavedValue::Token(
+                            self.script.token_name(t).unwrap_or_default().to_string(),
+                        ),
+                        Value::Realm(r) => SavedValue::Realm(r),
+                        Value::Province(p) => SavedValue::Province(p),
+                        Value::State(s) => SavedValue::State(s),
+                        Value::Unit(u) => SavedValue::Unit(u),
+                    },
+                })
+                .collect(),
         }
     }
 
@@ -563,6 +615,47 @@ impl World {
             eliminated.insert(r);
         }
         self.eliminated_realms = eliminated;
+
+        // カスタム変数。名前・持ち主・型・範囲を検査する (既定値と同じ値は持たない)。
+        let mut variables = std::collections::BTreeMap::new();
+        for (i, sv) in save.variables.iter().enumerate() {
+            let (var, key) = self
+                .resolve_variable_target(&sv.variable, sv.target)
+                .map_err(|e| format!("variables[{i}]: {e}"))?;
+            let decl = &self.script.vars[var as usize];
+            let value = match &sv.value {
+                SavedValue::Fixed(v) => Value::Fixed(*v),
+                SavedValue::Bool(b) => Value::Bool(*b),
+                SavedValue::Token(name) => Value::Token(self.script.token_id(name).ok_or_else(|| {
+                    format!("variables[{i}]: Token `{name}` は宣言されていません")
+                })?),
+                SavedValue::Realm(r) => {
+                    if r.0 != 0 && !realm_ok(*r) {
+                        return invalid(format!("variables[{i}]: Realm {r} は不正です"));
+                    }
+                    Value::Realm(*r)
+                }
+                SavedValue::Province(p) => Value::Province(*p),
+                SavedValue::State(s) => Value::State(*s),
+                SavedValue::Unit(u) => Value::Unit(*u),
+            };
+            if value.ty() != decl.ty {
+                return invalid(format!(
+                    "variables[{i}]: `{}` は {} 型ですが、値は {} 型です",
+                    sv.variable,
+                    decl.ty,
+                    value.ty()
+                ));
+            }
+            crate::script::check_range(decl, value).map_err(|e| format!("variables[{i}]: {e}"))?;
+            if variables.insert((var, key), value).is_some() {
+                return invalid(format!("variables[{i}]: `{}` が重複しています", sv.variable));
+            }
+            if value == decl.default {
+                variables.remove(&(var, key));
+            }
+        }
+        self.variables = variables;
         Ok(())
     }
 

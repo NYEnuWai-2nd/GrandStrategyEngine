@@ -15,6 +15,7 @@
 //! - `economy`: 資源・収入・部隊編成・勝敗判定 ([`World::stockpile`] / [`World::match_outcome`])
 //! - [`replay`]: リプレイログ [`ReplayLog`] と再生・記録、動的状態ハッシュ [`World::state_hash`] の表示形式
 //! - [`save`]: セーブデータ [`WorldSave`] ([`World::to_save`] / [`World::apply_save`])
+//! - [`script`][]: 変数スキーマと式 (M4b-1。`data/variables.json`、[`World::eval_expr`])
 //! - [`ai`]: 決定論 NPC AI ([`ai::decide_daily`]。日次処理で [`World::ai_realms`] を評価する)
 
 pub mod adjacency;
@@ -32,6 +33,7 @@ pub mod replay;
 pub mod rng;
 pub mod save;
 pub mod scenario;
+pub mod script;
 pub mod types;
 mod units;
 pub mod world;
@@ -62,7 +64,7 @@ pub use replay::{
 pub use rng::SimRng;
 pub use save::{
     SaveError, SavedAiOrder, SavedBattle, SavedMovement, SavedProvince, SavedRealm, SavedState,
-    SavedUnit, WorldSave, SAVE_FORMAT_VERSION,
+    SavedUnit, SavedValue, SavedVariable, WorldSave, SAVE_FORMAT_VERSION,
 };
 pub use scenario::{
     Labels, Rules, Scenario, DEFAULT_AI_ATTACK_RATIO, DEFAULT_AI_WAR_STRENGTH_RATIO,

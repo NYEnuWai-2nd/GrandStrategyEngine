@@ -85,6 +85,15 @@ pub enum SimCommand {
         realm: RealmId,
         enabled: bool,
     },
+    /// M4b-1: カスタム変数 `variable` (`realm.morale` のような完全な名前) の値を、式 `value` の評価結果に
+    /// する。`target` は持ち主の ID (realm・province・state スコープ。global は `null`)。
+    /// `{"kind":"set_variable","variable":"realm.morale","target":2,"value":"realm.morale + 0.1"}`。
+    /// 式の中では持ち主が `realm` などに束縛される。未宣言・readonly・型・範囲の誤りはエラー。
+    SetVariable {
+        variable: String,
+        target: Option<u32>,
+        value: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,6 +179,17 @@ impl World {
             SimCommand::SetRealmAi { realm, enabled } => {
                 Self::wrap(self.cmd_set_realm_ai(realm, enabled))
             }
+            SimCommand::SetVariable {
+                variable,
+                target,
+                value,
+            } => self
+                .cmd_set_variable(&variable, target, &value)
+                .map(|message| CommandResult {
+                    events: Vec::new(),
+                    message,
+                })
+                .map_err(CommandError::Script),
         }
     }
 

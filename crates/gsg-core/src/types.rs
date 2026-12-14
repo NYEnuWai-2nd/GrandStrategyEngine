@@ -556,6 +556,8 @@ pub enum LoadError {
         value: Fixed,
         expected: &'static str,
     },
+    #[error("`{file}`: 変数と式の定義に誤りがあります / invalid variables and formulas ({} 件):\n{}", .errors.len(), .errors.join("\n"))]
+    Script { file: String, errors: Vec<String> },
 }
 
 /// コマンド適用エラー。
@@ -612,6 +614,9 @@ pub enum CommandError {
     BattleInProgress(ProvinceId),
     #[error("国 {realm} の資源が足りません (必要 {need} / 保有 {have}) / insufficient stockpile")]
     InsufficientStockpile { realm: RealmId, need: Fixed, have: Fixed },
+    /// M4b-1: 変数への代入の誤り (未宣言・readonly・型・範囲・式の誤り)。
+    #[error("{0}")]
+    Script(String),
 }
 
 /// コンソール入力のパースエラー。

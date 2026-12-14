@@ -290,6 +290,14 @@ impl Console {
                 self.push(LogKind::Info, realm_lines(world).join("\n"));
                 SubmitOutcome::default()
             }
+            Ok(ConsoleInput::Query(Query::Eval { realm, expr })) => {
+                let bindings = realm.map(gsg_core::script::Bindings::realm).unwrap_or_default();
+                match world.eval_expr(&expr, bindings) {
+                    Ok(v) => self.push(LogKind::Info, format!("{expr} = {}", world.format_value(v))),
+                    Err(e) => self.push(LogKind::Error, e.to_string()),
+                }
+                SubmitOutcome::default()
+            }
             Ok(ConsoleInput::Sim(cmd)) => match world.apply_command(cmd) {
                 Ok(result) => {
                     self.push(LogKind::Success, result.message);
