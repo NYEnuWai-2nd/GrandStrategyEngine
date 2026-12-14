@@ -12,3 +12,4 @@ gsg-core = { path = "../gsg-core" }
 # 直接依存しないことでバージョン衝突をゼロにする。
 eframe = "0.38.0"
 bytemuck = { version = "1", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png"] }

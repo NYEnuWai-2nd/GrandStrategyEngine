@@ -296,9 +296,16 @@ pub fn elapsed_days(world: &World, outcome: &MatchOutcome) -> u64 {
     clock.total_days()
 }
 
-pub fn end_screen(ctx: &egui::Context, world: &World, outcome: &MatchOutcome, player: Option<RealmId>) -> Vec<EndAction> {
+fn render_end_modal(
+    ctx: &egui::Context,
+    world: &World,
+    headline: &str,
+    fill: Color32,
+    fg: Color32,
+    subtitle: &str,
+    days: u64,
+) -> Vec<EndAction> {
     let mut actions = Vec::new();
-    let (headline, fill, fg) = end_headline(world, outcome, player);
     let rows = standings(world);
     panel(
         ctx,
@@ -318,17 +325,12 @@ pub fn end_screen(ctx: &egui::Context, world: &World, outcome: &MatchOutcome, pl
                 &theme::display(),
                 fg,
             );
-            let winner = outcome.winner.and_then(|w| world.realm(w)).map(|r| r.name.as_str());
-            let sub = match winner {
-                Some(name) => format!("{}の勝利 — {}", name, reason_text(outcome.reason)),
-                None => reason_text(outcome.reason).to_string(),
-            };
-            widgets::paint_text_right(ui.painter(), rect, rect.right() - theme::SPACE_MD, &sub, &theme::small(), fg);
+            widgets::paint_text_right(ui.painter(), rect, rect.right() - theme::SPACE_MD, subtitle, &theme::small(), fg);
             let info = widgets::full_width_rect(ui, theme::BAR_H);
             ui.painter().rect_filled(info, CornerRadius::ZERO, theme::SURFACE_BG);
             widgets::paint_edges(ui.painter(), info, [false, false, true, false], theme::BORDER);
             widgets::paint_text_left(ui.painter(), info, info.left() + theme::SPACE_MD, "経過日数", &theme::small(), theme::TEXT_SECONDARY);
-            widgets::paint_text_right(ui.painter(), info, info.right() - theme::SPACE_MD, &format!("{} 日", elapsed_days(world, outcome)), &theme::mono(), theme::TEXT_PRIMARY);
+            widgets::paint_text_right(ui.painter(), info, info.right() - theme::SPACE_MD, &format!("{days} 日"), &theme::mono(), theme::TEXT_PRIMARY);
             scrolled_standings(ui, |ui| standings_table(ui, world, &rows, None, false));
             let foot = widgets::full_width_rect(ui, theme::MODAL_BTN_H + 2.0 * theme::SPACE_SM);
             ui.painter().rect_filled(foot, CornerRadius::ZERO, theme::SURFACE_BG);
@@ -352,6 +354,32 @@ pub fn end_screen(ctx: &egui::Context, world: &World, outcome: &MatchOutcome, pl
     actions
 }
 
+pub fn end_screen(ctx: &egui::Context, world: &World, outcome: &MatchOutcome, player: Option<RealmId>) -> Vec<EndAction> {
+    let (headline, fill, fg) = end_headline(world, outcome, player);
+    let winner = outcome.winner.and_then(|w| world.realm(w)).map(|r| r.name.as_str());
+    let sub = match winner {
+        Some(name) => format!("{}の勝利 — {}", name, reason_text(outcome.reason)),
+        None => reason_text(outcome.reason).to_string(),
+    };
+    render_end_modal(ctx, world, headline, fill, fg, &sub, elapsed_days(world, outcome))
+}
+
+pub fn defeat_screen(ctx: &egui::Context, world: &World, player: Option<RealmId>) -> Vec<EndAction> {
+    let sub = match player.and_then(|p| world.realm(p)) {
+        Some(r) => format!("{} — すべての領土と部隊を失いました", r.name),
+        None => "すべての領土と部隊を失いました".to_string(),
+    };
+    render_end_modal(
+        ctx,
+        world,
+        "敗北",
+        theme::DANGER_BG,
+        theme::DANGER_FG,
+        &sub,
+        world.clock().total_days(),
+    )
+}
+
 // ---------------------------------------------------------------------------
 // メニュー
 // ---------------------------------------------------------------------------
@@ -366,6 +394,7 @@ pub enum MenuAction {
     /// 「ゲームを終了」(確認ダイアログを経由する)。
     Quit,
     SetUiScale(UiScale),
+    ToggleAutoPause,
     /// 開発者モード中だけ表示する「開発者モードを終了」。
     ToggleDevMode,
     Close,
@@ -380,6 +409,7 @@ pub struct MenuCtx<'a> {
     pub saves: &'a [SaveEntry],
     pub has_quicksave: bool,
     pub ui_scale: UiScale,
+    pub auto_pause: bool,
     pub top_offset: f32,
 }
 
@@ -494,6 +524,10 @@ pub fn menu(ctx: &egui::Context, c: &MenuCtx<'_>) -> Vec<MenuAction> {
                     actions.push(MenuAction::SetUiScale(s));
                 }
                 menu_section(ui, "対局");
+                let ap_hint = if c.auto_pause { "オン" } else { "オフ" };
+                if menu_row(ui, "auto_pause", "重要イベントで自動一時停止", ap_hint, true, false) {
+                    actions.push(MenuAction::ToggleAutoPause);
+                }
                 if menu_row(ui, "restart", "最初からやり直す", "", true, false) {
                     actions.push(MenuAction::Restart);
                 }

@@ -708,7 +708,7 @@ mod tests {
         let g = AdjacencyGraph::build(4, 10, 1, true, false, &grid, &[]).unwrap();
         // P1 の重心は継ぎ目 (u≈0.0 / 1.0) 付近。0.5 には飛ばない。
         let u = g.centroids[1][0];
-        assert!(u < 0.05 || u > 0.95, "u = {u}");
+        assert!(!(0.05..=0.95).contains(&u), "u = {u}");
         assert!((0.0..1.0).contains(&u));
         // 継ぎ目を跨いだ隣接: x=9 と x=0 は同一 P1 なので、P1-P3 (x=0/x=1) のみ。
         assert_eq!(nb(&g, 1), vec![3]);

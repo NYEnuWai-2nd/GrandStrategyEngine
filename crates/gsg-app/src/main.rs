@@ -17,10 +17,13 @@ mod flow_tests;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use gsg_core::{MapMode, PathResult, Pathfinder, ProvinceId, RealmId, SimCommand, TickUnit, UnitId, World};
+use gsg_core::{
+    Fixed, MapMode, PathResult, Pathfinder, ProvinceId, ProvinceKind, RealmId, SimCommand, TickUnit, UnitId, World,
+};
 
 use app_command::{AppCommand, DEFAULT_SPEED, MAX_SPEED, MIN_SPEED};
 use camera::Camera2D;
@@ -196,8 +199,9 @@ fn parse_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 
 /// アセットディレクトリを探索する。
 ///
-/// 優先順: CLI `--assets` → `<cwd>/assets` → `<cwd>/../../assets` (crates/gsg-app から実行時)
-/// → 実行ファイルの祖先ディレクトリの `assets`。
+/// 優先順: CLI `--assets` → `<cwd>/assets/prototype` → `<cwd>/assets`
+/// → `<cwd>/../../assets/prototype` → `<cwd>/../../assets` (crates/gsg-app から実行時)
+/// → 実行ファイルの祖先ディレクトリの `assets/prototype` → `assets`。
 fn find_assets_dir(cli: Option<&Path>, cwd: &Path, exe: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(dir) = cli {
         return if looks_like_assets_dir(dir) {
@@ -209,9 +213,17 @@ fn find_assets_dir(cli: Option<&Path>, cwd: &Path, exe: Option<&Path>) -> Result
             ))
         };
     }
-    let mut candidates = vec![cwd.join("assets"), cwd.join("..").join("..").join("assets")];
+    let mut candidates = Vec::new();
+    let mut push_root = |root: PathBuf| {
+        candidates.push(root.join("assets").join("prototype"));
+        candidates.push(root.join("assets"));
+    };
+    push_root(cwd.to_path_buf());
+    push_root(cwd.join("..").join(".."));
     if let Some(exe) = exe {
-        candidates.extend(exe.ancestors().skip(1).take(5).map(|d| d.join("assets")));
+        for d in exe.ancestors().skip(1).take(5) {
+            push_root(d.to_path_buf());
+        }
     }
     candidates
         .iter()
@@ -313,13 +325,37 @@ fn event_note(world: &World, e: &gsg_core::WorldEvent, mode: UiMode) -> Option<S
 }
 
 /// プレイヤーモードの移動命令エラー通知 (内部 ID や英文を含むコアのメッセージは使わない)。
-fn player_move_error_text(world: &World, e: &gsg_core::CommandError, to: ProvinceId) -> String {
+fn player_move_error_text(
+    world: &World,
+    unit_owner: Option<RealmId>,
+    e: &gsg_core::CommandError,
+    to: ProvinceId,
+) -> String {
     use gsg_core::CommandError;
+    let place = ui::province_display(world, to, UiMode::Player);
     match e {
+        CommandError::ReservedProvince => "海域へは移動できません".to_string(),
+        CommandError::UnknownProvince(_) => "そこへは移動できません".to_string(),
         CommandError::NoPath { .. } => {
-            format!("{}へは移動できません (経路がありません)", ui::province_display(world, to, UiMode::Player))
+            let Some(p) = world.province(to) else {
+                return "そこへは移動できません".to_string();
+            };
+            if p.kind.is_water() {
+                format!("{place}は海域のため移動できません")
+            } else if p.kind == ProvinceKind::Impassable {
+                format!("{place}は通行不可のため移動できません")
+            } else if let Some(owner) = unit_owner.filter(|&r| !world.can_enter(r, to)) {
+                let holder = p.controller.unwrap_or_else(|| world.province_owner(to));
+                if holder.0 != 0 && !world.same_top_realm(owner, holder) && !world.at_war(owner, holder) {
+                    let top_name = ui::realm_display(world, world.top_realm(holder), UiMode::Player);
+                    format!("{top_name}とは交戦していないため{place}へ進入できません")
+                } else {
+                    format!("{place}へは進入できません")
+                }
+            } else {
+                format!("{place}へは移動できません（通行できる経路がありません）")
+            }
         }
-        CommandError::ReservedProvince | CommandError::UnknownProvince(_) => "そこへは移動できません".to_string(),
         _ => "移動を指示できませんでした".to_string(),
     }
 }
@@ -389,6 +425,8 @@ struct GsgApp {
     left_focus: LeftFocus,
     /// 左パネル優先側の判定に使う、直近フレームの (選択県, 選択ユニット)。
     left_seen: (ProvinceId, Vec<UnitId>),
+    /// 宣戦・戦闘開始・自領喪失時に自動一時停止するか。
+    auto_pause: bool,
     /// 「ゲームを終了」が承認された (`update_frame` が `ViewportCommand::Close` を送る)。
     quit_requested: bool,
 }
@@ -402,6 +440,8 @@ struct Startup {
     saves_dir: PathBuf,
     /// `--capture-dir <dir>`: 主要画面の PNG をそのフォルダへ書き出して終了する (レビュー用)。
     capture_dir: Option<PathBuf>,
+    /// キャプチャ中の失敗をプロセス終了コードへ伝える枠。
+    capture_error: Arc<Mutex<Option<String>>>,
 }
 
 impl GsgApp {
@@ -523,13 +563,14 @@ impl GsgApp {
             move_pick: false,
             player_units: BTreeSet::new(),
             saves_dir: startup.saves_dir,
-            capture: startup.capture_dir.map(capture::Capture::new),
+            capture: startup.capture_dir.map(|dir| capture::Capture::new(dir, startup.capture_error)),
             ui_scale: UiScale::default(),
             applied_ui_scale: Some(UiScale::default()),
             toast: None,
             toast_pending: None,
             left_focus: LeftFocus::default(),
             left_seen: (ProvinceId(0), Vec::new()),
+            auto_pause: true,
             quit_requested: false,
         };
         app.nation_choice = app.top_realms().first().copied();
@@ -769,14 +810,24 @@ impl GsgApp {
         }
     }
 
-    /// マーカーの左クリック: そのプロヴィンスのユニットを 1 つ選ぶ。選択中 (主) のユニットがそこにいれば次の ID へ
-    /// (末尾の次は先頭へ) 切り替える。複数選択はこの 1 つに絞られる。プロヴィンス選択は変えない。
-    fn click_unit_marker(&mut self, units: &[UnitId]) {
-        let next = match self.selection.primary().and_then(|s| units.iter().position(|&u| u == s)) {
-            Some(i) => units[(i + 1) % units.len()],
-            None => units[0],
-        };
-        self.selection.set_single(next);
+    /// マーカーの左クリック: そのプロヴィンスにいる命令可能な (なければ全員) ユニットをすべて選ぶ。
+    /// `additive` が真 (`Shift` / `Ctrl` 押下時) なら現在の選択へ追加する。プロヴィンス選択は変えない。
+    fn click_unit_marker(&mut self, units: &[UnitId], additive: bool) {
+        let own: Vec<UnitId> = units
+            .iter()
+            .copied()
+            .filter(|&u| self.can_command_unit(u))
+            .collect();
+        let chosen = if own.is_empty() { units.to_vec() } else { own };
+        if chosen.is_empty() {
+            return;
+        }
+        if additive {
+            self.selection.add_many(chosen);
+        } else {
+            self.selection.set_many(chosen);
+        }
+        self.move_pick = false;
     }
 
     /// 選択中のユニットすべてへ移動を命令する (右クリック・「移動先を選ぶ」後のタップ): ユニットごとに
@@ -804,19 +855,29 @@ impl GsgApp {
         for &unit in &commandable {
             match self.world.apply_command(SimCommand::MoveUnit { unit, to }) {
                 Ok(result) => {
-                    let eta = self
-                        .world
-                        .unit_eta_ticks(unit)
+                    let eta_ticks = self.world.unit_eta_ticks(unit);
+                    let dev_eta = eta_ticks
                         .map(|n| format!(" — 到着見込み あと {n} tick"))
                         .unwrap_or_default();
-                    let log_text = format!("{}{eta}", result.message);
+                    let player_eta = eta_ticks
+                        .map(|n| {
+                            format!(
+                                " — 到着見込み あと {}",
+                                ui::format_duration(n, self.world.clock().tick_unit)
+                            )
+                        })
+                        .unwrap_or_default();
+                    let log_text = format!("{}{dev_eta}", result.message);
                     self.console.push(LogKind::Success, log_text.clone());
                     if self.world.unit(unit).is_some_and(|u| u.movement.is_some()) {
                         started += 1;
                         last_ok_text = Some(if developer {
                             log_text
                         } else {
-                            format!("{}へ移動を開始しました{eta}", ui::province_display(&self.world, to, self.ui_mode))
+                            format!(
+                                "{}へ移動を開始しました{player_eta}",
+                                ui::province_display(&self.world, to, self.ui_mode)
+                            )
                         });
                     } else {
                         not_started += 1;
@@ -827,7 +888,12 @@ impl GsgApp {
                     let log_text = ui::error_chain(&e);
                     self.console.push(LogKind::Error, log_text.clone());
                     not_started += 1;
-                    first_error.get_or_insert(if developer { log_text } else { player_move_error_text(&self.world, &e, to) });
+                    let unit_owner = self.world.unit(unit).map(|u| u.owner);
+                    first_error.get_or_insert(if developer {
+                        log_text
+                    } else {
+                        player_move_error_text(&self.world, unit_owner, &e, to)
+                    });
                 }
             }
         }
@@ -936,6 +1002,47 @@ impl GsgApp {
         if reset {
             self.camera.reset();
         }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::H))
+            && self.selection.ids().len() >= 2
+        {
+            self.selection.select_half();
+            self.move_pick = false;
+        }
+    }
+
+    pub(crate) fn attack_preview_at(&self, prov: ProvinceId) -> Option<hud::AttackPreview> {
+        if prov.0 == 0 || self.world.province(prov).is_none_or(|p| p.kind != ProvinceKind::Land) {
+            return None;
+        }
+        let mut own_strength = Fixed::ZERO;
+        let mut attacker_side: Option<RealmId> = None;
+        for &id in self.selection.ids() {
+            if !self.can_command_unit(id) {
+                continue;
+            }
+            if let Some(u) = self.world.unit(id) {
+                own_strength += u.strength;
+                attacker_side.get_or_insert_with(|| self.world.top_realm(u.owner));
+            }
+        }
+        let attacker = attacker_side?;
+        if own_strength <= Fixed::ZERO {
+            return None;
+        }
+        let mut enemy_strength = Fixed::ZERO;
+        for u in self.world.units_at(prov) {
+            if self.world.at_war(attacker, u.owner) {
+                enemy_strength += u.strength;
+            }
+        }
+        if enemy_strength <= Fixed::ZERO {
+            return None;
+        }
+        Some(hud::AttackPreview {
+            own_strength,
+            enemy_strength,
+            defender_bonus: self.world.scenario().rules.defender_bonus(),
+        })
     }
 
     /// CentralPanel: マップ描画と、マップに対するポインタ操作。
@@ -1052,7 +1159,8 @@ impl GsgApp {
                         self.selection.clear();
                     } else if let Some(m) = ui::units::hit_marker(&markers, pos) {
                         let units = m.units.clone();
-                        self.click_unit_marker(&units);
+                        let additive = ctx.input(|i| i.modifiers.shift || i.modifiers.ctrl);
+                        self.click_unit_marker(&units, additive);
                     } else {
                         let uv = self.camera.screen_to_uv(pos, rect, map_size);
                         self.selected = self.world.pick_province_uv(uv[0], uv[1]);
@@ -1100,13 +1208,15 @@ impl GsgApp {
 
             self.paint_box_gesture(&ui.painter().with_clip_rect(rect));
 
-            if let Some(pos) = hover_pos.filter(|_| !modal) {
+            if let Some(pos) = hover_pos.filter(|_| !modal && self.capture.is_none()) {
                 if let Some(b) = ui::battles::hit_battle_badge(&battle_markers, pos) {
                     hud::battle_hover_tooltip(&ctx, &self.world, b.battle, pos, self.ui_mode);
                 } else if let Some(m) = ui::units::hit_marker(&markers, pos) {
-                    hud::unit_hover_tooltip(&ctx, &self.world, m, pos, self.ui_mode);
+                    let preview = self.attack_preview_at(m.province);
+                    hud::unit_hover_tooltip(&ctx, &self.world, m, pos, self.ui_mode, preview);
                 } else {
-                    hud::hover_tooltip(&ctx, &self.world, self.hovered, pos, self.ui_mode);
+                    let preview = self.attack_preview_at(self.hovered);
+                    hud::hover_tooltip(&ctx, &self.world, self.hovered, pos, self.ui_mode, preview);
                 }
             }
         });
@@ -1213,17 +1323,19 @@ impl eframe::App for GsgApp {
     }
 }
 
-fn main() -> eframe::Result {
+fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let exe = std::env::current_exe().ok();
     let assets = find_assets_dir(parse_assets_arg(&args).as_deref(), &cwd, exe.as_deref());
     let initial_selected = parse_select_arg(&args);
     let ui_mode = if parse_dev_arg(&args) { UiMode::Developer } else { UiMode::Player };
+    let capture_error = Arc::new(Mutex::new(None));
     let startup = Startup {
         player_tag: parse_flag_value(&args, "--player").map(str::to_owned),
         saves_dir: cwd.join("saves"),
         capture_dir: parse_flag_value(&args, "--capture-dir").map(PathBuf::from),
+        capture_error: Arc::clone(&capture_error),
     };
 
     let mut viewport = egui::ViewportBuilder::default()
@@ -1241,7 +1353,7 @@ fn main() -> eframe::Result {
         depth_buffer: 0,
         ..Default::default()
     };
-    eframe::run_native(
+    let run = eframe::run_native(
         "GrandStrategyEngine",
         options,
         Box::new(move |cc| {
@@ -1250,7 +1362,17 @@ fn main() -> eframe::Result {
             }
             Ok(Box::new(GsgApp::new(cc, assets, initial_selected, ui_mode, startup)))
         }),
-    )
+    );
+    if let Err(e) = run {
+        eprintln!("eframe error: {e}");
+        return std::process::ExitCode::FAILURE;
+    }
+    if let Ok(g) = capture_error.lock() {
+        if g.is_some() {
+            return std::process::ExitCode::FAILURE;
+        }
+    }
+    std::process::ExitCode::SUCCESS
 }
 
 #[cfg(test)]
@@ -1260,7 +1382,7 @@ pub(crate) mod tests {
     pub(crate) struct TestTempDir(pub(crate) PathBuf);
 
     impl TestTempDir {
-        fn new(name: &str) -> Self {
+        pub(crate) fn new(name: &str) -> Self {
             let path = std::env::temp_dir().join(format!("{name}_{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&path);
             Self(path)
@@ -1315,6 +1437,11 @@ pub(crate) mod tests {
         assert!(looks_like_assets_dir(&found));
         // ./assets からの発見
         assert_eq!(find_assets_dir(None, &root, None).unwrap(), root.join("assets"));
+        // prototype があれば prototype を優先し、明示 --assets では任意のフォルダを指定できる。
+        std::fs::create_dir_all(root.join("assets").join("prototype").join("data")).unwrap();
+        std::fs::write(root.join("assets").join("prototype").join("data").join("realms.json"), "[]").unwrap();
+        assert_eq!(find_assets_dir(None, &root, None).unwrap(), root.join("assets").join("prototype"));
+        assert_eq!(find_assets_dir(None, &nested, None).unwrap(), nested.join("..").join("..").join("assets").join("prototype"));
         // CLI 指定が最優先、無効なら明示エラー
         assert_eq!(
             find_assets_dir(Some(&root.join("assets")), &nested, None).unwrap(),
@@ -1376,6 +1503,7 @@ pub(crate) mod tests {
             toast_pending: None,
             left_focus: LeftFocus::default(),
             left_seen: (ProvinceId(0), Vec::new()),
+            auto_pause: true,
             quit_requested: false,
         }
     }
@@ -2155,23 +2283,26 @@ pub(crate) mod tests {
         run_frame(&ctx, &mut app, vec![]);
         run_frame(&ctx, &mut app, vec![]);
 
-        // マーカーの左クリックで選択、同じマーカーで同じプロヴィンスの次のユニットへ (末尾の次は先頭)。
+        // マーカーの左クリックでその場の自陣営ユニット全員を選択。同じマーカーを押し直しても全員選択を維持し、
+        // 軍パネル行のタップ (`NarrowTo`) で 1 部隊へ絞れる。
         let p23 = screen_of(&app, 23);
-        for expected in [1, 9, 1] {
-            click_at(&ctx, &mut app, p23, egui::PointerButton::Primary);
-            assert_eq!(app.selection.primary(), Some(UnitId(expected)));
-        }
+        click_at(&ctx, &mut app, p23, egui::PointerButton::Primary);
+        assert_eq!(app.selection.ids(), [UnitId(1), UnitId(9)]);
+        click_at(&ctx, &mut app, p23, egui::PointerButton::Primary);
+        assert_eq!(app.selection.ids(), [UnitId(1), UnitId(9)]);
+        app.apply_inspector_actions(vec![crate::ui::hud::InspectorAction::NarrowTo(UnitId(1))]);
+        assert_eq!(app.selection.ids(), [UnitId(1)]);
         assert_eq!(app.selected, ProvinceId(13), "マーカークリックはプロヴィンス選択を変えない");
         assert!(ctx.memory(|m| m.area_rect(hud::army_panel_id())).is_some());
         assert!(ctx.memory(|m| m.area_rect(hud::province_panel_id())).is_some());
 
-        // 中立国 (戦争前の WJP) の領土へは経路が無い → HUD にエラー、World は無変更。
+        // 中立国 (戦争前の WJP) の領土へは交戦していないため進入不可 → HUD に理由を表示、World は無変更。
         let p24 = screen_of(&app, 24);
         let before = format!("{:?}", app.world);
         click_at(&ctx, &mut app, p24, egui::PointerButton::Secondary);
         assert_eq!(format!("{:?}", app.world), before);
         let toast = app.last_notice().cloned().expect("エラー通知");
-        assert!(toast.error, "{toast:?}");
+        assert!(toast.error && toast.text.contains("交戦していないため"), "{toast:?}");
         assert_eq!(app.console.last_log().unwrap().kind, LogKind::Error);
 
         // 宣戦後は右クリックで MoveUnit が送られる。
@@ -2476,12 +2607,15 @@ pub(crate) mod tests {
         assert!(!toast.text.contains("(27)"), "{toast:?}");
         assert!(app.console.last_log().unwrap().text.contains("ユニット 1"), "コンソールは内部 ID つきのまま");
 
-        // 経路なし (中立国の領土)。
+        // 非交戦国の領土 (交戦していないため進入できない理由を出す)。
         app.run_line("peace EJP WJP");
         app.order_selected_units_move(ProvinceId(27));
         let toast = app.last_notice().cloned().unwrap();
-        assert!(toast.error && toast.text.contains("大阪府へは移動できません"), "{toast:?}");
-        assert!(!toast.text.contains("ユニット 1") && !toast.text.contains("/ no path"), "{toast:?}");
+        assert!(toast.error && toast.text.contains("交戦していないため大阪府へ進入できません"), "{toast:?}");
+        assert!(
+            !toast.text.contains("ユニット 1") && !toast.text.contains("WJP") && !toast.text.contains("/ no path"),
+            "{toast:?}"
+        );
 
         // 戦闘の開始・決着通知。
         app.run_line("war EJP WJP");

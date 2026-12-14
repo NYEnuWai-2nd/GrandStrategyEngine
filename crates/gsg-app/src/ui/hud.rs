@@ -617,7 +617,7 @@ pub fn top_right_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudAct
                 }
                 ui.painter()
                     .line_segment([Pos2::new(r.right() - 0.5, r.top()), Pos2::new(r.right() - 0.5, r.bottom())], theme::DIVIDER_STROKE);
-                let icon = if state.paused { theme::Icon::Pause } else { theme::Icon::Play };
+                let icon = if state.paused { theme::Icon::Play } else { theme::Icon::Pause };
                 theme::paint_icon(ui.painter(), r, icon, look.fg);
                 if t.fired {
                     actions.push(HudAction::TogglePause);
@@ -686,14 +686,33 @@ pub fn top_right_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudAct
                     .line("現在のゲーム内日付と時刻です")
                     .hint("タップまたは Space で再生／一時停止");
                 let t = widgets::touch(ui, r, "tr_clock", tip, TouchKind::Action);
-                let look = widgets::cell_look(false, false, t.hovered || t.pressed);
+                let look = if state.paused {
+                    widgets::CellLook {
+                        fill: theme::HEADER_BG,
+                        stroke: theme::PANEL_STROKE,
+                        fg: theme::HEADER_FG,
+                    }
+                } else {
+                    widgets::cell_look(false, false, t.hovered || t.pressed)
+                };
                 ui.painter().rect_filled(r, CornerRadius::ZERO, look.fill);
+                if state.paused {
+                    let strip = Rect::from_min_size(r.min, Vec2::new(3.0, r.height()));
+                    ui.painter().rect_filled(strip, CornerRadius::ZERO, theme::DANGER);
+                    let icon_r = Rect::from_min_size(Pos2::new(r.left() + 5.0, r.top()), Vec2::new(18.0, r.height()));
+                    theme::paint_icon(ui.painter(), icon_r, theme::Icon::Pause, theme::HEADER_FG);
+                }
                 if t.hovered {
                     ui.painter().rect_stroke(r, CornerRadius::ZERO, look.stroke, StrokeKind::Inside);
                 }
                 ui.painter()
                     .line_segment([Pos2::new(r.right() - 0.5, r.top()), Pos2::new(r.right() - 0.5, r.bottom())], theme::DIVIDER_STROKE);
-                widgets::paint_text_center(ui.painter(), r, &state.datetime_text, &theme::mono(), theme::TEXT_PRIMARY);
+                let text_r = if state.paused {
+                    Rect::from_min_max(Pos2::new(r.left() + 20.0, r.top()), r.max)
+                } else {
+                    r
+                };
+                widgets::paint_text_center(ui.painter(), text_r, &state.datetime_text, &theme::mono(), look.fg);
                 if t.fired {
                     actions.push(HudAction::TogglePause);
                 }
@@ -1184,7 +1203,45 @@ fn unit_display_name(world: &World, id: UnitId, mode: UiMode) -> String {
     }
 }
 
-pub fn hover_tooltip(ctx: &egui::Context, world: &World, prov: ProvinceId, pointer: egui::Pos2, mode: UiMode) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttackPreview {
+    pub own_strength: Fixed,
+    pub enemy_strength: Fixed,
+    pub defender_bonus: Fixed,
+}
+
+fn paint_attack_preview(ui: &mut egui::Ui, preview: AttackPreview) {
+    let effective_def = preview.enemy_strength * preview.defender_bonus;
+    let pct = ((preview.defender_bonus.raw() - Fixed::ONE.raw()) * 100 / Fixed::SCALE).max(0);
+    let (verdict, color) = if preview.own_strength >= effective_def {
+        ("有利", theme::POSITIVE)
+    } else if preview.own_strength * Fixed::from_milli(1200) >= effective_def {
+        ("拮抗", theme::TEXT_PRIMARY)
+    } else {
+        ("不利", theme::DANGER)
+    };
+    ui.separator();
+    ui.label(RichText::new(format!("攻撃見通し: {verdict}")).strong().color(color));
+    ui.label(
+        RichText::new(format!(
+            "自軍選択 {} vs 敵実効 {} (兵力 {} / 防御 +{pct}%)",
+            format_fixed1(preview.own_strength),
+            format_fixed1(effective_def),
+            format_fixed1(preview.enemy_strength),
+        ))
+        .font(theme::small())
+        .color(theme::TEXT_SECONDARY),
+    );
+}
+
+pub fn hover_tooltip(
+    ctx: &egui::Context,
+    world: &World,
+    prov: ProvinceId,
+    pointer: egui::Pos2,
+    mode: UiMode,
+    preview: Option<AttackPreview>,
+) {
     if prov.0 == 0 {
         return;
     }
@@ -1251,6 +1308,9 @@ pub fn hover_tooltip(ctx: &egui::Context, world: &World, prov: ProvinceId, point
                         }
                     }
                 }
+                if let Some(ap) = preview {
+                    paint_attack_preview(ui, ap);
+                }
             });
         });
 }
@@ -1262,6 +1322,7 @@ pub fn unit_hover_tooltip(
     marker: &units::UnitMarker,
     pointer: egui::Pos2,
     mode: UiMode,
+    preview: Option<AttackPreview>,
 ) {
     if marker.units.is_empty() {
         return;
@@ -1297,6 +1358,9 @@ pub fn unit_hover_tooltip(
                             .font(theme::small())
                             .color(theme::TEXT_SECONDARY),
                     );
+                }
+                if let Some(ap) = preview {
+                    paint_attack_preview(ui, ap);
                 }
             });
         });
@@ -1456,6 +1520,9 @@ pub enum InspectorAction {
     StopUnit(UnitId),
     StopSelected,
     NarrowTo(UnitId),
+    SelectAllUnits(Vec<UnitId>),
+    SelectHalf,
+    ToggleUnit(UnitId),
     SelectProvinceUnits(ProvinceId),
 }
 
@@ -1552,7 +1619,7 @@ fn army_row_tip(world: &World, c: &InspectorCtx<'_>, id: UnitId, name: &str) -> 
             theme::DANGER,
         );
     }
-    tip.hint("タップでこの部隊だけを選択")
+    tip.hint("タップでこの部隊だけを選択（Ctrl/Shift で複数切替）")
 }
 
 fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, province_below: bool) -> Vec<InspectorAction> {
@@ -1565,11 +1632,15 @@ fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, provin
 
     let active_battle: Option<&Battle> =
         selected.iter().find_map(|&id| world.attacking_battle(id).or_else(|| world.defending_battle(id)));
+    let show_sel_bar = list_units.len() > 1;
     let has_buttons = !c.commandable.is_empty() || !selected.is_empty();
 
     // 軍リストの最大行数: 画面高から県パネル・固定部分を引く (圧縮時は 3 行)。
     let row_step = theme::DIV_ROW_H + theme::SPACE_XS;
     let mut overhead = theme::WIN_HEAD_H + 2.0 * theme::PANEL_BORDER_WIDTH + 2.0 * theme::SPACE_XS;
+    if show_sel_bar {
+        overhead += theme::MIN_TOUCH + theme::SPACE_XS;
+    }
     if active_battle.is_some() {
         overhead += theme::COMBAT_STRIP_H + theme::SPACE_XS;
     }
@@ -1660,11 +1731,81 @@ fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, provin
                         painter.galley(widgets::snap_pos(Pos2::new(name_x, row.top() + 4.0)), g1, theme::TEXT_PRIMARY);
                         painter.galley(widgets::snap_pos(Pos2::new(name_x, row.top() + 24.0)), g2, theme::TEXT_SECONDARY);
                         if t.fired {
-                            actions.push(InspectorAction::NarrowTo(id));
+                            if ui.input(|i| i.modifiers.ctrl || i.modifiers.shift) {
+                                actions.push(InspectorAction::ToggleUnit(id));
+                            } else {
+                                actions.push(InspectorAction::NarrowTo(id));
+                            }
                         }
                     }
                 });
             });
+
+            // 選択切替バー (部隊が 2 つ以上のとき: 全員選択 / 半分選択)
+            if show_sel_bar {
+                let sel_margin = egui::Margin { left: 4, right: 4, top: 0, bottom: 4 };
+                egui::Frame::NONE.inner_margin(sel_margin).show(ui, |ui| {
+                    let total = ui.available_width();
+                    let half_w = ((total - theme::SPACE_XS) * 0.5).floor();
+                    let rem_w = total - theme::SPACE_XS - half_w;
+                    let y = ui.cursor().top();
+                    let x = ui.cursor().left();
+                    let all_r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(half_w, theme::MIN_TOUCH));
+                    let half_r = Rect::from_min_size(Pos2::new(all_r.right() + theme::SPACE_XS, y), Vec2::new(rem_w, theme::MIN_TOUCH));
+
+                    let all_enabled = selected.len() < list_units.len();
+                    let all_tip = HoiTooltip::new("全員選択")
+                        .summary(format!("表示中の {} 部隊をすべて選択します", list_units.len()), theme::TEXT_PRIMARY);
+                    if all_enabled {
+                        if widgets::label_button(ui, "army_sel_all", &atlas, all_r, None, "全員選択", false, false, all_tip) {
+                            actions.push(InspectorAction::SelectAllUnits(list_units.clone()));
+                        }
+                    } else {
+                        let r = widgets::snap_rect(all_r);
+                        let _ = widgets::touch(ui, r, "army_sel_all", all_tip, TouchKind::Reference);
+                        widgets::paint_cell(
+                            ui.painter(),
+                            r,
+                            widgets::CellLook {
+                                fill: theme::SURFACE_BG,
+                                stroke: theme::DIVIDER_STROKE,
+                                fg: theme::TEXT_SECONDARY,
+                            },
+                        );
+                        widgets::paint_text_center(ui.painter(), r, "全員選択", &theme::body(), theme::TEXT_SECONDARY);
+                    }
+
+                    let half_enabled = selected.len() >= 2;
+                    let half_tip = if half_enabled {
+                        HoiTooltip::new("半分選択")
+                            .summary(format!("選択中の {} 部隊から {} 部隊に絞ります", selected.len(), selected.len() / 2), theme::TEXT_PRIMARY)
+                            .hint("ショートカット: H")
+                    } else {
+                        HoiTooltip::new("半分選択")
+                            .summary("2 部隊以上選択すると半分に絞れます", theme::TEXT_SECONDARY)
+                            .hint("ショートカット: H")
+                    };
+                    if half_enabled {
+                        if widgets::label_button(ui, "army_sel_half", &atlas, half_r, None, "半分選択", false, false, half_tip) {
+                            actions.push(InspectorAction::SelectHalf);
+                        }
+                    } else {
+                        let r = widgets::snap_rect(half_r);
+                        let _ = widgets::touch(ui, r, "army_sel_half", half_tip, TouchKind::Reference);
+                        widgets::paint_cell(
+                            ui.painter(),
+                            r,
+                            widgets::CellLook {
+                                fill: theme::SURFACE_BG,
+                                stroke: theme::DIVIDER_STROKE,
+                                fg: theme::TEXT_SECONDARY,
+                            },
+                        );
+                        widgets::paint_text_center(ui.painter(), r, "半分選択", &theme::body(), theme::TEXT_SECONDARY);
+                    }
+                    ui.allocate_space(Vec2::new(total, theme::MIN_TOUCH));
+                });
+            }
 
             // 戦闘ストリップ (選択ユニットが交戦中のときのみ)
             if let Some(b) = active_battle {
@@ -2045,7 +2186,13 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                             actions.push(InspectorAction::SelectProvinceUnits(p.id));
                         }
                     } else {
-                        let value = format!("{garrison} 部隊");
+                        let total_str: Fixed = world.units_at(p.id).map(|u| u.strength).sum();
+                        let value = if garrison > 0 {
+                            let s = (total_str.raw() as f32 / Fixed::SCALE as f32).round();
+                            format!("{garrison} 部隊（兵力 {s:.0}）")
+                        } else {
+                            format!("{garrison} 部隊")
+                        };
                         let mut tip = HoiTooltip::new("駐留部隊数")
                             .icon(Picto::Helmet, theme::TEXT_PRIMARY)
                             .summary(value.clone(), theme::TEXT_PRIMARY)

@@ -36,6 +36,7 @@ impl UnitSelection {
         &self.ids
     }
 
+    #[cfg(test)]
     pub fn primary(&self) -> Option<UnitId> {
         self.primary
     }
@@ -78,6 +79,29 @@ impl UnitSelection {
     /// 条件を満たすものだけ残す (解散・リロードで消えたユニットを外すのに使う)。
     pub fn retain(&mut self, mut keep: impl FnMut(UnitId) -> bool) {
         self.ids.retain(|&id| keep(id));
+        self.fix_primary();
+    }
+
+    /// 選択中のユニットを半分 (切り捨て) に絞る。2 つ未満なら何もしないで `false`。
+    pub fn select_half(&mut self) -> bool {
+        if self.ids.len() < 2 {
+            return false;
+        }
+        let keep = self.ids.len() / 2;
+        self.ids.truncate(keep);
+        self.fix_primary();
+        true
+    }
+
+    /// 1 ユニットの選択をオン / オフする。
+    pub fn toggle(&mut self, id: UnitId) {
+        if self.contains(id) {
+            self.ids.retain(|&x| x != id);
+        } else {
+            self.ids.push(id);
+            self.ids.sort_unstable();
+            self.ids.dedup();
+        }
         self.fix_primary();
     }
 
@@ -257,6 +281,32 @@ mod tests {
         assert!(s.contains(UnitId(9)) && !s.contains(UnitId(1)));
         s.clear();
         assert!(s.is_empty());
+    }
+
+    #[test]
+    fn select_half_and_toggle_work_as_expected() {
+        let mut s = UnitSelection::default();
+        assert!(!s.select_half());
+        s.set_single(UnitId(1));
+        assert!(!s.select_half());
+        assert_eq!(s.ids(), [UnitId(1)]);
+
+        s.set_many([UnitId(1), UnitId(2), UnitId(3), UnitId(4), UnitId(5)]);
+        assert!(s.select_half());
+        assert_eq!(s.ids(), [UnitId(1), UnitId(2)]);
+        assert!(s.select_half());
+        assert_eq!(s.ids(), [UnitId(1)]);
+        assert!(!s.select_half());
+
+        s.set_many([UnitId(2), UnitId(3), UnitId(4)]);
+        assert!(s.select_half());
+        assert_eq!(s.ids(), [UnitId(2)]);
+
+        s.toggle(UnitId(5));
+        assert_eq!(s.ids(), [UnitId(2), UnitId(5)]);
+        s.toggle(UnitId(2));
+        assert_eq!(s.ids(), [UnitId(5)]);
+        assert_eq!(s.primary(), Some(UnitId(5)));
     }
 
     #[test]

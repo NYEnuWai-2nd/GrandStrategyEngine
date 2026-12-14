@@ -22,7 +22,7 @@
 //!    総兵力 > 0) のものがあれば、総兵力が最も小さい相手 (同じなら ID の小さい方) に `DeclareWar`。
 //!    この日の部隊運用は、宣戦した相手を敵として判断する (コマンドは宣戦を先に適用する)。講和はしない。
 //! 2. **編成**: 資源が `recruit_cost + rules.ai_reserve_stockpile` 以上で、自陣営の総兵力が目標
-//!    ([`army_goal`]: `min(前線の土地の数 × 兵力上限 × 3, max(前線の土地の数 × 兵力上限,
+//!    ([`army_goal`]: `min(max(前線 × 兵力上限 × 3, 自領土数 × 兵力上限), max(前線 × 兵力上限,
 //!    敵の総兵力 × ai_attack_ratio))`。戦線が無ければ敵の代わりに、宣戦できるとき隣接する最も弱い
 //!    陣営の総兵力 × `ai_war_strength_ratio`) 未満なら 1 日 1 部隊まで、編成できて (所有かつ支配、
 //!    `rules.recruit_in_occupied` なら占領地も) 安全 (その場と隣接地に敵ユニットがいない) な土地から、
@@ -558,7 +558,7 @@ fn choose_recruit_site(
         .copied()
         .filter(|&p| graph.neighbors(p).iter().any(|e| foreign(e.to)))
         .collect();
-    if ctx.day.side_strength(world, side) >= army_goal(ctx, fronts.len()) {
+    if ctx.day.side_strength(world, side) >= army_goal(ctx, fronts.len(), own.len()) {
         return None; // 必要な兵力は揃っている (際限なく編成しない)
     }
     let own_side = |p: ProvinceId| ctx.day.side_of(p) == side;
@@ -589,16 +589,20 @@ fn choose_recruit_site(
     found.or_else(|| own.iter().copied().find(|&p| scratch.get(p).is_none() && eligible(p)))
 }
 
-/// 編成をやめる自陣営の総兵力 (モジュール説明の 2.)。`front_len` は前線の自陣営の土地の数。
+/// 編成をやめる自陣営の総兵力 (モジュール説明の 2.)。`front_len` は前線の自陣営の土地の数、
+/// `own_len` は自陣営が支配する陸プロヴィンス数。
 ///
 /// - 戦線あり: `max(前線 × 兵力上限, 敵陣営の総兵力 × ai_attack_ratio)` (攻め切るのに要る兵力)。
-/// - 戦線なし: `min(前線 × 兵力上限 × AI_MAX_STRENGTH_PER_FRONT, max(前線 × 兵力上限, 相手 × 比))`。
+/// - 戦線なし: `min(cap, max(前線 × 兵力上限, 相手 × 比))`。
+///   `cap` は `max(前線 × 兵力上限 × AI_MAX_STRENGTH_PER_FRONT, 自領土数 × 兵力上限)`。
+///   狭い海峡や細長い前線でも大国が領土規模に見合う兵力を貯めて宣戦できるようにし、
+///   同時に平時の AI どうしが際限なく増やし続けないよう領土・前線で頭打ちにする。
 ///   相手は宣戦できるとき隣接する最も弱い他陣営の総兵力 (比は `ai_war_strength_ratio`)、それ以外は 0。
-///   平時の AI どうしが互いの兵力を目標にして際限なく増やさないよう、前線の長さで頭打ちにする。
-fn army_goal(ctx: &Ctx<'_>, front_len: usize) -> Fixed {
+fn army_goal(ctx: &Ctx<'_>, front_len: usize, own_len: usize) -> Fixed {
     let (day, world) = (ctx.day, ctx.world);
     let rules = &world.scenario.rules;
-    let front = rules.unit_max_strength().mul_int(front_len as i64);
+    let max_str = rules.unit_max_strength();
+    let front = max_str.mul_int(front_len as i64);
     if ctx.has_front {
         let total: Fixed = ctx.enemies.iter().map(|&e| day.side_strength(world, e)).sum();
         return front.max(total * rules.ai_attack_ratio());
@@ -614,7 +618,10 @@ fn army_goal(ctx: &Ctx<'_>, front_len: usize) -> Fixed {
     } else {
         Fixed::ZERO
     };
-    front.max(opponent).min(front.mul_int(AI_MAX_STRENGTH_PER_FRONT))
+    let cap = front
+        .mul_int(AI_MAX_STRENGTH_PER_FRONT)
+        .max(max_str.mul_int(own_len as i64));
+    front.max(opponent).min(cap)
 }
 
 /// 部隊運用の目標。

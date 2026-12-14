@@ -14,7 +14,7 @@ use crate::fixed::Fixed;
 use crate::replay::{ReplayLog, ReplayRecorder};
 use crate::save::{SaveError, WorldSave};
 use crate::test_support::assert_save_load_trajectory_eq;
-use crate::types::{BattleId, CommandError, LoadError, RealmId, UnitId, WorldEvent};
+use crate::types::{BattleId, CommandError, LoadError, RealmId, StateId, UnitId, WorldEvent};
 use crate::units::tests::{apply, mv, p, spawn, war, write_strip, AAA, BBB, CCC, DDD};
 use crate::world::World;
 use crate::STATE_HASH_VERSION;
@@ -609,6 +609,26 @@ fn ai_stops_recruiting_once_its_army_meets_the_goal() {
         apply(&mut w, SimCommand::SetController { province: p(prov), realm: AAA });
     }
     assert_eq!(recruits(&w), 0);
+
+    // 狭い 1 県正面でも自領土が 6 県あれば、前線×3 (300) を超えて自領土数×兵力上限 (600) まで編成する。
+    let mut w = strip_with(&format!(r#"{rules}, "ai_declare_war": true"#), None);
+    apply(&mut w, SimCommand::SetOwner { state: StateId(2), realm: AAA });
+    for _ in 0..3 {
+        spawn(&mut w, AAA, 1);
+    }
+    for _ in 0..3 {
+        spawn(&mut w, CCC, 7);
+    }
+    // AAA: 領土 6, 前線 1 (P6), 現兵力 300, 相手 CCC: 300 × 1.5 = 450 -> 編成を続ける。
+    assert_eq!(recruits(&w), 1);
+    for _ in 0..3 {
+        spawn(&mut w, AAA, 1);
+    }
+    // 相手がさらに強くても (800 × 1.5 = 1200)、領土数上限 600 で頭打ち。
+    for _ in 0..5 {
+        spawn(&mut w, CCC, 7);
+    }
+    assert_eq!(recruits(&w), 0, "600 >= min(max(300, 600), 1200)");
 }
 
 #[test]

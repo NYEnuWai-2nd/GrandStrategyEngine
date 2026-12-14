@@ -423,8 +423,9 @@ fn looks_like_assets_dir(dir: &Path) -> bool {
 
 /// アセットディレクトリを探索する (`gsg-app` と同一の解決規則)。
 ///
-/// 優先順: CLI `--assets` → `<cwd>/assets` → `<cwd>/../../assets`
-/// → 実行ファイルの祖先ディレクトリの `assets`。
+/// 優先順: CLI `--assets` → `<cwd>/assets/prototype` → `<cwd>/assets` →
+/// `<cwd>/../../assets/prototype` → `<cwd>/../../assets`
+/// → 実行ファイルの祖先ディレクトリの `assets/prototype` → `assets`。
 pub fn find_assets_dir(
     cli: Option<&Path>,
     cwd: &Path,
@@ -440,9 +441,17 @@ pub fn find_assets_dir(
             ))
         };
     }
-    let mut candidates = vec![cwd.join("assets"), cwd.join("..").join("..").join("assets")];
+    let mut candidates = Vec::new();
+    let mut push_root = |root: PathBuf| {
+        candidates.push(root.join("assets").join("prototype"));
+        candidates.push(root.join("assets"));
+    };
+    push_root(cwd.to_path_buf());
+    push_root(cwd.join("..").join(".."));
     if let Some(exe) = exe {
-        candidates.extend(exe.ancestors().skip(1).take(5).map(|d| d.join("assets")));
+        for d in exe.ancestors().skip(1).take(5) {
+            push_root(d.to_path_buf());
+        }
     }
     candidates
         .iter()
@@ -690,6 +699,21 @@ mod tests {
 
         let found = find_assets_dir(None, &nested, None).unwrap();
         assert_eq!(found, nested.join("..").join("..").join("assets"));
+
+        std::fs::create_dir_all(root.join("assets").join("prototype").join("data")).unwrap();
+        std::fs::write(root.join("assets").join("prototype").join("data").join("realms.json"), "[]").unwrap();
+        assert_eq!(
+            find_assets_dir(None, root, None).unwrap(),
+            root.join("assets").join("prototype")
+        );
+        assert_eq!(
+            find_assets_dir(None, &nested, None).unwrap(),
+            nested.join("..").join("..").join("assets").join("prototype")
+        );
+        assert_eq!(
+            find_assets_dir(Some(&root.join("assets")), root, None).unwrap(),
+            root.join("assets")
+        );
 
         let missing = root.join("nonexistent");
         assert!(find_assets_dir(Some(&missing), root, None).is_err());

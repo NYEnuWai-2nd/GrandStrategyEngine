@@ -54,6 +54,8 @@ pub enum EndScreen {
     None,
     Shown,
     Dismissed,
+    PlayerDefeated,
+    PlayerDefeatedDismissed,
 }
 
 pub const NOTICE_CAP: usize = 64;
@@ -132,6 +134,39 @@ impl GsgApp {
         self.player_units.clear();
     }
 
+    /// プレイヤー陣営の全陸プロヴィンスを画面に収めるようカメラを寄せる。
+    pub(crate) fn focus_realm_camera(&mut self, realm: RealmId) {
+        let centroids = &self.world.adjacency().centroids;
+        let mut min_u = f32::INFINITY;
+        let mut max_u = f32::NEG_INFINITY;
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        for p in &self.world.provinces {
+            if p.id.0 == 0 || p.kind != ProvinceKind::Land {
+                continue;
+            }
+            let held = p
+                .controller
+                .is_some_and(|c| self.world.same_top_realm(realm, c));
+            if !held {
+                continue;
+            }
+            if let Some(&uv) = centroids.get(usize::from(p.id.0)) {
+                if uv[0].is_finite() && uv[1].is_finite() {
+                    min_u = min_u.min(uv[0]);
+                    max_u = max_u.max(uv[0]);
+                    min_v = min_v.min(uv[1]);
+                    max_v = max_v.max(uv[1]);
+                }
+            }
+        }
+        if min_u.is_finite() {
+            self.camera.center_on([(min_u + max_u) * 0.5, (min_v + max_v) * 0.5]);
+            let span = (max_u - min_u).max(max_v - min_v).max(0.15);
+            self.camera.zoom = (0.72 / span).clamp(1.5, 2.2);
+        }
+    }
+
     pub(crate) fn begin_match(&mut self, player: Option<RealmId>) {
         self.assign_player(player);
         self.phase = Phase::Playing;
@@ -141,6 +176,11 @@ impl GsgApp {
         self.army_panel_open = false;
         self.diplomacy_open = false;
         self.end_screen = EndScreen::None;
+        if let Some(side) = self.player {
+            self.focus_realm_camera(side);
+        } else {
+            self.camera.reset();
+        }
         let text = match self.player.and_then(|p| self.world.realm(p)) {
             Some(r) => format!("{}で対局を開始しました", r.name),
             None => "観戦を開始しました (全陣営を AI が担当します)".to_string(),
@@ -163,15 +203,41 @@ impl GsgApp {
 
     // ---- 終局 ----
 
+    /// プレイヤー陣営が領土も部隊もすべて失ったか (勝利条件が有効なシナリオのみ)。
+    pub(crate) fn is_player_eliminated(&self) -> bool {
+        let Some(p) = self.player else {
+            return false;
+        };
+        if self.phase != Phase::Playing || self.world.scenario().rules.victory_land_ratio.is_none() {
+            return false;
+        }
+        let land = self.world.side_land_counts().get(usize::from(p.0)).copied().unwrap_or(0);
+        if land > 0 {
+            return false;
+        }
+        !self.world.units().iter().any(|u| self.world.same_top_realm(p, u.owner))
+    }
+
     pub(crate) fn check_match_end(&mut self) {
-        if self.end_screen == EndScreen::None && self.world.match_outcome().is_some() {
-            self.end_screen = EndScreen::Shown;
+        if self.world.match_outcome().is_some() {
+            if !matches!(self.end_screen, EndScreen::Shown | EndScreen::Dismissed) {
+                self.end_screen = EndScreen::Shown;
+                self.tick_driver.paused = true;
+            }
+        } else if self.end_screen == EndScreen::None && self.is_player_eliminated() {
+            self.end_screen = EndScreen::PlayerDefeated;
             self.tick_driver.paused = true;
+            if let Some(p) = self.player {
+                let name = ui::realm_display(&self.world, p, self.ui_mode);
+                self.notify(format!("{name}はすべての領土と部隊を失い、敗北しました"), true);
+            }
         }
     }
 
     pub(crate) fn modal_active(&self) -> bool {
-        self.phase == Phase::NationSelect || self.end_screen == EndScreen::Shown || self.confirm.is_some()
+        self.phase == Phase::NationSelect
+            || matches!(self.end_screen, EndScreen::Shown | EndScreen::PlayerDefeated)
+            || self.confirm.is_some()
     }
 
     // ---- セーブ / ロード ----
@@ -231,8 +297,14 @@ impl GsgApp {
         self.phase = Phase::Playing;
         self.tick_driver.paused = true;
         self.player_units.clear();
-        self.end_screen = if self.world.match_outcome().is_some() { EndScreen::Dismissed } else { EndScreen::None };
         self.infer_player();
+        self.end_screen = if self.world.match_outcome().is_some() {
+            EndScreen::Dismissed
+        } else if self.is_player_eliminated() {
+            EndScreen::PlayerDefeatedDismissed
+        } else {
+            EndScreen::None
+        };
     }
 
     pub(crate) fn refresh_saves(&mut self) {
@@ -410,6 +482,32 @@ impl GsgApp {
 
     pub(crate) fn report_tick_events(&mut self, events: &[WorldEvent]) {
         for e in events {
+            if let WorldEvent::ProvinceControllerChanged {
+                province,
+                old_controller,
+                new_controller,
+            } = *e
+            {
+                if self.player.is_some()
+                    && self.is_player_side(old_controller)
+                    && !self.is_player_side(new_controller)
+                    && new_controller.0 != 0
+                {
+                    let dev_text = format!(
+                        "{}が{}に占領されました",
+                        ui::province_display(&self.world, province, UiMode::Developer),
+                        ui::realm_display(&self.world, new_controller, UiMode::Developer),
+                    );
+                    self.console.push(LogKind::Error, dev_text);
+                    let player_text = format!(
+                        "{}が{}に占領されました",
+                        ui::province_display(&self.world, province, self.ui_mode),
+                        ui::realm_display(&self.world, new_controller, self.ui_mode),
+                    );
+                    self.push_notice(player_text, true, false);
+                }
+                continue;
+            }
             let (kind, error, is_unit) = match *e {
                 WorldEvent::UnitMoveBlocked { .. } => (LogKind::Error, true, true),
                 WorldEvent::BattleStarted { .. } => (LogKind::Error, true, false),
@@ -434,6 +532,23 @@ impl GsgApp {
                 let minor = !relevant && self.player.is_some();
                 self.push_notice(text, error, minor);
             }
+        }
+        let should_auto_pause = self.auto_pause
+            && self.phase == Phase::Playing
+            && self.player.is_some()
+            && !self.tick_driver.paused
+            && events.iter().any(|e| match *e {
+                WorldEvent::WarDeclared { a, b } => self.is_player_side(a) || self.is_player_side(b),
+                WorldEvent::BattleStarted { .. } => self.event_relevant(e),
+                WorldEvent::ProvinceControllerChanged {
+                    old_controller,
+                    new_controller,
+                    ..
+                } => self.is_player_side(old_controller) && !self.is_player_side(new_controller) && new_controller.0 != 0,
+                _ => false,
+            });
+        if should_auto_pause {
+            self.tick_driver.paused = true;
         }
     }
 
@@ -589,6 +704,18 @@ impl GsgApp {
                     self.selection.set_single(unit);
                     self.move_pick = false;
                 }
+                InspectorAction::SelectAllUnits(ids) => {
+                    self.selection.set_many(ids);
+                    self.move_pick = false;
+                }
+                InspectorAction::SelectHalf => {
+                    self.selection.select_half();
+                    self.move_pick = false;
+                }
+                InspectorAction::ToggleUnit(unit) => {
+                    self.selection.toggle(unit);
+                    self.move_pick = false;
+                }
                 InspectorAction::SelectProvinceUnits(prov) => {
                     let own: Vec<UnitId> = self
                         .world
@@ -619,6 +746,11 @@ impl GsgApp {
                 MenuAction::Restart => self.confirm = Some(Confirm::Restart),
                 MenuAction::Quit => self.confirm = Some(Confirm::Quit),
                 MenuAction::SetUiScale(scale) => self.ui_scale = scale,
+                MenuAction::ToggleAutoPause => {
+                    self.auto_pause = !self.auto_pause;
+                    let state = if self.auto_pause { "オン" } else { "オフ" };
+                    self.notify(format!("重要イベントで自動一時停止を{state}にしました"), false);
+                }
                 MenuAction::ToggleDevMode => {
                     self.run_app_command(AppCommand::ToggleDevMode, false);
                 }
@@ -762,6 +894,7 @@ impl GsgApp {
                     saves: &self.menu_saves,
                     has_quicksave: saves::quicksave_path(&self.saves_dir).is_file(),
                     ui_scale: self.ui_scale,
+                    auto_pause: self.auto_pause,
                     top_offset: theme::TR_ROW2_TOP + theme::TR_ROW_H + theme::SPACE_XS,
                 },
             );
@@ -778,6 +911,16 @@ impl GsgApp {
                             EndAction::Restart => self.confirm = Some(Confirm::Restart),
                             EndAction::Continue => self.end_screen = EndScreen::Dismissed,
                         }
+                    }
+                }
+            }
+        } else if self.end_screen == EndScreen::PlayerDefeated {
+            let actions = screens::defeat_screen(ctx, &self.world, self.player);
+            if self.confirm.is_none() {
+                for a in actions {
+                    match a {
+                        EndAction::Restart => self.confirm = Some(Confirm::Restart),
+                        EndAction::Continue => self.end_screen = EndScreen::PlayerDefeatedDismissed,
                     }
                 }
             }

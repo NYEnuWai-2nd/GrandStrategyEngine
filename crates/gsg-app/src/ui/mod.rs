@@ -94,6 +94,22 @@ pub fn format_percent1(ratio: Fixed) -> String {
     format!("{}.{}%", tenths / 10, (tenths % 10).abs())
 }
 
+/// tick 数を人間が読みやすい所要時間へ整形する (`2日 5時間` / `6時間` / `3日`)。
+pub fn format_duration(ticks: u64, unit: gsg_core::TickUnit) -> String {
+    match unit {
+        gsg_core::TickUnit::Day => format!("{ticks}日"),
+        gsg_core::TickUnit::Hour => {
+            let days = ticks / 24;
+            let hours = ticks % 24;
+            match (days, hours) {
+                (0, h) => format!("{h}時間"),
+                (d, 0) => format!("{d}日"),
+                (d, h) => format!("{d}日 {h}時間"),
+            }
+        }
+    }
+}
+
 /// 現在の日時を `MM-DD HH:00` (日単位の暦なら `MM-DD`) で返す (ログの `[01-03 12:00]` 用)。
 pub fn stamp(world: &World) -> String {
     let d = world.clock().current_date();
@@ -334,5 +350,15 @@ mod tests {
         assert_eq!(short_hash(0x1234_5678_9abc_def0), "12345678");
         assert_eq!(short_hash(1), "00000000");
         assert_eq!(short_hash(u64::MAX).len(), 8);
+    }
+
+    #[test]
+    fn duration_formats_days_and_hours() {
+        use gsg_core::TickUnit;
+        assert_eq!(format_duration(0, TickUnit::Hour), "0時間");
+        assert_eq!(format_duration(5, TickUnit::Hour), "5時間");
+        assert_eq!(format_duration(24, TickUnit::Hour), "1日");
+        assert_eq!(format_duration(53, TickUnit::Hour), "2日 5時間");
+        assert_eq!(format_duration(7, TickUnit::Day), "7日");
     }
 }

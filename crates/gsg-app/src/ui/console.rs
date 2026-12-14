@@ -147,7 +147,6 @@ impl Console {
         }
     }
 
-    #[cfg(test)]
     pub fn last_log(&self) -> Option<&LogLine> {
         self.log.last()
     }

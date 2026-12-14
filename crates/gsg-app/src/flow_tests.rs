@@ -639,6 +639,7 @@ const NONE: Modifiers = Modifiers::NONE;
 fn long_press_then_drag_selects_only_own_units_and_does_not_pan() {
     let ctx = egui::Context::default();
     let mut app = playing_as("box_long", "EJP");
+    app.camera.reset();
     run_frame(&ctx, &mut app, vec![]);
     run_frame(&ctx, &mut app, vec![]);
     let own = own_units(&app, "EJP");
@@ -879,7 +880,7 @@ fn long_press_released_without_dragging_acts_as_a_single_click() {
         frame_at(&ctx, &mut app, vec![], t + hold, NONE);
         frame_at(&ctx, &mut app, vec![button(pos, false, NONE)], t + hold + 0.01, NONE);
         frame_at(&ctx, &mut app, vec![], t + hold + 0.1, NONE);
-        assert_eq!(app.selection.ids(), [stack[0]], "長押し {hold} 秒 → 離したらマーカーのクリック 1 回分 (二重処理しない)");
+        assert_eq!(app.selection.ids(), stack.as_slice(), "長押し {hold} 秒 → 離したらマーカーのクリック 1 回分 (二重処理しない)");
         assert_eq!(app.box_gesture, crate::ui::selection::BoxGesture::Idle);
     }
 }
@@ -1126,6 +1127,7 @@ fn hovering_hud_icons_and_map_markers_shows_two_stage_tooltips_and_name_only_for
     let ctx = egui::Context::default();
     theme::apply(&ctx);
     let mut app = playing_as("hoi_tooltips", "EJP");
+    app.camera.reset();
     app.selected = ProvinceId(13);
     let u = unit_of(&app, "EJP");
     app.selection.set_single(u);
@@ -1681,6 +1683,7 @@ fn counters_and_battle_tags_follow_the_rev3_sizes_and_never_overlap() {
     use crate::ui::{battles, hud::OverlayView, theme, units};
     let ctx = egui::Context::default();
     let mut app = playing_as("battle_tag", "EJP");
+    app.camera.reset();
     app.run_line("war EJP CJP");
     let u = unit_of(&app, "EJP");
     app.selection.set_single(u);
@@ -1766,4 +1769,216 @@ fn panels_and_menu_grow_back_after_the_window_is_enlarged() {
     for want in ["メニュー", "ゲームを終了", "出来事の履歴"] {
         assert!(texts.iter().any(|t| t == want), "`{want}` が描かれていない: {texts:?}");
     }
+}
+
+#[test]
+fn eliminated_player_sees_defeat_screen_before_global_match_end_and_keeps_state_hash() {
+    let ctx = egui::Context::default();
+    let mut app = playing_as("player_defeat", "EJP");
+    let (ejp, cjp) = (realm(&app, "EJP"), realm(&app, "CJP"));
+    for sid in [1u16, 2, 3] {
+        app.world
+            .apply_command(SimCommand::SetOwner {
+                state: gsg_core::StateId(sid),
+                realm: cjp,
+            })
+            .unwrap();
+    }
+    for u in own_units(&app, "EJP") {
+        app.world.apply_command(SimCommand::DisbandUnit { unit: u }).unwrap();
+    }
+    assert!(app.world.match_outcome().is_none(), "他陣営が複数残っているため未決着");
+    app.tick_driver.paused = false;
+
+    run_frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.end_screen, EndScreen::PlayerDefeated);
+    assert!(app.tick_driver.paused, "滅亡時は自動で一時停止する");
+    run_frame(&ctx, &mut app, vec![]);
+    let text = frame_text(&ctx, &mut app, vec![]);
+    assert!(text.contains("敗北") && text.contains("すべての領土と部隊を失いました"), "{text}");
+
+    let hash = app.world.state_hash();
+    app.end_screen = EndScreen::PlayerDefeatedDismissed;
+    run_frame(&ctx, &mut app, vec![]);
+    let after_dismiss = frame_text(&ctx, &mut app, vec![]);
+    assert!(!after_dismiss.contains("すべての領土と部隊を失いました"), "{after_dismiss}");
+    assert_eq!(app.world.state_hash(), hash, "敗北画面は World 状態を変えない");
+
+    finish_the_match_for(&mut app, "CJP");
+    run_frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.end_screen, EndScreen::Shown, "全体の決着で正式な終局画面に切り替わる");
+    let _ = ejp;
+}
+
+#[test]
+fn stacked_marker_click_shift_click_h_key_and_army_panel_selection_buttons() {
+    let ctx = egui::Context::default();
+    let mut app = playing_as("multi_sel_half", "EJP");
+    app.camera.reset();
+    app.run_line("spawn EJP 13");
+    run_frame(&ctx, &mut app, vec![]);
+    run_frame(&ctx, &mut app, vec![]);
+
+    let own = own_units(&app, "EJP");
+    assert!(own.len() >= 4);
+    let stack13: Vec<UnitId> = app.world.units_at(ProvinceId(13)).map(|u| u.id).collect();
+    assert_eq!(stack13.len(), 2);
+
+    // マーカー左クリックでその場の自陣営ユニット全員を選択
+    let p13 = screen_of(&app, 13);
+    click_at(&ctx, &mut app, p13, egui::PointerButton::Primary);
+    assert_eq!(app.selection.ids(), stack13.as_slice());
+
+    // Shift + クリックで他県のマーカーを追加選択
+    let p10 = screen_of(&app, 10);
+    let mut t = 5.0;
+    frame_at(
+        &ctx,
+        &mut app,
+        vec![egui::Event::PointerMoved(p10), button(p10, true, Modifiers::SHIFT)],
+        t,
+        Modifiers::SHIFT,
+    );
+    t += 0.05;
+    frame_at(&ctx, &mut app, vec![button(p10, false, Modifiers::SHIFT)], t, Modifiers::SHIFT);
+    let u10 = app.world.units_at(ProvinceId(10)).next().unwrap().id;
+    assert_eq!(app.selection.ids().len(), 3);
+    assert!(app.selection.contains(u10));
+
+    // 軍パネルに全員選択・半分選択が表示され、Action と H キーで絞り込める
+    let panel_txt = frame_text(&ctx, &mut app, vec![]);
+    assert!(panel_txt.contains("全員選択") && panel_txt.contains("半分選択"), "{panel_txt}");
+    app.apply_inspector_actions(vec![InspectorAction::SelectAllUnits(own.clone())]);
+    assert_eq!(app.selection.ids(), own.as_slice());
+
+    run_frame(&ctx, &mut app, vec![key(egui::Key::H)]);
+    assert_eq!(app.selection.ids().len(), own.len() / 2);
+    run_frame(&ctx, &mut app, vec![key(egui::Key::H)]);
+    assert_eq!(app.selection.ids().len(), 1);
+    run_frame(&ctx, &mut app, vec![key(egui::Key::H)]);
+    assert_eq!(app.selection.ids().len(), 1, "1 部隊からはそれ以上減らない");
+
+    app.apply_inspector_actions(vec![InspectorAction::ToggleUnit(own[1])]);
+    assert_eq!(app.selection.ids().len(), 2);
+    app.apply_inspector_actions(vec![InspectorAction::ToggleUnit(own[1])]);
+    assert_eq!(app.selection.ids().len(), 1);
+}
+
+#[test]
+fn move_errors_explain_non_war_borders_and_player_eta_uses_duration() {
+    let ctx = egui::Context::default();
+    let mut app = playing_as("move_err_eta", "EJP");
+    app.camera.reset();
+    let own = unit_of(&app, "EJP");
+    app.selection.set_single(own);
+    run_frame(&ctx, &mut app, vec![]);
+
+    let cjp_pos = screen_of(&app, 23);
+    click_at(&ctx, &mut app, cjp_pos, egui::PointerButton::Secondary);
+    let err_notice = app.last_notice().cloned().expect("非交戦国への進入不可通知");
+    assert!(err_notice.error && err_notice.text.contains("とは交戦していないため"), "{err_notice:?}");
+    assert!(!err_notice.text.contains("経路がありません"), "{err_notice:?}");
+
+    app.order_selected_units_move(ProvinceId(0));
+    let sea_notice = app.last_notice().cloned().unwrap();
+    assert!(sea_notice.error && sea_notice.text.contains("海域へは移動できません"), "{sea_notice:?}");
+
+    let own_dest = app
+        .world
+        .provinces
+        .iter()
+        .find(|p| p.id != ProvinceId(13) && p.id.0 != 0 && p.kind == ProvinceKind::Land && p.controller == app.player)
+        .unwrap()
+        .id;
+    let own_pos = screen_of(&app, own_dest.0);
+    click_at(&ctx, &mut app, own_pos, egui::PointerButton::Secondary);
+    let ok_notice = app.last_notice().cloned().expect("移動開始通知");
+    assert!(!ok_notice.error, "{ok_notice:?}");
+    assert!(ok_notice.text.contains("時間") || ok_notice.text.contains("日"), "{ok_notice:?}");
+    assert!(!ok_notice.text.contains("tick"), "プレイヤー通知に tick を出さない: {ok_notice:?}");
+}
+
+#[test]
+fn auto_pause_pauses_critical_player_events_and_can_be_toggled_in_menu() {
+    let mut app = playing_as("auto_pause", "EJP");
+    let (ejp, cjp) = (realm(&app, "EJP"), realm(&app, "CJP"));
+    let hash_before = app.world.state_hash();
+    assert!(app.auto_pause);
+
+    app.tick_driver.paused = false;
+    app.report_tick_events(&[gsg_core::WorldEvent::WarDeclared { a: ejp, b: cjp }]);
+    assert!(app.tick_driver.paused, "開戦時に自動一時停止");
+
+    app.tick_driver.paused = false;
+    app.report_tick_events(&[gsg_core::WorldEvent::BattleStarted {
+        battle: gsg_core::BattleId(1),
+        province: ProvinceId(13),
+    }]);
+    assert!(app.tick_driver.paused, "戦闘開始時に自動一時停止");
+
+    app.tick_driver.paused = false;
+    app.report_tick_events(&[gsg_core::WorldEvent::ProvinceControllerChanged {
+        province: ProvinceId(13),
+        old_controller: ejp,
+        new_controller: cjp,
+    }]);
+    assert!(app.tick_driver.paused, "自領占領時に自動一時停止");
+    assert!(app.last_notice().is_some_and(|n| n.text.contains("に占領されました")));
+
+    app.apply_menu_actions(vec![crate::ui::screens::MenuAction::ToggleAutoPause]);
+    assert!(!app.auto_pause);
+    app.tick_driver.paused = false;
+    app.report_tick_events(&[
+        gsg_core::WorldEvent::WarDeclared { a: ejp, b: cjp },
+        gsg_core::WorldEvent::BattleStarted {
+            battle: gsg_core::BattleId(1),
+            province: ProvinceId(13),
+        },
+        gsg_core::WorldEvent::ProvinceControllerChanged {
+            province: ProvinceId(13),
+            old_controller: ejp,
+            new_controller: cjp,
+        },
+    ]);
+    assert!(!app.tick_driver.paused, "自動一時停止オフのときは止まらない");
+    assert_eq!(app.world.state_hash(), hash_before);
+}
+
+#[test]
+fn attack_preview_and_garrison_strength_appear_in_context() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("atk_prev", "EJP");
+    app.camera.reset();
+    app.run_line("war EJP CJP");
+    assert!(app.attack_preview_at(ProvinceId(23)).is_none(), "部隊未選択時は攻撃見通しなし");
+
+    let own = own_units(&app, "EJP");
+    app.selection.set_many(own);
+    let preview = app.attack_preview_at(ProvinceId(23)).expect("敵駐留地への攻撃見通しがある");
+    assert!(preview.own_strength > gsg_core::Fixed::ZERO && preview.enemy_strength > gsg_core::Fixed::ZERO);
+
+    let mut t = 1.0;
+    frame_at(&ctx, &mut app, vec![], t, NONE);
+    t += 0.05;
+    let p23 = screen_of(&app, 23);
+    let tip = hover_stage1_at(&ctx, &mut app, p23, &mut t);
+    assert!(tip.contains("攻撃見通し:"), "ホバーに攻撃見通しが出る:\n{tip}");
+
+    app.selected = ProvinceId(23);
+    run_frame(&ctx, &mut app, vec![]);
+    let panel = frame_text(&ctx, &mut app, vec![]);
+    assert!(panel.contains("部隊（兵力"), "県パネルに駐留兵力が出る:\n{panel}");
+}
+
+#[test]
+fn begin_match_focuses_camera_on_player_and_resets_for_spectate() {
+    let mut app = proto_app("cam_focus");
+    let ejp = realm(&app, "EJP");
+    app.begin_match(Some(ejp));
+    assert!(app.camera.zoom > 1.0, "陣営開始時は自領へズームする: {}", app.camera.zoom);
+    assert_eq!(app.selected, ProvinceId(0));
+
+    app.begin_match(None);
+    assert!((app.camera.zoom - 1.0).abs() < 1e-6, "観戦時は全体表示に戻る: {}", app.camera.zoom);
 }

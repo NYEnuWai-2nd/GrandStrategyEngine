@@ -68,10 +68,14 @@ pub struct Capture {
     resize_wait: u32,
     /// 最後に要求したウィンドウの内寸。
     last_request: egui::Vec2,
+    /// エラーが発生して中断した場合のメッセージ。
+    failed: Option<String>,
+    /// `main()` へ終了コードを伝えるためのエラー共有枠。
+    error_slot: Arc<Mutex<Option<String>>>,
 }
 
 impl Capture {
-    pub fn new(dir: PathBuf) -> Self {
+    pub fn new(dir: PathBuf, error_slot: Arc<Mutex<Option<String>>>) -> Self {
         let _ = std::fs::create_dir_all(&dir);
         Self {
             dir,
@@ -83,7 +87,18 @@ impl Capture {
             resize_tries: 0,
             resize_wait: 0,
             last_request: egui::Vec2::ZERO,
+            failed: None,
+            error_slot,
         }
+    }
+
+    fn record_error(&mut self, msg: String) -> bool {
+        eprintln!("capture error: {msg}");
+        if let Ok(mut g) = self.error_slot.lock() {
+            *g = Some(msg.clone());
+        }
+        self.failed = Some(msg);
+        true
     }
 
     /// 論理内寸が目標に合うまでウィンドウの大きさを要求し続ける。合ったら (あるいは諦めたら) `true`。
@@ -115,6 +130,9 @@ impl Capture {
     }
 
     pub fn drive(&mut self, app: &mut GsgApp, ctx: &egui::Context) -> bool {
+        if self.failed.is_some() {
+            return true;
+        }
         ctx.request_repaint();
         if self.step >= SHOTS.len() {
             return true;
@@ -123,7 +141,9 @@ impl Capture {
         if !self.requested {
             if !self.started {
                 if let Some(id) = shot.setup {
-                    setup(id, app, &self.dir);
+                    if let Err(msg) = setup(id, app, &self.dir) {
+                        return self.record_error(msg);
+                    }
                 }
                 self.started = true;
                 self.resize_tries = 0;
@@ -151,7 +171,7 @@ impl Capture {
             let path = self.dir.join(format!("{}.png", shot.name));
             match write_png(&path, &img) {
                 Ok(()) => println!("captured {} ({}x{})", path.display(), img.resolution()[0], img.resolution()[1]),
-                Err(e) => eprintln!("capture failed {}: {e}", path.display()),
+                Err(e) => return self.record_error(format!("{} の書き出しに失敗: {e}", path.display())),
             }
             self.step += 1;
             self.frames = 0;
@@ -162,7 +182,18 @@ impl Capture {
     }
 }
 
-fn setup(step: usize, app: &mut GsgApp, dir: &Path) {
+fn exec_ok(app: &mut GsgApp, line: &str) -> Result<(), String> {
+    let outcome = app.console.submit(line, &mut app.world, app.selected);
+    app.handle_submit_outcome(outcome);
+    if let Some(last) = app.console.last_log() {
+        if last.kind == crate::ui::console::LogKind::Error {
+            return Err(format!("コマンド `{line}` が失敗しました: {}", last.text));
+        }
+    }
+    Ok(())
+}
+
+fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
     match step {
         // 1. 国選択モーダル
         0 => {
@@ -170,9 +201,12 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) {
         }
         // 2. 通常のプレイ (自領選択なし・クリーンな HUD)
         1 => {
-            let ejp = app.find_top_realm("EJP").or_else(|| app.top_realms().first().copied());
-            app.begin_match(ejp);
-            app.run_line("tick 72");
+            let ejp = app
+                .find_top_realm("EJP")
+                .or_else(|| app.top_realms().first().copied())
+                .ok_or_else(|| "対局を開始できる陣営がありません".to_string())?;
+            app.begin_match(Some(ejp));
+            exec_ok(app, "tick 72")?;
             app.selected = ProvinceId(0);
             app.selection.clear();
             app.army_panel_open = false;
@@ -195,7 +229,7 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) {
         // 5. Rev2 コア戦闘シーン: 宣戦・進軍・戦闘中・左中(戦闘綱引き) + 左下(戦闘県) + 赤アラート + バブル
         4 => {
             app.diplomacy_open = false;
-            app.run_line("war EJP CJP");
+            exec_ok(app, "war EJP CJP")?;
             let unit = app.world.units_at(ProvinceId(13)).next().map(|u| u.id);
             if let Some(u) = unit {
                 app.selection.set_single(u);
@@ -205,10 +239,13 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) {
                 if !app.world.battles().is_empty() {
                     break;
                 }
-                app.run_line("tick 1");
+                exec_ok(app, "tick 1")?;
+            }
+            if app.world.battles().is_empty() {
+                return Err("場面 06_unit_and_battle で戦闘が開始されませんでした".to_string());
             }
             // 数時間戦わせて経過時間 (`h`) と兵力減少を見せる
-            app.run_line("tick 6");
+            exec_ok(app, "tick 6")?;
             if let Some(b) = app.world.battles().first().cloned() {
                 app.selected = b.province;
                 if let Some(&uv) = app.world.adjacency().centroids.get(usize::from(b.province.0)) {
@@ -235,13 +272,17 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) {
         6 => {
             app.menu_open = false;
             app.log_open = false;
-            if let Some(ejp) = app.player {
-                let states: Vec<_> = app.world.states.iter().map(|s| s.id).filter(|id| id.0 != 0).collect();
-                for state in states {
-                    let _ = app.world.apply_command(SimCommand::SetOwner { state, realm: ejp });
-                }
+            let ejp = app.player.ok_or_else(|| "終局場面でプレイヤー陣営が未設定です".to_string())?;
+            let states: Vec<_> = app.world.states.iter().map(|s| s.id).filter(|id| id.0 != 0).collect();
+            for state in states {
+                app.world
+                    .apply_command(SimCommand::SetOwner { state, realm: ejp })
+                    .map_err(|e| format!("SetOwner {state:?} failed: {e}"))?;
             }
-            app.run_line("tick 24");
+            exec_ok(app, "tick 24")?;
+            if app.world.match_outcome().is_none() {
+                return Err("場面 08_match_end で勝敗が決着しませんでした (victory_land_ratio が無いデータです)".to_string());
+            }
         }
         // 9. 命令失敗のトースト (他国ユニットへの命令。上中央に 6 秒)
         8 => {
@@ -269,97 +310,56 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) {
         }
         _ => {}
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// PNG (依存なしの最小実装: 非圧縮 deflate)
+// PNG (圧縮エンコード: `image` クレート)
 // ---------------------------------------------------------------------------
 
-fn write_png(path: &Path, img: &egui::ColorImage) -> std::io::Result<()> {
+fn write_png(path: &Path, img: &egui::ColorImage) -> Result<(), String> {
     let [w, h] = img.resolution();
     let rgba: &[u8] = img.as_raw();
-    std::fs::write(path, encode_png(w as u32, h as u32, rgba))
+    let bytes = encode_png(w as u32, h as u32, rgba)?;
+    std::fs::write(path, bytes).map_err(|e| format!("{e}"))
 }
 
-fn crc32(data: &[u8]) -> u32 {
-    let mut table = [0u32; 256];
-    for (n, slot) in table.iter_mut().enumerate() {
-        let mut c = n as u32;
-        for _ in 0..8 {
-            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
-        }
-        *slot = c;
-    }
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc = table[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
-    }
-    crc ^ 0xFFFF_FFFF
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
-    for chunk in data.chunks(5552) {
-        for &x in chunk {
-            a += x as u32;
-            b += a;
-        }
-        a %= 65521;
-        b %= 65521;
-    }
-    (b << 16) | a
-}
-
-fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    let mut body = kind.to_vec();
-    body.extend_from_slice(data);
-    out.extend_from_slice(&body);
-    out.extend_from_slice(&crc32(&body).to_be_bytes());
-}
-
-fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
-    let stride = w as usize * 4;
-    let mut raw = Vec::with_capacity((stride + 1) * h as usize);
-    for row in rgba.chunks(stride).take(h as usize) {
-        raw.push(0);
-        raw.extend_from_slice(row);
-    }
-    let mut z = vec![0x78, 0x01];
-    let mut blocks = raw.chunks(65535).peekable();
-    while let Some(block) = blocks.next() {
-        z.push(u8::from(blocks.peek().is_none()));
-        z.extend_from_slice(&(block.len() as u16).to_le_bytes());
-        z.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
-        z.extend_from_slice(block);
-    }
-    z.extend_from_slice(&adler32(&raw).to_be_bytes());
-
-    let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-    let mut ihdr = Vec::new();
-    ihdr.extend_from_slice(&w.to_be_bytes());
-    ihdr.extend_from_slice(&h.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-    chunk(&mut out, b"IHDR", &ihdr);
-    chunk(&mut out, b"IDAT", &z);
-    chunk(&mut out, b"IEND", &[]);
-    out
+fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    use image::codecs::png::PngEncoder;
+    use image::{ExtendedColorType, ImageEncoder};
+    let mut out = Vec::new();
+    PngEncoder::new(&mut out)
+        .write_image(rgba, w, h, ExtendedColorType::Rgba8)
+        .map_err(|e| format!("PNG エンコードに失敗しました: {e}"))?;
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{japan_app, TestTempDir};
 
     #[test]
-    fn crc_and_adler_match_known_values() {
-        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
-        assert_eq!(adler32(b"Wikipedia"), 0x11E6_0398);
+    fn png_encodes_compressed_rgba_and_decodes_cleanly() {
+        let (w, h) = (128u32, 128u32);
+        let mut raw = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            raw.extend_from_slice(&[24, 48, 84, 255]);
+        }
+        let png = encode_png(w, h, &raw).unwrap();
+        assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        assert!(png.len() < raw.len() / 8, "圧縮されていること: {} vs {}", png.len(), raw.len());
+        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(decoded.dimensions(), (w, h));
+        assert_eq!(decoded.as_raw(), &raw);
     }
 
     #[test]
-    fn png_has_signature_and_expected_chunks() {
-        let png = encode_png(2, 1, &[255, 0, 0, 255, 0, 255, 0, 255]);
-        assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
-        assert!(png.windows(4).any(|w| w == b"IHDR") && png.windows(4).any(|w| w == b"IEND"));
+    fn capture_setup_fails_on_legacy_assets_lacking_cjp_or_victory_rules() {
+        let mut app = japan_app();
+        let dir = TestTempDir::new("gsg_cap_fail");
+        assert!(setup(4, &mut app, &dir).is_err(), "CJP の無い旧 assets では戦況場面が失敗する");
+        app.begin_match(app.find_top_realm("EJP"));
+        assert!(setup(6, &mut app, &dir).is_err(), "勝利条件の無い旧 assets では終局場面が失敗する");
     }
 }
