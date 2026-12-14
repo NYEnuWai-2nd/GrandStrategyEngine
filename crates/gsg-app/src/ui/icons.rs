@@ -1,0 +1,176 @@
+//! 組み込みピクトグラム (12 種の 64×64 `.a8` アルファマスク) の読み込みと描画。
+//!
+//! 外部画像デコーダを増やさず `include_bytes!` で 4,096 bytes の生アルファマスクを埋め込み、
+//! 初回使用時に白 RGB + α テクスチャとして 1 回だけ `egui::Context` にアップロードする。
+//! 描画時のティント色で黒 (`#111111`)・白 (`#FFFFFF`)・赤 (`#C42820`)・青 (`#1C569E`)・緑 (`#187A3E`) へ染められる。
+
+use eframe::egui::{self, Color32, ColorImage, Painter, Pos2, Rect, TextureHandle, TextureOptions};
+
+/// 64×64 ピクトグラムの 1 辺のピクセル数。
+pub const ICON_DIM: usize = 64;
+/// 1 ファイルあたりの生バイト数 (`64 × 64`)。
+pub const ICON_BYTES: usize = ICON_DIM * ICON_DIM;
+
+/// UI Rev2 で使う 12 種類のピクトグラム。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Icon {
+    Supply,
+    Flag,
+    Crown,
+    Helmet,
+    Swords,
+    Shield,
+    Globe,
+    Ledger,
+    MapPol,
+    MapReg,
+    MapTer,
+    Compass,
+}
+
+impl Icon {
+    pub const ALL: [Self; 12] = [
+        Self::Supply,
+        Self::Flag,
+        Self::Crown,
+        Self::Helmet,
+        Self::Swords,
+        Self::Shield,
+        Self::Globe,
+        Self::Ledger,
+        Self::MapPol,
+        Self::MapReg,
+        Self::MapTer,
+        Self::Compass,
+    ];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Supply => 0,
+            Self::Flag => 1,
+            Self::Crown => 2,
+            Self::Helmet => 3,
+            Self::Swords => 4,
+            Self::Shield => 5,
+            Self::Globe => 6,
+            Self::Ledger => 7,
+            Self::MapPol => 8,
+            Self::MapReg => 9,
+            Self::MapTer => 10,
+            Self::Compass => 11,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Supply => "supply",
+            Self::Flag => "flag",
+            Self::Crown => "crown",
+            Self::Helmet => "helmet",
+            Self::Swords => "swords",
+            Self::Shield => "shield",
+            Self::Globe => "globe",
+            Self::Ledger => "ledger",
+            Self::MapPol => "map_pol",
+            Self::MapReg => "map_reg",
+            Self::MapTer => "map_ter",
+            Self::Compass => "compass",
+        }
+    }
+
+    pub const fn alpha_mask(self) -> &'static [u8; ICON_BYTES] {
+        match self {
+            Self::Supply => include_bytes!("../../assets/icons/supply.a8"),
+            Self::Flag => include_bytes!("../../assets/icons/flag.a8"),
+            Self::Crown => include_bytes!("../../assets/icons/crown.a8"),
+            Self::Helmet => include_bytes!("../../assets/icons/helmet.a8"),
+            Self::Swords => include_bytes!("../../assets/icons/swords.a8"),
+            Self::Shield => include_bytes!("../../assets/icons/shield.a8"),
+            Self::Globe => include_bytes!("../../assets/icons/globe.a8"),
+            Self::Ledger => include_bytes!("../../assets/icons/ledger.a8"),
+            Self::MapPol => include_bytes!("../../assets/icons/map_pol.a8"),
+            Self::MapReg => include_bytes!("../../assets/icons/map_reg.a8"),
+            Self::MapTer => include_bytes!("../../assets/icons/map_ter.a8"),
+            Self::Compass => include_bytes!("../../assets/icons/compass.a8"),
+        }
+    }
+}
+
+/// 12 種のピクトグラムの GPU テクスチャハンドル一式 (`Arc` 共有のため軽量 `Clone`)。
+#[derive(Clone)]
+pub struct PictogramAtlas {
+    textures: [TextureHandle; 12],
+}
+
+impl PictogramAtlas {
+    /// 全 12 枚の 64×64 `.a8` マスクを白 RGB + α テクスチャとしてアップロードする。
+    pub fn load(ctx: &egui::Context) -> Self {
+        let textures = Icon::ALL.map(|icon| {
+            let pixels: Vec<Color32> = icon
+                .alpha_mask()
+                .iter()
+                .map(|&a| Color32::from_rgba_unmultiplied(255, 255, 255, a))
+                .collect();
+            let image = ColorImage::new([ICON_DIM, ICON_DIM], pixels);
+            ctx.load_texture(format!("gsg_icon_{}", icon.name()), image, TextureOptions::LINEAR)
+        });
+        Self { textures }
+    }
+
+    pub fn texture(&self, icon: Icon) -> &TextureHandle {
+        &self.textures[icon.index()]
+    }
+}
+
+const ATLAS_DATA_KEY: &str = "gsg_pictogram_atlas";
+
+/// `egui::Context` にキャッシュされた [`PictogramAtlas`] を返す (初回のみロード)。
+pub fn atlas(ctx: &egui::Context) -> PictogramAtlas {
+    let id = egui::Id::unique(ATLAS_DATA_KEY);
+    if let Some(cached) = ctx.data(|d| d.get_temp::<PictogramAtlas>(id)) {
+        return cached;
+    }
+    // load_texture を ctx.data_mut クロージャの外で呼ぶことで再入ロックを避ける。
+    let loaded = PictogramAtlas::load(ctx);
+    ctx.data_mut(|d| d.insert_temp(id, loaded.clone()));
+    loaded
+}
+
+const FULL_UV: Rect = Rect {
+    min: Pos2::new(0.0, 0.0),
+    max: Pos2::new(1.0, 1.0),
+};
+
+/// `rect` に指定色でティントしたピクトグラムを直接描く。
+pub fn paint_icon(painter: &Painter, atlas: &PictogramAtlas, icon: Icon, rect: Rect, tint: Color32) {
+    painter.image(atlas.texture(icon).id(), rect, FULL_UV, tint);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_masks_are_64x64_with_both_transparent_and_opaque_pixels() {
+        for icon in Icon::ALL {
+            let mask = icon.alpha_mask();
+            assert_eq!(mask.len(), ICON_BYTES, "{}", icon.name());
+            assert!(mask.contains(&0), "{} has no transparent background", icon.name());
+            assert!(
+                mask.iter().any(|&a| a > 200),
+                "{} has no opaque foreground",
+                icon.name()
+            );
+        }
+    }
+
+    #[test]
+    fn atlas_is_cached_on_egui_context() {
+        let ctx = egui::Context::default();
+        let a1 = atlas(&ctx);
+        let a2 = atlas(&ctx);
+        for icon in Icon::ALL {
+            assert_eq!(a1.texture(icon).id(), a2.texture(icon).id(), "{}", icon.name());
+        }
+    }
+}

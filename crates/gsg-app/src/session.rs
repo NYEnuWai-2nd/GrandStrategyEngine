@@ -1,57 +1,68 @@
 //! 対局の進行 (国選択 → プレイ → 終局)、セーブ / ロード、編成・宣戦・ユニット命令、通知ログ。
 //!
 //! 表示状態 (`Phase` / `EndScreen` / 選択 / メニュー / 通知) は `GsgApp` が持ち、`World` には持たせない。
-//! `World` を変えるのは必ず `SimCommand` (`apply_command`) か `step_n` と、`apply_save` だけで、
-//! UI の状態を切り替えても `state_hash` は変わらない。
 
 use std::path::Path;
 
 use eframe::egui;
 use gsg_core::{
-    CommandError, Fixed, ProvinceId, RealmId, SimCommand, TickUnit, UnitId, WorldEvent,
+    CommandError, Fixed, ProvinceId, ProvinceKind, RealmId, SimCommand, TickUnit, UnitId, WorldEvent,
 };
 
-use crate::ui::hud::{self, DevBar, InspectorAction, InspectorCtx, LandBar, MapStripState, Notice, PlayerBar, ResourceBar};
-use crate::ui::screens::{self, ConfirmResult, EndAction, MenuAction, MenuCtx, NationAction};
 use crate::ui::console::LogKind;
-use crate::ui::{self, theme, UiMode};
+use crate::ui::hud::{
+    self, DevBar, InspectorAction, InspectorCtx, LandBar, LeftFocus, MapStripState, Notice, PlayerBar, ResourceBar,
+    ToastAction, ToastView,
+};
+use crate::ui::screens::{self, ConfirmResult, EndAction, MenuAction, MenuCtx, NationAction};
+use crate::ui::{self, theme, widgets, UiMode};
 use crate::{event_note, saves, AppCommand, GsgApp};
 
-/// 対局の進行フェーズ。
+/// 圧縮レイアウトで排他にするポップアップ。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Popup {
+    Menu,
+    Diplomacy,
+    Log,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
-    /// 操作する陣営を選ぶ画面 (時間は進まない)。
     NationSelect,
     Playing,
 }
 
-/// 確認が必要な操作。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Confirm {
     DeclareWar(RealmId),
     Restart,
+    /// 「ゲームを終了」: 承認されたら `quit_requested` を立て、`update_frame` が `ViewportCommand::Close` を送る。
+    Quit,
 }
 
-/// 終局画面の状態。
+/// 上中央トーストの状態 (表示開始・終了は `InputState::time` の秒)。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToastState {
+    pub text: String,
+    pub error: bool,
+    pub expires: f64,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EndScreen {
-    /// まだ決着していない (決着したら自動で `Shown` にして一時停止する)。
     #[default]
     None,
     Shown,
-    /// 「観戦を続ける」で閉じた、またはロードした決着済みのセーブ。
     Dismissed,
 }
 
-/// 通知を残す最大件数。
 pub const NOTICE_CAP: usize = 64;
-/// 自陣営に関係する通知を、関係のない通知より優先して 1 行ログに出し続ける日数。
+#[cfg_attr(not(test), allow(dead_code))]
 pub const PRIORITY_HOLD_DAYS: u64 = 3;
 
 impl GsgApp {
     // ---- 通知 ----
 
-    /// 通知を足す。`minor` は「プレイヤーに直接関係しない (AI 同士の出来事など)」。
     pub(crate) fn push_notice(&mut self, text: impl Into<String>, error: bool, minor: bool) {
         let notice = Notice {
             stamp: ui::stamp(&self.world),
@@ -63,22 +74,24 @@ impl GsgApp {
         if self.notices.len() >= NOTICE_CAP {
             self.notices.pop_front();
         }
+        // トーストに出すのは「エラー、または自分に関わる (minor でない) 通知」だけ。
+        if error || !minor {
+            self.toast_pending = Some((notice.text.clone(), error));
+        }
         self.notices.push_back(notice);
     }
 
-    /// プレイヤー向けの通知 (1 行ログに出る)。
     pub(crate) fn notify(&mut self, text: impl Into<String>, error: bool) {
         self.push_notice(text, error, false);
     }
 
-    /// 最新の通知。
     #[cfg(test)]
     pub(crate) fn last_notice(&self) -> Option<&Notice> {
         self.notices.back()
     }
 
-    /// 1 行ログに出す通知。自陣営に関係する通知が直近 [`PRIORITY_HOLD_DAYS`] 日以内にあれば、
-    /// それより新しい「関係のない通知」ではなく関係する方を出し続ける。
+    /// 優先通知の選択ロジック (履歴や通知の順位づけ用)。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn strip_notice(&self) -> Option<&Notice> {
         let newest = self.notices.back()?;
         if !newest.minor {
@@ -97,19 +110,16 @@ impl GsgApp {
 
     // ---- 操作する陣営 ----
 
-    /// 操作する陣営の最上位 Realm と同じ陣営か。
     pub(crate) fn is_player_side(&self, realm: RealmId) -> bool {
         self.player.is_some_and(|p| self.world.same_top_realm(p, realm))
     }
 
-    /// そのユニットに命令できるか: 自陣営のユニット、または開発者モード (任意のユニット)。
     pub(crate) fn can_command_unit(&self, unit: UnitId) -> bool {
         self.world
             .unit(unit)
             .is_some_and(|u| self.ui_mode.is_developer() || self.is_player_side(u.owner))
     }
 
-    /// 最上位 Realm (傀儡でない、無所属でない) を `RealmId` 昇順で。
     pub(crate) fn top_realms(&self) -> Vec<RealmId> {
         self.world
             .realms
@@ -119,7 +129,6 @@ impl GsgApp {
             .collect()
     }
 
-    /// タグ (大文字小文字を区別しない) から最上位 Realm を探す (傀儡なら宗主)。
     pub(crate) fn find_top_realm(&self, tag: &str) -> Option<RealmId> {
         let id = self
             .world
@@ -129,8 +138,6 @@ impl GsgApp {
         Some(self.world.top_realm(id))
     }
 
-    /// `player` の陣営以外を AI 担当にし (`SetRealmAi`)、`player` を操作する陣営にする。
-    /// `None` は全陣営 AI (観戦)。コマンドは `apply_command` を通すので、ルール違反は起きない。
     pub(crate) fn assign_player(&mut self, player: Option<RealmId>) {
         let side = player.map(|p| self.world.top_realm(p));
         let ids: Vec<RealmId> = self.world.realms.iter().filter(|r| r.id.0 != 0).map(|r| r.id).collect();
@@ -145,13 +152,14 @@ impl GsgApp {
         self.player_units.clear();
     }
 
-    /// 対局を始める (国選択の「開始」・`--player`・開発者モードの観戦)。時間は止めたまま。
     pub(crate) fn begin_match(&mut self, player: Option<RealmId>) {
         self.assign_player(player);
         self.phase = Phase::Playing;
         self.tick_driver.paused = true;
         self.selected = ProvinceId(0);
         self.selection.clear();
+        self.army_panel_open = false;
+        self.diplomacy_open = false;
         self.end_screen = EndScreen::None;
         let text = match self.player.and_then(|p| self.world.realm(p)) {
             Some(r) => format!("{}で対局を開始しました", r.name),
@@ -160,8 +168,6 @@ impl GsgApp {
         self.notify(text, false);
     }
 
-    /// ロードした状態から操作する陣営を推定する: AI 担当でない最上位 Realm が 1 つだけならそれ、
-    /// 無ければ観戦、複数あれば今の指定を維持する。
     fn infer_player(&mut self) {
         let humans: Vec<RealmId> = self.top_realms().into_iter().filter(|&r| !self.world.is_ai(r)).collect();
         match humans.as_slice() {
@@ -177,7 +183,6 @@ impl GsgApp {
 
     // ---- 終局 ----
 
-    /// 決着したら自動で一時停止して終局画面を出す (一度だけ)。
     pub(crate) fn check_match_end(&mut self) {
         if self.end_screen == EndScreen::None && self.world.match_outcome().is_some() {
             self.end_screen = EndScreen::Shown;
@@ -185,7 +190,6 @@ impl GsgApp {
         }
     }
 
-    /// 画面全体を覆う確認・選択が出ているか (出ている間は地図とショートカットの操作を受け付けない)。
     pub(crate) fn modal_active(&self) -> bool {
         self.phase == Phase::NationSelect || self.end_screen == EndScreen::Shown || self.confirm.is_some()
     }
@@ -221,7 +225,6 @@ impl GsgApp {
         }
     }
 
-    /// ロードする。失敗したら理由を出して現在の状態を保つ (`apply_save` は失敗時に何も変えない)。
     pub(crate) fn load_file(&mut self, path: &Path) {
         match saves::load_save(&mut self.world, path) {
             Ok(()) => {
@@ -236,7 +239,6 @@ impl GsgApp {
         }
     }
 
-    /// ロード後の表示状態の整え直し (時間は止める。決着済みなら終局画面は出さない)。
     fn after_load(&mut self) {
         self.validate_ids();
         self.active_path = None;
@@ -244,6 +246,8 @@ impl GsgApp {
         self.confirm = None;
         self.menu_open = false;
         self.log_open = false;
+        self.army_panel_open = false;
+        self.diplomacy_open = false;
         self.phase = Phase::Playing;
         self.tick_driver.paused = true;
         self.player_units.clear();
@@ -255,7 +259,6 @@ impl GsgApp {
         self.menu_saves = saves::list_saves(&self.saves_dir);
     }
 
-    /// 最初からやり直す: シナリオを読み直し、国選択へ戻る (前に選んだ陣営を初期選択にする)。
     pub(crate) fn restart(&mut self) {
         let Some(dir) = self.assets_dir.clone() else {
             self.notify("やり直せません (シナリオのフォルダが不明です)", true);
@@ -274,10 +277,14 @@ impl GsgApp {
                 self.confirm = None;
                 self.menu_open = false;
                 self.log_open = false;
+                self.army_panel_open = false;
+                self.diplomacy_open = false;
                 self.end_screen = EndScreen::None;
                 self.player = None;
                 self.player_units.clear();
                 self.notices.clear();
+                self.toast = None;
+                self.toast_pending = None;
                 self.tick_driver.paused = true;
                 self.phase = Phase::NationSelect;
                 self.nation_choice = previous.or_else(|| self.top_realms().first().copied());
@@ -292,7 +299,6 @@ impl GsgApp {
 
     // ---- 編成・宣戦・ユニット命令 ----
 
-    /// 部隊を編成する (`RecruitUnit`)。結果は通知とコンソール。
     pub(crate) fn recruit_at(&mut self, owner: RealmId, province: ProvinceId) {
         match self.world.apply_command(SimCommand::RecruitUnit { owner, province }) {
             Ok(result) => {
@@ -314,7 +320,6 @@ impl GsgApp {
         }
     }
 
-    /// 宣戦布告する (`DeclareWar`)。操作する陣営が無いときは何もしない。
     pub(crate) fn declare_war_on(&mut self, target: RealmId) {
         let Some(player) = self.player else {
             return;
@@ -331,7 +336,6 @@ impl GsgApp {
         }
     }
 
-    /// 選択中ユニットの移動を中止する (`StopUnit`)。
     pub(crate) fn stop_unit(&mut self, unit: UnitId) {
         if !self.can_command_unit(unit) {
             self.notify("他国のユニットには命令できません", true);
@@ -349,7 +353,6 @@ impl GsgApp {
         }
     }
 
-    /// 選択中の命令できるユニットすべての移動を中止する (`StopUnit`)。結果は 1 行にまとめて通知する。
     pub(crate) fn stop_selected_units(&mut self) {
         let targets: Vec<UnitId> = self
             .selection
@@ -383,7 +386,6 @@ impl GsgApp {
 
     // ---- イベントの通知 ----
 
-    /// 自陣営に関係するイベントか (関係しなければ 1 行ログでは優先度を下げる)。
     pub(crate) fn event_relevant(&self, e: &WorldEvent) -> bool {
         let realm = |r: RealmId| self.is_player_side(r);
         let province_involves_player = |p: ProvinceId| {
@@ -416,7 +418,6 @@ impl GsgApp {
         }
     }
 
-    /// 時間を進める前に、自陣営のユニットの ID を控える (壊滅したユニットが自陣営のものだったか判定するため)。
     pub(crate) fn snapshot_player_units(&mut self) {
         self.player_units = self
             .world
@@ -427,11 +428,6 @@ impl GsgApp {
             .collect();
     }
 
-    /// tick 処理 (と AI の行動) のイベントを、コンソールと 1 行ログへ出す。
-    ///
-    /// コンソールは常に内部 ID つきの文面、1 行ログは現在の表示モードの文面にする。ユニットのイベント
-    /// (移動停止・壊滅・追い出し・退却) は自陣営のユニットか選択中のユニットだけ。戦闘・宣戦・編成・決着は
-    /// すべて残し、自陣営に関係しないもの (AI 同士など) は `minor` にして優先度を下げる。
     pub(crate) fn report_tick_events(&mut self, events: &[WorldEvent]) {
         for e in events {
             let (kind, error, is_unit) = match *e {
@@ -443,9 +439,7 @@ impl GsgApp {
                 WorldEvent::UnitRetreated { .. } => (LogKind::Error, true, true),
                 WorldEvent::UnitRecruited { .. } => (LogKind::Info, false, false),
                 WorldEvent::MatchEnded { .. } => (LogKind::Success, false, false),
-                // 宣戦はコンソールにも 1 行ログにも出す (外部コマンドの宣戦はコンソールの結果文でも出る)。
                 WorldEvent::WarDeclared { .. } => (LogKind::Error, true, false),
-                // AI 担当の切り替えは外部コマンドの結果文で分かるので、ここでは扱わない。
                 WorldEvent::AiCommandFailed { .. } => (LogKind::Error, false, false),
                 _ => continue,
             };
@@ -488,8 +482,106 @@ impl GsgApp {
                     self.menu_open = !self.menu_open;
                     if self.menu_open {
                         self.refresh_saves();
+                        self.close_other_popups_if_compact(ctx, Popup::Menu);
                     }
                 }
+                HudAction::ToggleArmyPanel => {
+                    let has_army = self.army_panel_open || !self.selection.is_empty();
+                    let compact = theme::is_compact(ctx.content_rect().size());
+                    if compact && has_army && self.left_focus != LeftFocus::Army {
+                        // 圧縮レイアウトで県パネルの裏に隠れている軍パネルは、閉じずに前へ出す。
+                        self.army_panel_open = true;
+                        self.left_focus = LeftFocus::Army;
+                    } else if has_army {
+                        self.army_panel_open = false;
+                        self.selection.clear();
+                        self.move_pick = false;
+                    } else {
+                        self.army_panel_open = true;
+                        self.left_focus = LeftFocus::Army;
+                    }
+                }
+                HudAction::ToggleDiplomacy => {
+                    self.diplomacy_open = !self.diplomacy_open;
+                    if self.diplomacy_open {
+                        self.close_other_popups_if_compact(ctx, Popup::Diplomacy);
+                    }
+                }
+                HudAction::ToggleLog => {
+                    self.log_open = !self.log_open;
+                    if self.log_open {
+                        self.close_other_popups_if_compact(ctx, Popup::Log);
+                    }
+                }
+                HudAction::FocusBattle => self.focus_active_battle(),
+                HudAction::FocusCapital => self.focus_player_territory(),
+            }
+        }
+    }
+
+    fn focus_active_battle(&mut self) {
+        let player_battle = |b: &gsg_core::Battle| {
+            self.player.is_none_or(|p| {
+                let held = self.world.same_top_realm(p, self.world.province_owner(b.province))
+                    || self
+                        .world
+                        .province(b.province)
+                        .and_then(|q| q.controller)
+                        .is_some_and(|c| self.world.same_top_realm(p, c));
+                let units = b
+                    .attackers
+                    .iter()
+                    .chain(&b.defenders)
+                    .any(|&id| self.world.unit(id).is_some_and(|u| self.world.same_top_realm(p, u.owner)));
+                held || units
+            })
+        };
+        let list: Vec<_> = self.world.battles().iter().filter(|b| player_battle(b)).collect();
+        if list.is_empty() {
+            return;
+        }
+        let next_idx = list
+            .iter()
+            .position(|b| b.province == self.selected)
+            .map_or(0, |i| (i + 1) % list.len());
+        let b = list[next_idx];
+        self.selected = b.province;
+        if let Some(&uv) = self.world.adjacency().centroids.get(usize::from(b.province.0)) {
+            self.camera.center_on(uv);
+        }
+        if let Some(u) = b
+            .attackers
+            .iter()
+            .chain(&b.defenders)
+            .copied()
+            .find(|&id| self.player.is_none_or(|p| self.world.unit(id).is_some_and(|u| self.world.same_top_realm(p, u.owner))))
+        {
+            self.selection.set_single(u);
+        }
+    }
+
+    fn focus_player_territory(&mut self) {
+        let Some(p) = self.player else {
+            self.camera.reset();
+            return;
+        };
+        let target = self
+            .world
+            .units()
+            .iter()
+            .find(|u| self.world.same_top_realm(p, u.owner))
+            .map(|u| u.location)
+            .or_else(|| {
+                self.world
+                    .provinces
+                    .iter()
+                    .find(|q| q.id.0 != 0 && q.kind == ProvinceKind::Land && q.controller.is_some_and(|c| self.world.same_top_realm(p, c)))
+                    .map(|q| q.id)
+            });
+        if let Some(pid) = target {
+            self.selected = pid;
+            if let Some(&uv) = self.world.adjacency().centroids.get(usize::from(pid.0)) {
+                self.camera.center_on(uv);
             }
         }
     }
@@ -497,9 +589,11 @@ impl GsgApp {
     pub(crate) fn apply_inspector_actions(&mut self, actions: Vec<InspectorAction>) {
         for action in actions {
             match action {
-                InspectorAction::SetTab(tab) => self.inspector_tab = tab,
-                InspectorAction::Close => {
+                InspectorAction::CloseProvince => {
                     self.selected = ProvinceId(0);
+                }
+                InspectorAction::CloseArmy => {
+                    self.army_panel_open = false;
                     self.selection.clear();
                     self.move_pick = false;
                 }
@@ -515,11 +609,27 @@ impl GsgApp {
                     self.selection.set_single(unit);
                     self.move_pick = false;
                 }
+                InspectorAction::SelectProvinceUnits(prov) => {
+                    let own: Vec<UnitId> = self
+                        .world
+                        .units_at(prov)
+                        .filter(|u| self.can_command_unit(u.id))
+                        .map(|u| u.id)
+                        .collect();
+                    let list = if own.is_empty() {
+                        self.world.units_at(prov).map(|u| u.id).collect()
+                    } else {
+                        own
+                    };
+                    if !list.is_empty() {
+                        self.selection.set_many(list);
+                    }
+                }
             }
         }
     }
 
-    fn apply_menu_actions(&mut self, actions: Vec<MenuAction>) {
+    pub(crate) fn apply_menu_actions(&mut self, actions: Vec<MenuAction>) {
         for action in actions {
             match action {
                 MenuAction::QuickSave => self.quick_save(),
@@ -527,6 +637,8 @@ impl GsgApp {
                 MenuAction::SaveNew => self.save_new(),
                 MenuAction::LoadFile(path) => self.load_file(&path),
                 MenuAction::Restart => self.confirm = Some(Confirm::Restart),
+                MenuAction::Quit => self.confirm = Some(Confirm::Quit),
+                MenuAction::SetUiScale(scale) => self.ui_scale = scale,
                 MenuAction::ToggleDevMode => {
                     self.run_app_command(AppCommand::ToggleDevMode, false);
                 }
@@ -537,13 +649,75 @@ impl GsgApp {
         }
     }
 
-    /// 全体の確認・選択・メニューなど、地図の上に重ねる要素を描いて、押された操作を反映する。
+    /// 上部「部隊」ボタンの押下表示。圧縮レイアウトで軍パネルが県パネルの裏に隠れている間は押下にしない。
+    pub(crate) fn army_button_active(&self, compact: bool) -> bool {
+        let has_army = self.army_panel_open || !self.selection.is_empty();
+        has_army && !(compact && self.left_focus != LeftFocus::Army && self.selected.0 != 0)
+    }
+
+    /// 圧縮レイアウトでは、メニュー・外交・履歴のうち今開いた 1 つ以外を閉じる (狭い画面で重ねない)。
+    fn close_other_popups_if_compact(&mut self, ctx: &egui::Context, keep: Popup) {
+        if !theme::is_compact(ctx.content_rect().size()) {
+            return;
+        }
+        self.menu_open &= keep == Popup::Menu;
+        self.diplomacy_open &= keep == Popup::Diplomacy;
+        self.log_open &= keep == Popup::Log;
+    }
+
+    /// 圧縮レイアウト中の左パネルの優先側を、直近にタップ (選択) した方へ更新する。
+    fn track_left_focus(&mut self) {
+        let units: Vec<UnitId> = self.selection.ids().to_vec();
+        if self.selected != self.left_seen.0 {
+            if self.selected.0 != 0 {
+                self.left_focus = LeftFocus::Province;
+            }
+        } else if units != self.left_seen.1 && !units.is_empty() {
+            self.left_focus = LeftFocus::Army;
+        }
+        self.left_seen = (self.selected, units);
+    }
+
+    /// 一時通知トースト (新しい通知があれば開始 / 期限切れで消す / 表示中は再描画を予約)。
+    fn show_toast(&mut self, ctx: &egui::Context, compact: bool) {
+        let now = ctx.input(|i| i.time);
+        if let Some((text, error)) = self.toast_pending.take() {
+            let secs = if error { theme::TOAST_ERROR_SECS } else { theme::TOAST_SECS };
+            self.toast = Some(ToastState { text, error, expires: now + secs });
+        }
+        let Some(t) = self.toast.clone() else {
+            return;
+        };
+        if now >= t.expires {
+            self.toast = None;
+            return;
+        }
+        ctx.request_repaint_after_secs((t.expires - now).max(0.0) as f32 + 0.05);
+        match hud::toast(ctx, &ToastView { text: &t.text, error: t.error }, compact) {
+            ToastAction::None => {}
+            ToastAction::Dismiss => self.toast = None,
+            ToastAction::OpenLog => {
+                self.toast = None;
+                self.log_open = true;
+            }
+        }
+    }
+
+    /// 5 クラスタ HUD とモーダル画面を描画し、入力された操作を反映する。
     pub(crate) fn show_overlays(&mut self, ctx: &egui::Context) {
+        let screen = ctx.content_rect().size();
+        let compact = theme::is_compact(screen);
+        let mut top_state = self.top_bar_state();
+        top_state.compact = compact;
+        top_state.army_visible = self.army_button_active(compact);
         let strip = hud::map_mode_strip(
             ctx,
             &MapStripState { map_mode: self.map_mode, labels: self.world.scenario().labels.clone() },
         );
         self.apply_hud_actions(ctx, strip);
+
+        let dev_actions = hud::dev_strip(ctx, &top_state);
+        self.apply_hud_actions(ctx, dev_actions);
 
         if self.phase == Phase::NationSelect {
             let actions = screens::nation_select(ctx, &self.world, self.nation_choice, self.ui_mode);
@@ -557,16 +731,27 @@ impl GsgApp {
             return;
         }
 
-        let latest = self.strip_notice().cloned();
+        let mut hud_actions = hud::top_left_cluster(ctx, &top_state);
+        hud_actions.extend(hud::top_right_cluster(ctx, &top_state));
+        self.apply_hud_actions(ctx, hud_actions);
+
         let history: Vec<Notice> = {
             let skip = self.notices.len().saturating_sub(hud::LOG_HISTORY_ROWS);
             self.notices.iter().skip(skip).cloned().collect()
         };
         let history_refs: Vec<&Notice> = history.iter().collect();
-        if hud::log_strip(ctx, latest.as_ref(), &history_refs, self.log_open) {
-            self.log_open = !self.log_open;
+        if hud::log_popup(ctx, &history_refs, self.log_open, compact) {
+            self.log_open = false;
         }
 
+        let (close_dip, dip_actions) =
+            hud::diplomacy_popup(ctx, &self.world, self.player, self.ui_mode, self.diplomacy_open, compact);
+        if close_dip {
+            self.diplomacy_open = false;
+        }
+        self.apply_inspector_actions(dip_actions);
+
+        self.track_left_focus();
         let commandable: Vec<UnitId> =
             self.selection.ids().iter().copied().filter(|&u| self.can_command_unit(u)).collect();
         let actions = hud::inspector(
@@ -575,17 +760,19 @@ impl GsgApp {
                 world: &self.world,
                 selected: self.selected,
                 selected_units: self.selection.ids(),
-                tab: self.inspector_tab,
+                army_panel_open: self.army_panel_open,
                 mode: self.ui_mode,
                 player: self.player,
                 commandable: &commandable,
                 move_pick: self.move_pick,
+                screen,
+                compact,
+                left_focus: self.left_focus,
             },
         );
         self.apply_inspector_actions(actions);
 
         if self.menu_open {
-            let top_offset = theme::BAR_H + if self.ui_mode.is_developer() { theme::STRIP_H } else { 0.0 };
             let actions = screens::menu(
                 ctx,
                 &MenuCtx {
@@ -594,10 +781,26 @@ impl GsgApp {
                     player: self.player,
                     saves: &self.menu_saves,
                     has_quicksave: saves::quicksave_path(&self.saves_dir).is_file(),
-                    top_offset,
+                    ui_scale: self.ui_scale,
+                    top_offset: theme::TR_ROW2_TOP + theme::TR_ROW_H + theme::SPACE_XS,
                 },
             );
             self.apply_menu_actions(actions);
+        }
+
+        if self.end_screen == EndScreen::Shown {
+            if let Some(outcome) = self.world.match_outcome().copied() {
+                let actions = screens::end_screen(ctx, &self.world, &outcome, self.player);
+                // 確認ダイアログが開いている間は、背後の終局画面の操作を受け付けない。
+                if self.confirm.is_none() {
+                    for a in actions {
+                        match a {
+                            EndAction::Restart => self.confirm = Some(Confirm::Restart),
+                            EndAction::Continue => self.end_screen = EndScreen::Dismissed,
+                        }
+                    }
+                }
+            }
         }
 
         if let Some(confirm) = self.confirm {
@@ -618,6 +821,12 @@ impl GsgApp {
                     "やり直す",
                     false,
                 ),
+                Confirm::Quit => (
+                    "ゲームを終了".to_string(),
+                    "ゲームを終了します。セーブしていない進行は失われます。よろしいですか？".to_string(),
+                    "終了する",
+                    true,
+                ),
             };
             match screens::confirm_dialog(ctx, &title, &message, yes, danger) {
                 Some(ConfirmResult::Yes) => self.resolve_confirm(true),
@@ -626,19 +835,13 @@ impl GsgApp {
             }
         }
 
-        if self.end_screen == EndScreen::Shown {
-            if let Some(outcome) = self.world.match_outcome().copied() {
-                for a in screens::end_screen(ctx, &self.world, &outcome, self.player) {
-                    match a {
-                        EndAction::Restart => self.restart(),
-                        EndAction::Continue => self.end_screen = EndScreen::Dismissed,
-                    }
-                }
-            }
+        // モーダル (国選択・終局・確認) の裏からトーストがはみ出さないようにする。
+        if !self.modal_active() {
+            self.show_toast(ctx, compact);
         }
+        widgets::show_pinned_tip(ctx);
     }
 
-    /// 確認ダイアログの答えを反映する。「はい」のときだけ、確認していた操作を実行する。
     pub(crate) fn resolve_confirm(&mut self, yes: bool) {
         let Some(confirm) = self.confirm.take() else {
             return;
@@ -649,12 +852,12 @@ impl GsgApp {
         match confirm {
             Confirm::DeclareWar(target) => self.declare_war_on(target),
             Confirm::Restart => self.restart(),
+            Confirm::Quit => self.quit_requested = true,
         }
     }
 
-    // ---- 上部バーに出す情報 ----
+    // ---- HUD サマリー情報 ----
 
-    /// 操作する陣営の上部バー用の情報。
     pub(crate) fn player_bar(&self) -> Option<PlayerBar> {
         let p = self.player?;
         let realm = self.world.realm(p)?;
@@ -663,7 +866,8 @@ impl GsgApp {
         let resource = world.resources_enabled().then(|| ResourceBar {
             label: world.scenario().labels.resource.clone(),
             stockpile: ui::format_fixed1(world.stockpile(p)),
-            income: format!("+{}/日", ui::format_fixed1(world.daily_income(p))),
+            income: format!("+{}", ui::format_fixed1(world.daily_income(p))),
+            recruit_cost: ui::format_fixed1(rules.recruit_cost()),
         });
         let count = world.side_land_counts().get(usize::from(p.0)).copied().unwrap_or(0);
         let total = world.land_province_count();
@@ -682,7 +886,28 @@ impl GsgApp {
             .filter(|&r| r != p && world.at_war(p, r))
             .filter_map(|r| world.realm(r).map(|x| x.name.clone()))
             .collect();
+        let own_units: Vec<_> = world.units().iter().filter(|u| world.same_top_realm(p, u.owner)).collect();
+        let unit_count = own_units.len();
+        let max_str = rules.unit_max_strength().raw().max(1);
+        let avg_strength_pct = if unit_count == 0 {
+            0
+        } else {
+            let sum: i128 = own_units.iter().map(|u| i128::from(u.strength.raw())).sum();
+            let pct = (sum * 100) / (i128::from(max_str) * unit_count as i128);
+            pct.clamp(0, 100) as u8
+        };
+        let battle_count = world
+            .battles()
+            .iter()
+            .filter(|b| {
+                world.same_top_realm(p, world.province_owner(b.province))
+                    || world.province(b.province).and_then(|q| q.controller).is_some_and(|c| world.same_top_realm(p, c))
+                    || b.attackers.iter().chain(&b.defenders).any(|&id| world.unit(id).is_some_and(|u| world.same_top_realm(p, u.owner)))
+            })
+            .count();
+
         Some(PlayerBar {
+            realm: p,
             name: realm.name.clone(),
             color: ui::realm_color(world, p),
             resource,
@@ -693,6 +918,9 @@ impl GsgApp {
                 progress,
                 days_left,
             },
+            unit_count,
+            battle_count,
+            avg_strength_pct,
             enemies,
         })
     }
@@ -706,18 +934,21 @@ impl GsgApp {
             speed: self.tick_driver.speed,
             menu_open: self.menu_open,
             mode: self.ui_mode,
+            army_visible: self.army_panel_open || !self.selection.is_empty(),
+            diplomacy_open: self.diplomacy_open,
+            log_open: self.log_open,
+            total_battles: self.world.battles().len(),
+            compact: false,
             dev: DevBar {
                 console_open: self.console.open,
                 show_adjacency: self.show_adjacency_overlay,
                 zoom: self.camera.zoom,
                 stats: self.gpu_stats,
-                // `state_hash` は全状態を走査するので、表示する開発者モードのときだけ計算する。
                 state_hash: self.ui_mode.is_developer().then(|| self.world.state_hash()),
             },
         }
     }
 
-    /// 地図を左クリックしたときの、「移動先を選ぶ」中の扱い: そのプロヴィンスへ移動を命令して選択モードを終える。
     pub(crate) fn finish_move_pick(&mut self, to: ProvinceId) {
         self.move_pick = false;
         if to.0 != 0 {

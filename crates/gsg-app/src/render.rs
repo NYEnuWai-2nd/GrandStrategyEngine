@@ -167,10 +167,10 @@ fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::Bi
 }
 
 impl MapGpu {
-    fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+    fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat, shader_source: &str) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("gsg map shader"),
-            source: wgpu::ShaderSource::Wgsl(MAP_SHADER_SOURCE.into()),
+            source: wgpu::ShaderSource::Wgsl(shader_source.into()),
         });
 
         let uint = wgpu::TextureSampleType::Uint;
@@ -372,10 +372,17 @@ impl MapGpu {
     }
 }
 
-/// 起動時に GPU リソースを作成して `callback_resources` に登録する。
-pub fn init(render_state: &egui_wgpu::RenderState) {
-    let gpu = MapGpu::new(&render_state.device, render_state.target_format);
+/// 起動時に GPU リソースを作成して `callback_resources` に登録する (`None` なら組み込みシェーダー)。
+pub fn init_with_shader(render_state: &egui_wgpu::RenderState, shader_source: Option<&str>) {
+    let source = shader_source.unwrap_or(MAP_SHADER_SOURCE);
+    let gpu = MapGpu::new(&render_state.device, render_state.target_format, source);
     render_state.renderer.write().callback_resources.insert(gpu);
+}
+
+/// 起動時に GPU リソースを作成して `callback_resources` に登録する (既定シェーダー)。
+#[allow(dead_code)]
+pub fn init(render_state: &egui_wgpu::RenderState) {
+    init_with_shader(render_state, None);
 }
 
 /// ワールドの dirty フラグとアプリのマップモードを見て、必要なときだけ GPU 転送する。転送統計を返す。
@@ -454,6 +461,17 @@ mod tests {
     #[test]
     fn shader_is_valid_wgsl() {
         let (module, _) = parse_and_validate();
+        let names: Vec<_> = module.entry_points.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"vs_main") && names.contains(&"fs_main"));
+    }
+
+    #[test]
+    fn prototype_shader_is_valid_wgsl() {
+        let proto = include_str!("../../../assets/prototype/shaders/map.wgsl");
+        let module = naga::front::wgsl::parse_str(proto).expect("Prototype WGSL parse error");
+        let _ = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+            .validate(&module)
+            .expect("Prototype WGSL validation error");
         let names: Vec<_> = module.entry_points.iter().map(|e| e.name.as_str()).collect();
         assert!(names.contains(&"vs_main") && names.contains(&"fs_main"));
     }

@@ -3,6 +3,7 @@
 pub mod battles;
 pub mod console;
 pub mod hud;
+pub mod icons;
 pub mod screens;
 pub mod selection;
 pub mod theme;
@@ -46,6 +47,36 @@ impl UiMode {
         match self {
             UiMode::Player => "プレイヤーモード",
             UiMode::Developer => "開発者モード",
+        }
+    }
+}
+
+/// UI 倍率 (メニュー「表示」の 3 択)。GUI だけの状態で `WorldSave` には保存しない。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UiScale {
+    #[default]
+    X100,
+    X125,
+    X150,
+}
+
+impl UiScale {
+    pub const ALL: [UiScale; 3] = [UiScale::X100, UiScale::X125, UiScale::X150];
+
+    /// `egui::Context::set_zoom_factor` に渡す倍率。
+    pub fn factor(self) -> f32 {
+        match self {
+            UiScale::X100 => 1.0,
+            UiScale::X125 => 1.25,
+            UiScale::X150 => 1.5,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            UiScale::X100 => "100%",
+            UiScale::X125 => "125%",
+            UiScale::X150 => "150%",
         }
     }
 }
@@ -257,14 +288,14 @@ pub fn color_swatch(ui: &mut egui::Ui, color: egui::Color32) {
     widgets::paint_swatch(ui.painter(), rect, color, theme::BORDER);
 }
 
-/// 「占領中」バッジ (直角・1 px の枠)。
+/// 「占領中」バッジ (白地・赤枠・赤文字)。
 pub fn occupied_badge(ui: &mut egui::Ui) {
     egui::Frame::new()
-        .fill(theme::PAUSE_BG)
-        .stroke(theme::BORDER_STROKE)
+        .fill(theme::SURFACE_BG)
+        .stroke(theme::DANGER_CELL_STROKE)
         .inner_margin(egui::Margin::symmetric(theme::SPACE_XS as i8, 0))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new("占領中").color(theme::PAUSE_FG).small());
+            ui.label(egui::RichText::new("占領中").color(theme::DANGER_TEXT).small());
         });
 }
 
@@ -278,6 +309,14 @@ mod tests {
         assert_eq!(UiMode::Player.toggled(), UiMode::Developer);
         assert_eq!(UiMode::Developer.toggled(), UiMode::Player);
         assert!(!UiMode::Player.is_developer() && UiMode::Developer.is_developer());
+    }
+
+    #[test]
+    fn ui_scale_offers_three_choices_with_the_expected_factors() {
+        let factors: Vec<f32> = UiScale::ALL.iter().map(|s| s.factor()).collect();
+        assert_eq!(factors, vec![1.0, 1.25, 1.5]);
+        assert_eq!(UiScale::default(), UiScale::X100);
+        assert_eq!(UiScale::X125.label(), "125%");
     }
 
     #[test]

@@ -1,23 +1,19 @@
-//! 戦闘 (M3c) のマップ表示と、選択パネル用の戦闘情報。
+//! 戦闘 (M3c) のマップ表示 (Rev3 戦闘タグ `52×24`・赤攻撃矢印) と戦闘情報ヘルパ。
 //!
-//! - 戦場マーカー: 戦闘中プロヴィンスの重心に赤い破線の四角 (ユニット記号の背面) と、左上に ✕ を描いた赤いひし形のバッジ。
-//! - 攻撃矢印: 攻撃側ユニットのいるプロヴィンスの重心 → 戦場の重心へ赤い矢印 (同じ出発地は 1 本にまとめる)。
-//! - カリング・`wrap_x`・ズームの扱いはユニットマーカー ([`super::units`]) と同じ
-//!   (画面外のものは作らず、見えている周期コピーすべてに描く。半径は [`super::units::marker_radius`])。
-//! - 兵力の数値整形・色分けなど、表示用の小さなヘルパもここに置く。
-//!   表示用の浮動小数 (`f32`) はシミュレーション状態に影響しない。
+//! 戦闘タグはユニットカウンターの真上 `4 px` 離れた位置 (水平中央揃え) に置き、重なりを根絶する。
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use eframe::egui::{self, Color32, Pos2, Shape, Stroke};
+use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Shape, Stroke, StrokeKind};
 use gsg_core::{Battle, BattleId, Fixed, ProvinceId, RealmId, TickUnit, UnitId, World};
 
 use super::hud::OverlayView;
+use super::icons::{self, Icon as Picto, PictogramAtlas};
 use super::theme::{
-    self, BATTLE as BATTLE_RED, BATTLE_EDGE, BATTLE_FILL, GAUGE_HIGH, GAUGE_LOW, GAUGE_MID, HALO, MARKER_OUTLINE,
+    self, BATTLE as BATTLE_RED, BATTLE_EDGE, BATTLE_FILL, COUNTER_SHADOW, GAUGE_HIGH, GAUGE_LOW, GAUGE_MID,
 };
 use super::units::{marker_radius, symbol_size};
-use super::{province_display, UiMode};
+use super::{province_display, widgets, UiMode};
 
 /// 画面上の 1 つの戦場マーカー (1 戦闘の 1 周期コピー)。
 #[derive(Clone, Debug, PartialEq)]
@@ -26,27 +22,59 @@ pub struct BattleMarker {
     pub province: ProvinceId,
     /// 戦場の重心 (ユニットマーカーと同じ位置)。
     pub pos: Pos2,
-    /// ユニットマーカーの半径 (輪・バッジの大きさの基準)。
+    /// ユニットマーカーの基準半径。
     pub radius: f32,
+    /// 攻撃側戦力比の百分率 (`0..=100`, タグ内数値)。
+    pub progress: u8,
+    /// 戦場にいるユニット数 (カウンターの幅を決める)。
+    pub unit_count: usize,
 }
 
 impl BattleMarker {
-    /// 戦場の枠 (ユニット記号を囲む正方形の半辺)。
-    fn ring_half(&self) -> f32 {
-        let (w, _) = symbol_size(self.radius);
-        (w / 2.0 + 4.0).round()
+    /// 戦場にあるユニットカウンターの矩形 (`units::counter_rect` と同じ寸法・同じ画素格子)。
+    fn counter_rect(&self) -> Rect {
+        let (w, h) = symbol_size(self.radius, self.unit_count > 1);
+        super::widgets::snap_rect(Rect::from_center_size(self.pos, egui::vec2(w, h)))
     }
 
-    /// ひし形バッジの中心 (ユニット記号の個数バッジ = 右上 の反対側)。
-    fn badge_center(&self) -> Pos2 {
-        let (w, h) = symbol_size(self.radius);
-        Pos2::new((self.pos.x - w / 2.0).round(), (self.pos.y - h / 2.0 - 2.0).round())
+    /// 戦場の枠 (ユニットカウンターを囲む破線の四角)。
+    fn ring_rect(&self) -> Rect {
+        self.counter_rect().expand(theme::SPACE_XS)
     }
 
-    /// ひし形の中心から頂点までの距離。
-    fn badge_radius(&self) -> f32 {
-        (self.radius * 0.9).max(7.0).round()
+    /// 戦闘タグ `52×24` の矩形: カウンターの真上 `4 px` 離し、水平中央揃え。
+    pub fn tag_rect(&self) -> Rect {
+        let badge_bottom = self.counter_rect().top() - theme::BATTLE_TAG_GAP;
+        super::widgets::snap_rect(Rect::from_min_size(
+            Pos2::new(self.pos.x - theme::BATTLE_TAG_W * 0.5, badge_bottom - theme::BATTLE_TAG_H),
+            egui::vec2(theme::BATTLE_TAG_W, theme::BATTLE_TAG_H),
+        ))
     }
+
+    /// 戦闘タグの中心 (ホバー・クリックの基準点)。
+    pub fn badge_center(&self) -> Pos2 {
+        self.tag_rect().center()
+    }
+
+    /// タップ当たり判定 (中心基準で最小 `36×36 px`)。
+    fn hit_rect(&self) -> Rect {
+        let r = self.tag_rect();
+        Rect::from_center_size(
+            r.center(),
+            egui::vec2(r.width().max(theme::HIT_MIN), r.height().max(theme::HIT_MIN)),
+        )
+    }
+}
+
+/// 攻撃側戦力 / 総戦力 を `0..=100` の整数％で返す (`48` 等)。
+pub fn battle_progress_pct(world: &World, battle: &Battle) -> u8 {
+    let atk = total_strength(world, &battle.attackers).raw().max(0);
+    let def = total_strength(world, &battle.defenders).raw().max(0);
+    let total = atk + def;
+    if total == 0 {
+        return 50;
+    }
+    ((atk as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0) as u8
 }
 
 /// 兵力の上限に対する割合 (0.0..=1.0、表示専用)。
@@ -58,7 +86,6 @@ pub fn strength_ratio(world: &World, strength: Fixed) -> f32 {
     (strength.raw() as f32 / max as f32).clamp(0.0, 1.0)
 }
 
-/// 兵力バーの色: 退却閾値付近を赤、その 2 倍までを橙、それ以上を緑にする。
 pub fn strength_color(world: &World, ratio: f32) -> Color32 {
     let t = world.scenario().rules.retreat_threshold().raw() as f32 / Fixed::SCALE as f32;
     if ratio < t.max(0.05) {
@@ -71,11 +98,12 @@ pub fn strength_color(world: &World, ratio: f32) -> Color32 {
 }
 
 /// 兵力を小数 1 桁 (0 方向切り捨て) で整形する (`85.1`)。
+#[allow(dead_code)]
 pub fn format_strength(s: Fixed) -> String {
     super::format_fixed1(s)
 }
 
-/// `ids` を所有国 (`RealmId` 昇順) ごとにまとめる: (所有国, ユニット数, 総兵力)。
+#[allow(dead_code)]
 pub fn group_by_realm(world: &World, ids: &[UnitId]) -> Vec<(RealmId, usize, Fixed)> {
     let mut by: BTreeMap<RealmId, (usize, Fixed)> = BTreeMap::new();
     for u in ids.iter().filter_map(|&id| world.unit(id)) {
@@ -86,7 +114,7 @@ pub fn group_by_realm(world: &World, ids: &[UnitId]) -> Vec<(RealmId, usize, Fix
     by.into_iter().map(|(r, (n, s))| (r, n, s)).collect()
 }
 
-/// 戦闘ボックスの見出し用の短い経過時間 (時間 tick は `24h`、日 tick は `3日`)。
+/// 戦闘ストリップ用の短い経過時間 (時間 tick は `24h`、日 tick は `3日`)。
 pub fn format_elapsed_short(world: &World, ticks: u64) -> String {
     match world.clock().tick_unit {
         TickUnit::Hour => format!("{ticks}h"),
@@ -122,12 +150,13 @@ pub fn battle_title(id: BattleId, mode: UiMode) -> String {
 /// 画面内に見える戦場マーカーを作る (描画とクリック判定で共用)。
 pub fn build_battle_markers(view: &OverlayView<'_>, world: &World) -> Vec<BattleMarker> {
     let radius = marker_radius(view);
-    let clip = view.rect.expand(radius + 12.0);
+    let clip = view.rect.expand(radius + 14.0);
     let mut out = Vec::new();
     for b in world.battles() {
         let Some(uv) = centroid(world, b.province) else {
             continue;
         };
+        let progress = battle_progress_pct(world, b);
         for pos in view.camera.project_uv_point(uv, view.rect, view.map_size) {
             if clip.contains(pos) {
                 out.push(BattleMarker {
@@ -135,6 +164,8 @@ pub fn build_battle_markers(view: &OverlayView<'_>, world: &World) -> Vec<Battle
                     province: b.province,
                     pos,
                     radius,
+                    progress,
+                    unit_count: world.units_at(b.province).count(),
                 });
             }
         }
@@ -142,26 +173,18 @@ pub fn build_battle_markers(view: &OverlayView<'_>, world: &World) -> Vec<Battle
     out
 }
 
-/// 交差した剣のバッジに当たったマーカー。
+/// 戦闘タグに当たったマーカー (当たり判定は最小 `36×36 px`)。
 pub fn hit_battle_badge(markers: &[BattleMarker], pos: Pos2) -> Option<&BattleMarker> {
     markers
         .iter()
-        .filter(|m| {
-            let d = m.badge_center();
-            (d.x - pos.x).abs() + (d.y - pos.y).abs() <= m.badge_radius() + 3.0
-        })
-        .min_by(|a, b| {
-            a.badge_center()
-                .distance(pos)
-                .total_cmp(&b.badge_center().distance(pos))
-        })
+        .filter(|m| m.hit_rect().contains(pos))
+        .min_by(|a, b| a.badge_center().distance(pos).total_cmp(&b.badge_center().distance(pos)))
 }
 
-/// 戦場の枠 (ユニット記号の背面に描く赤い破線の四角)。
+/// 戦場の枠 (ユニットカウンターの背面に描く赤い破線の四角)。
 pub fn draw_battle_rings(painter: &egui::Painter, markers: &[BattleMarker]) -> usize {
     for m in markers {
-        let half = m.ring_half();
-        let rect = egui::Rect::from_center_size(m.pos, egui::vec2(half * 2.0, half * 2.0));
+        let rect = m.ring_rect();
         painter.rect_filled(rect, theme::CORNER_RADIUS, BATTLE_FILL);
         let corners = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom(), rect.left_top()];
         painter.extend(Shape::dashed_line(&corners, Stroke::new(1.5, BATTLE_EDGE), 4.0, 3.0));
@@ -169,26 +192,42 @@ pub fn draw_battle_rings(painter: &egui::Painter, markers: &[BattleMarker]) -> u
     markers.len()
 }
 
-/// ✕ を描いた赤いひし形のバッジ (ユニット記号の前面に描く)。
-pub fn draw_battle_badges(painter: &egui::Painter, markers: &[BattleMarker]) -> usize {
+/// Rev3 戦闘タグ (直角 `52×24`: 上に `[剣] 50%`、下端 `4 px` に青 / 赤の綱引きバー)。
+pub fn draw_battle_badges(painter: &egui::Painter, atlas: &PictogramAtlas, markers: &[BattleMarker]) -> usize {
     for m in markers {
-        let c = m.badge_center();
-        let r = m.badge_radius();
-        let diamond = vec![c + egui::vec2(0.0, -r), c + egui::vec2(r, 0.0), c + egui::vec2(0.0, r), c + egui::vec2(-r, 0.0)];
-        painter.add(Shape::convex_polygon(diamond, BATTLE_RED, Stroke::new(1.5, theme::BORDER)));
-        let d = r * 0.4;
-        let cross = Stroke::new(theme::ICON_STROKE, MARKER_OUTLINE);
-        painter.line_segment([c + egui::vec2(-d, -d), c + egui::vec2(d, d)], cross);
-        painter.line_segment([c + egui::vec2(d, -d), c + egui::vec2(-d, d)], cross);
+        let tag = m.tag_rect();
+        // 1. シャープ影 (2×2 px、ぼかし無し)
+        painter.rect_filled(tag.translate(egui::vec2(2.0, 2.0)), CornerRadius::ZERO, COUNTER_SHADOW);
+        // 2. 白地 + 赤 2 px 枠
+        painter.rect_filled(tag, CornerRadius::ZERO, theme::SURFACE_BG);
+        painter.rect_stroke(tag, CornerRadius::ZERO, theme::DANGER_PANEL_STROKE, StrokeKind::Inside);
+        let inner = tag.shrink(theme::PANEL_BORDER_WIDTH);
+        // 3. 上段: 剣 12 px + `%` 付きの優勢数値
+        let top_row = Rect::from_min_max(inner.min, Pos2::new(inner.right(), inner.bottom() - 4.0));
+        let ic = Rect::from_center_size(Pos2::new(inner.left() + 8.0, top_row.center().y), egui::vec2(12.0, 12.0));
+        icons::paint_icon(painter, atlas, Picto::Swords, ic, BATTLE_RED);
+        widgets::paint_text_left(
+            painter,
+            top_row,
+            ic.right() + 2.0,
+            &format!("{}%", m.progress),
+            &theme::mono_small(),
+            BATTLE_RED,
+        );
+        // 4. 下端 4 px: 攻撃側 (青) / 防御側 (赤) の綱引きバー
+        let bar = Rect::from_min_max(Pos2::new(inner.left(), inner.bottom() - 4.0), inner.max);
+        let split = widgets::snap(bar.left() + bar.width() * (f32::from(m.progress) / 100.0).clamp(0.0, 1.0));
+        painter.rect_filled(Rect::from_min_max(bar.min, Pos2::new(split, bar.max.y)), CornerRadius::ZERO, theme::ACCENT);
+        painter.rect_filled(Rect::from_min_max(Pos2::new(split, bar.min.y), bar.max), CornerRadius::ZERO, theme::DANGER);
     }
     markers.len()
 }
 
-/// 攻撃側ユニットのいるプロヴィンス → 戦場 の赤い矢印を描く。描いた矢印 (線分 + 矢じり) の数を返す。
+/// 攻撃側ユニットのいるプロヴィンス → 戦場 の赤い太矢印 (黒縁 + 赤芯 + 矢じり) を描く。
 pub fn draw_battle_arrows(painter: &egui::Painter, view: &OverlayView<'_>, world: &World) -> usize {
     let radius = marker_radius(view);
     let clip = view.rect.expand(24.0);
-    let head_len = (radius * 1.5).clamp(8.0, 16.0);
+    let head_len = (radius * 1.5).clamp(9.0, 16.0);
     let mut drawn = 0;
     for b in world.battles() {
         let Some(goal) = centroid(world, b.province) else {
@@ -211,7 +250,6 @@ pub fn draw_battle_arrows(painter: &egui::Painter, view: &OverlayView<'_>, world
                     continue;
                 }
                 let dir = (p1 - p0) / len;
-                // 出発側はユニットマーカーの縁、到着側は戦場の輪の縁で止める。
                 let tail_gap = (radius + 3.0).min(len * 0.25);
                 let tip_gap = (radius + 8.0).min(len * 0.4);
                 let tail = p0 + dir * tail_gap;
@@ -223,13 +261,13 @@ pub fn draw_battle_arrows(painter: &egui::Painter, view: &OverlayView<'_>, world
                     continue;
                 }
                 if let Some((a, b2)) = visible {
-                    painter.line_segment([a, b2], Stroke::new(6.0, HALO));
-                    painter.line_segment([a, b2], Stroke::new(3.2, BATTLE_RED));
+                    painter.line_segment([a, b2], Stroke::new(7.4, theme::BORDER));
+                    painter.line_segment([a, b2], Stroke::new(4.2, BATTLE_RED));
                 }
                 let normal = egui::vec2(-dir.y, dir.x);
-                let half = head_len * 0.5;
+                let half = head_len * 0.55;
                 let head = vec![tip, base + normal * half, base - normal * half];
-                painter.add(Shape::convex_polygon(head, BATTLE_RED, Stroke::new(1.4, MARKER_OUTLINE)));
+                painter.add(Shape::convex_polygon(head, BATTLE_RED, Stroke::new(1.4, theme::BORDER)));
                 drawn += 1;
             }
         }
@@ -238,6 +276,7 @@ pub fn draw_battle_arrows(painter: &egui::Painter, view: &OverlayView<'_>, world
 }
 
 /// 選択パネルのユニット情報に足す戦闘の行 (ラベル, 値)。
+#[allow(dead_code)]
 pub fn unit_battle_rows(world: &World, id: UnitId, mode: UiMode) -> Vec<(String, String)> {
     let now = world.clock().tick;
     let mut rows = Vec::new();
@@ -250,7 +289,6 @@ pub fn unit_battle_rows(world: &World, id: UnitId, mode: UiMode) -> Vec<(String,
                 battle_title(b.id, mode),
                 format_elapsed(world, elapsed)
             ),
-            // プレイヤーには県名は繰り返さず、経過だけを 1 行で。
             UiMode::Player => format!("{role}（{}）", format_elapsed_short(world, elapsed)),
         };
         rows.push(("戦闘".to_string(), text));

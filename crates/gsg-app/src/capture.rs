@@ -1,7 +1,7 @@
-//! 画面キャプチャ (`--capture-dir <dir>`)。UI レビュー用に、主要な画面を台本どおりに作って PNG に保存し、終了する。
+//! 画面キャプチャ (`--capture-dir <dir>`)。UI Rev3 レビュー用に、主要な画面を台本どおりに作って PNG に保存する。
 //!
-//! 通常の起動では使わない (`GsgApp::capture` が `None`)。World への変更は通常の操作と同じ入口
-//! (`run_line` / `begin_match` など) だけを通す。
+//! 場面ごとにウィンドウの内寸 (1920×1200 / 1280×720 / 844×390) を指定でき、`ViewportCommand::InnerSize` で合わせ込む。
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -9,22 +9,49 @@ use eframe::egui;
 use gsg_core::{ProvinceId, SimCommand};
 
 use crate::GsgApp;
-use crate::ui::hud::InspectorTab;
 
-/// 台本の各場面 (保存するファイル名)。
-const SHOTS: [&str; 8] = [
-    "01_nation_select",
-    "02_play_player_mode",
-    "03_inspector_province_battle",
-    "04_inspector_unit",
-    "05_inspector_units_multi",
-    "06_menu_open",
-    "07_match_end",
-    "08_developer_mode",
+/// 台本の 1 場面。
+struct Shot {
+    /// 保存するファイル名 (拡張子なし)。
+    name: &'static str,
+    /// この場面の状態を作る台本番号 (`None` = 直前の状態のまま、ウィンドウの大きさだけ変える)。
+    setup: Option<usize>,
+    /// ウィンドウの内寸 (論理 pt)。
+    size: (f32, f32),
+}
+
+const DESKTOP: (f32, f32) = (1920.0, 1200.0);
+const LAPTOP: (f32, f32) = (1280.0, 720.0);
+const PHONE: (f32, f32) = (844.0, 390.0);
+
+const fn shot(name: &'static str, setup: Option<usize>, size: (f32, f32)) -> Shot {
+    Shot { name, setup, size }
+}
+
+/// UI Rev3 のレビュー用の場面。主要画面は 1920×1200、メインのプレイ画面は 1280×720 / 844×390 の変種も撮る。
+const SHOTS: [Shot; 16] = [
+    shot("01_nation_select", Some(0), DESKTOP),
+    shot("02_play_player_mode", Some(1), DESKTOP),
+    shot("02_play_player_mode_1280x720", None, LAPTOP),
+    shot("02_play_player_mode_844x390", None, PHONE),
+    shot("03_province_and_army", Some(2), DESKTOP),
+    shot("03_province_and_army_1280x720", None, LAPTOP),
+    shot("03_province_and_army_844x390", None, PHONE),
+    shot("04_diplomacy_and_foreign", Some(3), DESKTOP),
+    shot("05_toast_after_failed_order", Some(8), DESKTOP),
+    shot("06_unit_and_battle", Some(4), DESKTOP),
+    shot("06_unit_and_battle_844x390", None, PHONE),
+    shot("07_menu_and_log", Some(5), DESKTOP),
+    shot("07_menu_and_log_844x390", None, PHONE),
+    shot("08_match_end", Some(6), DESKTOP),
+    shot("08_match_end_844x390", None, PHONE),
+    shot("09_developer_mode", Some(7), DESKTOP),
 ];
 
-/// 場面を整えてから撮るまで待つフレーム数 (レイアウトが落ち着くまで)。
-const SETTLE_FRAMES: u32 = 6;
+const SETTLE_FRAMES: u32 = 8;
+/// ウィンドウの大きさを合わせる試行回数の上限と、試行の間隔 (フレーム)。
+const RESIZE_TRIES: u32 = 24;
+const RESIZE_WAIT_FRAMES: u32 = 4;
 
 type Shared = Arc<Mutex<Option<Arc<egui::ColorImage>>>>;
 
@@ -34,23 +61,78 @@ pub struct Capture {
     frames: u32,
     requested: bool,
     shot: Shared,
+    /// 場面の開始時に台本を適用済みか。
+    started: bool,
+    /// 目標の内寸に合わせ込み中の試行回数と待機フレーム。
+    resize_tries: u32,
+    resize_wait: u32,
+    /// 最後に要求したウィンドウの内寸。
+    last_request: egui::Vec2,
 }
 
 impl Capture {
     pub fn new(dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&dir);
-        Self { dir, step: 0, frames: 0, requested: false, shot: Shared::default() }
+        Self {
+            dir,
+            step: 0,
+            frames: 0,
+            requested: false,
+            shot: Shared::default(),
+            started: false,
+            resize_tries: 0,
+            resize_wait: 0,
+            last_request: egui::Vec2::ZERO,
+        }
     }
 
-    /// 1 フレーム進める。全場面を撮り終えたら `true` (アプリを閉じてよい)。
+    /// 論理内寸が目標に合うまでウィンドウの大きさを要求し続ける。合ったら (あるいは諦めたら) `true`。
+    fn fit_window(&mut self, ctx: &egui::Context, target: egui::Vec2) -> bool {
+        let cur = ctx.content_rect().size();
+        if (cur.x - target.x).abs() <= 1.5 && (cur.y - target.y).abs() <= 1.5 {
+            return true;
+        }
+        if self.resize_wait > 0 {
+            self.resize_wait -= 1;
+            return false;
+        }
+        if self.resize_tries >= RESIZE_TRIES {
+            eprintln!("capture: ウィンドウを {target:?} にできませんでした (現在 {cur:?})。そのまま撮影します");
+            return true;
+        }
+        // 前回の要求に対する実測の比で補正する (OS の DPI や最小サイズで食い違うため)。
+        let base = if self.last_request == egui::Vec2::ZERO { cur } else { self.last_request };
+        let req = if self.resize_tries == 0 {
+            target
+        } else {
+            egui::vec2(base.x * target.x / cur.x.max(1.0), base.y * target.y / cur.y.max(1.0))
+        };
+        self.last_request = req;
+        self.resize_tries += 1;
+        self.resize_wait = RESIZE_WAIT_FRAMES;
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(req));
+        false
+    }
+
     pub fn drive(&mut self, app: &mut GsgApp, ctx: &egui::Context) -> bool {
         ctx.request_repaint();
         if self.step >= SHOTS.len() {
             return true;
         }
+        let shot = &SHOTS[self.step];
         if !self.requested {
-            if self.frames == 0 {
-                setup(self.step, app, &self.dir);
+            if !self.started {
+                if let Some(id) = shot.setup {
+                    setup(id, app, &self.dir);
+                }
+                self.started = true;
+                self.resize_tries = 0;
+                self.resize_wait = 0;
+                self.last_request = egui::Vec2::ZERO;
+            }
+            if !self.fit_window(ctx, egui::vec2(shot.size.0, shot.size.1)) {
+                self.frames = 0;
+                return false;
             }
             self.frames += 1;
             if self.frames > SETTLE_FRAMES {
@@ -66,42 +148,57 @@ impl Capture {
         }
         let taken = self.shot.lock().ok().and_then(|mut g| g.take());
         if let Some(img) = taken {
-            let path = self.dir.join(format!("{}.png", SHOTS[self.step]));
+            let path = self.dir.join(format!("{}.png", shot.name));
             match write_png(&path, &img) {
-                Ok(()) => println!("captured {}", path.display()),
+                Ok(()) => println!("captured {} ({}x{})", path.display(), img.resolution()[0], img.resolution()[1]),
                 Err(e) => eprintln!("capture failed {}: {e}", path.display()),
             }
             self.step += 1;
             self.frames = 0;
             self.requested = false;
+            self.started = false;
         }
         false
     }
 }
 
-/// 各場面の準備。
 fn setup(step: usize, app: &mut GsgApp, dir: &Path) {
     match step {
-        // 国選択はそのまま。
+        // 1. 国選択モーダル
         0 => {
             app.saves_dir = dir.join("saves");
         }
-        // 通常のプレイ (プレイヤーモード): 東日本連邦で開始し、数日進めて自領を選ぶ。
+        // 2. 通常のプレイ (自領選択なし・クリーンな HUD)
         1 => {
             let ejp = app.find_top_realm("EJP").or_else(|| app.top_realms().first().copied());
             app.begin_match(ejp);
-            app.run_line("tick 120");
-            app.selected = ProvinceId(13);
+            app.run_line("tick 72");
+            app.selected = ProvinceId(0);
             app.selection.clear();
-            app.inspector_tab = InspectorTab::Province;
+            app.army_panel_open = false;
         }
-        // 戦闘中の県のプロヴィンスタブ (戦闘ボックス): 中日本同盟へ宣戦して攻め込む。
+        // 3. 左中「第1軍」+ 左下「自国プロヴィンス」同時表示
         2 => {
+            app.selected = ProvinceId(13);
+            if let Some(u) = app.world.units_at(ProvinceId(13)).next().map(|u| u.id) {
+                app.selection.set_single(u);
+            }
+            app.army_panel_open = true;
+        }
+        // 4. 外国プロヴィンス + 外交ポップアップ
+        3 => {
+            app.selected = ProvinceId(33);
+            app.selection.clear();
+            app.army_panel_open = false;
+            app.diplomacy_open = true;
+        }
+        // 5. Rev2 コア戦闘シーン: 宣戦・進軍・戦闘中・左中(戦闘綱引き) + 左下(戦闘県) + 赤アラート + バブル
+        4 => {
+            app.diplomacy_open = false;
             app.run_line("war EJP CJP");
             let unit = app.world.units_at(ProvinceId(13)).next().map(|u| u.id);
-            match unit {
-                Some(u) => app.selection.set_single(u),
-                None => app.selection.clear(),
+            if let Some(u) = unit {
+                app.selection.set_single(u);
             }
             app.order_selected_units_move(ProvinceId(23));
             for _ in 0..400 {
@@ -110,43 +207,34 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) {
                 }
                 app.run_line("tick 1");
             }
-            let battle_at = app.world.battles().first().map(|b| b.province);
-            app.selected = battle_at.unwrap_or(ProvinceId(23));
-            app.selection.clear();
-            app.inspector_tab = InspectorTab::Province;
-        }
-        // ユニットタブ。
-        3 => {
-            // 戦闘に参加している自陣営のユニットを優先する。
-            let own = app
-                .world
-                .battles()
-                .iter()
-                .flat_map(|b| b.attackers.iter().chain(b.defenders.iter()))
-                .copied()
-                .find(|&id| app.world.unit(id).is_some_and(|u| app.is_player_side(u.owner)));
-            let any = app.world.units_at(app.selected).next().map(|u| u.id);
-            match own.or(any) {
-                Some(u) => app.selection.set_single(u),
-                None => app.selection.clear(),
+            // 数時間戦わせて経過時間 (`h`) と兵力減少を見せる
+            app.run_line("tick 6");
+            if let Some(b) = app.world.battles().first().cloned() {
+                app.selected = b.province;
+                if let Some(&uv) = app.world.adjacency().centroids.get(usize::from(b.province.0)) {
+                    app.camera.center_on(uv);
+                    app.camera.zoom = 2.6;
+                }
+                if let Some(own_attacker) = b.attackers.iter().chain(&b.defenders).copied().find(|&id| {
+                    app.world.unit(id).is_some_and(|u| app.is_player_side(u.owner))
+                }) {
+                    app.selection.set_single(own_attacker);
+                }
             }
-            app.inspector_tab = InspectorTab::Unit;
+            app.army_panel_open = true;
         }
-        // 複数選択 (範囲選択の結果): 自陣営のユニットすべて。一覧・合計兵力・「移動先を選ぶ（N 部隊）」。
-        4 => {
-            let own: Vec<_> = app.world.units().iter().filter(|u| app.is_player_side(u.owner)).map(|u| u.id).collect();
-            app.selection.set_many(own);
-            app.inspector_tab = InspectorTab::Unit;
-        }
-        // メニュー (セーブ一覧つき)。
+        // 6. 右上メニュー + 右下履歴ポップアップ
         5 => {
+            app.camera.reset();
             app.quick_save();
             app.menu_open = true;
+            app.log_open = true;
             app.refresh_saves();
         }
-        // 終局: 全ステートを東日本連邦のものにして 1 日進める。
+        // 7. 終局画面
         6 => {
             app.menu_open = false;
+            app.log_open = false;
             if let Some(ejp) = app.player {
                 let states: Vec<_> = app.world.states.iter().map(|s| s.id).filter(|id| id.0 != 0).collect();
                 for state in states {
@@ -155,14 +243,31 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) {
             }
             app.run_line("tick 24");
         }
-        // 開発者モード (終局画面は閉じる)。
-        _ => {
+        // 9. 命令失敗のトースト (他国ユニットへの命令。上中央に 6 秒)
+        8 => {
+            app.diplomacy_open = false;
+            app.selected = ProvinceId(0);
+            app.selection.clear();
+            app.army_panel_open = false;
+            let foreign = app.world.units().iter().find(|u| !app.is_player_side(u.owner)).map(|u| u.id);
+            if let Some(f) = foreign {
+                app.selection.set_single(f);
+                app.order_selected_units_move(ProvinceId(13));
+                app.selection.clear();
+            } else {
+                app.notify("他国のユニットには命令できません", true);
+            }
+        }
+        // 8. 開発者モード (画面下中央に開発者帯 + 隣接線 + 内部 ID)
+        7 => {
             app.end_screen = crate::session::EndScreen::Dismissed;
             app.ui_mode = crate::ui::UiMode::Developer;
+            app.show_adjacency_overlay = true;
             app.selected = ProvinceId(23);
             app.selection.clear();
-            app.inspector_tab = InspectorTab::Province;
+            app.army_panel_open = false;
         }
+        _ => {}
     }
 }
 
@@ -213,7 +318,6 @@ fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&crc32(&body).to_be_bytes());
 }
 
-/// RGBA8 を PNG (8bit RGBA, フィルタなし, 非圧縮 deflate) に符号化する。
 fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     let stride = w as usize * 4;
     let mut raw = Vec::with_capacity((stride + 1) * h as usize);

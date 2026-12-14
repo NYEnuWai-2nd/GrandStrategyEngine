@@ -45,6 +45,14 @@ impl Camera2D {
         self.zoom = 1.0;
     }
 
+    /// 指定したマップ UV がビューポート中央に来るよう移動する。
+    pub fn center_on(&mut self, uv: [f32; 2]) {
+        if uv[0].is_finite() && uv[1].is_finite() {
+            self.center_uv = uv;
+            self.clamp_center();
+        }
+    }
+
     /// マップのラップ設定を反映し、中心座標を正規化する。
     pub fn set_wrap(&mut self, wrap_x: bool, wrap_y: bool) {
         self.wrap_x = wrap_x;

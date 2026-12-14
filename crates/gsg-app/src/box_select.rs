@@ -53,9 +53,6 @@ impl GsgApp {
         } else {
             self.selection.set_many(inside);
         }
-        if !self.selection.is_empty() {
-            self.inspector_tab = crate::ui::hud::InspectorTab::Unit;
-        }
         ctx.request_repaint();
     }
 

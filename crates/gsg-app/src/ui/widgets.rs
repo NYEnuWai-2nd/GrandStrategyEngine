@@ -1,131 +1,656 @@
-//! 直角・1 px 線・4 px 格子で組む小さな部品 (セル・ボタン・表の行・色見本)。
+//! UI Rev3 基本ウィジェット部品 (純白 `#FFFFFF` + 鋭い黒枠 `#111111` + ピクトグラム / 幾何アイコン)。
 //!
-//! egui 標準のウィジェットは余白や角を自動で決めるので、上部バーのような「寸法が規則で決まる」
-//! 要素は、ここで文字の幅を測って矩形を並べ、`Painter` で直接描く。クリックは `Ui::interact` で取る
-//! (マウス・タッチのどちらでも同じ)。座標は画素の格子に丸める。
+//! 灰色の塗りは使わず、クリック・ホバーの反応は枠の強調 (1.5 px -> 2.0 px) と黒地反転 (`#111111` / `#FFFFFF`) で表現する。
 
 use std::sync::Arc;
 
-use eframe::egui::{self, Color32, FontId, Galley, Pos2, Rect, Response, Sense, Stroke, StrokeKind};
+use eframe::egui::{
+    self, Color32, CornerRadius, FontId, Galley, Pos2, Rect, Response, RichText, Sense, Shape, Stroke,
+    StrokeKind, Vec2,
+};
 
+use super::icons::{self, PictogramAtlas};
 use super::theme::{self, Icon};
-
-/// 同じフォント・色でひと続きに描く文字列。
-#[derive(Clone, Debug)]
-pub struct Run {
-    pub text: String,
-    pub font: FontId,
-    pub color: Color32,
-}
-
-impl Run {
-    pub fn new(text: impl Into<String>, font: FontId, color: Color32) -> Self {
-        Self { text: text.into(), font, color }
-    }
-}
-
-/// セルの内容の並べ方。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Align {
-    Left,
-    Center,
-}
-
-/// 区切り線をどちら側に引くか。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Edge {
-    Left,
-    Right,
-    None,
-}
-
-/// 上部バーなどに並べる 1 つのセル。
-#[derive(Clone, Debug)]
-pub struct Cell {
-    pub runs: Vec<Run>,
-    /// 文字の前に出す色見本 (陣営色)。
-    pub swatch: Option<Color32>,
-    pub icon: Option<(Icon, Color32)>,
-    pub fill: Color32,
-    pub min_width: f32,
-    pub align: Align,
-    pub edge: Edge,
-    /// `Some` のときクリックできる (キーはセルごとに一意)。
-    pub key: Option<&'static str>,
-    pub tooltip: Option<String>,
-    /// セルの下端に引く進み具合の細い帯 (0.0..=1.0)。
-    pub meter: Option<f32>,
-}
-
-impl Cell {
-    pub fn new(fill: Color32) -> Self {
-        Self {
-            runs: Vec::new(),
-            swatch: None,
-            icon: None,
-            fill,
-            min_width: 0.0,
-            align: Align::Left,
-            edge: Edge::Right,
-            key: None,
-            tooltip: None,
-            meter: None,
-        }
-    }
-
-    pub fn meter(mut self, ratio: f32) -> Self {
-        self.meter = Some(ratio.clamp(0.0, 1.0));
-        self
-    }
-
-    pub fn run(mut self, text: impl Into<String>, font: FontId, color: Color32) -> Self {
-        self.runs.push(Run::new(text, font, color));
-        self
-    }
-
-    pub fn swatch(mut self, color: Color32) -> Self {
-        self.swatch = Some(color);
-        self
-    }
-
-    pub fn icon(mut self, icon: Icon, color: Color32) -> Self {
-        self.icon = Some((icon, color));
-        self
-    }
-
-    pub fn min_width(mut self, w: f32) -> Self {
-        self.min_width = w;
-        self
-    }
-
-    pub fn centered(mut self) -> Self {
-        self.align = Align::Center;
-        self
-    }
-
-    pub fn edge(mut self, edge: Edge) -> Self {
-        self.edge = edge;
-        self
-    }
-
-    pub fn key(mut self, key: &'static str) -> Self {
-        self.key = Some(key);
-        self
-    }
-
-    pub fn tooltip(mut self, text: impl Into<String>) -> Self {
-        self.tooltip = Some(text.into());
-        self
-    }
-}
 
 /// 画素の格子に丸める。
 pub fn snap(v: f32) -> f32 {
     v.round()
 }
 
+/// `4 px` (`U`) の倍数へ切り上げる。
+pub fn ceil4(v: f32) -> f32 {
+    (v / theme::U).ceil() * theme::U
+}
+
 pub fn snap_pos(p: Pos2) -> Pos2 {
     Pos2::new(snap(p.x), snap(p.y))
+}
+
+pub fn snap_rect(r: Rect) -> Rect {
+    Rect::from_min_max(snap_pos(r.min), snap_pos(r.max))
+}
+
+/// UI Rev2 共通パネル枠 (純白 `#FFFFFF` + 2 px `#111111` 外枠 + 3×3 シャドウ)。
+/// `egui` の `Frame` は外枠幅 `stroke.width` (2 px) 自体を `total_margin` に加算するため、既定 `inner_margin` は 0 とする。
+pub fn bw_panel_frame() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(theme::SURFACE_BG)
+        .stroke(theme::PANEL_STROKE)
+        .shadow(theme::PANEL_SHADOW)
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(egui::Margin::ZERO)
+}
+
+/// ツールチップの詳細説明を展開するまでの遅延時間 (秒)。名前は即時、解説はワンテンポ遅れて表示する。
+pub const TOOLTIP_DETAIL_DELAY_SECS: f64 = 0.45;
+
+/// HoI 風の構造化ホバーツールチップ内容 (アイコン・見出し・数値要約・解説行・操作ヒント)。
+#[derive(Clone, Debug)]
+pub struct HoiTooltip {
+    pub title: String,
+    pub icon: Option<(icons::Icon, Color32)>,
+    pub summary: Option<(String, Color32)>,
+    pub lines: Vec<(String, Color32)>,
+    pub hint: Option<String>,
+}
+
+impl HoiTooltip {
+    pub fn new(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            icon: None,
+            summary: None,
+            lines: Vec::new(),
+            hint: None,
+        }
+    }
+
+    pub fn icon(mut self, icon: icons::Icon, color: Color32) -> Self {
+        self.icon = Some((icon, color));
+        self
+    }
+
+    pub fn summary(mut self, text: impl Into<String>, color: Color32) -> Self {
+        self.summary = Some((text.into(), color));
+        self
+    }
+
+    pub fn line(mut self, text: impl Into<String>) -> Self {
+        self.lines.push((text.into(), theme::TEXT_PRIMARY));
+        self
+    }
+
+    pub fn note(mut self, text: impl Into<String>) -> Self {
+        self.lines.push((text.into(), theme::TEXT_SECONDARY));
+        self
+    }
+
+    pub fn colored(mut self, text: impl Into<String>, color: Color32) -> Self {
+        self.lines.push((text.into(), color));
+        self
+    }
+
+    pub fn hint(mut self, text: impl Into<String>) -> Self {
+        self.hint = Some(text.into());
+        self
+    }
+
+    pub fn has_details(&self) -> bool {
+        self.summary.is_some() || !self.lines.is_empty() || self.hint.is_some()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HoverRevealState {
+    key: egui::Id,
+    since: f64,
+    last_frame: u64,
+}
+
+/// 同一対象 (`key`) への連続ホバー開始から `TOOLTIP_DETAIL_DELAY_SECS` 経過したかを返す。
+/// 経過前は残時間で再描画を予約し `false` (名前のみ表示)、別の要素へ移るか一度外れるとリセットする。
+pub fn tooltip_details_ready(ctx: &egui::Context, key: egui::Id, has_details: bool) -> bool {
+    if !has_details {
+        return false;
+    }
+    let state_id = egui::Id::unique("gsg_tooltip_reveal_state");
+    let now = ctx.input(|i| i.time);
+    let frame = ctx.cumulative_frame_nr();
+    let since = ctx.data_mut(|d| {
+        let next = match d.get_temp::<HoverRevealState>(state_id) {
+            Some(prev) if prev.key == key && frame <= prev.last_frame.saturating_add(1) => HoverRevealState {
+                key,
+                since: prev.since,
+                last_frame: frame,
+            },
+            _ => HoverRevealState {
+                key,
+                since: now,
+                last_frame: frame,
+            },
+        };
+        let since = next.since;
+        d.insert_temp(state_id, next);
+        since
+    });
+    let elapsed = (now - since).max(0.0);
+    if elapsed >= TOOLTIP_DETAIL_DELAY_SECS {
+        true
+    } else {
+        ctx.request_repaint_after_secs((TOOLTIP_DETAIL_DELAY_SECS - elapsed).max(0.01) as f32);
+        false
+    }
+}
+
+/// HoI 風の構造化ツールチップを現在の `Ui` に描く (`show_details == false` の間は名前行のみ)。
+pub fn paint_hoi_tooltip_ui(
+    ui: &mut egui::Ui,
+    atlas: Option<&PictogramAtlas>,
+    tip: &HoiTooltip,
+    show_details: bool,
+) {
+    let expanded = show_details && tip.has_details();
+    if expanded {
+        ui.set_min_width(168.0);
+    }
+    ui.set_max_width(272.0);
+    ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
+        if let (Some((ic, tint)), Some(atlas)) = (tip.icon, atlas) {
+            let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+            icons::paint_icon(ui.painter(), atlas, ic, ic_r, tint);
+        }
+        ui.label(
+            RichText::new(&tip.title)
+                .font(theme::body())
+                .strong()
+                .color(theme::TEXT_PRIMARY),
+        );
+    });
+    if expanded {
+        if let Some((val, col)) = &tip.summary {
+            ui.label(RichText::new(val).font(theme::mono_small()).color(*col));
+        }
+        if !tip.lines.is_empty() || tip.hint.is_some() {
+            let sep = full_width_rect(ui, 1.0);
+            ui.painter()
+                .line_segment([sep.left_center(), sep.right_center()], theme::DIVIDER_STROKE);
+            for (text, col) in &tip.lines {
+                ui.label(RichText::new(text).font(theme::small()).color(*col));
+            }
+            if let Some(h) = &tip.hint {
+                ui.label(RichText::new(h).font(theme::small()).color(theme::TEXT_SECONDARY));
+            }
+        }
+    }
+}
+
+/// `Response` に HoI 風の 2 段階ホバーツールチップ (名前即時 + 詳細ワンテンポ遅延) を付与する。
+pub fn attach_hoi_tooltip(resp: Response, tip: HoiTooltip) -> Response {
+    let widget_id = resp.id;
+    resp.on_hover_ui(move |ui| {
+        let show_details = tooltip_details_ready(ui.ctx(), widget_id, tip.has_details());
+        let atlas = tip.icon.map(|_| icons::atlas(ui.ctx()));
+        paint_hoi_tooltip_ui(ui, atlas.as_ref(), &tip, show_details);
+    })
+}
+
+/// 白地 + 指定色の内側枠線セルを描く。
+pub fn paint_bw_cell(painter: &egui::Painter, rect: Rect, border_color: Color32, stroke_w: f32) {
+    let r = snap_rect(rect);
+    painter.rect_filled(r, CornerRadius::ZERO, theme::SURFACE_BG);
+    painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(stroke_w, border_color), StrokeKind::Inside);
+}
+
+/// 選択中の部隊行 (`2 px #111111` 枠 + 左 `5 px #111111` バー)。
+pub fn paint_selected_row_frame(painter: &egui::Painter, rect: Rect) {
+    let r = snap_rect(rect);
+    paint_bw_cell(painter, r, theme::BORDER, theme::PANEL_BORDER_WIDTH);
+    let bar = Rect::from_min_size(r.min, Vec2::new(5.0, r.height()));
+    painter.rect_filled(bar, CornerRadius::ZERO, theme::BORDER);
+}
+
+/// 陣営色の長方形国旗 + 幾何紋章 (`realm_id` ごとに区別可能)。
+pub fn paint_realm_flag(painter: &egui::Painter, rect: Rect, color: Color32, realm_id: u16) {
+    let r = snap_rect(rect);
+    painter.rect_filled(r, CornerRadius::ZERO, color);
+    painter.rect_stroke(r, CornerRadius::ZERO, theme::BTN_STROKE, StrokeKind::Inside);
+    let c = r.center();
+    let emblem_r = (r.width().min(r.height()) * 0.28).max(3.5);
+    match realm_id % 4 {
+        1 => {
+            // 5 芒星: 中心の五角形 + 外側 5 つの三角形 (すべて凸多角形で安全に描く)。
+            let outer_r = emblem_r;
+            let inner_r = emblem_r * 0.42;
+            let mut inner_pts = Vec::with_capacity(5);
+            for i in 0..5 {
+                let ang = -std::f32::consts::FRAC_PI_2
+                    + (i as f32 + 0.5) * (2.0 * std::f32::consts::PI / 5.0);
+                inner_pts.push(c + Vec2::new(ang.cos(), ang.sin()) * inner_r);
+            }
+            painter.add(Shape::convex_polygon(inner_pts.clone(), theme::HEADER_FG, Stroke::NONE));
+            for i in 0..5 {
+                let ang = -std::f32::consts::FRAC_PI_2
+                    + (i as f32) * (2.0 * std::f32::consts::PI / 5.0);
+                let tip = c + Vec2::new(ang.cos(), ang.sin()) * outer_r;
+                let a = inner_pts[(i + 4) % 5];
+                let b = inner_pts[i];
+                painter.add(Shape::convex_polygon(vec![tip, b, a], theme::HEADER_FG, Stroke::NONE));
+            }
+        }
+        2 => {
+            painter.circle_stroke(c, emblem_r * 0.85, Stroke::new((emblem_r * 0.34).max(1.4), theme::HEADER_FG));
+        }
+        3 => {
+            let d = emblem_r * 0.95;
+            let pts = vec![
+                c + Vec2::new(0.0, -d),
+                c + Vec2::new(d, 0.0),
+                c + Vec2::new(0.0, d),
+                c + Vec2::new(-d, 0.0),
+            ];
+            painter.add(Shape::convex_polygon(pts, theme::HEADER_FG, Stroke::NONE));
+        }
+        _ => {
+            let band = Rect::from_center_size(c, Vec2::new(r.width() * 0.55, (r.height() * 0.22).max(2.0)));
+            painter.rect_filled(band, CornerRadius::ZERO, theme::HEADER_FG);
+        }
+    }
+}
+
+/// 実測の兵力を表す縦バー 1 本 (`rect` は幅 `4 px` 程度。下から `ratio` だけ `GAUGE_*` 色で塗る)。
+pub fn paint_strength_bar(painter: &egui::Painter, rect: Rect, ratio: f32, fill: Color32) {
+    let r = snap_rect(rect);
+    painter.rect_filled(r, CornerRadius::ZERO, theme::SURFACE_BG);
+    painter.rect_stroke(r, CornerRadius::ZERO, theme::CELL_STROKE, StrokeKind::Inside);
+    let inner = r.shrink(1.0);
+    if inner.width() < 1.0 || inner.height() < 1.0 {
+        return;
+    }
+    let h = (inner.height() * ratio.clamp(0.0, 1.0)).max(1.0);
+    let bar = Rect::from_min_max(Pos2::new(inner.left(), inner.bottom() - h), inner.max);
+    painter.rect_filled(bar, CornerRadius::ZERO, fill);
+}
+
+/// 右向き矢印 `[→]` (移動先選択ボタン用)。
+pub fn paint_arrow_right_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = snap_pos(rect.center());
+    let s = (rect.width().min(rect.height()) * 0.36).max(4.0);
+    let shaft = Rect::from_min_max(
+        Pos2::new(c.x - s, c.y - s * 0.28),
+        Pos2::new(c.x + s * 0.15, c.y + s * 0.28),
+    );
+    painter.rect_filled(shaft, CornerRadius::ZERO, color);
+    let head = vec![
+        Pos2::new(c.x + s, c.y),
+        Pos2::new(c.x + s * 0.05, c.y - s * 0.72),
+        Pos2::new(c.x + s * 0.05, c.y + s * 0.72),
+    ];
+    painter.add(Shape::convex_polygon(head, color, Stroke::NONE));
+}
+
+/// 停止正方形 `[■]` (移動中止ボタン用)。
+pub fn paint_stop_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let side = (rect.width().min(rect.height()) * 0.56).clamp(6.0, 10.0);
+    let sq = Rect::from_center_size(snap_pos(rect.center()), Vec2::splat(side));
+    painter.rect_filled(sq, CornerRadius::ZERO, color);
+}
+
+/// 小さなアナログ時計 (戦闘経過時間用)。
+pub fn paint_clock_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = snap_pos(rect.center());
+    let r = (rect.width().min(rect.height()) * 0.42).max(4.0);
+    painter.circle_stroke(c, r, Stroke::new(1.5, color));
+    let hand = Stroke::new(1.5, color);
+    painter.line_segment([c, Pos2::new(c.x, c.y - r * 0.6)], hand);
+    painter.line_segment([c, Pos2::new(c.x + r * 0.5, c.y + r * 0.25)], hand);
+}
+
+/// 3 本線のメニューアイコン `[☰]`。
+pub fn paint_menu_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = snap_pos(rect.center());
+    let w = (rect.width() * 0.58).clamp(8.0, 12.0);
+    let h = 1.8;
+    for dy in [-3.8, 0.0, 3.8] {
+        let bar = Rect::from_center_size(Pos2::new(c.x, c.y + dy), Vec2::new(w, h));
+        painter.rect_filled(bar, CornerRadius::ZERO, color);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 統一タッチ規則 (タップ / 長押し / ホバー)
+// ---------------------------------------------------------------------------
+
+/// 長押し判定 (箱選択と共用: `0.4 s` / 動き `< 8 px`)。
+pub use super::selection::{LONG_PRESS_SECS, LONG_PRESS_SLOP};
+
+/// HUD 部品の種類。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchKind {
+    /// 行動ボタン・トグル・一覧行: タップで主操作、長押しで詳細ポップオーバー (主操作は発火しない)。
+    Action,
+    /// 参照専用セル (物資・勝利進捗・戦闘数値): タップ / 長押しで詳細ポップオーバーを固定表示。
+    Reference,
+}
+
+/// 固定表示中の詳細ポップオーバー。
+#[derive(Clone, Debug)]
+pub struct PinnedTip {
+    pub id: egui::Id,
+    pub tip: HoiTooltip,
+    pub anchor: Rect,
+}
+
+fn pinned_key() -> egui::Id {
+    egui::Id::unique("gsg_pinned_tip")
+}
+
+fn long_fired_key() -> egui::Id {
+    egui::Id::unique("gsg_long_press_fired")
+}
+
+/// 固定表示中の詳細 (なければ `None`)。
+pub fn pinned_tip(ctx: &egui::Context) -> Option<PinnedTip> {
+    ctx.data(|d| d.get_temp::<Option<PinnedTip>>(pinned_key())).flatten()
+}
+
+fn set_pinned(ctx: &egui::Context, p: Option<PinnedTip>) {
+    ctx.data_mut(|d| d.insert_temp(pinned_key(), p));
+}
+
+/// 固定表示の詳細を閉じる (`Esc`)。開いていたら `true`。
+pub fn close_pinned(ctx: &egui::Context) -> bool {
+    let was = pinned_tip(ctx).is_some();
+    if was {
+        set_pinned(ctx, None);
+    }
+    was
+}
+
+/// `touch` の結果。
+pub struct Touch {
+    /// 主操作を発火してよいか (`Action` のタップのみ。長押し・参照セルでは `false`)。
+    pub fired: bool,
+    pub hovered: bool,
+    pub pressed: bool,
+}
+
+/// `rect` にタップ / 長押し / ホバーの統一規則を適用する。描画は呼び出し側が `hovered` / `pressed` を見て行う。
+pub fn touch(ui: &mut egui::Ui, rect: Rect, salt: impl std::hash::Hash + std::fmt::Debug, tip: HoiTooltip, kind: TouchKind) -> Touch {
+    let id = ui.scope_id().with(salt);
+    let resp = ui.interact(rect, id, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &tip.title));
+    let ctx = ui.ctx().clone();
+    let down = resp.is_pointer_button_down_on();
+    let mut fired = false;
+
+    if down {
+        let (now, start, origin, latest) =
+            ctx.input(|i| (i.time, i.pointer.press_start_time(), i.pointer.press_origin(), i.pointer.latest_pos()));
+        if let (Some(start), Some(origin), Some(latest)) = (start, origin, latest) {
+            if origin.distance(latest) < LONG_PRESS_SLOP {
+                let elapsed = now - start;
+                if elapsed >= LONG_PRESS_SECS {
+                    ctx.data_mut(|d| d.insert_temp(long_fired_key(), id));
+                    if pinned_tip(&ctx).is_none_or(|p| p.id != id) {
+                        set_pinned(&ctx, Some(PinnedTip { id, tip: tip.clone(), anchor: rect }));
+                    }
+                } else {
+                    ctx.request_repaint_after_secs((LONG_PRESS_SECS - elapsed + 0.02) as f32);
+                }
+            }
+        }
+    } else {
+        let was_long = ctx.data(|d| d.get_temp::<egui::Id>(long_fired_key())) == Some(id);
+        if was_long {
+            ctx.data_mut(|d| d.remove::<egui::Id>(long_fired_key()));
+        } else if resp.clicked() {
+            match kind {
+                TouchKind::Action => fired = true,
+                TouchKind::Reference => {
+                    if pinned_tip(&ctx).is_some_and(|p| p.id == id) {
+                        set_pinned(&ctx, None);
+                    } else {
+                        set_pinned(&ctx, Some(PinnedTip { id, tip: tip.clone(), anchor: rect }));
+                    }
+                }
+            }
+        }
+    }
+    let hovered = resp.hovered();
+    let pressed = down;
+    attach_hoi_tooltip(resp.on_hover_cursor(egui::CursorIcon::PointingHand), tip);
+    Touch { fired, hovered, pressed }
+}
+
+/// 固定表示の詳細ポップオーバーを描く (HUD の最後に 1 回呼ぶ)。枠外タップで閉じる。
+pub fn show_pinned_tip(ctx: &egui::Context) {
+    let Some(pin) = pinned_tip(ctx) else {
+        return;
+    };
+    let atlas = pin.tip.icon.map(|_| icons::atlas(ctx));
+    let screen = ctx.content_rect();
+    let pop_id = egui::Id::unique("gsg_pinned_tip_area");
+    // 画面の下半分にあるアンカーの詳細は上へ、上半分なら下へ出す。
+    let above = pin.anchor.center().y > screen.center().y;
+    let (pivot, pos_y) = if above {
+        (egui::Align2::LEFT_BOTTOM, pin.anchor.top() - theme::SPACE_XS)
+    } else {
+        (egui::Align2::LEFT_TOP, pin.anchor.bottom() + theme::SPACE_XS)
+    };
+    let area = egui::Area::new(pop_id)
+        .fade_in(false)
+        .order(egui::Order::Tooltip)
+        .interactable(true)
+        .constrain_to(screen)
+        .pivot(pivot)
+        .fixed_pos(Pos2::new(pin.anchor.left().max(screen.left()), pos_y));
+    let shown = area.show(ctx, |ui| {
+        bw_panel_frame().inner_margin(egui::Margin::same(theme::SPACE_SM as i8)).show(ui, |ui| {
+            ui.set_min_width(theme::SPACE_LG * 5.0);
+            paint_hoi_tooltip_ui(ui, atlas.as_ref(), &pin.tip, true);
+        });
+    });
+    let pop_rect = shown.response.rect;
+    let press = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.press_origin() } else { None });
+    if let Some(p) = press {
+        if !pop_rect.contains(p) && !pin.anchor.contains(p) {
+            set_pinned(ctx, None);
+        }
+    }
+}
+
+/// 塗り・枠・文字色のセット。
+#[derive(Clone, Copy, Debug)]
+pub struct CellLook {
+    pub fill: Color32,
+    pub stroke: Stroke,
+    pub fg: Color32,
+}
+
+/// ボタン / セルの見た目。`active` は黒地反転、`danger` は赤枠・赤文字。
+pub fn cell_look(active: bool, danger: bool, hovered: bool) -> CellLook {
+    match (active, danger) {
+        (true, true) => CellLook {
+            fill: theme::DANGER_BG,
+            stroke: theme::DANGER_CELL_STROKE,
+            fg: theme::DANGER_FG,
+        },
+        (true, false) => CellLook {
+            fill: theme::HEADER_BG,
+            stroke: theme::BTN_STROKE,
+            fg: theme::HEADER_FG,
+        },
+        (false, true) => CellLook {
+            fill: theme::SURFACE_BG,
+            stroke: if hovered { theme::DANGER_PANEL_STROKE } else { theme::DANGER_CELL_STROKE },
+            fg: theme::DANGER_TEXT,
+        },
+        (false, false) => CellLook {
+            fill: theme::SURFACE_BG,
+            stroke: if hovered { theme::PANEL_STROKE } else { theme::BTN_STROKE },
+            fg: theme::TEXT_PRIMARY,
+        },
+    }
+}
+
+/// 右上クロノメータ (再生中 / 選択済み速度) 専用の配色。
+/// アクティブは黒枠＋濃い黄緑＋白文字、非アクティブは黒枠＋白地＋黒文字。
+pub fn speed_cell_look(active: bool, hovered: bool) -> CellLook {
+    if active {
+        CellLook {
+            fill: theme::SPEED_ACTIVE_BG,
+            stroke: if hovered { theme::PANEL_STROKE } else { theme::BTN_STROKE },
+            fg: theme::SPEED_ACTIVE_FG,
+        }
+    } else {
+        CellLook {
+            fill: theme::SURFACE_BG,
+            stroke: if hovered { theme::PANEL_STROKE } else { theme::BTN_STROKE },
+            fg: theme::TEXT_PRIMARY,
+        }
+    }
+}
+
+pub fn paint_cell(painter: &egui::Painter, rect: Rect, look: CellLook) {
+    painter.rect_filled(rect, CornerRadius::ZERO, look.fill);
+    painter.rect_stroke(rect, CornerRadius::ZERO, look.stroke, StrokeKind::Inside);
+}
+
+/// アイコンの描画元 (ピクトグラム or 幾何シンボル)。
+#[derive(Clone, Copy)]
+pub enum Glyph {
+    Picto(icons::Icon),
+    Geo(fn(&egui::Painter, Rect, Color32)),
+}
+
+pub const GLYPH_PX: f32 = 16.0;
+
+pub fn paint_glyph(painter: &egui::Painter, atlas: &PictogramAtlas, glyph: Glyph, rect: Rect, color: Color32) {
+    match glyph {
+        Glyph::Picto(i) => icons::paint_icon(painter, atlas, i, rect, color),
+        Glyph::Geo(f) => f(painter, rect, color),
+    }
+}
+
+/// `[アイコン ラベル]` を `rect` の中央にまとめて描く。ラベルは幅を超えれば省略する。
+pub fn paint_glyph_label(
+    painter: &egui::Painter,
+    atlas: &PictogramAtlas,
+    rect: Rect,
+    glyph: Option<(Glyph, Color32)>,
+    label: &str,
+    font: &FontId,
+    color: Color32,
+) {
+    let gap = theme::SPACE_XS;
+    let icon_w = if glyph.is_some() { GLYPH_PX + gap } else { 0.0 };
+    let avail = (rect.width() - 2.0 * theme::SPACE_XS - icon_w).max(1.0);
+    let g = layout_truncated(painter, label, font, color, avail);
+    let total = icon_w + g.size().x;
+    let x0 = rect.center().x - total * 0.5;
+    if let Some((gl, tint)) = glyph {
+        let ic = Rect::from_center_size(Pos2::new(x0 + GLYPH_PX * 0.5, rect.center().y), Vec2::splat(GLYPH_PX));
+        paint_glyph(painter, atlas, gl, ic, tint);
+    }
+    painter.galley(snap_pos(Pos2::new(x0 + icon_w, rect.center().y - g.size().y * 0.5)), g, color);
+}
+
+/// ラベル付きの行動ボタン (`[アイコン ラベル]`)。タップされたら `true`。
+#[allow(clippy::too_many_arguments)]
+pub fn label_button(
+    ui: &mut egui::Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    atlas: &PictogramAtlas,
+    rect: Rect,
+    glyph: Option<Glyph>,
+    label: &str,
+    active: bool,
+    danger: bool,
+    tip: HoiTooltip,
+) -> bool {
+    let r = snap_rect(rect);
+    let t = touch(ui, r, salt, tip, TouchKind::Action);
+    let look = cell_look(active, danger, t.hovered);
+    paint_cell(ui.painter(), r, look);
+    let tint = look.fg;
+    paint_glyph_label(ui.painter(), atlas, r, glyph.map(|g| (g, tint)), label, &theme::body(), look.fg);
+    t.fired
+}
+
+/// 幾何シンボルだけの正方ボタン (☰ 等)。
+pub fn symbol_button(
+    ui: &mut egui::Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    rect: Rect,
+    active: bool,
+    tip: HoiTooltip,
+    paint_fn: impl FnOnce(&egui::Painter, Rect, Color32),
+) -> bool {
+    let r = snap_rect(rect);
+    let t = touch(ui, r, salt, tip, TouchKind::Action);
+    let look = cell_look(active, false, t.hovered);
+    paint_cell(ui.painter(), r, look);
+    paint_fn(ui.painter(), r, look.fg);
+    t.fired
+}
+
+/// Rev3 ウィンドウ共通の黒地反転見出し帯 (`height = 32 px`、`#111111` 背景 + `#FFFFFF` 文字 + 右端 `32×32` の `×`)。
+pub fn window_header(
+    ui: &mut egui::Ui,
+    atlas: &PictogramAtlas,
+    icon: Option<icons::Icon>,
+    title: &str,
+    subtitle: Option<&str>,
+    close_id: &str,
+    close_tooltip: &str,
+) -> bool {
+    let rect = snap_rect(full_width_rect(ui, theme::WIN_HEAD_H));
+    let close_r = Rect::from_min_size(
+        Pos2::new(rect.right() - theme::CLOSE_BTN, rect.top()),
+        Vec2::splat(theme::CLOSE_BTN),
+    );
+    let resp = ui.interact(close_r, ui.scope_id().with(close_id), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, close_tooltip));
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::ZERO, theme::HEADER_BG);
+    painter.rect_stroke(rect, CornerRadius::ZERO, theme::CELL_STROKE, StrokeKind::Inside);
+
+    let mut x = rect.left() + theme::SPACE_SM;
+    if let Some(ic) = icon {
+        let ic_r = Rect::from_center_size(Pos2::new(x + 8.0, rect.center().y), Vec2::splat(16.0));
+        icons::paint_icon(painter, atlas, ic, ic_r, theme::HEADER_FG);
+        x += 16.0 + theme::SPACE_SM;
+    }
+    let max_text_right = close_r.left() - theme::SPACE_XS;
+    let title_font = theme::large();
+    let sub_font = theme::small();
+    let sub_w = subtitle.map_or(0.0, |s| text_width(painter, s, &sub_font) + theme::SPACE_SM);
+    let title_max = (max_text_right - x - sub_w).max(20.0);
+    let title_g = layout_truncated(painter, title, &title_font, theme::HEADER_FG, title_max);
+    let title_w = title_g.size().x;
+    painter.galley(snap_pos(Pos2::new(x, rect.center().y - title_g.size().y * 0.5)), title_g, theme::HEADER_FG);
+    x += title_w + theme::SPACE_SM;
+    if let Some(sub) = subtitle {
+        let rem = (max_text_right - x).max(0.0);
+        if rem > 6.0 {
+            let sub_g = layout_truncated(painter, sub, &sub_font, theme::HEADER_MUTED, rem);
+            painter.galley(snap_pos(Pos2::new(x, rect.center().y - sub_g.size().y * 0.5)), sub_g, theme::HEADER_MUTED);
+        }
+    }
+
+    let (bg, fg) = if resp.hovered() {
+        (theme::SURFACE_BG, theme::TEXT_PRIMARY)
+    } else {
+        (theme::HEADER_BG, theme::HEADER_FG)
+    };
+    painter.rect_filled(close_r, CornerRadius::ZERO, bg);
+    painter.rect_stroke(close_r, CornerRadius::ZERO, theme::CELL_STROKE, StrokeKind::Inside);
+    theme::paint_icon(painter, close_r, Icon::Close, fg);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(close_tooltip)
+        .clicked()
 }
 
 /// 文字列を 1 行で配置したときの `Galley`。
@@ -172,13 +697,8 @@ pub fn paint_text_center(painter: &egui::Painter, rect: Rect, text: &str, font: 
 
 /// 色見本 (直角の四角と 1 px の枠) を `rect` に描く。
 pub fn paint_swatch(painter: &egui::Painter, rect: Rect, color: Color32, outline: Color32) {
-    painter.rect_filled(rect, theme::CORNER_RADIUS, color);
-    painter.rect_stroke(rect, theme::CORNER_RADIUS, Stroke::new(1.0, outline), StrokeKind::Inside);
-}
-
-/// 縦中央に置く色見本の矩形。
-pub fn swatch_rect(row: Rect, x: f32) -> Rect {
-    Rect::from_min_size(snap_pos(Pos2::new(x, row.center().y - theme::SWATCH / 2.0)), egui::vec2(theme::SWATCH, theme::SWATCH))
+    painter.rect_filled(rect, CornerRadius::ZERO, color);
+    painter.rect_stroke(rect, CornerRadius::ZERO, Stroke::new(1.0, outline), StrokeKind::Inside);
 }
 
 /// 1 px の外枠を指定した辺にだけ引く (`[上, 右, 下, 左]`)。線は `rect` の内側の画素に引く。
@@ -199,135 +719,7 @@ pub fn paint_edges(painter: &egui::Painter, rect: Rect, edges: [bool; 4], color:
     }
 }
 
-/// 1 px の外枠 (4 辺)。
-pub fn paint_frame(painter: &egui::Painter, rect: Rect) {
-    painter.rect_stroke(rect, theme::CORNER_RADIUS, theme::BORDER_STROKE, StrokeKind::Inside);
-}
-
-const RUN_GAP: f32 = theme::SPACE_SM;
-
-/// セルの幅 (文字・色見本・アイコン・余白を含む)。
-pub fn cell_width(painter: &egui::Painter, cell: &Cell) -> f32 {
-    let mut w = 0.0;
-    if cell.swatch.is_some() {
-        w += theme::SWATCH + theme::SPACE_SM;
-    }
-    if cell.icon.is_some() {
-        w += theme::SPACE_MD;
-    }
-    for (i, run) in cell.runs.iter().enumerate() {
-        if i > 0 {
-            w += RUN_GAP;
-        }
-        w += text_width(painter, &run.text, &run.font);
-    }
-    let pad = if cell.align == Align::Center && cell.min_width > 0.0 { 0.0 } else { 2.0 * theme::CELL_PAD };
-    snap((w + pad).max(cell.min_width))
-}
-
-/// セルを `rect` に描き、クリックできるセルなら `Response` を返す。
-pub fn paint_cell(ui: &mut egui::Ui, rect: Rect, cell: &Cell, index: usize) -> Option<Response> {
-    let response = cell.key.map(|key| {
-        let r = ui.interact(rect, ui.scope_id().with((key, index)), Sense::click());
-        r.widget_info(|| {
-            let label = cell.runs.first().map_or("", |r| r.text.as_str());
-            egui::WidgetInfo::labeled(egui::Role::Button, true, label)
-        });
-        r
-    });
-    let hovered = response.as_ref().is_some_and(|r| r.hovered());
-    let fill = if hovered && (cell.fill == theme::SURFACE_BG || cell.fill == theme::BAR_BG) {
-        theme::SUBTLE_BG
-    } else {
-        cell.fill
-    };
-    let painter = ui.painter();
-    painter.rect_filled(rect, theme::CORNER_RADIUS, fill);
-    if let Some(ratio) = cell.meter {
-        let track = Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - theme::U), Pos2::new(rect.right() - 1.0, rect.bottom()));
-        painter.rect_filled(track, theme::CORNER_RADIUS, theme::DIVIDER);
-        let fill_w = snap(track.width() * ratio);
-        painter.rect_filled(Rect::from_min_size(track.min, egui::vec2(fill_w, track.height())), theme::CORNER_RADIUS, theme::ACCENT);
-    }
-    match cell.edge {
-        Edge::Right => paint_edges(painter, rect, [false, true, false, false], theme::BORDER),
-        Edge::Left => paint_edges(painter, rect, [false, false, false, true], theme::BORDER),
-        Edge::None => {}
-    }
-
-    // 内容の幅を測って、左揃え (左の余白) か中央に置く。
-    let content_w = {
-        let mut w = 0.0;
-        if cell.swatch.is_some() {
-            w += theme::SWATCH + theme::SPACE_SM;
-        }
-        if cell.icon.is_some() {
-            w += theme::SPACE_MD;
-        }
-        for (i, run) in cell.runs.iter().enumerate() {
-            if i > 0 {
-                w += RUN_GAP;
-            }
-            w += text_width(painter, &run.text, &run.font);
-        }
-        w
-    };
-    let mut x = match cell.align {
-        Align::Left => rect.left() + theme::CELL_PAD,
-        Align::Center => rect.center().x - content_w / 2.0,
-    };
-    x = snap(x);
-    if let Some(color) = cell.swatch {
-        let outline = if fill == theme::HEADER_BG || fill == theme::DANGER_BG { theme::HEADER_FG } else { theme::BORDER };
-        paint_swatch(painter, swatch_rect(rect, x), color, outline);
-        x += theme::SWATCH + theme::SPACE_SM;
-    }
-    if let Some((icon, color)) = cell.icon {
-        let box_rect = Rect::from_center_size(Pos2::new(x + theme::SPACE_MD / 2.0, rect.center().y), egui::vec2(theme::ICON_BOX, theme::ICON_BOX));
-        theme::paint_icon(painter, box_rect, icon, color);
-        x += theme::SPACE_MD;
-    }
-    for (i, run) in cell.runs.iter().enumerate() {
-        if i > 0 {
-            x += RUN_GAP;
-        }
-        x += paint_text_left(painter, rect, x, &run.text, &run.font, run.color);
-    }
-
-    response.map(|r| {
-        let r = if let Some(tip) = &cell.tooltip { r.on_hover_text(tip) } else { r };
-        r.on_hover_cursor(egui::CursorIcon::PointingHand)
-    })
-}
-
-/// 左から右へセルを並べる。戻り値は各セルの `Response` (クリックできるセルのみ `Some`) と終端の x。
-pub fn layout_cells_left(ui: &mut egui::Ui, x0: f32, y: f32, h: f32, cells: &[Cell]) -> (Vec<Option<Response>>, f32) {
-    let mut x = snap(x0);
-    let mut out = Vec::with_capacity(cells.len());
-    for (i, cell) in cells.iter().enumerate() {
-        let w = cell_width(ui.painter(), cell);
-        let rect = Rect::from_min_size(Pos2::new(x, y), egui::vec2(w, h));
-        out.push(paint_cell(ui, rect, cell, i));
-        x += w;
-    }
-    (out, x)
-}
-
-/// 右端 `x_right` から左へ向かって並べる (配列の順序は画面の左から右)。
-pub fn layout_cells_right(ui: &mut egui::Ui, x_right: f32, y: f32, h: f32, cells: &[Cell]) -> Vec<Option<Response>> {
-    let widths: Vec<f32> = cells.iter().map(|c| cell_width(ui.painter(), c)).collect();
-    let total: f32 = widths.iter().sum();
-    let mut x = snap(x_right - total);
-    let mut out = Vec::with_capacity(cells.len());
-    for (i, cell) in cells.iter().enumerate() {
-        let rect = Rect::from_min_size(Pos2::new(x, y), egui::vec2(widths[i], h));
-        out.push(paint_cell(ui, rect, cell, 1000 + i));
-        x += widths[i];
-    }
-    out
-}
-
-/// 見た目の指定付きの矩形ボタン (インスペクタの操作欄・メニュー・ダイアログ用)。
+/// 見た目の指定付きの矩形ボタン。
 #[derive(Clone, Copy, Debug)]
 pub struct ButtonStyle {
     pub fill: Color32,
@@ -336,25 +728,21 @@ pub struct ButtonStyle {
 }
 
 impl ButtonStyle {
-    /// 通常 (白地・黒文字・枠線)。
     pub const NORMAL: Self = Self { fill: theme::SURFACE_BG, fg: theme::TEXT_PRIMARY, border: true };
-    /// 主操作・選択中 (濃色反転)。
     pub const PRIMARY: Self = Self { fill: theme::HEADER_BG, fg: theme::HEADER_FG, border: true };
-    /// 危険な操作 (宣戦布告など)。
     pub const DANGER: Self = Self { fill: theme::DANGER_BG, fg: theme::DANGER_FG, border: true };
-    /// 控えめな操作 (メニュー・初期化)。
-    pub const SUBTLE: Self = Self { fill: theme::SUBTLE_BG, fg: theme::TEXT_PRIMARY, border: true };
+    pub const SUBTLE: Self = Self { fill: theme::SURFACE_BG, fg: theme::TEXT_SECONDARY, border: true };
 }
 
-/// `rect` いっぱいのボタンを描く。タップ・クリックで `Response::clicked()` が真になる。
+/// `rect` いっぱいのボタンを描く。
 pub fn button(ui: &mut egui::Ui, rect: Rect, id_salt: impl std::hash::Hash + std::fmt::Debug, label: &str, style: ButtonStyle) -> Response {
     let response = ui.interact(rect, ui.scope_id().with(id_salt), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-    let fill = if response.hovered() && style.fill == theme::SURFACE_BG { theme::SUBTLE_BG } else { style.fill };
     let painter = ui.painter();
-    painter.rect_filled(rect, theme::CORNER_RADIUS, fill);
+    painter.rect_filled(rect, CornerRadius::ZERO, style.fill);
     if style.border {
-        paint_frame(painter, rect);
+        let stroke = if response.hovered() { theme::PANEL_STROKE } else { theme::BTN_STROKE };
+        painter.rect_stroke(rect, CornerRadius::ZERO, stroke, StrokeKind::Inside);
     }
     paint_text_center(painter, rect, label, &theme::body(), style.fg);
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -366,95 +754,31 @@ pub fn full_width_rect(ui: &mut egui::Ui, h: f32) -> Rect {
     ui.allocate_exact_size(egui::vec2(w, h), Sense::hover()).0
 }
 
-/// 値の種類 (表の値列の揃え方)。
-#[derive(Clone, Debug)]
-pub enum Value {
-    /// 文字 (左揃え。色見本を前に付けられる)。
-    Text { text: String, swatch: Option<Color32> },
-    /// 数値 (右揃え・等幅数字)。
-    Number(String),
-}
-
-impl Value {
-    pub fn text(text: impl Into<String>) -> Self {
-        Value::Text { text: text.into(), swatch: None }
-    }
-
-    pub fn swatch(text: impl Into<String>, color: Color32) -> Self {
-        Value::Text { text: text.into(), swatch: Some(color) }
-    }
-
-    pub fn number(text: impl Into<String>) -> Self {
-        Value::Number(text.into())
-    }
-}
-
-/// 値の文字列を、幅に収まるよう最大 2 行に折り返した `Galley` (収まらなければ末尾を「…」で省く)。
-fn layout_wrapped2(painter: &egui::Painter, text: &str, font: &FontId, color: Color32, max_w: f32) -> Arc<Galley> {
-    let mut job = egui::text::LayoutJob::single_section(text.to_owned(), egui::TextFormat::simple(font.clone(), color));
-    job.wrap = egui::text::TextWrapping { max_width: max_w.max(1.0), max_rows: 2, break_anywhere: true, overflow_character: Some('…') };
-    painter.layout_job(job)
-}
-
-/// 2 行に折り返した値の行の高さ (`ROW_H` の 2 倍に近い、U の倍数)。
-pub const ROW_H_TALL: f32 = 10.0 * theme::U;
-
-/// ラベル列と値列にそろえた表の 1 行 (高さ `ROW_H`。値が長くて折り返すときは `ROW_H_TALL`。下に区切り線)。
-/// `last` なら区切り線を引かない。
-pub fn kv_row(ui: &mut egui::Ui, label: &str, value: &Value, last: bool) {
-    let width = ui.available_width();
-    let value_w = (width - theme::LABEL_W).max(1.0);
-    // 値の `Galley` を先に作って、行数から行の高さを決める。
-    let text_galley = match value {
-        Value::Text { text, swatch } => {
-            let off = if swatch.is_some() { theme::SWATCH + theme::SPACE_SM } else { 0.0 };
-            Some((layout_wrapped2(ui.painter(), text, &theme::body(), theme::TEXT_PRIMARY, value_w - off), off))
-        }
-        Value::Number(_) => None,
-    };
-    let tall = text_galley.as_ref().is_some_and(|(g, _)| g.rows.len() > 1);
-    let rect = ui.allocate_exact_size(egui::vec2(width, if tall { ROW_H_TALL } else { theme::ROW_H }), Sense::hover()).0;
-    let painter = ui.painter();
-    let left = rect.left();
-    let label_row = Rect::from_min_size(rect.min, egui::vec2(rect.width(), theme::ROW_H));
-    paint_text_left(painter, label_row, left, label, &theme::small(), theme::TEXT_SECONDARY);
-    let value_left = left + theme::LABEL_W;
-    match (value, text_galley) {
-        (Value::Text { swatch, .. }, Some((galley, off))) => {
-            let row = if tall { rect } else { label_row };
-            if let Some(color) = swatch {
-                let first = Rect::from_min_size(rect.min, egui::vec2(rect.width(), theme::ROW_H));
-                paint_swatch(painter, swatch_rect(if tall { first } else { row }, value_left), *color, theme::BORDER);
-            }
-            let y = row.center().y - galley.size().y / 2.0;
-            painter.galley(snap_pos(Pos2::new(value_left + off, y)), galley, theme::TEXT_PRIMARY);
-        }
-        (Value::Number(text), _) => {
-            paint_text_right(painter, label_row, rect.right(), text, &theme::mono(), theme::TEXT_PRIMARY);
-        }
-        _ => {}
-    }
-    if !last {
-        let y = rect.bottom() - 0.5;
-        painter.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], theme::DIVIDER_STROKE);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn cell_width_is_a_whole_number_of_pixels() {
-        let ctx = egui::Context::default();
-        let mut widths = Vec::new();
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let cell = Cell::new(theme::BAR_BG).run("物資", theme::small(), theme::TEXT_SECONDARY).run("142.5", theme::mono(), theme::TEXT_PRIMARY);
-            widths.push(cell_width(ui.painter(), &cell));
-            widths.push(cell_width(ui.painter(), &Cell::new(theme::BAR_BG).min_width(28.0).centered().run("1", theme::mono(), theme::TEXT_PRIMARY)));
-        });
-        out.textures_delta.clear();
-        assert!(widths[0] > 2.0 * theme::CELL_PAD && widths[0].fract() == 0.0, "{widths:?}");
-        assert_eq!(widths[1], 28.0, "固定幅の中央揃えセルは最小幅のまま");
+    fn snap_rect_aligns_edges_to_whole_pixels() {
+        let r = Rect::from_min_max(Pos2::new(10.3, 20.6), Pos2::new(50.4, 40.7));
+        let snapped = snap_rect(r);
+        assert_eq!(snapped.min, Pos2::new(10.0, 21.0));
+        assert_eq!(snapped.max, Pos2::new(50.0, 41.0));
+        assert_eq!(bw_panel_frame().shadow, theme::PANEL_SHADOW);
+    }
+
+    #[test]
+    fn speed_cell_look_uses_dark_yellow_green_when_active() {
+        let on = speed_cell_look(true, false);
+        assert_eq!(on.fill, theme::SPEED_ACTIVE_BG);
+        assert_eq!(on.fg, theme::SPEED_ACTIVE_FG);
+        assert_eq!(on.stroke.color, theme::BORDER);
+
+        let off = speed_cell_look(false, false);
+        assert_eq!(off.fill, theme::SURFACE_BG);
+        assert_eq!(off.fg, theme::TEXT_PRIMARY);
+        assert_eq!(off.stroke.color, theme::BORDER);
+
+        assert_eq!(speed_cell_look(true, true).stroke, theme::PANEL_STROKE);
     }
 }

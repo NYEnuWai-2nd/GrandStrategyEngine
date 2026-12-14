@@ -34,14 +34,14 @@ const PROV_FLAG_SEA: u32 = 1u;        // gsg_core::PROVINCE_FLAG_SEA (海・湖�
 const PROV_FLAG_LAKE: u32 = 2u;       // gsg_core::PROVINCE_FLAG_LAKE (SEA と併用)
 const PROV_FLAG_IMPASSABLE: u32 = 4u; // gsg_core::PROVINCE_FLAG_IMPASSABLE
 
-const SEA_DISPLAY_COLOR: vec3<f32> = vec3<f32>(0.680, 0.820, 0.930);
+const SEA_DISPLAY_COLOR: vec3<f32> = vec3<f32>(0.604, 0.698, 0.776);
 // 湖: 海より明るく緑寄りの水色 (海岸線の処理は海と同じ)。
 const LAKE_DISPLAY_COLOR: vec3<f32> = vec3<f32>(0.800, 0.945, 0.975);
 // 通行不可: 所有色を暗く沈め、占領斜線と逆向き (x - y) の細い暗灰色の線を重ねる。
 const IMPASSABLE_DARKEN: f32 = 0.50;
 const IMPASSABLE_TINT: vec3<f32> = vec3<f32>(0.300, 0.290, 0.280);
 const IMPASSABLE_HATCH_COLOR: vec3<f32> = vec3<f32>(0.110, 0.105, 0.100);
-const BACKGROUND: vec3<f32> = vec3<f32>(0.680, 0.820, 0.930);
+const BACKGROUND: vec3<f32> = vec3<f32>(0.604, 0.698, 0.776);
 const COAST_COLOR: vec3<f32> = vec3<f32>(0.260, 0.390, 0.510);
 const COUNTRY_COLOR: vec3<f32> = vec3<f32>(0.150, 0.170, 0.210);
 const FRONT_COLOR: vec3<f32> = vec3<f32>(0.680, 0.110, 0.110);

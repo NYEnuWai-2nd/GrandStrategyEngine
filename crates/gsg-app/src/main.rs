@@ -26,13 +26,13 @@ use app_command::{AppCommand, DEFAULT_SPEED, MAX_SPEED, MIN_SPEED};
 use camera::Camera2D;
 use render::GpuStats;
 use saves::SaveEntry;
-use session::{Confirm, EndScreen, Phase};
+use session::{Confirm, EndScreen, Phase, ToastState};
 use ui::console::{Console, LogKind, PathOverlayCmd, SubmitOutcome};
-use ui::hud::{self, InspectorTab, Notice, OverlayView};
+use ui::hud::{self, LeftFocus, Notice, OverlayView};
 use ui::selection::{BoxGesture, GestureOutcome, UnitSelection};
 use ui::theme;
 use ui::units::UnitMarker;
-use ui::UiMode;
+use ui::{UiMode, UiScale};
 
 // ---------------------------------------------------------------------------
 // 時間駆動 (dt アキュムレータ)
@@ -355,10 +355,12 @@ struct GsgApp {
     nation_choice: Option<RealmId>,
     /// 1 行ログと履歴に出す通知 (古い順)。
     notices: VecDeque<Notice>,
-    /// 1 行ログの履歴を開いているか。
+    /// 履歴ポップアップを開いているか。
     log_open: bool,
-    /// インスペクタで選んでいるタブ。
-    inspector_tab: InspectorTab,
+    /// 左中の部隊パネルを手動で開いているか。
+    army_panel_open: bool,
+    /// 外交ポップアップを開いているか。
+    diplomacy_open: bool,
     /// メニューを開いているか。
     menu_open: bool,
     /// メニューに出すセーブ一覧 (開いたときと保存したときに更新)。
@@ -375,6 +377,20 @@ struct GsgApp {
     saves_dir: PathBuf,
     /// 画面キャプチャ (`--capture-dir`) の進行。
     capture: Option<capture::Capture>,
+    /// UI 倍率 (メニュー「表示」)。GUI だけの状態で `WorldSave` には保存しない。
+    ui_scale: UiScale,
+    /// 実際に `Context::set_zoom_factor` へ反映済みの倍率 (起動時は 100% 扱いで何もしない。キャプチャ時の `pixels_per_point` を壊さない)。
+    applied_ui_scale: Option<UiScale>,
+    /// 表示中のトースト。
+    toast: Option<ToastState>,
+    /// 次フレームでトーストにする通知 (本文, エラーか)。
+    toast_pending: Option<(String, bool)>,
+    /// 圧縮レイアウトで左パネルに出す側 (直近にタップした方)。
+    left_focus: LeftFocus,
+    /// 左パネル優先側の判定に使う、直近フレームの (選択県, 選択ユニット)。
+    left_seen: (ProvinceId, Vec<UnitId>),
+    /// 「ゲームを終了」が承認された (`update_frame` が `ViewportCommand::Close` を送る)。
+    quit_requested: bool,
 }
 
 /// 起動時の引数から決まる設定。
@@ -406,9 +422,14 @@ impl GsgApp {
             None => console.push(LogKind::Error, "日本語フォントが見つかりません (文字化けの可能性)"),
         }
 
+        let custom_shader = assets.as_ref().ok().and_then(|dir| {
+            let p = dir.join("shaders").join("map.wgsl");
+            p.is_file().then(|| std::fs::read_to_string(p).ok()).flatten()
+        });
+
         let gpu_ready = match &cc.wgpu_render_state {
             Some(rs) => {
-                render::init(rs);
+                render::init_with_shader(rs, custom_shader.as_deref());
                 console.push(
                     LogKind::Info,
                     format!(
@@ -493,7 +514,8 @@ impl GsgApp {
             nation_choice: None,
             notices: VecDeque::new(),
             log_open: false,
-            inspector_tab: InspectorTab::default(),
+            army_panel_open: false,
+            diplomacy_open: false,
             menu_open: false,
             menu_saves: Vec::new(),
             confirm: None,
@@ -502,6 +524,13 @@ impl GsgApp {
             player_units: BTreeSet::new(),
             saves_dir: startup.saves_dir,
             capture: startup.capture_dir.map(capture::Capture::new),
+            ui_scale: UiScale::default(),
+            applied_ui_scale: Some(UiScale::default()),
+            toast: None,
+            toast_pending: None,
+            left_focus: LeftFocus::default(),
+            left_seen: (ProvinceId(0), Vec::new()),
+            quit_requested: false,
         };
         app.nation_choice = app.top_realms().first().copied();
         if let Some(tag) = startup.player_tag {
@@ -748,7 +777,6 @@ impl GsgApp {
             None => units[0],
         };
         self.selection.set_single(next);
-        self.inspector_tab = InspectorTab::Unit;
     }
 
     /// 選択中のユニットすべてへ移動を命令する (右クリック・「移動先を選ぶ」後のタップ): ユニットごとに
@@ -850,12 +878,16 @@ impl GsgApp {
         if f9 {
             self.quick_load();
         }
-        // Esc: 確認 → メニュー → 履歴 → 移動先の選択 → ユニット選択 → プロヴィンス選択の順に 1 段だけ戻す。
+        // Esc: 固定ポップオーバー → 確認 → メニュー → 外交 → 履歴 → 移動先の選択 → 範囲選択 → ユニット選択 → 部隊パネル → プロヴィンス選択。
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            if self.confirm.is_some() {
+            if ui::widgets::pinned_tip(ctx).is_some() {
+                ui::widgets::close_pinned(ctx);
+            } else if self.confirm.is_some() {
                 self.confirm = None;
             } else if self.menu_open {
                 self.menu_open = false;
+            } else if self.diplomacy_open {
+                self.diplomacy_open = false;
             } else if self.log_open {
                 self.log_open = false;
             } else if self.move_pick {
@@ -865,6 +897,8 @@ impl GsgApp {
                 self.box_gesture.cancel();
             } else if !self.selection.is_empty() {
                 self.selection.clear();
+            } else if self.army_panel_open {
+                self.army_panel_open = false;
             } else {
                 self.selected = ProvinceId(0);
             }
@@ -1016,7 +1050,6 @@ impl GsgApp {
                     } else if let Some(b) = ui::battles::hit_battle_badge(&battle_markers, pos) {
                         self.selected = b.province;
                         self.selection.clear();
-                        self.inspector_tab = InspectorTab::Province;
                     } else if let Some(m) = ui::units::hit_marker(&markers, pos) {
                         let units = m.units.clone();
                         self.click_unit_marker(&units);
@@ -1024,7 +1057,8 @@ impl GsgApp {
                         let uv = self.camera.screen_to_uv(pos, rect, map_size);
                         self.selected = self.world.pick_province_uv(uv[0], uv[1]);
                         self.selection.clear();
-                        self.inspector_tab = InspectorTab::Province;
+                        // 同じ県を押し直しても、圧縮レイアウトでは県パネルを前に出す。
+                        self.left_focus = ui::hud::LeftFocus::Province;
                     }
                 }
             }
@@ -1067,7 +1101,13 @@ impl GsgApp {
             self.paint_box_gesture(&ui.painter().with_clip_rect(rect));
 
             if let Some(pos) = hover_pos.filter(|_| !modal) {
-                hud::hover_tooltip(&ctx, &self.world, self.hovered, pos, self.ui_mode);
+                if let Some(b) = ui::battles::hit_battle_badge(&battle_markers, pos) {
+                    hud::battle_hover_tooltip(&ctx, &self.world, b.battle, pos, self.ui_mode);
+                } else if let Some(m) = ui::units::hit_marker(&markers, pos) {
+                    hud::unit_hover_tooltip(&ctx, &self.world, m, pos, self.ui_mode);
+                } else {
+                    hud::hover_tooltip(&ctx, &self.world, self.hovered, pos, self.ui_mode);
+                }
             }
         });
     }
@@ -1101,12 +1141,21 @@ impl GsgApp {
         ui::battles::draw_battle_arrows(painter, &view, &self.world);
         ui::battles::draw_battle_rings(painter, battle_markers);
         ui::units::draw_unit_markers(painter, &self.world, markers);
-        ui::battles::draw_battle_badges(painter, battle_markers);
+        ui::battles::draw_battle_badges(painter, &ui::icons::atlas(painter.ctx()), battle_markers);
     }
 
     /// 1 フレーム分の UI・入力・時間進行 (GPU 同期以外)。テストからも直接呼ぶ。
     fn update_frame(&mut self, ui: &mut egui::Ui, now: Instant) {
         let ctx = ui.ctx().clone();
+
+        // 0. UI 倍率 (メニューで変えたときだけ反映)。終了要求が承認されていればウィンドウを閉じる。
+        if self.applied_ui_scale != Some(self.ui_scale) {
+            ctx.set_zoom_factor(self.ui_scale.factor());
+            self.applied_ui_scale = Some(self.ui_scale);
+        }
+        if self.quit_requested {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
 
         // 1. 表示モード切替 (F12) とコンソール開閉キー (TextEdit がキーを読む前に処理)。
         //    コンソールは開発者モードでのみ開く。
@@ -1118,12 +1167,7 @@ impl GsgApp {
             self.console.handle_toggle_keys(&ctx);
         }
 
-        // 2. 上部バー (開発者モードでは 2 段目つき)。
-        let actions = hud::top_bar(ui, &self.top_bar_state());
-        self.apply_hud_actions(&ctx, actions);
-
-        // 3. オーバーレイ (コンソール・インスペクタ・ログ・メニュー・国選択・終局画面)。CentralPanel より先に
-        //    登録してもレイヤー順で手前に描かれ、ヒットテストでもマップより優先される。
+        // 2. HUD 5 クラスタ・モーダル・コンソールを先に登録 (ヒットテスト優先・CentralPanel は全画面)。
         let outcome = self.console.show(&ctx, &mut self.world, self.selected);
         self.handle_submit_outcome(outcome);
         self.validate_selection();
@@ -1187,7 +1231,8 @@ fn main() -> eframe::Result {
         .with_inner_size([1440.0, 900.0])
         .with_min_inner_size([640.0, 400.0]);
     if startup.capture_dir.is_some() {
-        viewport = viewport.with_inner_size([1600.0, 900.0]);
+        // キャプチャ中は圧縮レイアウト (844×390) まで縮められるよう最小サイズを外す (内寸は台本が合わせる)。
+        viewport = viewport.with_inner_size([1600.0, 900.0]).with_min_inner_size([320.0, 240.0]);
     }
     let options = eframe::NativeOptions {
         viewport,
@@ -1288,7 +1333,8 @@ pub(crate) mod tests {
             nation_choice: None,
             notices: VecDeque::new(),
             log_open: false,
-            inspector_tab: InspectorTab::default(),
+            army_panel_open: false,
+            diplomacy_open: false,
             menu_open: false,
             menu_saves: Vec::new(),
             confirm: None,
@@ -1297,6 +1343,13 @@ pub(crate) mod tests {
             player_units: BTreeSet::new(),
             saves_dir: std::env::temp_dir().join("gsg_test_saves_unused"),
             capture: None,
+            ui_scale: UiScale::default(),
+            applied_ui_scale: Some(UiScale::default()),
+            toast: None,
+            toast_pending: None,
+            left_focus: LeftFocus::default(),
+            left_seen: (ProvinceId(0), Vec::new()),
+            quit_requested: false,
         }
     }
 
@@ -1311,6 +1364,24 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let mut out = ctx.run_ui(raw, |ui| app.update_frame(ui, now));
+        out.textures_delta.clear();
+    }
+
+    /// 画面サイズと入力時刻 (秒) を指定して 1 フレーム回す (レイアウト・トースト・長押しのテスト用)。
+    pub(crate) fn run_frame_sized(
+        ctx: &egui::Context,
+        app: &mut GsgApp,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.update_frame(ui, Instant::now()));
         out.textures_delta.clear();
     }
 
@@ -1631,7 +1702,7 @@ pub(crate) mod tests {
         app.selected = ProvinceId(43);
         run_frame(&ctx, &mut app, vec![]);
         run_frame(&ctx, &mut app, vec![]);
-        assert!(ctx.memory(|m| m.area_rect(hud::inspector_id())).is_some());
+        assert!(ctx.memory(|m| m.area_rect(hud::province_panel_id())).is_some());
     }
 
     // ---- ショートカット ----
@@ -1693,18 +1764,25 @@ pub(crate) mod tests {
     // ---- HUD ----
 
     #[test]
-    fn inspector_is_anchored_bottom_left_above_the_log_strip() {
+    fn province_and_army_panels_anchor_left_without_overlapping() {
         let ctx = egui::Context::default();
-        let mut app = make_test_app();
-        app.selected = ProvinceId(1);
+        let mut app = japan_app();
+        app.selected = ProvinceId(24);
+        app.selection.set_single(UnitId(1));
         run_frame(&ctx, &mut app, vec![]);
         run_frame(&ctx, &mut app, vec![]);
-        let rect = ctx
-            .memory(|m| m.area_rect(hud::inspector_id()))
-            .expect("選択パネルが表示されること");
-        assert!(rect.left().abs() < 1.0, "左端に接すること: {rect:?}");
-        assert!((rect.bottom() - (800.0 - theme::STRIP_H)).abs() < 1.0, "1 行ログの真上: {rect:?}");
-        assert!((rect.width() - theme::INSPECTOR_W).abs() < 1.0, "{rect:?}");
+        let prov = ctx
+            .memory(|m| m.area_rect(hud::province_panel_id()))
+            .expect("プロヴィンスビューが表示されること");
+        let army = ctx
+            .memory(|m| m.area_rect(hud::army_panel_id()))
+            .expect("部隊ビューが表示されること");
+        assert!(prov.left().abs() < 1.0, "左端: {prov:?}");
+        assert!((prov.bottom() - 800.0).abs() < 1.0, "左下端に接すること: {prov:?}");
+        assert!((prov.width() - theme::LEFT_PANEL_W).abs() <= 4.0, "{prov:?}");
+        assert!(army.left().abs() < 1.0, "左端: {army:?}");
+        assert!((army.top() - theme::LEFT_TOP).abs() <= 1.0, "軍パネルは y = 76: {army:?}");
+        assert!(army.bottom() < prov.top(), "部隊ビューとプロヴィンスビューが重ならないこと: army={army:?}, prov={prov:?}");
     }
 
     // ---- 経路 / 隣接 ----
@@ -1949,7 +2027,7 @@ pub(crate) mod tests {
         app.selected = ProvinceId(2);
         run_frame(&ctx, &mut app, vec![]);
         run_frame(&ctx, &mut app, vec![]);
-        assert!(ctx.memory(|m| m.area_rect(hud::inspector_id())).is_some());
+        assert!(ctx.memory(|m| m.area_rect(hud::province_panel_id())).is_some());
 
         let lines = ui::province_info_lines(&app.world, ProvinceId(2)).unwrap();
         assert!(lines.iter().any(|l| l.contains("海域")), "{lines:?}");
@@ -2061,7 +2139,8 @@ pub(crate) mod tests {
             assert_eq!(app.selection.primary(), Some(UnitId(expected)));
         }
         assert_eq!(app.selected, ProvinceId(13), "マーカークリックはプロヴィンス選択を変えない");
-        assert!(ctx.memory(|m| m.area_rect(hud::inspector_id())).is_some());
+        assert!(ctx.memory(|m| m.area_rect(hud::army_panel_id())).is_some());
+        assert!(ctx.memory(|m| m.area_rect(hud::province_panel_id())).is_some());
 
         // 中立国 (戦争前の WJP) の領土へは経路が無い → HUD にエラー、World は無変更。
         let p24 = screen_of(&app, 24);
@@ -2169,7 +2248,7 @@ pub(crate) mod tests {
             arrows = ui::battles::draw_battle_arrows(&painter, &view, &app.world);
             ui::battles::draw_battle_rings(&painter, &battle_markers);
             ui::units::draw_unit_markers(&painter, &app.world, &markers);
-            ui::battles::draw_battle_badges(&painter, &battle_markers);
+            ui::battles::draw_battle_badges(&painter, &ui::icons::atlas(&ctx), &battle_markers);
         });
         out.textures_delta.clear();
         assert_eq!(arrows, 1, "攻撃側 (愛知) から大阪への矢印 1 本");
@@ -2196,7 +2275,7 @@ pub(crate) mod tests {
             run_frame(&ctx, &mut app, vec![]);
             let view = OverlayView { camera: &app.camera, rect: app.last_map_rect, map_size };
             let bm = ui::battles::build_battle_markers(&view, &app.world);
-            let badge = bm[0].pos + egui::vec2(-bm[0].radius * 0.9, -bm[0].radius * 0.9 - 2.0);
+            let badge = bm[0].badge_center();
             click_at(&ctx, &mut app, badge, egui::PointerButton::Primary);
             assert_eq!(app.selected, ProvinceId(27));
             assert_eq!(app.selection.primary(), None);
@@ -2253,13 +2332,9 @@ pub(crate) mod tests {
         let hover = screen_of(&app, 27);
         let moved = || vec![egui::Event::PointerMoved(hover)];
         run_frame(&ctx, &mut app, moved());
-        let province_tab = frame_text(&ctx, &mut app, moved());
+        let text = frame_text(&ctx, &mut app, moved());
         assert_eq!(app.hovered, ProvinceId(27), "ツールチップが出る位置にポインタがあること");
-        // ユニットタブも描く (どちらのタブにも内部 ID は出さない)。
-        app.inspector_tab = InspectorTab::Unit;
-        run_frame(&ctx, &mut app, moved());
-        let unit_tab = frame_text(&ctx, &mut app, moved());
-        (app, format!("{province_tab}\n{unit_tab}"))
+        (app, text)
     }
 
     #[test]
@@ -2323,13 +2398,8 @@ pub(crate) mod tests {
         for hidden in ["リロード", "隣接線", "LUT転送", "ID転送", "コンソール", "状態ハッシュ", "開発者モード"] {
             assert!(!player.contains(hidden), "プレイヤーモードに `{hidden}` が出ている:\n{player}");
         }
-        for shown in ["初期化", "支配率", "メニュー"] {
+        for shown in ["東日本連邦", "/47", "%", "1936-01-01 00:00"] {
             assert!(player.contains(shown), "`{shown}` がない:\n{player}");
-        }
-        // 日英併記をやめ、scenario.labels の日本語だけ。
-        let labels = app.world.scenario().labels.clone();
-        for label in [&labels.realm, &labels.state, &labels.province] {
-            assert!(player.contains(label.as_str()), "{label}\n{player}");
         }
         assert!(!player.contains("(Country)") && !player.contains("(State)") && !player.contains("(Province)"), "{player}");
 
@@ -2365,7 +2435,7 @@ pub(crate) mod tests {
             assert!(!player.contains(&hidden), "プレイヤーモードに `{hidden}` が出ている:\n{player}");
         }
         // 表示そのものは出ている (空振りの検査にならないこと)。
-        for shown in [p13.name.as_str(), state.name.as_str(), "のユニット", "兵力", "現在地", "愛知県"] {
+        for shown in [p13.name.as_str(), state.name.as_str(), "第1歩兵師団", "愛知県"] {
             assert!(player.contains(shown), "プレイヤーモードに `{shown}` がない:\n{player}");
         }
         // 開発者モードでは従来どおり出る。

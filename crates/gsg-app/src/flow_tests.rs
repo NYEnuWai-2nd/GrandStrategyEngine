@@ -8,7 +8,7 @@ use gsg_core::{ProvinceId, ProvinceKind, RealmId, SimCommand, UnitId};
 
 use crate::session::{Confirm, EndScreen, Phase};
 use crate::tests::{click_at, frame_text, japan_app, key, make_test_app, run_frame, screen_of};
-use crate::ui::hud::{self, InspectorAction, InspectorTab, ProvinceAction};
+use crate::ui::hud::{self, InspectorAction, ProvinceAction};
 use crate::ui::UiMode;
 use crate::GsgApp;
 
@@ -235,7 +235,7 @@ fn recruit_button_is_shown_on_own_land_and_issues_recruit_unit() {
     app.selected = province;
     run_frame(&ctx, &mut app, vec![]);
     let text = frame_text(&ctx, &mut app, vec![]);
-    assert!(text.contains("部隊編成（コスト 60.0）"), "自領に編成ボタン:\n{text}");
+    assert!(text.contains("部隊編成") && text.contains("60.0"), "自領に編成ボタン:\n{text}");
     assert!(!text.contains("宣戦布告"), "{text}");
 
     let units_before = app.world.units().len();
@@ -247,7 +247,7 @@ fn recruit_button_is_shown_on_own_land_and_issues_recruit_unit() {
     // 物資が足りなくなったらボタンは消え、理由が 1 行出る (無効ボタンは出さない)。
     run_frame(&ctx, &mut app, vec![]);
     let text = frame_text(&ctx, &mut app, vec![]);
-    assert!(!text.contains("部隊編成（コスト"), "足りないときにボタンは出さない:\n{text}");
+    assert!(!text.contains("部隊編成"), "足りないときにボタンは出さない:\n{text}");
     assert!(text.contains("物資が足りません"), "理由が出る:\n{text}");
     // それでも命令が来たら (古い画面からの操作など) エンジンが拒否し、通知する。
     let hash = app.world.state_hash();
@@ -262,10 +262,12 @@ fn declare_war_needs_confirmation_and_there_is_no_peace_button() {
     let mut app = playing_as("declare", "EJP");
     let (ejp, cjp) = (realm(&app, "EJP"), realm(&app, "CJP"));
     app.selected = land_of(&app, "CJP");
+    app.diplomacy_open = true;
     run_frame(&ctx, &mut app, vec![]);
     let text = frame_text(&ctx, &mut app, vec![]);
-    assert!(text.contains("宣戦布告"), "他陣営の領土に宣戦布告ボタン:\n{text}");
+    assert!(text.contains("宣戦布告"), "他陣営には宣戦布告ができる:\n{text}");
     assert!(!text.contains("部隊編成"), "{text}");
+    app.diplomacy_open = false;
 
     // ボタンは確認を出すだけ。World はまだ変わらない。
     let hash = app.world.state_hash();
@@ -447,11 +449,13 @@ fn ui_state_never_changes_state_hash() {
     }
     app.menu_open = true;
     app.log_open = true;
+    app.army_panel_open = true;
+    app.diplomacy_open = true;
     app.selected = own;
-    app.inspector_tab = InspectorTab::Unit;
     app.selection.set_single(unit_of(&app, "EJP"));
     run_frame(&ctx, &mut app, vec![]);
-    app.apply_inspector_actions(vec![InspectorAction::SetTab(InspectorTab::Province), InspectorAction::PickMoveTarget, InspectorAction::CancelMovePick]);
+    app.apply_inspector_actions(vec![InspectorAction::PickMoveTarget, InspectorAction::CancelMovePick, InspectorAction::CloseArmy, InspectorAction::CloseProvince]);
+    app.diplomacy_open = false;
     app.selected = foe;
     app.apply_inspector_actions(vec![InspectorAction::DeclareWar(realm(&app, "CJP"))]);
     app.resolve_confirm(false);
@@ -477,24 +481,25 @@ fn player_mode_screens_show_no_internal_ids_rgb_or_dev_tools() {
     run_frame(&ctx, &mut app, vec![]);
     check("国選択", &frame_text(&ctx, &mut app, vec![]));
 
-    // 対局中 (自領・他領のインスペクタ、メニュー、確認、ログ履歴)。
+    // 対局中 (自領・他領・部隊一覧・外交・メニュー・確認・ログ履歴)。
     app.begin_match(Some(realm(&app, "EJP")));
     app.selection.set_single(unit_of(&app, "EJP"));
-    for tab in [InspectorTab::Province, InspectorTab::Unit] {
-        for province in [land_of(&app, "EJP"), land_of(&app, "CJP")] {
-            app.selected = province;
-            app.inspector_tab = tab;
-            run_frame(&ctx, &mut app, vec![]);
-            check("インスペクタ", &frame_text(&ctx, &mut app, vec![]));
-        }
+    app.army_panel_open = true;
+    app.diplomacy_open = true;
+    for province in [land_of(&app, "EJP"), land_of(&app, "CJP")] {
+        app.selected = province;
+        run_frame(&ctx, &mut app, vec![]);
+        check("HUD・左右パネル", &frame_text(&ctx, &mut app, vec![]));
     }
+    app.diplomacy_open = false;
     app.menu_open = true;
     app.log_open = true;
     app.refresh_saves();
     run_frame(&ctx, &mut app, vec![]);
     let menu = frame_text(&ctx, &mut app, vec![]);
     check("メニュー", &menu);
-    assert!(menu.contains("クイックセーブ") && menu.contains("最初からやり直す") && menu.contains("開発者モード"), "{menu}");
+    assert!(menu.contains("クイックセーブ") && menu.contains("最初からやり直す") && menu.contains("ゲームを終了"), "{menu}");
+    assert!(!menu.contains("開発者モード"), "プレイヤーのメニューに開発者モードの行はない:\n{menu}");
     app.menu_open = false;
     app.confirm = Some(Confirm::DeclareWar(realm(&app, "CJP")));
     run_frame(&ctx, &mut app, vec![]);
@@ -665,15 +670,16 @@ fn long_press_then_drag_selects_only_own_units_and_does_not_pan() {
     assert_eq!(app.selection.ids(), own.as_slice(), "プレイヤーモードでは自陣営のユニットだけ");
     assert_eq!(format!("{:?}", app.camera), camera_before, "範囲選択ではパンしない");
     assert_eq!(app.box_gesture, crate::ui::selection::BoxGesture::Idle);
-    assert_eq!(app.inspector_tab, InspectorTab::Unit);
+    assert!(ctx.memory(|m| m.area_rect(hud::army_panel_id())).is_some());
 
     // 1 つのマーカーだけを囲むと置き換え (Shift なし)。何も囲まなければユニット選択を解除する。
     let one = vec![own[1]];
     let span = box_around(&app, &one, 14.0);
     let t = drag_gesture(&ctx, &mut app, span, t + 1.0, 0.6, (NONE, NONE));
     assert_eq!(app.selection.ids(), one.as_slice());
-    let empty_corner = (app.last_map_rect.min + egui::vec2(3.0, 3.0), app.last_map_rect.min + egui::vec2(40.0, 40.0));
-    let t = drag_gesture(&ctx, &mut app, empty_corner, t + 1.0, 0.6, (NONE, NONE));
+    // 画面上の左上部クラスタ・右上クラスタと重ならない海域で空選択を行う
+    let empty_sea = (Pos2::new(500.0, 40.0), Pos2::new(540.0, 80.0));
+    let t = drag_gesture(&ctx, &mut app, empty_sea, t + 1.0, 0.6, (NONE, NONE));
     assert!(app.selection.is_empty(), "空の範囲 + 置き換え = ユニット選択の解除: {:?}", app.selection);
 
     // 開発者モードでは他国のユニットも選べる。
@@ -849,23 +855,26 @@ fn multi_selection_inspector_lists_units_and_a_tap_narrows_to_one() {
     run_frame(&ctx, &mut app, vec![]);
     let own = own_units(&app, "EJP");
     app.selection.set_many(own.clone());
-    app.inspector_tab = InspectorTab::Unit;
     run_frame(&ctx, &mut app, vec![]);
     let text = frame_text(&ctx, &mut app, vec![]);
-    for want in ["3 部隊を選択中", "合計兵力（3 部隊）", "待機中", "移動先を選ぶ（3）"] {
-        assert!(text.contains(want), "複数選択のインスペクタに `{want}` がない:\n{text}");
+    for want in ["第1軍", "第1歩兵師団", "第2歩兵師団", "第3歩兵師団"] {
+        assert!(text.contains(want), "部隊ビューに `{want}` がない:\n{text}");
     }
     assert!(!text.contains("EJP") && !text.contains("(#"), "プレイヤーモードに内部 ID は出ない:\n{text}");
 
-    // 2 行目をタップ (行の高さ 32 px) → そのユニットだけの選択になる。
-    let area = ctx.memory(|m| m.area_rect(hud::inspector_id())).expect("インスペクタ");
-    let first_row_center = area.top() + 32.0 + 24.0 + 8.0 + 24.0 + 16.0;
-    let row = |k: f32| Pos2::new(area.left() + 80.0, first_row_center + 32.0 * k);
+    // 2 行目をタップ → そのユニットだけの選択になる。
+    let area = ctx.memory(|m| m.area_rect(hud::army_panel_id())).expect("部隊パネル");
+    let first_row_center = area.top()
+        + crate::ui::theme::PANEL_BORDER_WIDTH
+        + crate::ui::theme::WIN_HEAD_H
+        + crate::ui::theme::SPACE_XS
+        + crate::ui::theme::DIV_ROW_H * 0.5;
+    let row_step = crate::ui::theme::DIV_ROW_H + crate::ui::theme::SPACE_XS;
+    let row = |k: f32| Pos2::new(area.left() + 80.0, first_row_center + row_step * k);
     click_at(&ctx, &mut app, row(1.0), egui::PointerButton::Primary);
     assert_eq!(app.selection.ids(), [own[1]], "行のタップでその部隊だけに絞る");
-    // 単独選択の見た目は従来どおり (一覧は出ない)。
     let single = frame_text(&ctx, &mut app, vec![]);
-    assert!(!single.contains("合計兵力") && single.contains("移動先を選ぶ"), "{single}");
+    assert!(single.contains("第1軍") && !single.contains("他国の部隊"), "{single}");
 }
 
 #[test]
@@ -890,5 +899,889 @@ fn long_press_released_without_dragging_acts_as_a_single_click() {
         frame_at(&ctx, &mut app, vec![], t + hold + 0.1, NONE);
         assert_eq!(app.selection.ids(), [stack[0]], "長押し {hold} 秒 → 離したらマーカーのクリック 1 回分 (二重処理しない)");
         assert_eq!(app.box_gesture, crate::ui::selection::BoxGesture::Idle);
+    }
+}
+
+fn collect_texts_at(ctx: &egui::Context, app: &mut GsgApp, pos: Pos2, time: f64) -> String {
+    fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(txt) => out.push(txt.galley.text().to_string()),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+            _ => {}
+        }
+    }
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+        events: vec![egui::Event::PointerMoved(pos)],
+        time: Some(time),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| app.update_frame(ui, std::time::Instant::now()));
+    out.textures_delta.clear();
+    let mut texts = Vec::new();
+    out.shapes.iter().for_each(|cs| collect(&cs.shape, &mut texts));
+    texts.join("\n")
+}
+
+/// 別の場所へ移した直後の Stage 1 (名前のみ即時表示、経過 < 0.1s) テキストを取得する。
+fn hover_stage1_at(ctx: &egui::Context, app: &mut GsgApp, pos: Pos2, t: &mut f64) -> String {
+    *t += 0.02;
+    frame_at(ctx, app, vec![egui::Event::PointerMoved(pos)], *t, NONE);
+    *t += 0.02;
+    frame_at(ctx, app, vec![egui::Event::PointerMoved(pos)], *t, NONE);
+    *t += 0.02;
+    collect_texts_at(ctx, app, pos, *t)
+}
+
+/// 同じ場所で `dwell_secs` 待機した後の Stage 2 テキストを取得する。
+fn hover_hold_at(ctx: &egui::Context, app: &mut GsgApp, pos: Pos2, t: &mut f64, dwell_secs: f64) -> String {
+    *t += dwell_secs;
+    frame_at(ctx, app, vec![egui::Event::PointerMoved(pos)], *t, NONE);
+    *t += 0.02;
+    collect_texts_at(ctx, app, pos, *t)
+}
+
+/// 直前のフレームで実際に描かれた `Order::Middle` の Area か (`area_rect` は消えた後も残るため)。
+fn area_visible(ctx: &egui::Context, id: egui::Id) -> bool {
+    ctx.memory(|m| m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, id)))
+}
+
+/// 恒常 HUD の矩形をすべて集める (画面外へのはみ出しと相互の重なりの検査用)。
+fn persistent_rects(ctx: &egui::Context) -> Vec<(&'static str, Rect)> {
+    hud::persistent_area_ids()
+        .into_iter()
+        .filter(|&(_, id)| area_visible(ctx, id))
+        .filter_map(|(name, id)| ctx.memory(|m| m.area_rect(id)).map(|r| (name, r)))
+        .collect()
+}
+
+/// 辺が接するだけ (隙間ゼロ) は重なりではない。
+fn overlaps(a: Rect, b: Rect) -> bool {
+    a.min.x < b.max.x - 0.5 && b.min.x < a.max.x - 0.5 && a.min.y < b.max.y - 0.5 && b.min.y < a.max.y - 0.5
+}
+
+fn assert_hud_clean(ctx: &egui::Context, size: egui::Vec2, label: &str) {
+    let screen = Rect::from_min_size(Pos2::ZERO, size);
+    let rects = persistent_rects(ctx);
+    assert!(rects.len() >= 6, "{label}: 恒常 HUD が足りない: {rects:?}");
+    for (name, r) in &rects {
+        assert!(
+            r.min.x >= screen.min.x - 0.5 && r.min.y >= screen.min.y - 0.5 && r.max.x <= screen.max.x + 0.5 && r.max.y <= screen.max.y + 0.5,
+            "{label}: {name} {r:?} が画面 {screen:?} からはみ出している"
+        );
+    }
+    for i in 0..rects.len() {
+        for j in (i + 1)..rects.len() {
+            let (na, ra) = rects[i];
+            let (nb, rb) = rects[j];
+            assert!(!overlaps(ra, rb), "{label}: {na} ({ra:?}) と {nb} ({rb:?}) が重なっている");
+        }
+    }
+    // 表示中のトーストも恒常 HUD を隠さない。
+    if layer_visible(ctx, egui::Order::Foreground, hud::toast_id()) {
+        let toast = ctx.memory(|m| m.area_rect(hud::toast_id())).expect("toast");
+        assert!(toast.max.x <= screen.max.x + 0.5 && toast.min.x >= -0.5, "{label}: トースト {toast:?} が画面外");
+        for (name, r) in &rects {
+            assert!(!overlaps(toast, *r), "{label}: トースト {toast:?} が {name} {r:?} と重なっている");
+        }
+    }
+}
+
+#[test]
+fn persistent_hud_areas_never_overlap_at_desktop_laptop_and_phone_sizes() {
+    use crate::tests::run_frame_sized;
+    use crate::ui::theme;
+    let sizes = [(1920.0, 1200.0, "1920x1200"), (1280.0, 720.0, "1280x720"), (844.0, 390.0, "844x390")];
+    for (w, h, label) in sizes {
+        let size = egui::vec2(w, h);
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut app = playing_as("hud_no_overlap", "EJP");
+        app.run_line("war EJP CJP");
+        let u = unit_of(&app, "EJP");
+        app.selection.set_single(u);
+        app.order_selected_units_move(ProvinceId(23));
+        for _ in 0..400 {
+            if !app.world.battles().is_empty() {
+                break;
+            }
+            app.run_line("tick 1");
+        }
+        assert!(!app.world.battles().is_empty(), "{label}: 戦闘中の HUD を検査するため戦闘を開始する");
+        app.army_panel_open = true;
+        app.selected = ProvinceId(13);
+        let mut t = 1.0;
+        for _ in 0..3 {
+            run_frame_sized(&ctx, &mut app, size, vec![], t);
+            t += 0.05;
+        }
+        assert_hud_clean(&ctx, size, &format!("{label} 初期表示"));
+
+        // 外交・履歴・メニューを開いても恒常 HUD は動かない (ポップアップは別レイヤー)。
+        app.diplomacy_open = true;
+        app.log_open = true;
+        app.menu_open = true;
+        for _ in 0..2 {
+            run_frame_sized(&ctx, &mut app, size, vec![], t);
+            t += 0.05;
+        }
+        assert_hud_clean(&ctx, size, &format!("{label} ポップアップ後"));
+        let compact = theme::is_compact(size);
+        let rects = persistent_rects(&ctx);
+        let has = |n: &str| rects.iter().any(|(name, _)| *name == n);
+        assert_eq!(has("tl_flag"), !compact, "{label}: 国旗枠は圧縮レイアウトでは畳む");
+        if compact {
+            // 圧縮: 左パネルは軍 / 県の排他表示 (直近にタップした側だけ)。
+            assert!(!(has("army_panel") && has("province_panel")), "{label}: 左パネルは排他");
+            let panel = rects.iter().find(|(n, _)| *n == "army_panel" || *n == "province_panel").map(|(_, r)| *r).expect("左パネル");
+            assert!((panel.top() - theme::LEFT_TOP).abs() <= 1.0, "{label}: 圧縮の左パネルは y = 76: {panel:?}");
+            assert!(panel.width() <= theme::COMPACT_PANEL_W + 1.0, "{label}: {panel:?}");
+            assert!(panel.height() <= theme::COMPACT_PANEL_MAX_H + 1.0, "{label}: 高さ {panel:?}");
+        }
+    }
+}
+
+#[test]
+fn compact_layout_shows_only_the_last_tapped_left_panel() {
+    use crate::tests::run_frame_sized;
+    use crate::ui::theme;
+    let size = egui::vec2(844.0, 390.0);
+    let ctx = egui::Context::default();
+    theme::apply(&ctx);
+    let mut app = playing_as("compact_focus", "EJP");
+    let u = unit_of(&app, "EJP");
+    let mut t = 1.0;
+    let mut step = |app: &mut GsgApp| {
+        for _ in 0..2 {
+            run_frame_sized(&ctx, app, size, vec![], t);
+            t += 0.05;
+        }
+    };
+    app.selection.set_single(u);
+    step(&mut app);
+    let ids = |ctx: &egui::Context| (area_visible(ctx, hud::army_panel_id()), area_visible(ctx, hud::province_panel_id()));
+    assert_eq!(ids(&ctx), (true, false), "ユニットだけ選択 → 軍パネルだけ");
+    app.selected = ProvinceId(13);
+    app.notify("宣戦布告できませんでした", true);
+    step(&mut app);
+    assert_eq!(ids(&ctx), (false, true), "県を選び直した → 県パネルだけ (排他)");
+    // 圧縮レイアウトのトーストは y = 76・最大 400 px で、左パネル (幅 264) と重ならない。
+    let toast = ctx.memory(|m| m.area_rect(hud::toast_id())).expect("toast");
+    let panel = ctx.memory(|m| m.area_rect(hud::province_panel_id())).expect("panel");
+    assert!((toast.top() - theme::TOAST_TOP_COMPACT).abs() <= 1.0 && toast.width() <= theme::TOAST_W_COMPACT + 1.0, "{toast:?}");
+    assert!(!overlaps(toast, panel), "トースト {toast:?} が左パネル {panel:?} と重なっている");
+    app.selection.clear();
+    step(&mut app);
+    app.selection.set_single(u);
+    step(&mut app);
+    assert_eq!(ids(&ctx), (true, false), "ユニットを選び直した → 軍パネルへ戻る");
+    // 通常サイズでは両方同時に出る。
+    let big = egui::vec2(1280.0, 800.0);
+    run_frame_sized(&ctx, &mut app, big, vec![], t);
+    run_frame_sized(&ctx, &mut app, big, vec![], t + 0.05);
+    assert_eq!(ids(&ctx), (true, true), "通常レイアウトでは軍・県パネルが同時に出る");
+}
+
+#[test]
+fn compact_army_button_brings_hidden_army_panel_forward_and_popups_are_exclusive() {
+    use crate::tests::run_frame_sized;
+    use crate::ui::hud::HudAction;
+    use crate::ui::theme;
+    let size = egui::vec2(844.0, 390.0);
+    let ctx = egui::Context::default();
+    theme::apply(&ctx);
+    let mut app = playing_as("compact_army_btn", "EJP");
+    let u = unit_of(&app, "EJP");
+    let mut t = 1.0;
+    let mut step = |app: &mut GsgApp| {
+        for _ in 0..2 {
+            run_frame_sized(&ctx, app, size, vec![], t);
+            t += 0.05;
+        }
+    };
+    let ids = |ctx: &egui::Context| (area_visible(ctx, hud::army_panel_id()), area_visible(ctx, hud::province_panel_id()));
+    app.selection.set_single(u);
+    step(&mut app);
+    app.selected = ProvinceId(13);
+    step(&mut app);
+    assert_eq!(ids(&ctx), (false, true), "県パネルが前");
+    assert!(!app.army_button_active(true), "隠れている軍パネルの「部隊」は押下表示にしない");
+    // 「部隊」を押すと、選択を消さずに軍パネルを前へ出す。
+    app.apply_hud_actions(&ctx, vec![HudAction::ToggleArmyPanel]);
+    step(&mut app);
+    assert_eq!(ids(&ctx), (true, false), "軍パネルが前に出る");
+    assert_eq!(app.selection.ids(), &[u], "選択は残る");
+    // 圧縮レイアウトでは、メニュー・外交・履歴は 1 つずつしか開かない。
+    app.apply_hud_actions(&ctx, vec![HudAction::ToggleLog]);
+    app.apply_hud_actions(&ctx, vec![HudAction::ToggleMenu]);
+    assert!(app.menu_open && !app.log_open, "メニューを開くと履歴は閉じる");
+    app.apply_hud_actions(&ctx, vec![HudAction::ToggleDiplomacy]);
+    assert!(app.diplomacy_open && !app.menu_open, "外交を開くとメニューは閉じる");
+}
+
+/// `area` を粗く走査して、ホバーすると Stage 1 のツールチップに `needle` が出る位置を探す。
+fn find_hover_pos(ctx: &egui::Context, app: &mut GsgApp, area: Rect, needle: &str, t: &mut f64) -> Pos2 {
+    let mut y = area.top() + 6.0;
+    while y < area.bottom() {
+        let mut x = area.left() + 6.0;
+        while x < area.right() {
+            let pos = Pos2::new(x, y);
+            let text = hover_stage1_at(ctx, app, pos, t);
+            if text.contains(needle) {
+                return pos;
+            }
+            x += 12.0;
+        }
+        y += 8.0;
+    }
+    panic!("{area:?} の中に `{needle}` のツールチップが出る場所がない");
+}
+
+#[test]
+fn hovering_hud_icons_and_map_markers_shows_two_stage_tooltips_and_name_only_for_units() {
+    use crate::ui::{battles, hud::OverlayView, theme, units};
+
+    let ctx = egui::Context::default();
+    theme::apply(&ctx);
+    let mut app = playing_as("hoi_tooltips", "EJP");
+    app.selected = ProvinceId(13);
+    let u = unit_of(&app, "EJP");
+    app.selection.set_single(u);
+    let mut t = 1.0;
+    frame_at(&ctx, &mut app, vec![], t, NONE);
+    t += 0.02;
+    frame_at(&ctx, &mut app, vec![], t, NONE);
+
+    let area_of = |id: egui::Id| ctx.memory(|m| m.area_rect(id)).expect("Area が存在する");
+
+    // 1. 左上物資セル: 即座に名前「物資」、ワンテンポ遅れて説明を展開
+    let r1 = area_of(hud::tl_row1_id());
+    let supply_pos = Pos2::new(r1.left() + 20.0, r1.center().y);
+    let s1 = hover_stage1_at(&ctx, &mut app, supply_pos, &mut t);
+    assert!(s1.contains("物資") && !s1.contains("毎日収入を得ます"), "Stage1 物資:\n{s1}");
+    let s2 = hover_hold_at(&ctx, &mut app, supply_pos, &mut t, 0.50);
+    assert!(s2.contains("毎日収入を得ます") && s2.contains("を消費します"), "Stage2 物資:\n{s2}");
+
+    // 2. カーソルを外してから戻すと再び Stage 1 からやり直す
+    let sea_pos = Pos2::new(350.0, 200.0);
+    let _ = hover_stage1_at(&ctx, &mut app, sea_pos, &mut t);
+    let reset = hover_stage1_at(&ctx, &mut app, supply_pos, &mut t);
+    assert!(reset.contains("物資") && !reset.contains("毎日収入を得ます"), "再ホバー時は名前のみへ戻る:\n{reset}");
+
+    // 3. 左上外交ボタン
+    let r2 = area_of(hud::tl_row2_id());
+    let dip_pos = find_hover_pos(&ctx, &mut app, r2, "外交・勢力一覧", &mut t);
+    let s1 = hover_stage1_at(&ctx, &mut app, dip_pos, &mut t);
+    assert!(s1.contains("外交・勢力一覧") && !s1.contains("宣戦布告を行います"), "Stage1 外交:\n{s1}");
+    let s2 = hover_hold_at(&ctx, &mut app, dip_pos, &mut t, 0.50);
+    assert!(s2.contains("宣戦布告を行います"), "Stage2 外交:\n{s2}");
+
+    // 4. 右下政治マップタイル
+    let br = area_of(hud::map_mode_strip_id());
+    let mm_pol_pos = find_hover_pos(&ctx, &mut app, br, "政治", &mut t);
+    let s1 = hover_stage1_at(&ctx, &mut app, mm_pol_pos, &mut t);
+    assert!(s1.contains("政治") && !s1.contains("ショートカット: 1"), "Stage1 政治マップ:\n{s1}");
+    let s2 = hover_hold_at(&ctx, &mut app, mm_pol_pos, &mut t, 0.50);
+    assert!(s2.contains("政治") && s2.contains("ショートカット: 1"), "Stage2 政治マップ:\n{s2}");
+
+    // 5. 左下県パネルの地形行
+    let pr = area_of(hud::province_panel_id());
+    let ter_pos = find_hover_pos(&ctx, &mut app, pr, "地形と防御補正", &mut t);
+    let s1 = hover_stage1_at(&ctx, &mut app, ter_pos, &mut t);
+    assert!(s1.contains("地形と防御補正") && !s1.contains("防御側として戦う部隊"), "Stage1 地形:\n{s1}");
+    let s2 = hover_hold_at(&ctx, &mut app, ter_pos, &mut t, 0.50);
+    assert!(s2.contains("防御側として戦う部隊"), "Stage2 地形:\n{s2}");
+
+    // 6. 軍パネル行: 部隊名 + 兵力などの要約 (Rev3 はホバーでも詳細を引ける)
+    let army = area_of(hud::army_panel_id());
+    let div_row1 = Pos2::new(
+        army.left() + 80.0,
+        army.top() + theme::PANEL_BORDER_WIDTH + theme::WIN_HEAD_H + theme::SPACE_XS + theme::DIV_ROW_H * 0.5,
+    );
+    let s1 = hover_stage1_at(&ctx, &mut app, div_row1, &mut t);
+    assert!(s1.matches("第1歩兵師団").count() >= 2, "軍パネル行のツールチップは部隊名を含む:\n{s1}");
+    let s2 = hover_hold_at(&ctx, &mut app, div_row1, &mut t, 0.60);
+    assert!(s2.contains("兵力") && s2.contains("現在地"), "軍パネル行の詳細に兵力と現在地:\n{s2}");
+    assert!(!s2.contains("EJP") && !s2.contains("ID "), "内部 ID は出さない:\n{s2}");
+
+    // 7. 地図上の陸プロヴィンス: 即座に県名、遅延で所有国等
+    app.selection.clear();
+    app.army_panel_open = false;
+    t += 0.02;
+    frame_at(&ctx, &mut app, vec![], t, NONE);
+    t += 0.02;
+    frame_at(&ctx, &mut app, vec![], t, NONE);
+    let (prov_name, prov_pos) = {
+        let view = OverlayView {
+            camera: &app.camera,
+            rect: app.last_map_rect,
+            map_size: app.map_size(),
+        };
+        let markers = units::build_unit_markers(&view, &app.world, &[]);
+        (1..app.world.provinces.len() as u16)
+            .map(ProvinceId)
+            .find_map(|pid| {
+                let p = app.world.province(pid)?;
+                if p.kind != ProvinceKind::Land || app.world.units_at(pid).next().is_some() {
+                    return None;
+                }
+                let pos = screen_of(&app, pid.0);
+                if pos.x > 300.0 && pos.x < 980.0 && pos.y > 120.0 && pos.y < 700.0 && units::hit_marker(&markers, pos).is_none() {
+                    Some((p.name.clone(), pos))
+                } else {
+                    None
+                }
+            })
+            .expect("マップ上の空き陸県が見つかる")
+    };
+    let s1 = hover_stage1_at(&ctx, &mut app, prov_pos, &mut t);
+    assert!(s1.contains(&prov_name) && !s1.contains("所有:"), "Stage1 県ホバー ({prov_name}):\n{s1}");
+    let s2 = hover_hold_at(&ctx, &mut app, prov_pos, &mut t, 0.50);
+    assert!(s2.contains("所有:"), "Stage2 県ホバー ({prov_name}):\n{s2}");
+
+    // 8. 地図上のユニットカウンター: 部隊名のみ即座表示、遅延しても説明を出さない
+    let marker_pos = {
+        let view = OverlayView {
+            camera: &app.camera,
+            rect: app.last_map_rect,
+            map_size: app.map_size(),
+        };
+        let markers = units::build_unit_markers(&view, &app.world, app.selection.ids());
+        markers.iter().find(|m| m.province == ProvinceId(13)).expect("自軍マーカー").pos
+    };
+    let s1 = hover_stage1_at(&ctx, &mut app, marker_pos, &mut t);
+    assert!(s1.contains("第1歩兵師団"), "ユニットカウンターは名前のみ表示:\n{s1}");
+    let s2 = hover_hold_at(&ctx, &mut app, marker_pos, &mut t, 0.60);
+    assert!(s2.contains("第1歩兵師団"));
+    for hidden in ["緑バー（兵力）", "橙バー（充足）", "左クリックで選択", "EJP", "#1", "ID "] {
+        assert!(!s2.contains(hidden), "ユニットツールチップに `{hidden}` を出さない:\n{s2}");
+    }
+
+    // 9. 地図上の戦闘タグ: 即座に戦闘名、ワンテンポ遅れて戦況・両軍戦力を展開
+    app.run_line("war EJP CJP");
+    app.selection.set_single(u);
+    app.order_selected_units_move(ProvinceId(23));
+    for _ in 0..400 {
+        if !app.world.battles().is_empty() {
+            break;
+        }
+        app.run_line("tick 1");
+    }
+    assert!(!app.world.battles().is_empty());
+    let badge_pos = {
+        let view = OverlayView {
+            camera: &app.camera,
+            rect: app.last_map_rect,
+            map_size: app.map_size(),
+        };
+        let bm = battles::build_battle_markers(&view, &app.world);
+        bm[0].badge_center()
+    };
+    let s1 = hover_stage1_at(&ctx, &mut app, badge_pos, &mut t);
+    assert!(s1.contains("の戦闘") && !s1.contains("攻撃側 ("), "Stage1 戦闘バブル:\n{s1}");
+    let s2 = hover_hold_at(&ctx, &mut app, badge_pos, &mut t, 0.50);
+    assert!(
+        s2.contains("戦況") && s2.contains("攻撃側 (") && s2.contains("防御側 ("),
+        "Stage2 戦闘バブル:\n{s2}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// UI Rev3: トースト・タッチ操作・メニュー・終局画面・ユニットカウンター・戦闘タグ
+// ---------------------------------------------------------------------------
+
+fn layer_visible(ctx: &egui::Context, order: egui::Order, id: egui::Id) -> bool {
+    ctx.memory(|m| m.areas().visible_last_frame(&egui::LayerId::new(order, id)))
+}
+
+/// 主ボタンを `pos` で押して `hold` 秒そのまま待ち、離す。`t0` から始め、終了時刻を返す。
+fn press_hold_release(ctx: &egui::Context, app: &mut GsgApp, pos: Pos2, t0: f64, hold: f64) -> f64 {
+    let mut t = t0;
+    frame_at(ctx, app, vec![egui::Event::PointerMoved(pos), button(pos, true, NONE)], t, NONE);
+    t += hold * 0.5;
+    frame_at(ctx, app, vec![], t, NONE);
+    t += hold * 0.5;
+    frame_at(ctx, app, vec![], t, NONE);
+    t += 0.01;
+    frame_at(ctx, app, vec![button(pos, false, NONE)], t, NONE);
+    t += 0.05;
+    frame_at(ctx, app, vec![], t, NONE);
+    t
+}
+
+#[test]
+fn a_failed_order_shows_a_toast_that_hides_itself_after_four_or_six_seconds() {
+    use crate::tests::run_frame_sized;
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    let mut app = playing_as("toast", "EJP");
+    let toast = |ctx: &egui::Context| layer_visible(ctx, egui::Order::Foreground, hud::toast_id());
+    run_frame_sized(&ctx, &mut app, size, vec![], 1.0);
+    assert!(toast(&ctx), "対局開始の通知はトーストで出る");
+    run_frame_sized(&ctx, &mut app, size, vec![], 5.5);
+    run_frame_sized(&ctx, &mut app, size, vec![], 5.6);
+    assert!(!toast(&ctx), "通知がなければトーストは出ない (常時占有ゼロ)");
+
+    // 他国ユニットへの命令は失敗する → エラーのトースト (6 秒)。
+    let enemy = unit_of(&app, "CJP");
+    app.selection.set_single(enemy);
+    app.order_selected_units_move(land_of(&app, "CJP"));
+    assert!(app.last_notice().is_some_and(|n| n.error));
+    run_frame_sized(&ctx, &mut app, size, vec![], 10.0);
+    assert!(toast(&ctx), "命令の失敗はトーストで知らせる");
+    let rect = ctx.memory(|m| m.area_rect(hud::toast_id())).expect("toast");
+    assert!(rect.width() <= crate::ui::theme::TOAST_W + 1.0 && rect.height() <= 36.0 + 1.0, "{rect:?}");
+    assert!((rect.top() - crate::ui::theme::TOAST_TOP).abs() <= 1.0, "上部 (y = 4): {rect:?}");
+    run_frame_sized(&ctx, &mut app, size, vec![], 15.5);
+    assert!(toast(&ctx), "エラーは 6 秒表示 (5.5 秒後はまだ出ている)");
+    run_frame_sized(&ctx, &mut app, size, vec![], 16.2);
+    run_frame_sized(&ctx, &mut app, size, vec![], 16.3);
+    assert!(!toast(&ctx), "6 秒を過ぎたら自動で消える");
+
+    // 通常の通知 (自陣営に関わるもの) は 4 秒。
+    app.notify("自軍の部隊を編成しました", false);
+    run_frame_sized(&ctx, &mut app, size, vec![], 20.0);
+    assert!(toast(&ctx));
+    run_frame_sized(&ctx, &mut app, size, vec![], 23.5);
+    assert!(toast(&ctx), "3.5 秒後はまだ出ている");
+    run_frame_sized(&ctx, &mut app, size, vec![], 24.2);
+    run_frame_sized(&ctx, &mut app, size, vec![], 24.3);
+    assert!(!toast(&ctx), "4 秒を過ぎたら消える");
+
+    // 自分に関わらない軽微な通知はトーストにしない (履歴には残る)。
+    let before = app.notices.len();
+    app.push_notice("西日本連合が高知県で部隊を編成しました", false, true);
+    assert_eq!(app.notices.len(), before + 1);
+    run_frame_sized(&ctx, &mut app, size, vec![], 30.0);
+    assert!(!toast(&ctx), "minor な通知はトーストにしない");
+}
+
+#[test]
+fn tapping_the_toast_body_opens_the_history_and_the_cross_dismisses_it() {
+    use crate::tests::run_frame_sized;
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    let mut app = playing_as("toast_tap", "EJP");
+    let mut t = 1.0;
+    let frame = |app: &mut GsgApp, events: Vec<egui::Event>, t: &mut f64| {
+        run_frame_sized(&ctx, app, size, events, *t);
+        *t += 0.05;
+    };
+    app.notify("宣戦布告できませんでした", true);
+    frame(&mut app, vec![], &mut t);
+    frame(&mut app, vec![], &mut t);
+    let rect = ctx.memory(|m| m.area_rect(hud::toast_id())).expect("toast");
+    // × (右端 32×32) で即時に閉じる。
+    let cross = Pos2::new(rect.right() - 18.0, rect.center().y);
+    frame(&mut app, vec![egui::Event::PointerMoved(cross), button(cross, true, NONE)], &mut t);
+    frame(&mut app, vec![button(cross, false, NONE)], &mut t);
+    frame(&mut app, vec![], &mut t);
+    assert!(!layer_visible(&ctx, egui::Order::Foreground, hud::toast_id()), "× でトーストが消える");
+    assert!(!app.log_open);
+    // 本文のタップで履歴を開く。
+    app.notify("宣戦布告できませんでした", true);
+    frame(&mut app, vec![], &mut t);
+    frame(&mut app, vec![], &mut t);
+    let rect = ctx.memory(|m| m.area_rect(hud::toast_id())).expect("toast");
+    let body = Pos2::new(rect.left() + 40.0, rect.center().y);
+    frame(&mut app, vec![egui::Event::PointerMoved(body), button(body, true, NONE)], &mut t);
+    frame(&mut app, vec![button(body, false, NONE)], &mut t);
+    frame(&mut app, vec![], &mut t);
+    assert!(app.log_open, "本文をタップすると出来事の履歴が開く");
+}
+
+#[test]
+fn long_press_on_a_button_pins_the_detail_popover_without_firing_the_action() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("long_press_btn", "EJP");
+    let mut t = 1.0;
+    frame_at(&ctx, &mut app, vec![], t, NONE);
+    t += 0.05;
+    frame_at(&ctx, &mut app, vec![], t, NONE);
+    let r2 = ctx.memory(|m| m.area_rect(hud::tl_row2_id())).expect("row2");
+    let dip = find_hover_pos(&ctx, &mut app, r2, "外交・勢力一覧", &mut t);
+    assert!(!app.diplomacy_open);
+
+    // 0.2 秒のタップ → 主操作が発火する (外交を開く)。
+    t = press_hold_release(&ctx, &mut app, dip, t + 1.0, 0.2);
+    assert!(app.diplomacy_open, "短いタップはボタンの主操作を発火する");
+    assert!(crate::ui::widgets::pinned_tip(&ctx).is_none());
+    app.diplomacy_open = false;
+    frame_at(&ctx, &mut app, vec![], t + 0.1, NONE);
+    t += 1.0;
+
+    // 0.6 秒の長押し → 詳細ポップオーバーを固定し、主操作は発火しない。
+    t = press_hold_release(&ctx, &mut app, dip, t, 0.6);
+    assert!(!app.diplomacy_open, "長押しでは主操作を発火しない");
+    let pinned = crate::ui::widgets::pinned_tip(&ctx).expect("長押しで詳細が固定される");
+    assert_eq!(pinned.tip.title, "外交・勢力一覧");
+    assert!(layer_visible(&ctx, egui::Order::Tooltip, egui::Id::unique("gsg_pinned_tip_area")), "ポップオーバーが描かれる");
+
+    // Esc は最初に固定ポップオーバーだけを閉じる (他の状態は変えない)。
+    app.menu_open = true;
+    frame_at(&ctx, &mut app, vec![key_event(egui::Key::Escape)], t + 0.2, NONE);
+    assert!(crate::ui::widgets::pinned_tip(&ctx).is_none(), "Esc で固定ポップオーバーが閉じる");
+    assert!(app.menu_open, "ポップオーバーを閉じる Esc はメニューを閉じない");
+}
+
+fn key_event(key: egui::Key) -> egui::Event {
+    crate::tests::key(key)
+}
+
+#[test]
+fn tapping_a_reference_cell_pins_its_detail_popover_and_tapping_again_closes_it() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("tap_reference", "EJP");
+    let mut t = 1.0;
+    frame_at(&ctx, &mut app, vec![], t, NONE);
+    t += 0.05;
+    frame_at(&ctx, &mut app, vec![], t, NONE);
+    let r1 = ctx.memory(|m| m.area_rect(hud::tl_row1_id())).expect("row1");
+    let supply = Pos2::new(r1.left() + 20.0, r1.center().y);
+    t = press_hold_release(&ctx, &mut app, supply, t + 1.0, 0.1);
+    let pinned = crate::ui::widgets::pinned_tip(&ctx).expect("参照セルのタップで詳細が開く");
+    assert!(pinned.tip.title.contains("物資"), "{:?}", pinned.tip.title);
+    t = press_hold_release(&ctx, &mut app, supply, t + 1.0, 0.1);
+    assert!(crate::ui::widgets::pinned_tip(&ctx).is_none(), "もう一度タップすると閉じる");
+    // 枠の外を押すと閉じる。
+    t = press_hold_release(&ctx, &mut app, supply, t + 1.0, 0.1);
+    assert!(crate::ui::widgets::pinned_tip(&ctx).is_some());
+    let far = Pos2::new(900.0, 500.0);
+    frame_at(&ctx, &mut app, vec![egui::Event::PointerMoved(far), button(far, true, NONE)], t + 1.0, NONE);
+    assert!(crate::ui::widgets::pinned_tip(&ctx).is_none(), "枠外の押下で閉じる");
+}
+
+#[test]
+fn menu_quit_goes_through_a_confirm_dialog_then_closes_the_window() {
+    use crate::tests::run_frame_sized;
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    let mut app = playing_as("menu_quit", "EJP");
+    let mut t = 1.0;
+    app.menu_open = true;
+    app.refresh_saves();
+    for _ in 0..3 {
+        run_frame_sized(&ctx, &mut app, size, vec![], t);
+        t += 0.05;
+    }
+    let menu = ctx.memory(|m| m.area_rect(egui::Id::unique("gsg_menu"))).expect("menu");
+    assert!((menu.width() - crate::ui::theme::MENU_W).abs() <= 2.0, "メニュー幅 280: {menu:?}");
+    // プレイヤーモードでは「ゲームを終了」が最後の行。
+    let quit = Pos2::new(menu.center().x, menu.bottom() - 2.0 - 18.0);
+    run_frame_sized(&ctx, &mut app, size, vec![egui::Event::PointerMoved(quit), button(quit, true, NONE)], t);
+    t += 0.05;
+    run_frame_sized(&ctx, &mut app, size, vec![button(quit, false, NONE)], t);
+    t += 0.05;
+    assert_eq!(app.confirm, Some(Confirm::Quit), "確認ダイアログを経由する");
+    assert!(!app.quit_requested, "確認前は終了しない");
+
+    // 「やめる」→ 何も起きない。
+    app.resolve_confirm(false);
+    assert!(!app.quit_requested && app.confirm.is_none());
+
+    // 「終了する」→ ViewportCommand::Close が送られる。
+    app.confirm = Some(Confirm::Quit);
+    app.resolve_confirm(true);
+    assert!(app.quit_requested);
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+        time: Some(t),
+        ..Default::default()
+    };
+    let out = ctx.run_ui(raw, |ui| app.update_frame(ui, std::time::Instant::now()));
+    let closes = out
+        .viewport_output
+        .values()
+        .flat_map(|v| v.commands.iter())
+        .any(|c| matches!(c, egui::ViewportCommand::Close));
+    assert!(closes, "ゲームを終了すると ViewportCommand::Close が送られる");
+}
+
+#[test]
+fn player_menu_has_no_developer_row_but_the_developer_menu_can_leave_developer_mode() {
+    use crate::tests::run_frame_sized;
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    let mut app = playing_as("menu_dev", "EJP");
+    app.menu_open = true;
+    app.refresh_saves();
+    run_frame_sized(&ctx, &mut app, size, vec![], 1.0);
+    let player = crate::tests::frame_text(&ctx, &mut app, vec![]);
+    for want in ["メニュー", "セーブ・ロード", "表示", "UI 倍率", "100%", "125%", "150%", "対局", "最初からやり直す", "ゲームを終了"] {
+        assert!(player.contains(want), "メニューに `{want}` がない:\n{player}");
+    }
+    assert!(!player.contains("開発者モード"), "プレイヤーのメニューに開発者の行はない:\n{player}");
+    app.ui_mode = UiMode::Developer;
+    run_frame_sized(&ctx, &mut app, size, vec![], 2.0);
+    let dev = crate::tests::frame_text(&ctx, &mut app, vec![]);
+    assert!(dev.contains("開発者モードを終了") && dev.contains("F12"), "{dev}");
+}
+
+#[test]
+fn ui_scale_segment_applies_the_zoom_factor_and_is_not_saved_in_the_world() {
+    use crate::tests::run_frame_sized;
+    use crate::ui::UiScale;
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    let mut app = playing_as("ui_scale", "EJP");
+    run_frame_sized(&ctx, &mut app, size, vec![], 1.0);
+    assert_eq!(ctx.zoom_factor(), 1.0);
+    let hash = app.world.state_hash();
+    // メニューの 125% / 150% をタップする。
+    app.menu_open = true;
+    for _ in 0..3 {
+        run_frame_sized(&ctx, &mut app, size, vec![], 2.0);
+    }
+    app.apply_menu_actions(vec![crate::ui::screens::MenuAction::SetUiScale(UiScale::X150)]);
+    run_frame_sized(&ctx, &mut app, size, vec![], 3.0);
+    run_frame_sized(&ctx, &mut app, size, vec![], 3.1);
+    assert_eq!(ctx.zoom_factor(), 1.5, "UI 倍率 150% が set_zoom_factor に反映される");
+    assert_eq!(app.world.state_hash(), hash, "UI 倍率は World (セーブ) に入らない");
+    app.ui_scale = UiScale::X100;
+    run_frame_sized(&ctx, &mut app, size, vec![], 4.0);
+    run_frame_sized(&ctx, &mut app, size, vec![], 4.1);
+    assert_eq!(ctx.zoom_factor(), 1.0);
+}
+
+#[test]
+fn the_menu_segment_buttons_exist_for_each_ui_scale_and_the_tap_selects_one() {
+    use crate::tests::run_frame_sized;
+    use crate::ui::UiScale;
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    let mut app = playing_as("ui_scale_tap", "EJP");
+    app.menu_open = true;
+    app.refresh_saves();
+    let mut t = 1.0;
+    for _ in 0..3 {
+        run_frame_sized(&ctx, &mut app, size, vec![], t);
+        t += 0.05;
+    }
+    // 画面上の「125%」の文字を探して、その中心をタップする。
+    fn find_text(shapes: &[egui::epaint::ClippedShape], needle: &str, out: &mut Option<Pos2>) {
+        fn walk(shape: &egui::Shape, needle: &str, out: &mut Option<Pos2>) {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == needle => {
+                    *out = Some(t.visual_bounding_rect().center());
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, needle, out)),
+                _ => {}
+            }
+        }
+        shapes.iter().for_each(|cs| walk(&cs.shape, needle, out));
+    }
+    let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), time: Some(t), ..Default::default() };
+    let out = ctx.run_ui(raw, |ui| app.update_frame(ui, std::time::Instant::now()));
+    let mut at = None;
+    find_text(&out.shapes, "125%", &mut at);
+    let at = at.expect("125% のボタンが描かれている");
+    t += 0.05;
+    run_frame_sized(&ctx, &mut app, size, vec![egui::Event::PointerMoved(at), button(at, true, NONE)], t);
+    t += 0.05;
+    run_frame_sized(&ctx, &mut app, size, vec![button(at, false, NONE)], t);
+    assert_eq!(app.ui_scale, UiScale::X125, "セグメントのタップで 125% が選ばれる");
+}
+
+fn finish_the_match_for(app: &mut GsgApp, tag: &str) {
+    let r = realm(app, tag);
+    let states: Vec<_> = app.world.states.iter().map(|s| s.id).filter(|id| id.0 != 0).collect();
+    for state in states {
+        app.world.apply_command(SimCommand::SetOwner { state, realm: r }).unwrap();
+    }
+    app.run_line("tick 24");
+}
+
+#[test]
+fn end_screen_restart_goes_through_the_confirm_dialog_and_continue_is_the_primary_button() {
+    use crate::tests::run_frame_sized;
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    let mut app = playing_as("end_restart", "EJP");
+    finish_the_match_for(&mut app, "EJP");
+    let mut t = 1.0;
+    for _ in 0..3 {
+        run_frame_sized(&ctx, &mut app, size, vec![], t);
+        t += 0.05;
+    }
+    assert_eq!(app.end_screen, EndScreen::Shown);
+    let end = ctx.memory(|m| m.area_rect(egui::Id::unique("gsg_end_screen"))).expect("end screen");
+    // 左 = 最初からやり直す (通常)、右 = 観戦を続ける (主操作)。
+    let y = end.bottom() - 2.0 - 8.0 - 18.0;
+    let restart = Pos2::new(end.left() + 2.0 + 16.0 + 40.0, y);
+    let cont = Pos2::new(end.right() - 2.0 - 16.0 - 40.0, y);
+    assert!(restart.x < cont.x);
+    run_frame_sized(&ctx, &mut app, size, vec![egui::Event::PointerMoved(restart), button(restart, true, NONE)], t);
+    t += 0.05;
+    run_frame_sized(&ctx, &mut app, size, vec![button(restart, false, NONE)], t);
+    t += 0.05;
+    assert_eq!(app.confirm, Some(Confirm::Restart), "終局画面のやり直しも確認ダイアログを経由する");
+    assert_eq!(app.phase, Phase::Playing, "確認前は何も変わらない");
+    assert_eq!(app.end_screen, EndScreen::Shown);
+
+    // 確認ダイアログが開いている間、背後の「観戦を続ける」は効かない。
+    run_frame_sized(&ctx, &mut app, size, vec![egui::Event::PointerMoved(cont), button(cont, true, NONE)], t);
+    t += 0.05;
+    run_frame_sized(&ctx, &mut app, size, vec![button(cont, false, NONE)], t);
+    t += 0.05;
+    assert_eq!(app.end_screen, EndScreen::Shown, "確認中は背後の操作を受け付けない");
+
+    app.resolve_confirm(true);
+    assert_eq!(app.phase, Phase::NationSelect, "承認すると国選択へ戻る");
+    assert_eq!(app.end_screen, EndScreen::None);
+    let _ = t;
+}
+
+#[test]
+fn end_screen_continue_dismisses_the_screen_and_keeps_the_match() {
+    use crate::tests::run_frame_sized;
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    let mut app = playing_as("end_continue", "EJP");
+    finish_the_match_for(&mut app, "EJP");
+    let mut t = 1.0;
+    for _ in 0..3 {
+        run_frame_sized(&ctx, &mut app, size, vec![], t);
+        t += 0.05;
+    }
+    let end = ctx.memory(|m| m.area_rect(egui::Id::unique("gsg_end_screen"))).expect("end screen");
+    let cont = Pos2::new(end.right() - 2.0 - 16.0 - 40.0, end.bottom() - 2.0 - 8.0 - 18.0);
+    run_frame_sized(&ctx, &mut app, size, vec![egui::Event::PointerMoved(cont), button(cont, true, NONE)], t);
+    t += 0.05;
+    run_frame_sized(&ctx, &mut app, size, vec![button(cont, false, NONE)], t);
+    assert_eq!(app.end_screen, EndScreen::Dismissed);
+    assert_eq!(app.phase, Phase::Playing);
+}
+
+#[test]
+fn a_single_unit_counter_draws_no_number_but_a_stack_shows_its_count() {
+    use crate::ui::{hud::OverlayView, units};
+    let ctx = egui::Context::default();
+    let mut app = playing_as("counter_text", "EJP");
+    run_frame(&ctx, &mut app, vec![]);
+    run_frame(&ctx, &mut app, vec![]);
+    // 2 体以上の県と、1 体だけの県を作る。
+    app.run_line("spawn EJP 13");
+    run_frame(&ctx, &mut app, vec![]);
+    let view = OverlayView { camera: &app.camera, rect: app.last_map_rect, map_size: app.map_size() };
+    let markers = units::build_unit_markers(&view, &app.world, &[]);
+    let singles: Vec<_> = markers.iter().filter(|m| m.units.len() == 1).cloned().collect();
+    let stacks: Vec<_> = markers.iter().filter(|m| m.units.len() >= 2).cloned().collect();
+    assert!(!singles.is_empty() && !stacks.is_empty(), "単体 / 重なりのマーカーがある: {markers:?}");
+    let texts_of = |ms: &[units::UnitMarker]| {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter().clone();
+            units::draw_unit_markers(&painter, &app.world, ms);
+        });
+        out.shapes.iter().for_each(|cs| walk(&cs.shape, &mut texts));
+        texts
+    };
+    let single_texts = texts_of(&singles);
+    assert!(single_texts.iter().all(|t| t != "1"), "単体のカウンターに数字 `1` は描かない: {single_texts:?}");
+    let stack_texts = texts_of(&stacks);
+    assert!(
+        stack_texts.iter().any(|t| t == &stacks[0].units.len().to_string()),
+        "重なりのカウンターは数を描く: {stack_texts:?}"
+    );
+}
+
+#[test]
+fn counters_and_battle_tags_follow_the_rev3_sizes_and_never_overlap() {
+    use crate::ui::{battles, hud::OverlayView, theme, units};
+    let ctx = egui::Context::default();
+    let mut app = playing_as("battle_tag", "EJP");
+    app.run_line("war EJP CJP");
+    let u = unit_of(&app, "EJP");
+    app.selection.set_single(u);
+    app.order_selected_units_move(ProvinceId(23));
+    for _ in 0..400 {
+        if !app.world.battles().is_empty() {
+            break;
+        }
+        app.run_line("tick 1");
+    }
+    assert!(!app.world.battles().is_empty());
+    run_frame(&ctx, &mut app, vec![]);
+    run_frame(&ctx, &mut app, vec![]);
+    let view = OverlayView { camera: &app.camera, rect: app.last_map_rect, map_size: app.map_size() };
+    let unit_markers = units::build_unit_markers(&view, &app.world, app.selection.ids());
+    for m in &unit_markers {
+        let c = units::counter_rect(m);
+        let want_w = if m.units.len() >= 2 { theme::COUNTER_W_MULTI } else { theme::COUNTER_W };
+        let scale = (c.height() / theme::COUNTER_H).clamp(theme::COUNTER_SCALE_MIN, theme::COUNTER_SCALE_MAX);
+        assert!((c.width() - want_w * scale).abs() <= 1.5, "カウンター幅 {c:?} (count {})", m.units.len());
+        assert!((theme::COUNTER_SCALE_MIN - 0.01..=theme::COUNTER_SCALE_MAX + 0.01).contains(&scale), "スケール {scale}");
+        let hit = units::hit_marker(&unit_markers, c.center());
+        assert!(hit.is_some(), "カウンター中央がタップで当たる");
+    }
+    let tags = battles::build_battle_markers(&view, &app.world);
+    assert!(!tags.is_empty());
+    for b in &tags {
+        let tag = b.tag_rect();
+        assert!((tag.width() - theme::BATTLE_TAG_W).abs() < 0.01 && (tag.height() - theme::BATTLE_TAG_H).abs() < 0.01, "{tag:?}");
+        let counter = unit_markers
+            .iter()
+            .find(|m| m.province == b.province)
+            .map(units::counter_rect)
+            .expect("戦場にユニットカウンターがある");
+        assert!((counter.top() - tag.bottom() - theme::BATTLE_TAG_GAP).abs() <= 1.0, "タグはカウンターの真上 4px: tag={tag:?} counter={counter:?}");
+        assert!((tag.center().x - counter.center().x).abs() <= 1.0, "水平中央揃え");
+        assert!(!tag.intersects(counter), "タグとカウンターは重ならない");
+        let hit = battles::hit_battle_badge(&tags, tag.center()).expect("タグ中央で当たる");
+        assert_eq!(hit.province, b.province);
+        assert!(battles::hit_battle_badge(&tags, counter.center()).is_none() || counter.center().distance(tag.center()) < 18.0);
+    }
+}
+
+#[test]
+fn panels_and_menu_grow_back_after_the_window_is_enlarged() {
+    use crate::tests::run_frame_sized;
+    let ctx = egui::Context::default();
+    let mut app = playing_as("grow_back", "EJP");
+    app.menu_open = true;
+    app.log_open = true;
+    app.refresh_saves();
+    let menu_h = |ctx: &egui::Context| ctx.memory(|m| m.area_rect(egui::Id::unique("gsg_menu"))).expect("menu").height();
+    let mut t = 1.0;
+    let mut settle = |app: &mut GsgApp, size: egui::Vec2| {
+        for _ in 0..4 {
+            run_frame_sized(&ctx, app, size, vec![], t);
+            t += 0.05;
+        }
+    };
+    settle(&mut app, egui::vec2(1920.0, 1200.0));
+    let natural = menu_h(&ctx);
+    settle(&mut app, egui::vec2(844.0, 390.0));
+    let small = menu_h(&ctx);
+    assert!(small < natural, "小さな窓ではメニューを縮める (スクロール): {small} < {natural}");
+    settle(&mut app, egui::vec2(1920.0, 1200.0));
+    assert!((menu_h(&ctx) - natural).abs() <= 1.0, "窓を広げ直したらメニューも元の高さに戻る: {} vs {natural}", menu_h(&ctx));
+    // 見出しも最後の行も描かれている (スクロール領域が見出しに食い込まない)。
+    fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+            _ => {}
+        }
+    }
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1920.0, 1200.0))),
+        time: Some(99.0),
+        ..Default::default()
+    };
+    let out = ctx.run_ui(raw, |ui| app.update_frame(ui, std::time::Instant::now()));
+    let mut texts = Vec::new();
+    out.shapes.iter().for_each(|cs| walk(&cs.shape, &mut texts));
+    for want in ["メニュー", "ゲームを終了", "出来事の履歴"] {
+        assert!(texts.iter().any(|t| t == want), "`{want}` が描かれていない: {texts:?}");
     }
 }
