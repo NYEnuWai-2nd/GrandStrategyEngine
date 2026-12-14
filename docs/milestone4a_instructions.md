@@ -27,9 +27,13 @@ Step 4 (直列) 決定論 NPC AI (gsg-core / gsg-cli)               │
 Step 5 (直列) プレイヤー操作の GUI 統合 (gsg-app)  ←───────────┘
         ↓
 Step 6 (直列) プロトタイプシナリオとバランス調整 (assets/prototype/)
+        ↓
+Step 7 (直列) 仕上げの残り (gsg-core / gsg-app)                  ∥  M4c-1 勝率集計 (gsg-cli observe、並行可)
 ```
 
 Step 1 と Step 2 は変更ファイルが重ならないので並行してよい。Step 2 は Step 3・4 とも並行できる。
+
+Step 7 は 2026-12-14 のロードマップ改訂 2（[`docs/roadmap_proposal.md`](roadmap_proposal.md) の 7 節）で足した。Step 6 の試遊で見つかった基本部品の不足を埋める。Step 7 と M4c-1（`gsg-cli observe` の勝率集計）は変更ファイルが重ならないので並行してよい。`b578d05` で敗北画面・部隊操作の基本・README が入ったため、改訂 2.1 で Step 7 を残りの 2 点（必要兵力の関数と、脱落の定義の統一）に絞った。
 
 ---
 
@@ -204,10 +208,41 @@ Step 1 と Step 2 は変更ファイルが重ならないので並行してよ�
 
 ---
 
+## Step 7: 仕上げ（ロードマップ改訂 2 で追加、改訂 2.1 で残りに絞った）
+
+Step 6（`76890e9`）の試遊で見つかった不足のうち、敗北画面（`gsg-app` の判定）、重なった部隊の一括選択・半分選択、移動できない理由の表示、自動一時停止（一括の切り替え）、README の更新は `b578d05` で入った。ここに残すのは、AI と GUI を戦闘ルールと同じ基準にそろえることと、脱落の定義をコアで 1 つにまとめることである。数値を陣営ごとのデータにするのは M4b-1、地形や部隊の種類は M4d で行うので、ここでは入れない。
+
+### 変更内容
+1. **必要兵力の関数 `required_attack_strength`**（`gsg-core` の `combat.rs` / `ai.rs`、`gsg-app` の `ui/hud.rs`）
+   - `resolve_battles` の損害は、防御側が `s_att × rate × (1 + 乱数)`、攻撃側が `s_def × rate × defender_bonus × (1 + 乱数)` で、双方の損害が相手の兵力に比例する（`b578d05` の 355〜356 行目）。退却の閾値は双方とも最大兵力に同じ割合（`retreat_threshold`）を掛けた値なので、乱数を 0 とみなすと勝敗が分かれる兵力比はおよそ √`defender_bonus` になる。`defender_bonus` 1.5 で約 1.22 倍、2.3 で約 1.52 倍。
+   - `combat.rs` に `required_attack_strength(defender_strength: Fixed, rules: &Rules) -> Fixed` を置く。平方根は `Fixed` の整数演算（二分法など）で求め、浮動小数を使わない。
+   - **AI の局地攻撃の割り当て**: 今の「防御側の兵力 × `ai_attack_ratio`」を「`required_attack_strength`(防御側の兵力) × `ai_attack_ratio`」に改める。`ai_attack_ratio` は必要兵力に掛ける余裕の倍率として読み替え、既定値を見直したら報告に書く。
+   - **GUI の攻撃予測**: `paint_attack_preview` は今「自軍 ≥ 敵 × `defender_bonus`」で有利、「自軍 × 1.2 ≥ 敵 × `defender_bonus`」で拮抗と判定しており、実際には勝てる 1.22〜1.5 倍を「拮抗」「不利」と出す。必要兵力と比べる判定に改め、表示する数値も必要兵力にする。
+   - **宣戦判断は単純な式のまま**: 入口ごとに動かせる兵力で勝てるかを見る判定は、平時に部隊を国境へ分散させていると条件を満たせず、AI 同士が宣戦しないまま止まるおそれがあるので採らない。宣戦は「自陣営の総兵力 ≥ `required_attack_strength`(相手の総兵力) × `ai_war_strength_ratio`」とし、総兵力の比を必要兵力の比に置き換えるだけにする。`b578d05` の `ai_war_strength_ratio` 1.15 は、この式では必要兵力に掛ける倍率になるので、既定値を見直して報告に書く。
+2. **脱落の定義の統一と `WorldEvent::RealmEliminated`**（`gsg-core` の `economy.rs` / `ai.rs`、`gsg-app` の `session.rs`）
+   - 今は定義が 2 通りある。終局の `MatchEndReason::Elimination`（`economy.rs` 259〜265 行目付近）は陸地を持つ陣営が 1 つになった時点で終わる。AI の `is_active`（`ai.rs` 208〜210 行目）と `gsg-app` の `is_player_eliminated`（`session.rs` 207〜219 行目）は、陸地も部隊もない陣営を脱落とみなす。
+   - 脱落を「陸地 0 かつ部隊 0」に統一し、`World` に判定の関数を 1 つ置く。`is_active`・終局判定・`gsg-app` はこの関数を使う。
+   - 日次処理でこの条件を初めて満たした陣営について `WorldEvent::RealmEliminated { realm }` を 1 回だけ出す。1 回だけにするための印は `state_hash` と `WorldSave` の両方に入れる。陸地も部隊もない陣営は編成できないので、通常の進行では復活しない。開発者コマンドで土地を戻した場合は印を外し、イベントは出さない。
+   - `MatchEndReason::Elimination` は「脱落していない陣営が 1 つだけ残った」で判定する。陸地を失っても部隊が残る陣営がある間は、この理由では終局しない。`assets/prototype/` の決着日とリプレイのハッシュが変わりうるので、変更後に勝率を数え直す。`assets/` には勝利条件がないので挙動は変わらない。
+   - `gsg-app` は `is_player_eliminated` の代わりにこのイベントで敗北画面を出す。敗北画面のあと観戦を続けられる今の動きは変えない（改訂 2.1 で確定）。他陣営の脱落は通知だけにする。
+3. **（余力があれば）`CommandError::NoPath` の細分化**（`gsg-core` の `units.rs`）
+   - プレイヤー向けの文言は `main.rs` の `player_move_error_text` が地図から推定して出しているので、Step 7 の必須にはしない。`gsg-cli` や M4c-2 の `gsg-mcp` から同じ理由を返したくなったら、海・通行できない土地・交戦していない陣営の土地を `CommandError` の種類として返し、`player_move_error_text` はそれを表示するだけにする。
+
+### テスト・確認
+- 必要兵力: `combat_spread_permille` を 0 にした（乱数の振れ幅をなくした）ルールで兵力比が必要兵力をわずかに上回ると攻撃側が勝ち、わずかに下回ると負けること。`assets/prototype/` の `combat_spread_permille` は 950 で、1 回ごとの損害が ±95% 振れるため、乱数ありでは境界の前後で 1 局ごとの勝敗が揺れる。乱数ありの確認は複数シードの勝率で行い、単体テストの条件にはしない。
+- 攻撃予測: 振れ幅 0 のルールで兵力比 1.2・1.25・1.5 の各点の予測と実際の勝敗が一致すること。
+- 脱落: `--cmd` でプレイヤー陣営の陸地と部隊をすべて奪い、`RealmEliminated` がちょうど 1 回出ること。陸地を失っても部隊が残る間は出ないこと。`flow_tests.rs` の敗北画面のテスト（`eliminated_player_sees_defeat_screen_before_global_match_end_and_keeps_state_hash`）がイベント経由でも通ること。
+- 勝率（報告事項）: `assets/prototype/` の AI 同士 31 シードの勝者・終局理由・決着日数を `b578d05` 時点（シード 1〜30 で九州連合 13・中日本同盟 8・東日本連邦 5・西日本連合 4、土地支配 29・時間切れ 1）と並べて報告する。M4c-1 が先に入っていればそれを使う。偏りは DoD にしない（改訂 2.1 で確定）。
+- AI を使わない `assets/` の `data_hash` と挙動が変わらないこと。継続軌跡テストが通ること。
+
+---
+
 ## Definition of Done（M4a 全体）
 
 1. `cargo test --workspace` 全件パス、clippy 警告ゼロ、CI グリーン。
 2. 戦闘・移動・資源・AI を含む進行中の任意の tick でセーブしてロードした直後の `state_hash` が一致し、**ロード後に継続実行した `state_hash` も止めずに実行した場合と一致する**。
 3. `gsg-cli` で AI 対 AI の 1 局が決着まで完走し、同じシードの 2 回実行とリプレイ再生で `end_state_hash` が一致する。
-4. `gsg-app --assets assets/prototype` のプレイヤーモードで、内部 ID・RGB・GPU 転送数やコンソールを使わずに「国選択 → 編成・宣戦・移動・戦闘 → セーブ／ロード → 勝利または敗北の画面」まで 1 局を通して遊べる。
+4. `gsg-app --assets assets/prototype` のプレイヤーモードで内部 ID・RGB・GPU 転送数やコンソールを使わずに「国選択 → 編成・宣戦・移動・戦闘 → セーブ／ロード → 勝利または敗北の画面」まで 1 局を通して遊べる。敗北の画面は、対局の決着時に加えて、プレイヤー陣営が途中で陸地と部隊をすべて失った（脱落した）時点でも出る（Step 7、`b578d05` で実装済み）。
 5. 既存の `assets/` の `data_hash` と、新ルールを指定しないときの M3c の挙動が変わっていない。
+
+勝率の偏りは DoD にしない。`assets/prototype/` の AI 同士 31 シードの内訳は Step 7 の報告事項とする（ロードマップ改訂 2.1）。

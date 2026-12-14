@@ -11,24 +11,24 @@ flowchart TB
     subgraph Data["Layer 1: Data & Mod Layer (assets/ & mods/)"]
         D1["シナリオ・暦・ルール・UIラベル (scenario.json) [M2.5-M3c済]"]
         D2["マップ・トポロジー (ID画像 / adjacencies.json / ProvinceKind / units.json) [M1-M3b済]"]
-        D3["イベント・ディシジョン (Trigger / Effect AST) [M4b]"]
-        D4["i18n & Mod Overlay (loc/*.json / VFSパッチ合成) [Backlog]"]
+        D3["イベント・ディシジョン (Trigger / Effect AST) [M4b-2] / 部隊の種類・地形・資源の定義 [M4d]"]
+        D4["文言の表 (loc/ja.json) [M4d] / 多言語切替 & Mod Overlay (VFSパッチ合成) [Backlog]"]
     end
 
     subgraph Core["Layer 2: Simulation Core (crates/gsg-core / UI・GPU非依存・完全決定論)"]
         C1["World State: 政治階層 (Realmツリー) & 地理区画 (State/Province) & ユニット・戦争・戦闘 [M1-M3c済]"]
         C2["Topology Graph & Pathfinder (8B CSR / 整数ヒューリスティック / 海峡・通行不可) [M2-M3c済]"]
-        C3["Determinism基盤 (GameClock / Fixed / SimRng / state_hash / data_hash) [M3a済] + セーブ/ロード [M4a]"]
+        C3["Determinism基盤 (GameClock / Fixed / SimRng / state_hash / data_hash) [M3a済] + セーブ/ロード [M4a済]"]
         C4["SimCommand Bus & リプレイログ ((Tick, SimCommand) + data_hash) [M3a済]"]
-        C5["Systems (移動・占領・戦闘 [M3済] / 資源・編成・勝敗 [M4a] / 変数・式・AST [M4b])"]
-        C6["In-Game NPC AI (日次・決定論 [M4a] / 階層プランナー [Backlog])"]
+        C5["Systems (移動・占領・戦闘 [M3済] / 資源・編成・勝敗 [M4a済] / 変数・式 [M4b-1] / AST [M4b-2] / 部隊の種類・地形・複数資源 [M4d])"]
+        C6["In-Game NPC AI (日次・決定論 [M4a済] / 必要兵力に揃えた判断 [M4a Step 7] / AI 方針のデータ化 [M4b-1] / 階層プランナー [Backlog])"]
     end
 
     subgraph Frontends["Layer 3: Frontends & Tooling (すべて gsg-core の薄いクライアント)"]
-        F1["crates/gsg-app (eframe + wgpu + egui / TickDriver / AppCommand / ユニット・戦闘表示 [M3済] / UIの土台・プレイヤー操作 [M4a])"]
+        F1["crates/gsg-app (eframe + wgpu + egui / TickDriver / AppCommand / ユニット・戦闘表示 [M3済] / UIの土台・プレイヤー操作 [M4a済] / 仕上げ [M4a Step 7])"]
         F2["crates/gsg-mapgen (マップ生成・HoI4変換・海峡/通行不可取り込み) [M1-M3b済]"]
-        F3["crates/gsg-cli (run / replay / validate [M3a済] / observe [M4c])"]
-        F4["crates/gsg-mcp (MCPサーバー) [M4c]"]
+        F3["crates/gsg-cli (run / replay / validate [M3a済] / observe [M4c-1])"]
+        F4["crates/gsg-mcp (MCPサーバー) [M4c-2]"]
     end
 
     subgraph Actors["利用者 (Actors / 3層アーキテクチャの外部)"]
@@ -90,16 +90,17 @@ flowchart TB
 
 ## レイヤー別責務と実装ステータス
 
-ステータス凡例: **実装済 (M1–M3c)** / **予定 (v0.1・M4a–M4c)** / **Backlog（必要時昇格）**
+ステータス凡例: **実装済 (M1–M4a Step 6、Step 7 の一部)** / **予定 (M4a Step 7・M4c-1・M4b-1・M4d・M4b-2・M4c-2)** / **Backlog（必要時昇格）**
 
 ### Layer 1: Data & Mod Layer（`assets/` & `mods/`）
 
 | コンポーネント | ステータス | 役割・設計方針 |
 | :--- | :--- | :--- |
-| シナリオ・暦・ルール・UI定義 | 実装済 (M2.5–M3c) | `scenario.json` で独自暦（`month_days`）、UIラベル、乱数シード、移動・戦闘ルール定数をデータ駆動化。資源・勝敗ルールを M4a で追加 |
+| シナリオ・暦・ルール・UI定義 | 実装済 (M2.5–M4a) | `scenario.json` で独自暦（`month_days`）、UIラベル、乱数シード、移動・戦闘ルール定数をデータ駆動化。資源・勝敗・AI ルールを M4a で追加。陣営ごとの AI 方針 `ai_profiles`（固定値と倍率）を M4b-1 で追加 |
 | マップ・トポロジー定義 | 実装済 (M1–M3b) | プロビンスID画像、`adjacencies.json`（海峡・`blocked`・`through`）、`ProvinceKind`、初期ユニット `units.json`。HoI4 変換は海峡・通行不可州まで取り込み |
-| イベント・ディシジョン | 予定 (M4b) | 宣言的 `Trigger / Effect AST`。静的検証可能で、人間・AIエージェント双方が安全に生成可能 |
-| i18n & Mod Overlay | Backlog | `loc/*.json` による多言語化と、VFSによるID単位パッチ合成（Mod間競合回避・ホットリロード） |
+| イベント・ディシジョン | 予定 (M4b-2) | 宣言的 `Trigger / Effect AST`。静的検証可能で、人間・AIエージェント双方が安全に生成可能 |
+| ルール部品（部隊の種類・地形・資源） | 予定 (M4d) | `unit_types.json`・`terrains.json`・`resources.json` で部隊・地形補正・資源を宣言。未指定のシナリオは現在の歩兵 1 種・全体共通の防御補正・資源 1 種として扱う |
+| i18n & Mod Overlay | M4d / Backlog | 日本語の文言の表 `loc/ja.json` とシナリオ `labels` による用語の上書きは M4d。多言語の切り替えと、VFSによるID単位パッチ合成（Mod間競合回避・ホットリロード）は Backlog |
 
 ### Layer 2: Simulation Core（`crates/gsg-core`）
 
@@ -107,35 +108,37 @@ flowchart TB
 | :--- | :--- | :--- |
 | World State（政治階層 & 地理区画） | 実装済 (M1–M3c) | 政治階層（`RealmId` + `parent`、循環/存在検証）と地理区画（`State` / `Province`）を分離管理。ユニット・戦争・戦闘・占領（戦争中の陣営間にのみ存在する不変条件） |
 | Topology Graph & Pathfinder | 実装済 (M2–M3c) | 8B CSR隣接グラフ・ゼロアロケーション A*、整数ヒューリスティック（一貫性保証）、`ProvinceKind` と海峡・`blocked` による経路制御 |
-| Determinism基盤 | 実装済 (M3a) → M4a | `GameClock`、`Fixed`（1/1000 の `i64`）、`SimRng`、`state_hash`（動的状態のみ）、`data_hash`（静的データのみ）。M4a でセーブ／ロード（ロード後の継続実行まで `state_hash` 一致） |
+| Determinism基盤 | 実装済 (M3a・M4a) | `GameClock`、`Fixed`（1/1000 の `i64`）、`SimRng`、`state_hash`（動的状態のみ）、`data_hash`（静的データのみ）。M4a でセーブ／ロード（ロード後の継続実行まで `state_hash` 一致） |
 | SimCommand Bus & リプレイログ | 実装済 (M3a) | `SimCommand` のみを受け付け、`World::step()` で進行。`(Tick, SimCommand)` と `data_hash` を記録。AI の個別行動は記録しない（M4a） |
-| Systems | 実装済 (M3) → M4a / M4b | 移動・占領・戦闘・回復・追放（M3）、資源・補充・編成・勝敗（M4a）、変数スキーマ・式・AST 実行（M4b） |
-| In-Game NPC AI | 予定 (M4a) → Backlog | M4a で日次・決定論の単層 AI（`&World -> Vec<SimCommand>`）。階層プランナー（国家戦略→戦域→ユニット）は Backlog |
+| Systems | 実装済 (M3・M4a) → M4b-1 / M4b-2 / M4d | 移動・占領・戦闘・回復・追放（M3）、資源・補充・編成・勝敗（M4a）、変数スキーマ・式（M4b-1）、AST 実行（M4b-2）、部隊の種類・地形補正・複数資源（M4d） |
+| In-Game NPC AI | 実装済 (M4a) → M4a Step 7 / M4b-1 / Backlog | M4a で日次・決定論の単層 AI（`&World -> Vec<SimCommand>`）。M4a Step 7 で局地攻撃の割り当てを戦闘ルールから求めた必要兵力に揃え（宣戦判断は総兵力と必要兵力の比の単純な式）、M4b-1 で陣営ごとの AI 方針（固定値と倍率）と判断理由の出力（`--dump-ai`）を足す。条件つきの判断は M4b-2 の `ai_weight`。階層プランナー（国家戦略→戦域→ユニット）は Backlog |
 
 ### Layer 3: Frontends & Tooling（Thin Clients）
 
 | クレート | ステータス | 役割・設計方針 |
 | :--- | :--- | :--- |
-| `crates/gsg-app` | 実装済 (M1–M3c) → M4a | `eframe` + `wgpu` + `egui` GUI。3-LUT＋`flags_lut`＋`map.wgsl`、`TickDriver`、`AppCommand`、2段コンソール、ユニット・戦闘表示。M4a で UI の土台（プレイヤー／開発者モード）とプレイヤー操作 |
+| `crates/gsg-app` | 実装済 (M1–M4a) → M4a Step 7 / M4d | `eframe` + `wgpu` + `egui` GUI。3-LUT＋`flags_lut`＋`map.wgsl`、`TickDriver`、`AppCommand`、2段コンソール、ユニット・戦闘表示。M4a で UI の土台（プレイヤー／開発者モード）とプレイヤー操作。M4a Step 7 で脱落時の敗北画面・一括選択・自動一時停止（`b578d05` で実装済み）、攻撃予測を必要兵力の関数に揃えることと脱落の表示をコアのイベントに切り替えること、M4d で文言の表・兵力と攻撃予測の表示の拡張 |
 | `crates/gsg-mapgen` | 実装済 (M1–M3b) | テストマップ生成、HoI4 Mod マップ変換（海・湖・海峡・通行不可州） |
-| `crates/gsg-cli` | 実装済 (M3a–M3c) → M4a / M4c | `run`（`--cmd` / `--checksum-every` / `--replay-out` / `--dump-units` / `--dump-battles`）、`replay`、`validate`。M4a でセーブ／ロード、M4c で `observe`（長期オブザーバー） |
-| `crates/gsg-mcp` | 予定 (M4c) | MCP サーバー。`gsg-core` に通信・非同期依存を持ち込まない |
+| `crates/gsg-cli` | 実装済 (M3a–M4a) → M4b-1 / M4c-1 | `run`（`--cmd` / `--checksum-every` / `--replay-out` / `--dump-units` / `--dump-battles`）、`replay`、`validate`。M4a でセーブ／ロードと AI 指定（`--player` / `--ai-all`）、M4c-1 で `observe`（勝率集計、M4c-2 で長期化）、M4b-1 で `--dump-ai` |
+| `crates/gsg-mcp` | 予定 (M4c-2) | MCP サーバー。`gsg-core` に通信・非同期依存を持ち込まない |
 
 ### 利用者（Actors / 3層アーキテクチャの外部）
 
 - **人間プレイヤー / Mod・シナリオ制作者**: GUIでのプレイテスト、コンソールデバッグ、マップ画像・シナリオJSONの設計とバランス確認。
-- **外部AIエージェント（Claude Code / Codex / Antigravity）**: `gsg-cli` でヘッドレス検証を自動化し、M4c 以降は MCP 経由でマップ検証・イベント生成・100年オブザーバー戦による自動バランス調整を実行。
+- **外部AIエージェント（Claude Code / Codex / Antigravity）**: `gsg-cli` でヘッドレス検証を自動化し、M4c-1 で勝率集計、M4c-2 以降は MCP 経由でマップ検証・イベント生成・100年オブザーバー戦による自動バランス調整を実行。
 
 ## 1 Tick 決定論パイプライン
 
 1. **入力収集**: UI操作・再生制御（`AppCommand` / `TickDriver`）は `gsg-app` 側で完結。シミュレーション入力のみ `Vec<SimCommand>` へ正規化。
 2. **検証・記録**: `SimCommand Bus` で妥当性を検証して適用し、正規化データハッシュ付きセッションの `(Tick, SimCommand)` ログへ記録。
-3. **決定論ステップ実行 (`World::step()`)**: `GameClock` の `tick` を進め、毎Tick処理（戦闘解決 → 移動・占領）→ 日次処理（兵力回復、M4a で資源収入・NPC AI）→ 周期処理（M4b でイベントTrigger評価）→ Dirty Flag が立ったキャッシュのみ再計算。
+3. **決定論ステップ実行 (`World::step()`)**: `GameClock` の `tick` を進め、毎Tick処理（戦闘解決 → 移動・占領）→ 日次処理（兵力回復、M4a で資源収入・NPC AI）→ 周期処理（M4b-2 でイベントTrigger評価）→ Dirty Flag が立ったキャッシュのみ再計算。
 4. **差分出力**: `gsg-app` は変化したLUTのみGPUへ再転送して描画。ヘッドレスCLI実行時は状態・経路・メトリクス・State Checksum をJSON出力。
 
 ## 開発ロードマップ
 
-M1〜M3c で描画・政治／地理分離・完全決定論基盤・ヘッドレス CLI・移動／戦争／占領／簡易戦闘までが完了している。以降は小さな実験用プロトタイプ（数カ国・1 地域）をエンジン上で実際に動かして遊び、必要になった機能から優先的に実装する。
+M1〜M3c で描画・政治／地理分離・完全決定論基盤・ヘッドレス CLI・移動／戦争／占領／簡易戦闘までが完了し、v0.1 と M4a Step 1〜6 で CI・セーブ／ロード・資源・編成・勝敗・決定論 NPC AI・プレイヤー操作・4 陣営のプロトタイプシナリオまでが完了している。以降は小さな実験用プロトタイプ（数カ国・1 地域）をエンジン上で実際に動かして遊び、必要になった機能から優先的に実装する。
+
+**計画の正本は本書の「開発ロードマップ」と「将来の方針」の 2 節とする**（ロードマップ改訂 2.1、2026-12-14）。`docs/roadmap_proposal.md` は改訂の経緯と各段階の範囲・DoD の詳細を置く参考資料で、本書と食い違うときは本書に従う。下の表は M4a 以降を番号順ではなく実行する順に並べている。
 
 | マイルストーン | 状態 | 主なスコープ |
 | :--- | :--- | :--- |
@@ -143,28 +146,29 @@ M1〜M3c で描画・政治／地理分離・完全決定論基盤・ヘッド�
 | **M2: 時間＆移動基盤** | 完了 | `GameClock`、8 バイト CSR 隣接グラフ、ゼロアロケーション `Pathfinder` |
 | **M2.5: 汎用化＆コア分離** | 完了 | `SimCommand` / `AppCommand` 分離、最小 `Realm` ツリー、`ProvinceKind` + `flags_lut`、`scenario.json` と `data_hash` |
 | **M3: 最小CLI＆基本戦術ループ** | 完了（M3a〜M3c） | M3a: `Fixed`・`SimRng`・`state_hash`・リプレイ・`gsg-cli`（`run` / `replay` / `validate`）。M3b: 海峡／通行不可取り込み・ユニット移動・戦争・占領。M3c: 整数ヒューリスティック・占領正規化・簡易戦闘・追放・GUI 戦闘表示 |
-| **v0.1: 最小開発リリース基盤** | 次期 | `README.md`、GitHub Actions CI（push / PR 時は Linux で `test` / `clippy`。Windows の配布 zip 作成はタグ push と手動実行時のみ）、`assets/` 同梱パッケージの検証（`LICENSE` は外部公開前ゲートとして管理） |
-| **M4a: 遊べる最小プロトタイプ** | 予定 | UI の土台（プレイヤー／開発者モード分離・最小デザイントークン・表記統一）、セーブ／ロード（ロード後および継続実行の `state_hash` 完全一致）、最小の資源・補充・部隊編成・勝敗判定、決定論 NPC AI、プレイヤー操作の GUI 統合、プロトタイプシナリオ（日本地図を流用した `assets/prototype/`、1 人対 AI で 1 局完走） |
-| **M4b: データ駆動基盤** | 予定 | 変数スキーマ（Single Source of Truth）・UTF-8 順 `Token` 採番、`Fixed` 中置式評価器、宣言的 `Trigger / Effect` AST（イベント・ディシジョン）、静的検証拡張、ホットリロード（リプレイ／セーブ境界管理） |
-| **M4c: AI エージェント連携** | 予定 | 長期自動検証（100 年オブザーバー：`gsg-cli observe`）、`crates/gsg-mcp`（MCP サーバー＋エージェント用スキル） |
-| **Backlog: 拡張機能群（必要時昇格）** | 待機 | プロトタイプ開発で必要になった項目から順次昇格：データ駆動マップモード（Direct Realm/Vassal 等）＆国名配置、Mod Overlay（VFS）＆ i18n、海路・海軍・海峡封鎖、高度階層 AI、内蔵ツリー描画、コンテナ型変数（`List` / `Map`）、宣言的カスタム Mod UI、Mod 2 層化＆ Wasm サンドボックス |
+| **v0.1: 最小開発リリース基盤** | 完了 | `README.md`、GitHub Actions CI（push / PR 時は Linux で `test` / `clippy`。Windows の配布 zip 作成はタグ push と手動実行時のみ）、`assets/` 同梱パッケージの検証（`LICENSE` は外部公開前ゲートとして管理） |
+| **M4a: 遊べる最小プロトタイプ** | 進行中（Step 1〜6 完了、Step 7 は `b578d05` で一部完了） | UI の土台（プレイヤー／開発者モード分離・最小デザイントークン・表記統一）、セーブ／ロード（ロード後および継続実行の `state_hash` 完全一致）、最小の資源・補充・部隊編成・勝敗判定、決定論 NPC AI、プレイヤー操作の GUI 統合、プロトタイプシナリオ（日本地図を流用した `assets/prototype/`、1 人対 AI で 1 局完走）。**Step 7（仕上げ）**: プレイヤー陣営の脱落時の敗北画面・重なった部隊の一括選択・移動できない理由の区別・自動一時停止・README の更新（以上 `b578d05` で完了）、戦闘ルールから必要兵力を求める関数を AI の局地攻撃と GUI の攻撃予測で使うこと、脱落（陸地 0 かつ部隊 0）の定義の統一と `WorldEvent::RealmEliminated`（残り）。AI 同士の勝率は DoD にせず報告事項とする |
+| **M4c-1: 勝率集計** | 予定（M4a Step 7 と並行、M4b-1 の前） | `gsg-cli observe` の最小版。複数シードの AI 対 AI の勝者・終局理由・決着日数・勢力ごとの生存と最大支配数・戦争の一覧を決定論的に再現可能な JSON で出す |
+| **M4b-1: 変数・式・AI 方針** | 予定（M4a と M4c-1 の後） | 変数スキーマ（Single Source of Truth）・UTF-8 順 `Token` 採番、`Fixed` 中置式評価器、静的検証拡張、名前空間 `resource.<id>`・`realm.resource.<id>`・`unit_type.<id>`・`terrain.<id>` の予約、陣営ごとの AI 方針 `ai_profiles`（固定値と、必要兵力に掛ける余裕の倍率に限る）と判断理由の出力 `--dump-ai` |
+| **M4d: ルール部品のデータ化** | 予定（M4b-1 の後、M4b-2 の前。並行も可） | 部隊の種類・地形補正・複数資源の宣言、文言の表 `loc/ja.json`（Backlog B2 の一部を昇格）、地図上の兵力と攻撃予測の表示の拡張（地形と部隊の種類を含める）。軍の編成は Backlog B10。完了条件は「日本地図以外の小さなシナリオを Rust の変更なしにデータだけで作れる」こと |
+| **M4b-2: イベント・ディシジョン** | 予定（M4d の後） | 宣言的 `Trigger / Effect` AST（イベント・ディシジョン）、AI の選択重み `ai_weight`（条件つきの AI の判断もここで書く）、データの読み直し（失敗時ロールバック、`data_hash` 変化時はリプレイ記録を打ち切る） |
+| **M4c-2: AI エージェント連携** | 予定（M4b-2 と M4d の後） | 長期自動検証（100 年オブザーバー：`gsg-cli observe` の拡張）、`crates/gsg-mcp`（MCP サーバー＋エージェント用スキル） |
+| **Backlog: 拡張機能群（必要時昇格）** | 待機 | プロトタイプ開発で必要になった項目から順次昇格：データ駆動マップモード（Direct Realm/Vassal 等）＆国名配置、Mod Overlay（VFS）＆ i18n、海路・海軍・海峡封鎖、高度階層 AI、内蔵ツリー描画、コンテナ型変数（`List` / `Map`）、宣言的カスタム Mod UI、Mod 2 層化＆ Wasm サンドボックス、ホットリロードのリプレイ／セーブ境界管理（B9）、軍の編成（B10） |
 
-### v0.1〜M4c 推奨実装順序（依存関係ベース）
+### M4a Step 7〜M4c-2 推奨実装順序（依存関係ベース）
 
-1. **初手並列トラック**:
-   - **v0.1（インフラ）**: CI と `README.md`・同梱パッケージ検証を整備し、以降の Step 分担の自動検証ゲートにする。Private リポジトリの Actions 無料枠を節約するため、push / PR 時の `test` / `clippy` は Linux ランナー（`eframe` / `wgpu` のビルドに必要な `pkg-config` 等の apt パッケージを導入）で回し、Windows ランナーでの配布 zip 作成はタグ push と手動実行（`workflow_dispatch`）時のみとする。
-   - **M4a Step 1（`gsg-core` / `gsg-cli`）**: セーブ／ロード基盤（動的状態スナップショット `WorldSave` と継続実行 `state_hash` 一致テスト）を先行構築する。
-   - **M4a Step 2（`gsg-app`）**: UI の土台（プレイヤーモード／開発者モード分離、`egui::Style` 最小デザイントークン、日本語表記統一）をコア非接触で並行整備する。
-2. **M4a ゲームループ構築（直列）**:
-   - **Step 3**: 最小の資源・補充・新規編成（`RecruitUnit`）と勝敗判定を `gsg-core` に追加する。
-   - **Step 4**: 日次境界で動作する決定論 NPC AI を `gsg-core` に追加する。
-   - **Step 5**: プレイヤー担当国の選択・操作制限・編成／宣戦ボタン・セーブ／ロード・終局画面を `gsg-app` に統合する。
-   - **Step 6**: プロトタイプシナリオ `assets/prototype/` を作り、バランスを調整して 1 局通しプレイを検証する。マップは検証済みの日本地図を流用し、勢力分け・初期配置・ルールだけを変える（専用マップは試遊で必要と分かってから作る）。既存の `assets/`（回帰テストの基準）には手を加えない。
-3. **M4b と M4c の展開**:
-   - M4a のプレイテスト結果をもとに **M4b（データ駆動基盤）** のイベント・ディシジョン語彙を確定して実装する。
-   - **M4c（`gsg-cli observe` と `gsg-mcp` 骨格）** は M4a 完了時点から M4b と並行着手でき、M4b 完了後にスキーマ・イベント検証ツールを統合して 100 年オブザーバー自動バランス調整ループを完成させる。
+v0.1 と M4a Step 1〜6 の順序と分担は `docs/roadmap_proposal.md` の 2 節（改訂 1）に残してある。ロードマップ改訂 2.1（2026-12-14、`b578d05` 時点）以降の順序は次のとおり。
 
-## 将来の方針（M4a〜M4c・Backlog 設計メモ）
+1. **M4a の仕上げと勝率集計（並行）**:
+   - **M4a Step 7 の残り（`gsg-core` / `gsg-app`）**: 戦闘の式から求める必要兵力の関数 `required_attack_strength` を AI の局地攻撃の割り当てと GUI の攻撃予測で使う。宣戦判断は総兵力と必要兵力の比の単純な式に留める。脱落を「陸地 0 かつ部隊 0」に統一してコアで `WorldEvent::RealmEliminated` を出し、終局の判定と `gsg-app` の敗北画面も同じ判定を使う。`CommandError::NoPath` の細分化は余力があれば行う。
+   - **M4c-1（`gsg-cli`）**: `gsg-cli observe` の勝率集計。Step 7 の AI 修正の効果を 31 シードの勝者内訳で確かめるため Step 7 と同時か先に入れる。
+2. **再試遊**: Step 7 の後に `assets/prototype/` をもう一度遊び、M4c-1 で勝率の偏りを確かめてから、M4b-1 で扱う調整項目を確定する。勝率の偏りは M4a の DoD にしない。
+3. **M4b-1（データ駆動の土台）**: 変数スキーマ・`Fixed` 中置式・静的検証、資源・部隊の種類・地形の名前空間の予約、陣営ごとの AI 方針（固定値と倍率）と判断理由の出力。
+4. **M4d（ルール部品のデータ化）**: 部隊の種類・地形補正・複数資源・文言の表・兵力と攻撃予測の表示の拡張。日本地図以外の小さなシナリオをデータだけで作り、汎用性を確かめる。文言の表 `loc/ja.json` は式に依存しないので先に入れてもよい。
+5. **M4b-2（イベント・ディシジョン）**: イベント・ディシジョンと AI の選択重み `ai_weight`。条件つきの AI の判断もここで書く。M4d とは変更範囲がほぼ重ならないので、人手があれば並行してもよい。
+6. **M4c-2**: `gsg-mcp` と長期オブザーバー。M4b-2 と M4d の検証項目を MCP に露出させ、100 年オブザーバーの自動バランス調整ループを完成させる。
+
+## 将来の方針（M4a〜M4d・Backlog 設計メモ）
 
 **小規模プロトタイプ（数カ国・1 地域）を実際に遊んで必要になった機能から優先度を確定する。** 以下は各段階で守るべき設計境界である。
 
@@ -172,20 +176,36 @@ M1〜M3c で描画・政治／地理分離・完全決定論基盤・ヘッド�
 - **UI モード分離**: プレイヤーモード（既定）と開発者モード（内部 ID・RGB・GPU 統計・デバッグ操作表示）の状態は `gsg-app` 側のみに持ち、`gsg-core` には一切漏らさない。色・余白等の最小デザイントークンは `egui::Style` に集約し、本格的なアートディレクションはゲームループ確立後に行う。
 - **セーブ／ロードと決定論**: セーブファイルは静的マップを含めず**動的状態＋`data_hash`＋`state_hash`** のみを保持する。ロード直後の `state_hash` 一致だけでなく、**ロード後に継続実行した `state_hash` 列が無中断実行と完全一致すること**を不変条件とする。
 - **決定論 NPC AI の実行境界**: AI の思考処理は `&World` から `Vec<SimCommand>` を返す純粋な決定論関数（`Fixed` 演算・ID 昇順タイブレークのみ）とし、状態変更は必ずコマンド検証を通す。`World::step()` 内の日次境界で AI 担当国を順次に評価・適用し、外部入力用の `ReplayLog` には AI の個別コマンドを積まない（AI 担当フラグの変更 `SetRealmAi` のみを記録する）。
+- **必要兵力の一元化（M4a Step 7）**: 攻め勝つのに要る兵力は戦闘の式から求める 1 つの関数 `required_attack_strength`（`combat.rs`、`Fixed` のみ。今の式では守備兵力のおよそ √`defender_bonus` 倍）で計算し、AI の局地攻撃の割り当てと GUI の攻撃予測（`b578d05` で追加、M4d で地形と部隊の種類に広げる）が同じ関数を使う。AI の基準を戦闘の式と別の定数で決めない。宣戦判断は膠着を避けるため「自陣営の総兵力 ≥ 必要兵力(相手の総兵力) × 余裕の倍率」の単純な式に留める。境界の単体テストは乱数の振れ幅を 0 にしたルールで行う。
+- **脱落の扱い（M4a Step 7）**: 脱落は「陸地 0 かつ部隊 0」とし、判定する関数を `gsg-core` に 1 つだけ置く。日次処理で初めて満たした陣営について `WorldEvent::RealmEliminated` を 1 回出し（1 回だけにする印は `state_hash` と `WorldSave` に入れる）、AI の `is_active`・終局の `MatchEndReason::Elimination`（脱落していない陣営が 1 つだけ残った）・`gsg-app` の敗北画面が同じ判定を使う。プレイヤー陣営が脱落しても、敗北画面のあと観戦を続けられる。
 
-### 変数システムとアクセス境界（M4b）
+### 変数システムとアクセス境界（M4b-1 / M4b-2）
 - スカラー型は `Fixed` / `Bool` / `Token`（インターン ID）/ `EntityRef`（`RealmId` 等）に限定する。任意の `String` と `f32`/`f64` はロジック変数に入れない。カスタム変数のストアは決定論のため `BTreeMap` とする。
 - 型・`default`・`min`/`max`・`access`（`readwrite` / `readonly` / `internal`）は**値ではなく変数スキーマ（宣言側）**に持たせ、ロード時と `gsg-cli validate` で静的検証する。
 - `gsg-core` の組み込み状態（`realm.parent`、`state.owner` 等）も同じスキーマテーブルに `readonly` として登録し、変更は `SimCommand`（および検証付き `Effect`）経由に限る。
+- **名前空間の予約（M4b-1）**: M4d で宣言する静的データの値を引く名前は、M4b-1 の時点で `resource.<id>`・`realm.resource.<id>`・`unit_type.<id>`・`terrain.<id>` として予約する。M4a の資源 1 種は既定の資源の id で引き、M4d で資源や種類を足しても変数名を変えない。
   - **二重持ち禁止（Single Source of Truth）**: スキーマテーブルが持つのは名前・型・`readonly` などのメタデータと読み取りディスパッチだけとし、値の実体は `World` の既存フィールドを直接参照する。
 - **Token の採番**: 全データ読み込み後に Token 文字列を UTF-8 バイト順でソートしてから採番する。ファイルや Mod の読み込み順で ID と `state_hash` が変わらないようにする。
 - 外部クレートなしの小さな `Fixed` 中置式評価器（`x = (y + z) * 2`）。ロード時に AST 化、再帰禁止、ステップ数上限付き。読み取り側で `sum` / `count` / `any` / `all` / `reduce` に対応。
   - **0 除算・ステップ上限超過**: 黙って丸めず `Err` で評価を中断し、エラーとして記録・報告する。
-- **ホットリロード境界**: データ再読み込みで `data_hash` が変化した場合は新しいリプレイセッションの開始境界として扱い、既存のカスタム変数は新スキーマに対して整合検査（ステージング適用、失敗時は直前の `World` を維持）を行う。
+- **ホットリロード境界**: データ再読み込みで `data_hash` が変化した場合、M4b-2 ではリプレイ記録をその時点で打ち切り、失敗時は直前の `World` を維持する。新しいリプレイセッションの自動開始と、既存のカスタム変数の新スキーマへの整合検査・移行は Backlog B9 で行う。
 
-### AI エージェント連携と長期オブザーバー（M4c）
+### AI 方針のデータ化（M4b-1 / M4b-2）
+- AI の判断の重み（優先度の段階、割り当ての回数、前線あたりの兵力上限）と余裕の倍率は、名前付きの AI 方針 `ai_profiles` としてデータに持ち、陣営ごとに指定する。未指定の項目は `default` から引き継ぎ、`ai_profiles` を書かないシナリオの挙動は変えない。値は `data_hash` に入れて決定論を保つ。
+- M4b-1 の AI 方針は固定値と倍率に限る。余裕の倍率は M4a Step 7 の必要兵力関数が返す値に掛ける倍率とし、戦闘ルールを変えても AI の基準が追従するようにする。条件で値を変える判断は M4b-1 では書かない。
+- AI は判断ごとに比べた値と基準を出力できるようにする（`gsg-cli run --dump-ai`）。ディシジョンとイベント選択肢の AI の選択重み `ai_weight` と、条件つきの AI の判断（例: 資源が少ないときは宣戦しない）は M4b-2 で M4b-1 の式として書く。
+
+### AI エージェント連携と長期オブザーバー（M4c-1 / M4c-2）
+- 勝率集計（`gsg-cli observe` の最小版）は M4c-1 として M4b より先に作り、データや AI 方針を変えるたびに複数シードの勝者内訳を確かめられるようにする。
 - MCP サーバーは新規クレート `crates/gsg-mcp`（Layer 3 の薄いクライアント）として分離し、`gsg-core` には通信・非同期依存を持ち込まない。
-- 100 年オブザーバーの集計ロジックは `gsg-cli observe` と `gsg-mcp` で共有し、複数シードの勝率・決着日数・経済異常・式評価 `Err` 件数・`ms/year` を決定論的に再現可能な JSON で出力する。
+- 100 年オブザーバー（M4c-2）の集計ロジックは `gsg-cli observe` と `gsg-mcp` で共有し、複数シードの勝率・決着日数・経済異常・式評価 `Err` 件数・`ms/year` を決定論的に再現可能な JSON で出力する。
+
+### ルール部品のデータ化と汎用性の確認（M4d）
+- 部隊の種類（`unit_types.json`）、地形補正（`terrains.json` と `provinces.json` の `terrain`）、複数資源（`resources.json`）を宣言できるようにする。未指定のシナリオは今の歩兵 1 種・全体共通の `defender_bonus`・資源 1 種として扱い、`data_hash` と挙動を変えない。
+- 戦闘・移動・AI の必要兵力計算・GUI の地形の表示と攻撃予測は、同じ値と同じ関数を使う。
+- `gsg-app` に直書きされた用語と UI 文言は文言の表 `loc/ja.json` に移し、シナリオの `labels` で上書きできるようにする（Backlog B2 のうち文言の表だけを昇格）。式に依存しないので、M4b-1 と並行して先に入れてもよい。
+- 軍の編成は M4d に入れない（Backlog B10）。
+- **汎用性の確認**: 日本地図と無関係な小さなシナリオ（架空の地図、2 種類以上の部隊と地形、2 種類の資源、日本の行政用語を使わない）を Rust の変更なしにデータだけで作れることを M4d の完了条件とする。
 
 ### Backlog 設計メモ（必要になったものから昇格）
 - **データ駆動マップモード・Mod Overlay・海路**: Direct Realm / Vassal 色分けや変数ヒートマップの LUT 投影、VFS による ID 単位パッチ合成と `loc/*.json` 多言語化、`adjacencies.json` の `through` を用いた海峡封鎖・海軍移動は、プロトタイプの規模拡大に伴い必要になった時点で昇格させる。
@@ -197,3 +217,5 @@ M1〜M3c で描画・政治／地理分離・完全決定論基盤・ヘッド�
   - 実行基盤は 1 本に統一し、入り口を上位互換の 2 層にする: 第 1 層「簡易モード」（宣言的 TOML/JSON＋GUI エディタ）、第 2 層「フルモード」（高度な式・カスタム UI・将来的な Wasm サンドボックス）。
   - セキュリティ原則: OS I/O・ネットワーク・時刻は完全遮断（決定論と同じ境界）、Fuel／要素数／ネスト深度の上限、Mod ローダーのパストラバーサル防止、パーサと評価器での `unsafe` 禁止。
   - **Wasm の浮動小数**: 昇格時点で「ロード時に浮動小数命令を含むモジュールを拒否（`i64` の `Fixed` のみ許可）」か「NaN 正規化を有効化」のどちらかに固定する。
+- **ホットリロードのリプレイ／セーブ境界管理（B9）**: `data_hash` が変わる読み直しで新しいリプレイセッションを自動で始め、既存のカスタム変数を新スキーマへ移す（削除は破棄＋警告、`min`/`max` 変更はクランプ＋警告、新規は `default` 補完）。データ調整のたびに再起動して読み直す往復が作業の大半を占めるようになった時点で昇格させる。
+- **軍の編成（B10）**: 必要になったら、まず `gsg-app` の表示上のまとまり（選択グループ）として軽く作る。`gsg-core` の状態にして AI も軍単位で動かすかは、高度 NPC AI（B4）の昇格時に決める。

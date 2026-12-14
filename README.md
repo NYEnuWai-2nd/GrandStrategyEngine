@@ -142,12 +142,12 @@ GrandStrategyEngine-<ref>-windows-x64/
 
 ## ドキュメント
 
-- [docs/architecture.md](docs/architecture.md): 全体アーキテクチャ・開発ロードマップ・将来の方針
-- [docs/roadmap_proposal.md](docs/roadmap_proposal.md): ロードマップの改訂提案
+- [docs/architecture.md](docs/architecture.md): 全体アーキテクチャ・開発ロードマップ・将来の方針（計画の正本）
+- [docs/roadmap_proposal.md](docs/roadmap_proposal.md): ロードマップの改訂提案（改訂の経緯と各段階の範囲・DoD の詳細。改訂 2.1 まで）
 - [docs/milestone2_plan.md](docs/milestone2_plan.md): M2 の計画
 - [docs/milestone2_5_instructions.md](docs/milestone2_5_instructions.md): M2.5 の実装指示
 - [docs/milestone3a_instructions.md](docs/milestone3a_instructions.md) / [docs/milestone3b_instructions.md](docs/milestone3b_instructions.md) / [docs/milestone3c_instructions.md](docs/milestone3c_instructions.md): M3a〜M3c の実装指示
-- [docs/milestone4a_instructions.md](docs/milestone4a_instructions.md): M4a の実装指示
+- [docs/milestone4a_instructions.md](docs/milestone4a_instructions.md): M4a の実装指示（Step 7: 仕上げを含む）
 
 ## ライセンス
 
