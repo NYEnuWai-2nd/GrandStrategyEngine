@@ -60,6 +60,10 @@ pub struct RunArgs {
     pub ai_all: bool,
     /// `--player <TAG>`: 開始 tick に、その陣営 (最上位が同じ Realm) 以外を AI 担当にする。
     pub player: Option<String>,
+    /// `--dump-ai <file>` (M4b-1): AI の日ごとの判断を JSON Lines で書き出す。
+    pub dump_ai: Option<PathBuf>,
+    /// `--eval "[@TAG:] <式>"` (M4b-1): 終了時に式を評価して `end.evals` に出す (複数可)。
+    pub evals: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,7 +102,7 @@ pub fn usage_text(target: HelpTarget) -> &'static str {
              \x20             [--checksum-every <K>] [--replay-out <file>] [--strict] [--json]\n\
              \x20             [--dump-units] [--dump-battles] [--dump-realms]\n\
              \x20             [--load <file>] [--save-out <file>]\n\
-             \x20             [--ai-all | --player <TAG>]\n\
+             \x20             [--ai-all | --player <TAG>] [--dump-ai <file>] [--eval <式>]...\n\
              \x20 gsg-cli replay [--assets <dir>] --replay <file> [--json]\n\
              \x20 gsg-cli validate [--assets <dir>] [--json]\n\
              \x20 gsg-cli observe [--assets <dir>] --seeds <a>..<b> [--days <n>] [--json] [--timing]"
@@ -110,7 +114,7 @@ pub fn usage_text(target: HelpTarget) -> &'static str {
              \x20             [--checksum-every <K>] [--replay-out <file>] [--strict] [--json]\n\
              \x20             [--dump-units] [--dump-battles] [--dump-realms]\n\
              \x20             [--load <file>] [--save-out <file>]\n\
-             \x20             [--ai-all | --player <TAG>]\n\n\
+             \x20             [--ai-all | --player <TAG>] [--dump-ai <file>] [--eval <式>]...\n\n\
              オプション:\n\
              \x20 --assets <dir>        アセットディレクトリ (既定: assets/ 自動探索)\n\
              \x20 --seed <u64>          PRNG シードを上書き (既定: scenario.json の seed)\n\
@@ -127,7 +131,9 @@ pub fn usage_text(target: HelpTarget) -> &'static str {
              \x20                       PRNG もセーブから復元するので --seed とは併用不可)\n\
              \x20 --save-out <file>     終了時の状態をセーブデータ JSON に保存\n\
              \x20 --ai-all              開始 tick に全 Realm を AI 担当にする (SetRealmAi として記録)\n\
-             \x20 --player <TAG>        開始 tick に TAG の陣営以外の Realm を AI 担当にする"
+             \x20 --player <TAG>        開始 tick に TAG の陣営以外の Realm を AI 担当にする\n\
+             \x20 --dump-ai <file>      AI の日ごとの判断 (宣戦の比較・編成・部隊運用) を JSON Lines で保存\n\
+             \x20 --eval <式>           終了時に式を評価して出力 (`[@TAG:] <式>`。複数可。M4b-1 の変数と式)"
         }
         HelpTarget::Replay => {
             "使い方 / Usage:\n\
@@ -220,6 +226,8 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
     let mut save_out: Option<PathBuf> = None;
     let mut ai_all = false;
     let mut player: Option<String> = None;
+    let mut dump_ai: Option<PathBuf> = None;
+    let mut evals: Vec<String> = Vec::new();
 
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -270,6 +278,16 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
                 return Err("オプション `--save-out` に空のパスは指定できません".to_string());
             }
             save_out = Some(PathBuf::from(val));
+        } else if let Some(val) = take_flag_value(s, "--eval", &mut it)? {
+            if val.trim().is_empty() {
+                return Err("オプション `--eval` に空の式は指定できません".to_string());
+            }
+            evals.push(val.trim().to_string());
+        } else if let Some(val) = take_flag_value(s, "--dump-ai", &mut it)? {
+            if val.is_empty() {
+                return Err("オプション `--dump-ai` に空のパスは指定できません".to_string());
+            }
+            dump_ai = Some(PathBuf::from(val));
         } else if let Some(val) = take_flag_value(s, "--player", &mut it)? {
             if val.trim().is_empty() {
                 return Err("オプション `--player` に空のタグは指定できません".to_string());
@@ -306,6 +324,8 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
         save_out,
         ai_all,
         player,
+        dump_ai,
+        evals,
     }))
 }
 
@@ -616,6 +636,8 @@ mod tests {
                 save_out: Some(PathBuf::from("end.json")),
                 ai_all: false,
                 player: None,
+                dump_ai: None,
+                evals: Vec::new(),
             })
         );
 

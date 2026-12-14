@@ -117,6 +117,9 @@ struct RealmDef {
     /// M4a Step 4: 開始時に AI が担当するか (省略 = `false`)。
     #[serde(default)]
     ai: bool,
+    /// M4b-1: AI プロファイル名 (`scenario.json` の `ai_profiles` のキー。省略 = `rules.ai_*` のまま)。
+    #[serde(default)]
+    ai_profile: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -326,6 +329,7 @@ fn build_world(
         }
         world.initial_stockpiles.push(def.stockpile);
         world.initial_ai.push(def.ai);
+        world.realm_ai_profiles.push(def.ai_profile);
         world.realms.push(Realm {
             id,
             tag,
@@ -531,6 +535,21 @@ fn check_realm_stockpiles(world: &World) -> Result<(), LoadError> {
 }
 
 /// M4b-1: `variables.json` (任意) を読み、変数スキーマと式を検証して `world` に入れる。
+/// `realms.json` の `ai_profile` が `scenario.json` の `ai_profiles` にあるか。
+fn check_realm_ai_profiles(world: &World) -> Result<(), LoadError> {
+    for (realm, profile) in world.realms.iter().zip(&world.realm_ai_profiles) {
+        if let Some(name) = profile {
+            if !world.scenario.ai_profiles.contains_key(name) {
+                return Err(LoadError::UnknownAiProfile {
+                    tag: realm.tag.clone(),
+                    profile: name.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn load_variables(world: &mut World, dir: &Path) -> Result<(), LoadError> {
     let path = dir.join(crate::script::VARIABLES_FILE);
     let Some(file) = read_optional_json::<crate::script::VariablesFile>(&path)? else {
@@ -566,6 +585,7 @@ pub fn load_from_dir_with_warnings(
     world.reseed(scenario.seed);
     world.scenario = scenario;
     check_realm_stockpiles(&world)?;
+    check_realm_ai_profiles(&world)?;
     world.init_stockpiles();
     world.init_ai();
     load_units(&mut world, dir)?;
@@ -624,6 +644,7 @@ impl World {
         *staged.rng_mut() = self.rng().clone();
         staged.id_texture_dirty = true;
         staged.lookup_dirty = true;
+        staged.ai_trace = self.ai_trace.take();
         *self = staged;
         Ok((vec![WorldEvent::WorldReloaded], warnings))
     }

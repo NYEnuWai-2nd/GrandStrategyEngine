@@ -760,6 +760,57 @@ fn ai_all_match_is_decided_deterministically_and_replays() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("ZZZ"));
 }
 
+/// M4b-1: `--dump-ai` は AI の判断を JSON Lines で書き、`state_hash` は書かない実行と同じ。
+#[test]
+fn dump_ai_writes_json_lines_without_changing_the_run() {
+    let tmp = TempDir::new("gsg_cli_dump_ai");
+    let a = prototype_dir();
+    let a = a.to_str().unwrap();
+    let dump = tmp.path.join("ai.jsonl");
+    let dump_s = dump.to_str().unwrap();
+    let run = |extra: &[&str]| {
+        let mut args = vec!["run", "--assets", a, "--ticks", "720", "--ai-all", "--json"];
+        args.extend_from_slice(extra);
+        let out = run_cli(&args);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["end"]["state_hash"].clone()
+    };
+    assert_eq!(run(&["--dump-ai", dump_s]), run(&[]));
+    let text = fs::read_to_string(&dump).unwrap();
+    let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    // prototype は 4 陣営 × 30 日 (滅んだ陣営は判断しないので最大で 120 行)。
+    assert!(!lines.is_empty() && lines.len() <= 120, "{}", lines.len());
+    assert!(lines.iter().all(|l| l["realm"].is_string() && l["recruit"]["reason"].is_string()));
+    assert!(lines.iter().any(|l| l["war"]["declared"].is_string()), "30 日のうちに宣戦がある");
+    let out = run_cli(&["run", "--assets", a, "--ticks", "1", "--dump-ai", ""]);
+    assert_eq!(out.status.code(), Some(1));
+}
+
+/// M4b-1: `--eval` は終了時に式を評価して `end.evals` に値かエラーを出す (状態は変えない)。
+#[test]
+fn eval_option_reports_values_and_errors_at_the_end() {
+    let a = prototype_dir();
+    let a = a.to_str().unwrap();
+    let base = run_cli(&["run", "--assets", a, "--ticks", "24", "--json"]);
+    let out = run_cli(&[
+        "run", "--assets", a, "--ticks", "24", "--json",
+        "--eval", "sum(realms, realm.strength)",
+        "--eval", "@EJP: realm.land_count",
+        "--eval", "1 / 0",
+    ]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let b: Value = serde_json::from_slice(&base.stdout).unwrap();
+    assert_eq!(v["end"]["state_hash"], b["end"]["state_hash"]);
+    assert!(b["end"].get("evals").is_none());
+    let evals = v["end"]["evals"].as_array().unwrap();
+    assert_eq!(evals.len(), 3);
+    assert_eq!(evals[0]["value"], "1200");
+    assert!(evals[1]["value"].as_str().unwrap().parse::<u32>().unwrap() > 0);
+    assert!(evals[2]["error"].as_str().unwrap().contains("division by zero"));
+}
+
 fn prototype_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/prototype")
 }

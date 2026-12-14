@@ -17,9 +17,11 @@
 //! - [`save`]: セーブデータ [`WorldSave`] ([`World::to_save`] / [`World::apply_save`])
 //! - [`script`][]: 変数スキーマと式 (M4b-1。`data/variables.json`、[`World::eval_expr`])
 //! - [`ai`]: 決定論 NPC AI ([`ai::decide_daily`]。日次処理で [`World::ai_realms`] を評価する)
+//! - [`ai_profile`]: 陣営ごとの AI の調整値 (M4b-1。`scenario.json` の `ai_profiles`)
 
 pub mod adjacency;
 pub mod ai;
+pub mod ai_profile;
 pub mod clock;
 mod combat;
 pub mod command;
@@ -42,7 +44,8 @@ pub mod world;
 mod test_support;
 
 pub use adjacency::{AdjacencyEdge, AdjacencyEntry, AdjacencyGraph, EdgeKind, DIST_SCALE};
-pub use ai::{decide_daily, unit_needs_orders, AiOrder};
+pub use ai::{decide_daily, unit_needs_orders, AiOrder, AiTraceEntry};
+pub use ai_profile::{AiPriorities, AiProfile, AiProfileDef};
 pub use clock::{
     CalendarDate, CalendarDays, CalendarError, GameClock, TickUnit, DEFAULT_MONTH_DAYS,
     DEFAULT_START_DAY, DEFAULT_START_HOUR, DEFAULT_START_MONTH, DEFAULT_START_YEAR,

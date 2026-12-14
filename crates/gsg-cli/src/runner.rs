@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use gsg_core::{
-    format_hash, load_from_dir, parse_console_line, CommandResult, ConsoleAction, RealmId,
+    format_hash, load_from_dir, parse_console_line, CommandResult, ConsoleAction, Query, RealmId,
     ReplayError, ReplayLog, ReplayRecorder, World, WorldEvent, WorldSave,
 };
 use serde::Serialize;
@@ -81,6 +81,43 @@ struct EndInfo {
     /// 決着している場合のみ (勝敗判定が有効なシナリオ)。
     #[serde(skip_serializing_if = "Option::is_none")]
     match_outcome: Option<MatchOutcomeDump>,
+    /// `--eval` 指定時のみ (指定順)。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    evals: Vec<EvalDump>,
+}
+
+/// `--eval` 1 件の結果 (`value` か `error` のどちらか)。
+#[derive(Serialize)]
+struct EvalDump {
+    expr: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// `--eval` の式 (`[@TAG:] <式>`。コンソールの `eval` と同じ書き方) を評価する。
+fn eval_dumps(world: &World, specs: &[String]) -> Vec<EvalDump> {
+    specs
+        .iter()
+        .map(|spec| {
+            let result = match parse_console_line(world, &format!("eval {spec}")) {
+                Ok(ConsoleAction::Query(Query::Eval { realm, expr })) => {
+                    let bindings = realm.map(gsg_core::script::Bindings::realm).unwrap_or_default();
+                    world
+                        .eval_expr(&expr, bindings)
+                        .map(|v| world.format_value(v))
+                        .map_err(|e| e.to_string())
+                }
+                Ok(_) => Err("式として読めません".to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            match result {
+                Ok(v) => EvalDump { expr: spec.clone(), value: Some(v), error: None },
+                Err(e) => EvalDump { expr: spec.clone(), value: None, error: Some(e) },
+            }
+        })
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -315,6 +352,17 @@ fn format_run_human(r: &RunReport) -> String {
         "end:   tick {} ({}) state_hash={}",
         r.end.tick, r.end.date, r.end.state_hash
     );
+    for e in &r.end.evals {
+        match (&e.value, &e.error) {
+            (Some(v), _) => {
+                let _ = writeln!(out, "eval {} = {v}", e.expr);
+            }
+            (None, Some(err)) => {
+                let _ = writeln!(out, "eval {} -> ERROR: {err}", e.expr);
+            }
+            (None, None) => {}
+        }
+    }
     if let Some(units) = &r.end.units {
         let _ = writeln!(out, "units ({}):", units.len());
         for u in units {
@@ -446,6 +494,11 @@ pub fn execute_run(args: &RunArgs, assets_dir: &Path) -> CliOutput {
     let mut rejected = Vec::new();
     let mut events = BTreeMap::new();
     let mut strict_failed = false;
+    // `--dump-ai`: 記録はシミュレーションに影響しない (state_hash / リプレイは同じ)。
+    let mut ai_lines = String::new();
+    if args.dump_ai.is_some() {
+        world.set_ai_trace(true);
+    }
 
     loop {
         let tick = world.clock().tick;
@@ -500,6 +553,10 @@ pub fn execute_run(args: &RunArgs, assets_dir: &Path) -> CliOutput {
 
         let step_events = world.step();
         record_events(&mut events, &step_events);
+        for entry in world.take_ai_trace() {
+            ai_lines.push_str(&serde_json::to_string(&entry).expect("AiTraceEntry は常に JSON 化できる"));
+            ai_lines.push('\n');
+        }
     }
 
     let replay_log = recorder.finish(&world);
@@ -518,6 +575,7 @@ pub fn execute_run(args: &RunArgs, assets_dir: &Path) -> CliOutput {
             battles: args.dump_battles.then(|| dump_battles(&world)),
             realms: args.dump_realms.then(|| dump_realms(&world)),
             match_outcome: dump_match_outcome(&world),
+            evals: eval_dumps(&world, &args.evals),
         },
         checksums,
         applied,
@@ -547,6 +605,15 @@ pub fn execute_run(args: &RunArgs, assets_dir: &Path) -> CliOutput {
             return CliOutput::err(
                 exit_code::ARG_OR_LOAD_ERROR,
                 format!("リプレイファイル `{}` の書き込みに失敗: {e}", out_path.display()),
+            );
+        }
+    }
+
+    if let Some(out_path) = &args.dump_ai {
+        if let Err(e) = std::fs::write(out_path, &ai_lines) {
+            return CliOutput::err(
+                exit_code::ARG_OR_LOAD_ERROR,
+                format!("AI の記録 `{}` の書き込みに失敗: {e}", out_path.display()),
             );
         }
     }

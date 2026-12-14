@@ -926,3 +926,267 @@ fn existing_assets_have_no_ai_and_behave_as_before() {
     )));
     assert!(w.ai_orders().is_empty());
 }
+
+// ---- M4b-1: AI プロファイル ----
+
+/// 帯状マップに `ai_profiles` と `realms.json` の `ai_profile` を足したもの (`assign` は (タグ, 名前))。
+fn strip_with_profiles(rules: &str, profiles: &str, assign: &[(&str, &str)]) -> Result<World, LoadError> {
+    let scenario = format!(
+        r#"{{ "rules": {{ "unit_speed": 500 {}{} }}, "ai_profiles": {{ {profiles} }} }}"#,
+        if rules.is_empty() { "" } else { "," },
+        rules
+    );
+    let dir = write_strip(Some(&scenario), None);
+    let realm = |tag: &str, name: &str, color: &str| {
+        let profile = assign
+            .iter()
+            .find(|(t, _)| *t == tag)
+            .map(|(_, p)| format!(r#","ai_profile":"{p}""#))
+            .unwrap_or_default();
+        format!(r#"{{"tag":"{tag}","name":"{name}","color":{color}{profile}}}"#)
+    };
+    let realms = format!(
+        "[{},{},{},{}]",
+        realm("AAA", "Alpha", "[200,0,0]"),
+        realm("BBB", "Beta", "[0,200,0]"),
+        realm("CCC", "Gamma", "[0,0,200]"),
+        realm("DDD", "Delta", "[200,200,0]")
+    );
+    std::fs::write(dir.join("data/realms.json"), realms).unwrap();
+    World::load_from_dir(dir)
+}
+
+#[test]
+fn ai_profiles_resolve_over_rules_and_are_validated() {
+    use crate::ai_profile::{AiPriorities, AiProfile};
+    let rules = r#""ai_declare_war": true, "ai_attack_ratio": "1.5""#;
+    let profiles = r#""calm": { "declare_war": false, "reserve_stockpile": 20,
+        "priorities": { "garrison": 2 } }, "unused": {}"#;
+    let w = strip_with_profiles(rules, profiles, &[("BBB", "calm")]).unwrap();
+    // 割り当ての無い Realm は rules.ai_* と既定値だけ。
+    let plain = w.ai_profile(AAA);
+    assert_eq!(plain, AiProfile::from_rules(&w.scenario().rules));
+    assert!(plain.declare_war && plain.name.is_none());
+    assert_eq!(plain.attack_margin, Fixed::from_milli(1500));
+    // 割り当てた Realm は指定した項目だけ上書きし、残りは rules を引き継ぐ。
+    let calm = w.ai_profile(BBB);
+    assert_eq!(calm.name.as_deref(), Some("calm"));
+    assert!(!calm.declare_war && calm.recruit);
+    assert_eq!(calm.attack_margin, Fixed::from_milli(1500));
+    assert_eq!(calm.reserve_stockpile, Fixed::from_int(20));
+    assert_eq!(calm.priorities, AiPriorities { garrison: 2, ..AiPriorities::default() });
+    assert_eq!((calm.max_strength_per_front, calm.assign_rounds), (3, 4));
+    assert_eq!(w.ai_profile_name(BBB), Some("calm"));
+    assert_eq!(w.ai_profile_name(CCC), None);
+
+    // 誤り: 定義の無い名前、範囲外の値、名前の形式、未知の項目。
+    assert!(matches!(
+        strip_with_profiles("", "", &[("CCC", "missing")]),
+        Err(LoadError::UnknownAiProfile { tag, profile }) if tag == "CCC" && profile == "missing"
+    ));
+    for (body, needle) in [
+        (r#""x": { "war_margin": 0 }"#, "war_margin"),
+        (r#""x": { "attack_margin": "-1" }"#, "attack_margin"),
+        (r#""x": { "reserve_stockpile": -5 }"#, "reserve_stockpile"),
+        (r#""x": { "max_strength_per_front": 0 }"#, "max_strength_per_front"),
+        (r#""x": { "assign_rounds": 17 }"#, "assign_rounds"),
+        (r#""x": { "priorities": { "attack": 17 } }"#, "priorities.attack"),
+        (r#""Bad": {}"#, "name"),
+        (r#""9lives": {}"#, "name"),
+    ] {
+        let err = strip_with_profiles("", body, &[]).unwrap_err();
+        assert!(
+            matches!(&err, LoadError::InvalidAiProfile { reason, .. } if reason.contains(needle)),
+            "{body}: {err}"
+        );
+    }
+    assert!(strip_with_profiles("", r#""x": { "agression": 1 }"#, &[]).is_err());
+    assert!(strip_with_profiles("", r#""x": { "priorities": { "atack": 1 } }"#, &[]).is_err());
+}
+
+#[test]
+fn ai_profiles_are_part_of_data_hash_only_when_present() {
+    let base = strip_with("", None);
+    let empty = strip_with_profiles("", "", &[]).unwrap();
+    assert_eq!(base.data_hash(), empty.data_hash(), "空の ai_profiles はハッシュを変えない");
+    let defined = strip_with_profiles("", r#""calm": { "declare_war": false }"#, &[]).unwrap();
+    assert_ne!(defined.data_hash(), base.data_hash());
+    let assigned = strip_with_profiles("", r#""calm": { "declare_war": false }"#, &[("BBB", "calm")]).unwrap();
+    assert_ne!(assigned.data_hash(), defined.data_hash());
+    let other_value = strip_with_profiles("", r#""calm": { "declare_war": true }"#, &[("BBB", "calm")]).unwrap();
+    assert_ne!(other_value.data_hash(), assigned.data_hash());
+    let other_realm = strip_with_profiles("", r#""calm": { "declare_war": false }"#, &[("AAA", "calm")]).unwrap();
+    assert_ne!(other_realm.data_hash(), assigned.data_hash());
+    // 動的状態ではないので state_hash は変わらない。
+    assert_eq!(assigned.state_hash(), base.state_hash());
+}
+
+#[test]
+fn ai_profiles_change_war_and_recruit_decisions_per_realm() {
+    let declared = |w: &World, realm: RealmId| {
+        decide_daily(w, realm)
+            .into_iter()
+            .find(|c| matches!(c, SimCommand::DeclareWar { .. }))
+    };
+    // BBB 200 と AAA 200・CCC 200 は既定の倍率 1.35 では宣戦しない (既存のテストと同じ配置)。
+    let setup = |profiles: &str, assign: &[(&str, &str)]| {
+        let mut w = strip_with_profiles(r#""ai_declare_war": true"#, profiles, assign).unwrap();
+        for _ in 0..2 {
+            spawn(&mut w, BBB, 5);
+            spawn(&mut w, AAA, 1);
+            spawn(&mut w, CCC, 7);
+        }
+        w
+    };
+    let bold = r#""bold": { "war_margin": "0.85" }, "calm": { "declare_war": false, "war_margin": "0.5" }"#;
+    assert_eq!(declared(&setup(bold, &[]), BBB), None);
+    assert_eq!(
+        declared(&setup(bold, &[("BBB", "bold")]), BBB),
+        Some(SimCommand::DeclareWar { a: BBB, b: AAA })
+    );
+    // 宣戦しないプロファイルは倍率がいくら低くても宣戦しない。AAA のプロファイルは BBB の判断に効かない。
+    assert_eq!(declared(&setup(bold, &[("BBB", "calm")]), BBB), None);
+    assert_eq!(declared(&setup(bold, &[("AAA", "bold")]), BBB), None);
+
+    // 編成: 予備 70 なら 100 < 40 + 70 で編成しない。recruit: false も編成しない。
+    let rules = r#""initial_stockpile": 100, "recruit_cost": 40"#;
+    let recruit = |profiles: &str, assign: &[(&str, &str)]| {
+        let w = strip_with_profiles(rules, profiles, assign).unwrap();
+        decide_daily(&w, AAA)
+            .into_iter()
+            .any(|c| matches!(c, SimCommand::RecruitUnit { .. }))
+    };
+    let p = r#""saver": { "reserve_stockpile": 70 }, "idle": { "recruit": false }"#;
+    assert!(recruit(p, &[]));
+    assert!(!recruit(p, &[("AAA", "saver")]));
+    assert!(!recruit(p, &[("AAA", "idle")]));
+}
+
+#[test]
+fn ai_trace_explains_decisions_without_changing_the_simulation() {
+    let mut plain = japan_with_rules(MATCH_RULES, 3);
+    all_ai(&mut plain);
+    let mut traced = plain.clone();
+    traced.set_ai_trace(true);
+    for _ in 0..(10 * DAY) {
+        plain.step();
+        traced.step();
+    }
+    assert_eq!(plain.state_hash(), traced.state_hash(), "記録の有無で結果は変わらない");
+    assert!(plain.take_ai_trace().is_empty(), "記録していなければ空");
+    let trace = traced.take_ai_trace();
+    assert!(traced.take_ai_trace().is_empty(), "取り出した分は消える");
+    // 1 日に AI 担当の最上位 Realm の数だけ (日本地図は 3 陣営)。
+    assert!(trace.len() >= 10 * 2, "{}", trace.len());
+    let first_day: Vec<&str> = trace.iter().filter(|e| e.day == 1).map(|e| e.realm.as_str()).collect();
+    assert_eq!(first_day, ["EJP", "WJP", "KYU"]);
+    // 宣戦した記録は、候補の比較 (必要兵力 × 倍率 <= 自陣営の総兵力) で説明できる。
+    let war = trace
+        .iter()
+        .find_map(|e| e.war.as_ref().filter(|w| w.declared.is_some()).map(|w| (e, w)))
+        .expect("10 日の間にどこかが宣戦している");
+    let (entry, w) = war;
+    let target = w.declared.as_deref().unwrap();
+    let c = w.candidates.iter().find(|c| c.target == target).unwrap();
+    assert!(c.ok && entry.strength >= c.needed && c.needed == c.required * w.margin);
+    assert!(entry.enemies.iter().any(|e| e == target));
+    // 編成の理由はいずれかの決まった語。
+    for e in &trace {
+        assert!(
+            [
+                "recruited",
+                "goal_reached",
+                "stockpile_below_threshold",
+                "no_eligible_site",
+                "profile_no_recruit",
+                "resources_disabled",
+            ]
+            .contains(&e.recruit.reason),
+            "{e:?}"
+        );
+    }
+    let json = serde_json::to_string(&trace[0]).unwrap();
+    assert!(json.contains(r#""recruit":{"#) && json.contains(r#""units":{"#), "{json}");
+}
+
+/// 日本地図にプロファイルを足したもの (`realms.json` は書き換えた写し)。
+fn japan_with_profiles(rules: &str, profiles: &str, assign: &[(&str, &str)], seed: u64) -> World {
+    let dir = crate::test_support::TempDir::new("gsg_ai_profile_test");
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::create_dir_all(dir.join("map")).unwrap();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    for f in ["states.json", "provinces.json", "adjacencies.json", "units.json"] {
+        std::fs::copy(src.join("data").join(f), dir.join("data").join(f)).unwrap();
+    }
+    std::fs::copy(src.join("map/japan_provinces.png"), dir.join("map/japan_provinces.png")).unwrap();
+    let realms = std::fs::read_to_string(src.join("data/realms.json")).unwrap();
+    let mut realms: serde_json::Value = serde_json::from_str(&realms).unwrap();
+    for r in realms.as_array_mut().unwrap() {
+        let tag = r["tag"].as_str().unwrap().to_string();
+        if let Some((_, p)) = assign.iter().find(|(t, _)| *t == tag) {
+            r["ai_profile"] = serde_json::Value::String((*p).to_string());
+        }
+    }
+    std::fs::write(dir.join("data/realms.json"), realms.to_string()).unwrap();
+    std::fs::write(
+        dir.join("data/scenario.json"),
+        format!(r#"{{ "seed": {seed}, "rules": {{ {rules} }}, "ai_profiles": {{ {profiles} }} }}"#),
+    )
+    .unwrap();
+    World::load_from_dir(dir).unwrap()
+}
+
+#[test]
+fn ai_profiles_keep_save_load_and_replay_deterministic() {
+    let profiles = r#""bold": { "war_margin": "0.9", "attack_margin": "1.0",
+        "priorities": { "attack": 1, "garrison": 6 }, "assign_rounds": 6 },
+        "turtle": { "declare_war": false, "reserve_stockpile": 40, "max_strength_per_front": 5 }"#;
+    let base = japan_with_profiles(MATCH_RULES, profiles, &[("KYU", "bold"), ("EJP", "turtle")], 5);
+    let plain = japan_with_rules(MATCH_RULES, 5);
+    assert_ne!(base.data_hash(), plain.data_hash());
+
+    // プロファイルで結果が変わる (同じシードの割り当て無しと比べる)。
+    let run = |w: &World| {
+        let mut w = w.clone();
+        all_ai(&mut w);
+        steps(&mut w, 40 * DAY);
+        w.state_hash()
+    };
+    assert_ne!(run(&base), run(&plain), "プロファイルが判断に効いている");
+    assert_eq!(run(&base), run(&base), "同じ入力なら同じ結果");
+
+    // 途中セーブからの継続が一致する。
+    let events = assert_save_load_trajectory_eq(&base, all_ai, 12 * DAY + 7, 5 * DAY);
+    assert!(failures(&events).is_empty());
+
+    // リプレイで最後のハッシュが一致する。
+    let mut w = base.clone();
+    let mut rec = ReplayRecorder::start(&mut w, 5);
+    for realm in [RealmId(1), RealmId(2), RealmId(3)] {
+        rec.apply(&mut w, SimCommand::SetRealmAi { realm, enabled: true }).unwrap();
+    }
+    for _ in 0..(20 * DAY) {
+        w.step();
+    }
+    let log = rec.finish(&w);
+    let parsed = ReplayLog::from_json(&log.to_json_pretty()).unwrap();
+    let mut fresh = base.clone();
+    let outcome = ReplayLog::run(&mut fresh, &parsed).unwrap();
+    assert_eq!(outcome.end_state_hash, w.state_hash());
+}
+
+#[test]
+fn default_profile_is_the_base_for_every_realm() {
+    let profiles = r#""default": { "declare_war": false, "attack_margin": "1.3", "assign_rounds": 2 },
+        "bold": { "declare_war": true }"#;
+    let w = strip_with_profiles(r#""ai_declare_war": true"#, profiles, &[("BBB", "bold")]).unwrap();
+    // 割り当ての無い AAA も default を使う。
+    let a = w.ai_profile(AAA);
+    assert!(!a.declare_war && a.name.is_none());
+    assert_eq!((a.attack_margin, a.assign_rounds), (Fixed::from_milli(1300), 2));
+    // bold は default の上に重なる (書いていない項目は default のまま)。
+    let b = w.ai_profile(BBB);
+    assert!(b.declare_war);
+    assert_eq!((b.attack_margin, b.assign_rounds), (Fixed::from_milli(1300), 2));
+    assert_eq!(b.name.as_deref(), Some("bold"));
+}

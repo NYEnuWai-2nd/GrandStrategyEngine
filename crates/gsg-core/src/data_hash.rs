@@ -344,6 +344,26 @@ pub(crate) fn compute(world: &World) -> u64 {
             h.u8(u8::from(ai));
         }
     }
+    // M4b-1: AI プロファイルの定義と割り当ても指定があるときだけ。
+    if !world.scenario.ai_profiles.is_empty() {
+        h.string("ai_profiles");
+        let bytes = crate::ai_profile::canonical_bytes(&world.scenario.ai_profiles);
+        h.u64(bytes.len() as u64);
+        h.write(&bytes);
+    }
+    if world.realm_ai_profiles.iter().any(Option::is_some) {
+        h.string("realms.ai_profile");
+        h.u64(world.realm_ai_profiles.len() as u64);
+        for profile in &world.realm_ai_profiles {
+            match profile {
+                Some(name) => {
+                    h.u8(1);
+                    h.string(name);
+                }
+                None => h.u8(0),
+            }
+        }
+    }
     // M4b-1: `variables.json` があるときだけ (無いアセットのハッシュは変えない)。
     if world.script.present {
         h.string("variables");

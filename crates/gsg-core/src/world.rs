@@ -108,6 +108,12 @@ pub struct World {
     /// M4a Step 4: `realms.json` の `"ai": true` (静的データ。`index == RealmId.0`)。
     /// 1 つでも `true` があれば `data_hash` の対象。
     pub(crate) initial_ai: Vec<bool>,
+    /// M4b-1: `realms.json` の `ai_profile` (静的データ。`index == RealmId.0`)。
+    /// 1 つでも指定があれば `data_hash` の対象。
+    pub(crate) realm_ai_profiles: Vec<Option<String>>,
+    /// M4b-1: AI の判断の記録 (`None` = 記録しない)。デバッグ用で、`state_hash` にも
+    /// `WorldSave` にも含めない (記録の有無でシミュレーションは変わらない)。
+    pub(crate) ai_trace: Option<Vec<crate::ai::AiTraceEntry>>,
     /// M4a Step 4: AI が担当する Realm (動的状態。`SetRealmAi` で変わる)。`state_hash` と `WorldSave` の対象。
     pub(crate) ai_realms: BTreeSet<RealmId>,
     /// M4a Step 4: AI がユニットに出した移動命令の目標の記憶 (動的状態。目標が無効になったかの判定用)。
@@ -180,6 +186,8 @@ impl World {
             stockpiles: vec![Fixed::ZERO],
             match_outcome: None,
             initial_ai: vec![false],
+            realm_ai_profiles: vec![None],
+            ai_trace: None,
             ai_realms: BTreeSet::new(),
             ai_orders: BTreeMap::new(),
             eliminated_realms: BTreeSet::new(),

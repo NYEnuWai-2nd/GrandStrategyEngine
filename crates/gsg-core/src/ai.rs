@@ -12,29 +12,39 @@
 //! - 評価される最上位 Realm は、自分のユニットと、自陣営 (最上位が自分) のうち **AI 担当の傀儡** が所有する
 //!   ユニットを動かす。編成と宣戦は最上位 Realm 自身の名義で行う。
 //!
+//! # 調整値 (M4b-1)
+//! 以下の `declare_war` / `war_margin` / `attack_margin` / `reserve_stockpile` / `max_strength_per_front` /
+//! `assign_rounds` / 優先度の段階は、判断する最上位 Realm の [`AiProfile`] の値
+//! ([`World::ai_profile`]。`ai_profiles.default` と `realms.json` の `ai_profile` が無ければ `rules.ai_declare_war` /
+//! `ai_war_strength_ratio` / `ai_attack_ratio` / `ai_reserve_stockpile` と既定値 3 / 4 / 0,1,1,1,2,4)。
+//! [`World::set_ai_trace`] を有効にすると、判断ごとに比べた値を [`AiTraceEntry`] に記録する
+//! (`gsg-cli run --dump-ai`。シミュレーションには影響しない)。
+//!
 //! # 1 日の判断 (1 つの最上位 Realm)
 //! 0. **敵と戦線**: 敵 = 戦争中の最上位陣営のうち、脱落していないもの ([`World::is_realm_eliminated`]。
 //!    陸地 0 かつ部隊 0 の陣営は敵として扱わない。講和しないので戦争の記録は残るが、それで「戦争中」のまま止まらないように)。
 //!    戦線 = 自陣営の土地が敵の土地と陸路で接していること。戦線が無いときは平時と同じく、他陣営と
 //!    接する自陣営の土地を前線として集結・編成する。
-//! 1. **宣戦** (`rules.ai_declare_war` が有効なときだけ): 戦線が無く、陸路で隣接する戦争中でない
-//!    他の最上位陣営のうち `自陣営の総兵力 >= required_attack_strength(相手の総兵力) × rules.ai_war_strength_ratio`
+//! 1. **宣戦** (`declare_war` が有効なときだけ): 戦線が無く、陸路で隣接する戦争中でない
+//!    他の最上位陣営のうち `自陣営の総兵力 >= required_attack_strength(相手の総兵力) × war_margin`
 //!    (必要兵力は戦闘の式から求める [`crate::required_attack_strength`]。かつ自陣営の
 //!    総兵力 > 0) のものがあれば、総兵力が最も小さい相手 (同じなら ID の小さい方) に `DeclareWar`。
 //!    この日の部隊運用は、宣戦した相手を敵として判断する (コマンドは宣戦を先に適用する)。講和はしない。
-//! 2. **編成**: 資源が `recruit_cost + rules.ai_reserve_stockpile` 以上で、自陣営の総兵力が目標
-//!    ([`army_goal`]: `min(max(前線 × 兵力上限 × 3, 自領土数 × 兵力上限), max(前線 × 兵力上限,
-//!    必要兵力(敵の総兵力) × ai_attack_ratio))`。戦線が無ければ敵の代わりに、宣戦できるとき隣接する最も弱い
-//!    陣営の必要兵力 × `ai_war_strength_ratio`) 未満なら 1 日 1 部隊まで、編成できて (所有かつ支配、
+//! 2. **編成** (`recruit` が有効なときだけ): 資源が `recruit_cost + reserve_stockpile` 以上で、自陣営の総兵力が目標
+//!    ([`army_goal`]: `min(max(前線 × 兵力上限 × max_strength_per_front, 自領土数 × 兵力上限), max(前線 × 兵力上限,
+//!    必要兵力(敵の総兵力) × attack_margin))`。戦線が無ければ敵の代わりに、宣戦できるとき隣接する最も弱い
+//!    陣営の必要兵力 × `war_margin`) 未満なら 1 日 1 部隊まで、編成できて (所有かつ支配、
 //!    `rules.recruit_in_occupied` なら占領地も) 安全 (その場と隣接地に敵ユニットがいない) な土地から、
 //!    前線への距離が最小の所 (同じなら ID の小さい方) で `RecruitUnit`。前線の無い陣営は編成しない。
 //! 3. **部隊運用**: 再判断が必要なユニット ([`unit_needs_orders`]) だけに行き先を割り当てる。
-//!    行き先の候補 (目標) と優先度 (段階 × 平均辺コストを距離に足す。小さいほど優先):
+//!    行き先の候補 (目標) と優先度 (段階 × 平均辺コストを距離に足す。小さいほど優先。段階の数字は既定値で、
+//!    プロファイルの `priorities` の `defend_battle` / `defend_threat` / `attack_battle` / `capture_empty` /
+//!    `attack` / `garrison` で変えられる):
 //!    - 段階 0: 自陣営の土地での戦闘の防衛 (必要兵力 = 攻撃側の総兵力)
 //!    - 段階 1: 敵ユニットが隣接する手薄な前線の防衛 (必要兵力 = 隣接する敵の兵力 + そこへ向かう敵の兵力)、
-//!      進行中の攻撃戦闘への増援 (必要兵力 = `required_attack_strength`(防御側の兵力) × `ai_attack_ratio`)、敵のいない隣接敵地の占領
+//!      進行中の攻撃戦闘への増援 (必要兵力 = `required_attack_strength`(防御側の兵力) × `attack_margin`)、敵のいない隣接敵地の占領
 //!    - 段階 2: 敵のいる隣接敵地への攻撃 (必要兵力 = `required_attack_strength`(防御側の兵力) ×
-//!      `ai_attack_ratio`。`ai_attack_ratio` は必要兵力に掛ける余裕の倍率。自陣営の総兵力で
+//!      `attack_margin`。`attack_margin` は必要兵力に掛ける余裕の倍率。自陣営の総兵力で
 //!      まかなえるときだけ = 勝算のある攻撃)。勝算のある敵地にいる敵は段階 1 の脅威に数えない
 //!      (攻撃で抑える。防御に兵力を取られて攻め切れない膠着を防ぐ)。割り当てで必要兵力が集まらな
 //!      かった攻撃には突入せず、目標に隣接する自陣営の土地 (ID の最小。既に隣接していればその場) で待つ
@@ -45,7 +55,7 @@
 //!    各目標の残り必要兵力から、再判断しないユニット (移動中で目標が有効なもの・戦闘の防御側・
 //!    AI 担当でない傀儡のもの) の兵力を先に引く。割り当ては、残り必要兵力のある目標を始点とする
 //!    多始点 Dijkstra (自陣営が入れる土地だけを通る) で各ユニットに「距離 + 優先度」が最小の目標を
-//!    引き当て、`UnitId` 昇順に必要兵力を埋める (埋まった目標を除いて最大 4 回繰り返す)。目標の上に
+//!    引き当て、`UnitId` 昇順に必要兵力を埋める (埋まった目標を除いて最大 `assign_rounds` 回繰り返す)。目標の上に
 //!    いるユニットは距離 0 なので、同じかより低い優先度の目標よりその場に留まる方を選ぶ。
 //!    行き先が決まらないユニットはその場に留まる (無効になった経路で移動中なら `StopUnit`)。兵力が上限の半分未満のユニット (`recovery_per_day > 0` のとき)
 //!    は、自陣営の土地にいれば行き先を割り当てずにその場で回復を待つ (移動中なら止める)。
@@ -71,6 +81,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use serde::{Deserialize, Serialize};
 
 use crate::adjacency::AdjacencyGraph;
+use crate::ai_profile::AiProfile;
 use crate::combat::required_attack_strength;
 use crate::command::SimCommand;
 use crate::fixed::Fixed;
@@ -89,17 +100,78 @@ pub struct AiOrder {
     pub battle: Option<BattleId>,
 }
 
-/// 優先度の段階 (距離に `段階 × 平均辺コスト` を足す)。
-const TIER_DEFEND_BATTLE: u64 = 0;
-const TIER_DEFEND_THREAT: u64 = 1;
-const TIER_ATTACK_BATTLE: u64 = 1;
-const TIER_CAPTURE_EMPTY: u64 = 1;
-const TIER_ATTACK: u64 = 2;
-const TIER_GARRISON: u64 = 4;
-/// 部隊運用の割り当ての最大回数。
-const MAX_ASSIGN_ROUNDS: usize = 4;
-/// 編成で目指す総兵力の上限 = 前線の土地 1 つあたり兵力上限のこの倍 ([`army_goal`])。
-const AI_MAX_STRENGTH_PER_FRONT: i64 = 3;
+/// M4b-1: 1 陣営の 1 日の判断の記録 (`gsg-cli run --dump-ai`)。シミュレーションには影響しない。
+///
+/// 兵力・資源は判断の時点の値。`war` は宣戦を検討した日だけ (プロファイルで宣戦しない日・戦線が
+/// ある日は `None`)。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct AiTraceEntry {
+    pub tick: u64,
+    pub day: u64,
+    pub realm: String,
+    /// 使ったプロファイル名 (`None` = `rules.ai_*` と既定値)。
+    pub profile: Option<String>,
+    /// 自陣営の総兵力。
+    pub strength: Fixed,
+    /// 戦争中の陣営 (この日の宣戦を含む)。
+    pub enemies: Vec<String>,
+    /// 敵の土地と陸路で接しているか。
+    pub has_front: bool,
+    pub war: Option<AiWarTrace>,
+    pub recruit: AiRecruitTrace,
+    pub units: AiUnitsTrace,
+}
+
+fn tag_of(world: &World, realm: RealmId) -> String {
+    world.realm(realm).map_or_else(|| realm.0.to_string(), |r| r.tag.clone())
+}
+
+/// 宣戦の検討。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AiWarTrace {
+    /// 閾値 = 必要兵力に掛ける余裕の倍率 (`war_margin`)。
+    pub margin: Fixed,
+    /// 隣接する他の最上位陣営 (戦争中のものを除く)。
+    pub candidates: Vec<AiWarCandidate>,
+    pub declared: Option<String>,
+}
+
+/// 宣戦の候補 1 つ。`ok` は `自陣営の総兵力 >= needed`。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AiWarCandidate {
+    pub target: String,
+    pub strength: Fixed,
+    /// `required_attack_strength(strength)`。
+    pub required: Fixed,
+    /// `required × margin`。
+    pub needed: Fixed,
+    pub ok: bool,
+}
+
+/// 編成の検討。`reason` は編成しなかった理由 (`"recruited"` なら編成した)。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct AiRecruitTrace {
+    pub stockpile: Fixed,
+    /// `recruit_cost + reserve_stockpile`。
+    pub threshold: Fixed,
+    /// 目標の総兵力 (資源が足りた日だけ)。
+    pub goal: Option<Fixed>,
+    pub site: Option<u16>,
+    pub reason: &'static str,
+}
+
+/// 部隊運用の要約。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct AiUnitsTrace {
+    /// 再判断したユニット数。
+    pub pending: usize,
+    /// 目標の数。
+    pub targets: usize,
+    /// 目標を割り当てたユニット数。
+    pub assigned: usize,
+    pub moves: usize,
+    pub stops: usize,
+}
 
 /// 1 日の AI の評価で共有する集計。AI のコマンドでは変わらない内容 (支配・陣営・隣接) と、
 /// 日の始めのユニットの陣営別の一覧だけを持つ (ユニットの状態はその都度 `World` から読む)。
@@ -315,7 +387,7 @@ impl AiScratch {
 pub fn decide_daily(world: &World, realm: RealmId) -> Vec<SimCommand> {
     let day = AiDay::new(world);
     let mut scratch = AiScratch::new(world.adjacency().num_provinces());
-    decide_with(&day, &mut scratch, &BattleIndex::new(world), world, realm)
+    decide_with(&day, &mut scratch, &BattleIndex::new(world), world, realm, None)
 }
 
 /// ユニットが AI の再判断を必要とするか (モジュール説明の「目標が無効になる条件」)。
@@ -375,6 +447,8 @@ struct Ctx<'a> {
     /// 他陣営との国境を前線として扱う。
     has_front: bool,
     battles: &'a BattleIndex,
+    /// この陣営の AI の調整値 (M4b-1)。
+    profile: &'a AiProfile,
 }
 
 /// 判断の時点の戦闘の参加状況 (`World` の線形探索を避ける索引)。AI のコマンドで戦闘が変わるのは
@@ -465,11 +539,13 @@ pub(crate) fn decide_with(
     battles: &BattleIndex,
     world: &World,
     realm: RealmId,
+    trace: Option<&mut AiTraceEntry>,
 ) -> Vec<SimCommand> {
     let mut cmds = Vec::new();
     if realm.0 == 0 || world.realm(realm).is_none_or(|r| r.parent.is_some()) {
         return cmds;
     }
+    let profile = world.ai_profile(realm);
     // 戦争中の最上位陣営 (`World::at_war` と同じ: 戦争の記録は最上位どうしの組) のうち、陸地も
     // ユニットも持たないもの (滅んだ陣営) は敵として扱わない。
     let mut enemies: Vec<RealmId> = world
@@ -485,12 +561,20 @@ pub(crate) fn decide_with(
     enemies.sort_unstable();
     enemies.dedup();
 
-    let rules = &world.scenario.rules;
-    if rules.ai_declare_war() && !has_front(day, realm, &enemies) {
-        if let Some(target) = choose_war_target(day, world, realm) {
+    let mut war_trace = None;
+    if profile.declare_war && !has_front(day, realm, &enemies) {
+        war_trace = trace.is_some().then(|| AiWarTrace {
+            margin: profile.war_margin,
+            candidates: Vec::new(),
+            declared: None,
+        });
+        if let Some(target) = choose_war_target(day, world, realm, &profile, war_trace.as_mut()) {
             cmds.push(SimCommand::DeclareWar { a: realm, b: target });
             enemies.push(target);
             enemies.sort_unstable();
+            if let Some(wt) = war_trace.as_mut() {
+                wt.declared = Some(tag_of(world, target));
+            }
         }
     }
     let ctx = Ctx {
@@ -500,28 +584,57 @@ pub(crate) fn decide_with(
         has_front: has_front(day, realm, &enemies),
         enemies,
         battles,
+        profile: &profile,
     };
     let enemy = ctx.enemy_strengths();
-    if let Some(province) = choose_recruit_site(&ctx, scratch, &enemy.at) {
+    let mut recruit_trace = trace.is_some().then(|| AiRecruitTrace {
+        stockpile: world.stockpile(realm),
+        threshold: world.scenario.rules.recruit_cost() + profile.reserve_stockpile,
+        goal: None,
+        site: None,
+        reason: "",
+    });
+    if let Some(province) = choose_recruit_site(&ctx, scratch, &enemy.at, recruit_trace.as_mut()) {
         cmds.push(SimCommand::RecruitUnit {
             owner: realm,
             province,
         });
     }
-    plan_units(&ctx, scratch, &enemy, &mut cmds);
+    let mut units_trace = AiUnitsTrace::default();
+    plan_units(&ctx, scratch, &enemy, &mut cmds, &mut units_trace);
+    if let Some(t) = trace {
+        *t = AiTraceEntry {
+            tick: world.clock.tick,
+            day: world.clock.day_index(),
+            realm: tag_of(world, realm),
+            profile: profile.name.clone(),
+            strength: day.side_strength(world, realm),
+            enemies: ctx.enemies.iter().map(|&e| tag_of(world, e)).collect(),
+            has_front: ctx.has_front,
+            war: war_trace,
+            recruit: recruit_trace.unwrap_or_default(),
+            units: units_trace,
+        };
+    }
     cmds
 }
 
 /// 宣戦の相手: 隣接する他の最上位陣営のうち、自陣営の総兵力が相手の総兵力に対する必要兵力 × 閾値以上のもので、
 /// 総兵力が最も小さいもの (同じなら ID の小さい方)。
-fn choose_war_target(day: &AiDay, world: &World, realm: RealmId) -> Option<RealmId> {
+fn choose_war_target(
+    day: &AiDay,
+    world: &World,
+    realm: RealmId,
+    profile: &AiProfile,
+    mut trace: Option<&mut AiWarTrace>,
+) -> Option<RealmId> {
     let neighbors = day.neighbor_sides.get(&realm)?;
     let mine = day.side_strength(world, realm);
     if mine <= Fixed::ZERO {
         return None;
     }
     let rules = &world.scenario.rules;
-    let ratio = rules.ai_war_strength_ratio();
+    let ratio = profile.war_margin;
     neighbors
         .iter()
         .copied()
@@ -532,7 +645,21 @@ fn choose_war_target(day: &AiDay, world: &World, realm: RealmId) -> Option<Realm
                 && !world.at_war(realm, n)
         })
         .map(|n| (day.side_strength(world, n), n))
-        .filter(|&(theirs, _)| mine >= required_attack_strength(theirs, rules) * ratio)
+        .filter(|&(theirs, n)| {
+            let required = required_attack_strength(theirs, rules);
+            let needed = required * ratio;
+            let ok = mine >= needed;
+            if let Some(t) = trace.as_deref_mut() {
+                t.candidates.push(AiWarCandidate {
+                    target: tag_of(world, n),
+                    strength: theirs,
+                    required,
+                    needed,
+                    ok,
+                });
+            }
+            ok
+        })
         .min()
         .map(|(_, n)| n)
 }
@@ -542,13 +669,25 @@ fn choose_recruit_site(
     ctx: &Ctx<'_>,
     scratch: &mut AiScratch,
     enemy_at: &BTreeMap<ProvinceId, Fixed>,
+    mut trace: Option<&mut AiRecruitTrace>,
 ) -> Option<ProvinceId> {
+    let mut note = |reason: &'static str| {
+        if let Some(t) = trace.as_deref_mut() {
+            t.reason = reason;
+        }
+    };
     let world = ctx.world;
     if !world.resources_enabled() {
+        note("resources_disabled");
+        return None;
+    }
+    if !ctx.profile.recruit {
+        note("profile_no_recruit");
         return None;
     }
     let rules = &world.scenario.rules;
-    if world.stockpile(ctx.realm) < rules.recruit_cost() + rules.ai_reserve_stockpile() {
+    if world.stockpile(ctx.realm) < rules.recruit_cost() + ctx.profile.reserve_stockpile {
+        note("stockpile_below_threshold");
         return None;
     }
     let graph = world.adjacency();
@@ -563,7 +702,14 @@ fn choose_recruit_site(
         .copied()
         .filter(|&p| graph.neighbors(p).iter().any(|e| foreign(e.to)))
         .collect();
-    if ctx.day.side_strength(world, side) >= army_goal(ctx, fronts.len(), own.len()) {
+    let goal = army_goal(ctx, fronts.len(), own.len());
+    if let Some(t) = trace.as_deref_mut() {
+        t.goal = Some(goal);
+    }
+    if ctx.day.side_strength(world, side) >= goal {
+        if let Some(t) = trace.as_deref_mut() {
+            t.reason = "goal_reached";
+        }
         return None; // 必要な兵力は揃っている (際限なく編成しない)
     }
     let own_side = |p: ProvinceId| ctx.day.side_of(p) == side;
@@ -591,18 +737,23 @@ fn choose_recruit_site(
         },
     );
     // 前線から届かない土地 (飛び地) しか無ければ ID の最小。
-    found.or_else(|| own.iter().copied().find(|&p| scratch.get(p).is_none() && eligible(p)))
+    let site = found.or_else(|| own.iter().copied().find(|&p| scratch.get(p).is_none() && eligible(p)));
+    if let Some(t) = trace {
+        t.site = site.map(|p| p.0);
+        t.reason = if site.is_some() { "recruited" } else { "no_eligible_site" };
+    }
+    site
 }
 
-/// 編成をやめる自陣営の総兵力 (モジュール説明の 2.)。`front_len` は前線の自陣営の土地の数、
+/// 編成をやめる自陣営の総兵力 (モジュール説明の 2.。倍率と上限はプロファイルの値)。`front_len` は前線の自陣営の土地の数、
 /// `own_len` は自陣営が支配する陸プロヴィンス数。
 ///
-/// - 戦線あり: `max(前線 × 兵力上限, 必要兵力(敵陣営の総兵力) × ai_attack_ratio)` (攻め切るのに要る兵力)。
+/// - 戦線あり: `max(前線 × 兵力上限, 必要兵力(敵陣営の総兵力) × attack_margin)` (攻め切るのに要る兵力)。
 /// - 戦線なし: `min(cap, max(前線 × 兵力上限, 相手 × 比))`。
-///   `cap` は `max(前線 × 兵力上限 × AI_MAX_STRENGTH_PER_FRONT, 自領土数 × 兵力上限)`。
+///   `cap` は `max(前線 × 兵力上限 × max_strength_per_front, 自領土数 × 兵力上限)`。
 ///   狭い海峡や細長い前線でも大国が領土規模に見合う兵力を貯めて宣戦できるようにし、
 ///   同時に平時の AI どうしが際限なく増やし続けないよう領土・前線で頭打ちにする。
-///   相手は宣戦できるとき隣接する最も弱い他陣営の総兵力に対する必要兵力 (倍率は `ai_war_strength_ratio`)、
+///   相手は宣戦できるとき隣接する最も弱い他陣営の総兵力に対する必要兵力 (倍率は `war_strength_ratio`)、
 ///   それ以外は 0。
 fn army_goal(ctx: &Ctx<'_>, front_len: usize, own_len: usize) -> Fixed {
     let (day, world) = (ctx.day, ctx.world);
@@ -611,21 +762,21 @@ fn army_goal(ctx: &Ctx<'_>, front_len: usize, own_len: usize) -> Fixed {
     let front = max_str.mul_int(front_len as i64);
     if ctx.has_front {
         let total: Fixed = ctx.enemies.iter().map(|&e| day.side_strength(world, e)).sum();
-        return front.max(required_attack_strength(total, rules) * rules.ai_attack_ratio());
+        return front.max(required_attack_strength(total, rules) * ctx.profile.attack_margin);
     }
-    let opponent = if rules.ai_declare_war() {
+    let opponent = if ctx.profile.declare_war {
         day.neighbor_sides
             .get(&ctx.realm)
             .into_iter()
             .flatten()
             .map(|&n| day.side_strength(world, n))
             .min()
-            .map_or(Fixed::ZERO, |s| required_attack_strength(s, rules) * rules.ai_war_strength_ratio())
+            .map_or(Fixed::ZERO, |s| required_attack_strength(s, rules) * ctx.profile.war_margin)
     } else {
         Fixed::ZERO
     };
     let cap = front
-        .mul_int(AI_MAX_STRENGTH_PER_FRONT)
+        .mul_int(ctx.profile.max_strength_per_front)
         .max(max_str.mul_int(own_len as i64));
     front.max(opponent).min(cap)
 }
@@ -647,7 +798,13 @@ fn add_target(targets: &mut BTreeMap<ProvinceId, (u64, Fixed)>, p: ProvinceId, t
 }
 
 /// 部隊運用 (モジュール説明の 3.)。
-fn plan_units(ctx: &Ctx<'_>, scratch: &mut AiScratch, enemy: &EnemyStrengths, cmds: &mut Vec<SimCommand>) {
+fn plan_units(
+    ctx: &Ctx<'_>,
+    scratch: &mut AiScratch,
+    enemy: &EnemyStrengths,
+    cmds: &mut Vec<SimCommand>,
+    trace: &mut AiUnitsTrace,
+) {
     let (day, world, side) = (ctx.day, ctx.world, ctx.realm);
     // 再判断するユニットと、それ以外の自陣営のユニットが押さえている (向かっている) 兵力。
     let rules = &world.scenario.rules;
@@ -684,7 +841,8 @@ fn plan_units(ctx: &Ctx<'_>, scratch: &mut AiScratch, enemy: &EnemyStrengths, cm
             *committed.entry(at).or_insert(Fixed::ZERO) += u.strength;
         }
     }
-    assign_targets(ctx, scratch, enemy, pending, &committed, &mut orders);
+    trace.pending = pending.len();
+    assign_targets(ctx, scratch, enemy, pending, &committed, &mut orders, trace);
     // コマンド (UnitId 昇順)。
     for (unit, (to, moving)) in orders {
         let Some(u) = world.unit(unit) else {
@@ -692,8 +850,10 @@ fn plan_units(ctx: &Ctx<'_>, scratch: &mut AiScratch, enemy: &EnemyStrengths, cm
         };
         if to != u.location {
             cmds.push(SimCommand::MoveUnit { unit, to });
+            trace.moves += 1;
         } else if moving {
             cmds.push(SimCommand::StopUnit { unit });
+            trace.stops += 1;
         }
     }
 }
@@ -706,6 +866,7 @@ fn assign_targets(
     pending: Vec<&Unit>,
     committed: &BTreeMap<ProvinceId, Fixed>,
     orders: &mut BTreeMap<UnitId, (ProvinceId, bool)>,
+    trace: &mut AiUnitsTrace,
 ) {
     if pending.is_empty() {
         return;
@@ -716,7 +877,10 @@ fn assign_targets(
     let graph = world.adjacency();
 
     // 目標の収集。
-    let attack_ratio = rules.ai_attack_ratio();
+    let attack_ratio = ctx.profile.attack_margin;
+    let tiers = ctx.profile.priorities;
+    // 攻撃 (戦闘の始まっていない敵地) の目標。優先度の段階は同じ値を取りうるので印を別に持つ。
+    let mut attack_targets: BTreeSet<ProvinceId> = BTreeSet::new();
     let get = |m: &BTreeMap<ProvinceId, Fixed>, p: ProvinceId| m.get(&p).copied().unwrap_or(Fixed::ZERO);
     let strength_of = |ids: &[UnitId]| -> Fixed {
         ids.iter().filter_map(|&id| world.unit(id)).map(|u| u.strength).sum()
@@ -725,7 +889,7 @@ fn assign_targets(
     for b in world.battles() {
         let s = day.side_of(b.province);
         if s == side {
-            add_target(&mut raw, b.province, TIER_DEFEND_BATTLE, strength_of(&b.attackers));
+            add_target(&mut raw, b.province, tiers.defend_battle, strength_of(&b.attackers));
         } else if ctx.is_enemy(s)
             && b
                 .attackers
@@ -733,7 +897,7 @@ fn assign_targets(
                 .any(|&a| world.unit(a).is_some_and(|u| day.top(u.owner) == side))
         {
             let need = required_attack_strength(strength_of(&b.defenders), rules) * attack_ratio;
-            add_target(&mut raw, b.province, TIER_ATTACK_BATTLE, need);
+            add_target(&mut raw, b.province, tiers.attack_battle, need);
         }
     }
     let total: Fixed = day.side_strength(world, side);
@@ -770,12 +934,12 @@ fn assign_targets(
         }
         if war_front {
             if threat > Fixed::ZERO {
-                add_target(&mut raw, p, TIER_DEFEND_THREAT, threat);
+                add_target(&mut raw, p, tiers.defend_threat, threat);
             } else {
-                add_target(&mut raw, p, TIER_GARRISON, max_strength.div_int(2));
+                add_target(&mut raw, p, tiers.garrison, max_strength.div_int(2));
             }
         } else if !ctx.has_front && foreign_border {
-            add_target(&mut raw, p, TIER_GARRISON, max_strength);
+            add_target(&mut raw, p, tiers.garrison, max_strength);
         }
     }
     for &a in &attack_candidates {
@@ -784,11 +948,13 @@ fn assign_targets(
         }
         let defense = defense_at(a);
         if defense <= Fixed::ZERO {
-            add_target(&mut raw, a, TIER_CAPTURE_EMPTY, Fixed::ONE);
+            add_target(&mut raw, a, tiers.capture_empty, Fixed::ONE);
         } else if winnable(a) {
-            add_target(&mut raw, a, TIER_ATTACK, attack_need(defense));
+            add_target(&mut raw, a, tiers.attack, attack_need(defense));
+            attack_targets.insert(a);
         }
     }
+    trace.targets = raw.len();
     if raw.is_empty() {
         return;
     }
@@ -809,7 +975,7 @@ fn assign_targets(
     // 目標よりもその場に留まる方を選ぶ (振動を防ぐ)。
     let mut assigned: BTreeMap<UnitId, usize> = BTreeMap::new();
     let mut open: Vec<&Unit> = pending;
-    for _ in 0..MAX_ASSIGN_ROUNDS {
+    for _ in 0..ctx.profile.assign_rounds {
         if open.is_empty() || remaining.iter().all(|&r| r <= Fixed::ZERO) {
             break;
         }
@@ -857,12 +1023,13 @@ fn assign_targets(
     // 隣接する自陣営の土地 (ID の最小) で待つ (既に隣接する自陣営の土地にいれば留まる)。
     let own = |q: ProvinceId| day.side_of(q) == side;
     let adjacent = |q: ProvinceId, a: ProvinceId| graph.neighbors(q).iter().any(|e| e.to == a);
+    trace.assigned = assigned.len();
     for (unit, t) in assigned {
         let Some(u) = world.unit(unit) else {
             continue;
         };
         let mut to = targets[t].province;
-        if targets[t].tier == TIER_ATTACK && remaining[t] > Fixed::ZERO {
+        if attack_targets.contains(&targets[t].province) && remaining[t] > Fixed::ZERO {
             if own(u.location) && adjacent(u.location, to) {
                 to = u.location;
             } else if let Some(stage) = graph.neighbors(to).iter().map(|e| e.to).filter(|&q| own(q)).min() {
@@ -886,6 +1053,28 @@ impl World {
     /// Realm を AI が担当しているか。
     pub fn is_ai(&self, realm: RealmId) -> bool {
         self.ai_realms.contains(&realm)
+    }
+
+    /// Realm の AI の調整値 (M4b-1。`rules.ai_*` に `ai_profiles.default` と `realms.json` の `ai_profile` を重ねる)。
+    pub fn ai_profile(&self, realm: RealmId) -> AiProfile {
+        AiProfile::resolve(&self.scenario.rules, &self.scenario.ai_profiles, self.ai_profile_name(realm))
+    }
+
+    /// Realm に割り当てられた AI プロファイル名 (`realms.json` の `ai_profile`)。
+    pub fn ai_profile_name(&self, realm: RealmId) -> Option<&str> {
+        self.realm_ai_profiles
+            .get(usize::from(realm.0))
+            .and_then(Option::as_deref)
+    }
+
+    /// AI の判断の記録を始める / やめる (M4b-1。`gsg-cli run --dump-ai`)。シミュレーションには影響しない。
+    pub fn set_ai_trace(&mut self, enabled: bool) {
+        self.ai_trace = enabled.then(Vec::new);
+    }
+
+    /// これまでの AI の判断の記録を取り出す (記録は続く)。記録していなければ空。
+    pub fn take_ai_trace(&mut self) -> Vec<AiTraceEntry> {
+        self.ai_trace.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     /// AI がユニットに出した移動命令の目標の記憶 (`UnitId` 昇順)。
@@ -928,7 +1117,11 @@ impl World {
         let mut scratch = AiScratch::new(self.adjacency.num_provinces());
         let mut battles = BattleIndex::new(self);
         for realm in realms {
-            let cmds = decide_with(&day, &mut scratch, &battles, self, realm);
+            let mut entry = self.ai_trace.is_some().then(AiTraceEntry::default);
+            let cmds = decide_with(&day, &mut scratch, &battles, self, realm, entry.as_mut());
+            if let (Some(entry), Some(log)) = (entry, self.ai_trace.as_mut()) {
+                log.push(entry);
+            }
             let stale = cmds.iter().any(|c| battles.affected_by(c));
             for cmd in cmds {
                 self.apply_ai_command(realm, cmd, events);

@@ -31,13 +31,16 @@
 //!
 //! M4a Step 4 の NPC AI の調整値 (`ai_declare_war` / `ai_war_strength_ratio` / `ai_attack_ratio` /
 //! `ai_reserve_stockpile`) も任意で、指定されたものだけ `data_hash` に書く。AI 担当の Realm が
-//! 無ければ使われない。
+//! 無ければ使われない。M4b-1 の `ai_profiles` (任意) は陣営ごとの調整値 ([`crate::ai_profile`])。
 //!
 //! `seed` (任意。既定 `0`) は **実行パラメータ** 扱いで `data_hash` に含めない
 //! (リプレイログ側に記録する)。`World::reseed` / CLI の `--seed` で上書きできる。
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
+use crate::ai_profile::AiProfileDef;
 use crate::clock::{CalendarDate, CalendarDays, GameClock, TickUnit};
 use crate::fixed::Fixed;
 use crate::types::LoadError;
@@ -381,6 +384,8 @@ pub struct Scenario {
     pub seed: u64,
     /// ルール定数 (`rules`)。指定された値は `data_hash` の対象。
     pub rules: Rules,
+    /// M4b-1: AI プロファイル (名前順。[`crate::ai_profile`])。定義があれば `data_hash` の対象。
+    pub ai_profiles: BTreeMap<String, AiProfileDef>,
 }
 
 impl Scenario {
@@ -415,6 +420,7 @@ pub struct ScenarioFile {
     labels: Labels,
     seed: u64,
     rules: Rules,
+    ai_profiles: BTreeMap<String, AiProfileDef>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -482,6 +488,7 @@ impl ScenarioFile {
         }
 
         self.rules.validate()?;
+        crate::ai_profile::validate_profiles(&self.ai_profiles)?;
 
         Ok(Scenario {
             start: self.start,
@@ -491,6 +498,7 @@ impl ScenarioFile {
             labels: self.labels,
             seed: self.seed,
             rules: self.rules,
+            ai_profiles: self.ai_profiles,
         })
     }
 }

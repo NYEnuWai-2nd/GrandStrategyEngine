@@ -556,6 +556,10 @@ pub enum LoadError {
         value: Fixed,
         expected: &'static str,
     },
+    #[error("scenario.json: ai_profiles.{profile} は不正です: {reason} / invalid AI profile")]
+    InvalidAiProfile { profile: String, reason: String },
+    #[error("realms.json: `{tag}` の ai_profile `{profile}` は scenario.json の ai_profiles にありません / unknown AI profile")]
+    UnknownAiProfile { tag: String, profile: String },
     #[error("`{file}`: 変数と式の定義に誤りがあります / invalid variables and formulas ({} 件):\n{}", .errors.len(), .errors.join("\n"))]
     Script { file: String, errors: Vec<String> },
 }
