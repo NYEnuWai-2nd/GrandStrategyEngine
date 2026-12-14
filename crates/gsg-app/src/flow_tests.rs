@@ -1788,6 +1788,12 @@ fn eliminated_player_sees_defeat_screen_before_global_match_end_and_keeps_state_
         app.world.apply_command(SimCommand::DisbandUnit { unit: u }).unwrap();
     }
     assert!(app.world.match_outcome().is_none(), "他陣営が複数残っているため未決着");
+    // 敗北画面はコアの RealmEliminated (日次処理) を経由して出る。日付が変わるまでは出ない。
+    run_frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.end_screen, EndScreen::None);
+    let to_day = app.world.clock().ticks_to_next_day();
+    app.run_line(&format!("tick {to_day}"));
+    assert!(app.world.eliminated_realms().contains(&ejp));
     app.tick_driver.paused = false;
 
     run_frame(&ctx, &mut app, vec![]);
@@ -1808,6 +1814,37 @@ fn eliminated_player_sees_defeat_screen_before_global_match_end_and_keeps_state_
     run_frame(&ctx, &mut app, vec![]);
     assert_eq!(app.end_screen, EndScreen::Shown, "全体の決着で正式な終局画面に切り替わる");
     let _ = ejp;
+}
+
+#[test]
+fn realm_eliminated_event_reaches_the_defeat_screen_once_and_marks_others_in_the_log() {
+    // 日次処理を通して脱落させ、コアの RealmEliminated イベント経由で敗北画面になること。
+    let ctx = egui::Context::default();
+    let mut app = playing_as("player_defeat_event", "EJP");
+    let (ejp, cjp) = (realm(&app, "EJP"), realm(&app, "CJP"));
+    for sid in [1u16, 2, 3] {
+        app.world
+            .apply_command(SimCommand::SetOwner { state: gsg_core::StateId(sid), realm: cjp })
+            .unwrap();
+    }
+    for u in own_units(&app, "EJP") {
+        app.world.apply_command(SimCommand::DisbandUnit { unit: u }).unwrap();
+    }
+    assert!(app.world.is_realm_eliminated(ejp));
+    assert!(!app.world.eliminated_realms().contains(&ejp), "印は日次処理で付く");
+    let ticks = app.world.clock().ticks_to_next_day();
+    app.run_line(&format!("tick {ticks}"));
+    assert!(app.world.eliminated_realms().contains(&ejp));
+    let logs = app.console.log_texts().join("\n");
+    assert_eq!(logs.matches("脱落しました").count(), 1, "{logs}");
+    run_frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.end_screen, EndScreen::PlayerDefeated);
+    // 翌日以降は出ない (印が state_hash と WorldSave にあるので 1 回だけ)。
+    app.end_screen = EndScreen::PlayerDefeatedDismissed;
+    app.run_line("tick 48");
+    let logs = app.console.log_texts().join("\n");
+    assert_eq!(logs.matches("脱落しました").count(), 1, "{logs}");
+    assert!(app.world.match_outcome().is_none() || app.world.match_outcome().unwrap().winner != Some(ejp));
 }
 
 #[test]
@@ -1957,6 +1994,11 @@ fn attack_preview_and_garrison_strength_appear_in_context() {
     app.selection.set_many(own);
     let preview = app.attack_preview_at(ProvinceId(23)).expect("敵駐留地への攻撃見通しがある");
     assert!(preview.own_strength > gsg_core::Fixed::ZERO && preview.enemy_strength > gsg_core::Fixed::ZERO);
+    // 必要兵力と見通しは AI と同じコアの関数で求める。
+    let rules = &app.world.scenario().rules;
+    assert_eq!(preview.required, gsg_core::required_attack_strength(preview.enemy_strength, rules));
+    assert_eq!(preview.outlook, gsg_core::attack_outlook(preview.own_strength, preview.enemy_strength, rules));
+    assert!(preview.required > preview.enemy_strength, "防御側の補正の分だけ必要兵力が大きい");
 
     let mut t = 1.0;
     frame_at(&ctx, &mut app, vec![], t, NONE);
@@ -1964,6 +2006,7 @@ fn attack_preview_and_garrison_strength_appear_in_context() {
     let p23 = screen_of(&app, 23);
     let tip = hover_stage1_at(&ctx, &mut app, p23, &mut t);
     assert!(tip.contains("攻撃見通し:"), "ホバーに攻撃見通しが出る:\n{tip}");
+    assert!(tip.contains("必要兵力"), "ホバーに必要兵力が出る:\n{tip}");
 
     app.selected = ProvinceId(23);
     run_frame(&ctx, &mut app, vec![]);

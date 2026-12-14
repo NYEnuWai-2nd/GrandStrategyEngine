@@ -387,6 +387,11 @@ pub enum WorldEvent {
         realm: RealmId,
         reason: String,
     },
+    /// 陣営 (最上位 Realm) が脱落した (陸地 0 かつ部隊 0。M4a Step 7)。日次処理で初めて満たしたときに
+    /// 陣営ごとに 1 回だけ出る ([`World::eliminated_realms`](crate::World::eliminated_realms))。
+    RealmEliminated {
+        realm: RealmId,
+    },
 }
 
 /// 決着の理由 ([`WorldEvent::MatchEnded`] / [`MatchOutcome`])。
@@ -395,7 +400,7 @@ pub enum WorldEvent {
 pub enum MatchEndReason {
     /// 陸地の支配率が `rules.victory_land_ratio` 以上になった。
     LandControl,
-    /// 他の最上位陣営がすべて陸地を失った。
+    /// 脱落していない最上位陣営が 1 つだけ残った (脱落 = 陸地 0 かつ部隊 0)。
     Elimination,
     /// `rules.max_days` に達した (支配率が最も高い陣営の勝ち、同率は `RealmId` の小さい方)。
     TimeLimit,

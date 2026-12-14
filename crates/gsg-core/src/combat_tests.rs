@@ -522,3 +522,75 @@ fn simultaneous_battles_are_deterministic_and_replayable() {
     // 2 つの戦闘 (P4 と P7) が同時に進んでいた。
     assert!(w1.next_battle_id() >= 3, "{}", w1.next_battle_id());
 }
+
+/// ばらつき 0・防御側の補正 `bonus` のルールで、兵力上限の部隊 `attackers` 体が P3 から P4 の
+/// `defenders` 体を攻撃したときの勝者。
+fn duel_without_spread(bonus: &str, attackers: usize, defenders: usize) -> Option<BattleSide> {
+    let rules = format!(
+        r#"{{ "rules": {{ "unit_speed": 500, "combat_spread_permille": 0, "defender_bonus": {bonus} }} }}"#
+    );
+    let mut w = load(Some(&rules), None);
+    war(&mut w, AAA, BBB);
+    let atk: Vec<UnitId> = (0..attackers).map(|_| spawn(&mut w, AAA, 3)).collect();
+    for _ in 0..defenders {
+        spawn(&mut w, BBB, 4);
+    }
+    for &a in &atk {
+        mv(&mut w, a, 5).unwrap();
+    }
+    for _ in 0..20_000 {
+        if let Some(&(_, winner)) = ended(&w.step()).first() {
+            return winner;
+        }
+    }
+    panic!("決着しない");
+}
+
+#[test]
+fn required_attack_strength_is_the_win_boundary_without_spread() {
+    use crate::combat::{attack_outlook, required_attack_strength, AttackOutlook};
+    // (defender_bonus, 勝てる最小に近い攻撃側の部隊数, 防御側の部隊数, 1 つ少ない攻撃側の部隊数, 防御側)。
+    // 兵力上限の部隊だけなので退却の閾値は両陣営とも初期兵力に比例し、勝敗は A > √b·D で決まる。
+    let cases = [
+        ("1.2", (11, 10), (12, 11)),  // √1.2 ≈ 1.0954: 1.1 は勝ち、1.0909 は負け
+        ("1.25", (9, 8), (10, 9)),    // √1.25 ≈ 1.1180: 1.125 は勝ち、1.111 は負け
+        ("1.5", (5, 4), (11, 9)),     // √1.5 ≈ 1.2247: 1.25 は勝ち、1.2222 は負け
+    ];
+    for (bonus, (wa, wd), (la, ld)) in cases {
+        let w = load(
+            Some(&format!(
+                r#"{{ "rules": {{ "unit_speed": 500, "combat_spread_permille": 0, "defender_bonus": {bonus} }} }}"#
+            )),
+            None,
+        );
+        let rules = &w.scenario().rules;
+        let full = |n: usize| rules.unit_max_strength().mul_int(n as i64);
+        // 関数の判定 (攻撃予測と AI が使う) と、実際の戦闘の結果が一致する。
+        assert!(full(wa) >= required_attack_strength(full(wd), rules), "bonus {bonus}");
+        assert_eq!(attack_outlook(full(wa), full(wd), rules), AttackOutlook::Favorable);
+        assert_eq!(duel_without_spread(bonus, wa, wd), Some(BattleSide::Attacker), "bonus {bonus} {wa}v{wd}");
+        assert!(full(la) < required_attack_strength(full(ld), rules), "bonus {bonus}");
+        assert_ne!(attack_outlook(full(la), full(ld), rules), AttackOutlook::Favorable);
+        assert_eq!(duel_without_spread(bonus, la, ld), Some(BattleSide::Defender), "bonus {bonus} {la}v{ld}");
+    }
+}
+
+#[test]
+fn required_attack_strength_is_sqrt_of_the_defender_bonus_and_monotonic() {
+    use crate::combat::required_attack_strength;
+    let w = load(Some(r#"{ "rules": { "defender_bonus": 1.5 } }"#), None);
+    let rules = &w.scenario().rules;
+    // 100 × √1.5 = 122.4744… → 切り上げで 122.475。
+    assert_eq!(required_attack_strength(Fixed::from_int(100), rules), Fixed::from_milli(122_475));
+    assert_eq!(required_attack_strength(Fixed::ZERO, rules), Fixed::ZERO);
+    assert_eq!(required_attack_strength(Fixed::from_int(-5), rules), Fixed::ZERO);
+    let mut prev = Fixed::ZERO;
+    for d in (0..5000).step_by(37) {
+        let need = required_attack_strength(Fixed::from_milli(d), rules);
+        assert!(need >= prev && need >= Fixed::from_milli(d));
+        prev = need;
+    }
+    // 補正 1 (補正なし) なら守備兵力そのもの。
+    let w = load(Some(r#"{ "rules": { "defender_bonus": 1 } }"#), None);
+    assert_eq!(required_attack_strength(Fixed::from_int(321), &w.scenario().rules), Fixed::from_int(321));
+}

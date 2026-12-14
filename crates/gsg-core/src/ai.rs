@@ -13,26 +13,28 @@
 //!   ユニットを動かす。編成と宣戦は最上位 Realm 自身の名義で行う。
 //!
 //! # 1 日の判断 (1 つの最上位 Realm)
-//! 0. **敵と戦線**: 敵 = 戦争中の最上位陣営のうち、陸地かユニットを持つもの (**滅んだ陣営は敵として
-//!    扱わない**。講和しないので戦争の記録は残るが、それで「戦争中」のまま止まらないように)。
+//! 0. **敵と戦線**: 敵 = 戦争中の最上位陣営のうち、脱落していないもの ([`World::is_realm_eliminated`]。
+//!    陸地 0 かつ部隊 0 の陣営は敵として扱わない。講和しないので戦争の記録は残るが、それで「戦争中」のまま止まらないように)。
 //!    戦線 = 自陣営の土地が敵の土地と陸路で接していること。戦線が無いときは平時と同じく、他陣営と
 //!    接する自陣営の土地を前線として集結・編成する。
 //! 1. **宣戦** (`rules.ai_declare_war` が有効なときだけ): 戦線が無く、陸路で隣接する戦争中でない
-//!    他の最上位陣営のうち `自陣営の総兵力 >= 相手の総兵力 × rules.ai_war_strength_ratio` (かつ自陣営の
+//!    他の最上位陣営のうち `自陣営の総兵力 >= required_attack_strength(相手の総兵力) × rules.ai_war_strength_ratio`
+//!    (必要兵力は戦闘の式から求める [`crate::required_attack_strength`]。かつ自陣営の
 //!    総兵力 > 0) のものがあれば、総兵力が最も小さい相手 (同じなら ID の小さい方) に `DeclareWar`。
 //!    この日の部隊運用は、宣戦した相手を敵として判断する (コマンドは宣戦を先に適用する)。講和はしない。
 //! 2. **編成**: 資源が `recruit_cost + rules.ai_reserve_stockpile` 以上で、自陣営の総兵力が目標
 //!    ([`army_goal`]: `min(max(前線 × 兵力上限 × 3, 自領土数 × 兵力上限), max(前線 × 兵力上限,
-//!    敵の総兵力 × ai_attack_ratio))`。戦線が無ければ敵の代わりに、宣戦できるとき隣接する最も弱い
-//!    陣営の総兵力 × `ai_war_strength_ratio`) 未満なら 1 日 1 部隊まで、編成できて (所有かつ支配、
+//!    必要兵力(敵の総兵力) × ai_attack_ratio))`。戦線が無ければ敵の代わりに、宣戦できるとき隣接する最も弱い
+//!    陣営の必要兵力 × `ai_war_strength_ratio`) 未満なら 1 日 1 部隊まで、編成できて (所有かつ支配、
 //!    `rules.recruit_in_occupied` なら占領地も) 安全 (その場と隣接地に敵ユニットがいない) な土地から、
 //!    前線への距離が最小の所 (同じなら ID の小さい方) で `RecruitUnit`。前線の無い陣営は編成しない。
 //! 3. **部隊運用**: 再判断が必要なユニット ([`unit_needs_orders`]) だけに行き先を割り当てる。
 //!    行き先の候補 (目標) と優先度 (段階 × 平均辺コストを距離に足す。小さいほど優先):
 //!    - 段階 0: 自陣営の土地での戦闘の防衛 (必要兵力 = 攻撃側の総兵力)
 //!    - 段階 1: 敵ユニットが隣接する手薄な前線の防衛 (必要兵力 = 隣接する敵の兵力 + そこへ向かう敵の兵力)、
-//!      進行中の攻撃戦闘への増援 (必要兵力 = 防御側の兵力 × `ai_attack_ratio`)、敵のいない隣接敵地の占領
-//!    - 段階 2: 敵のいる隣接敵地への攻撃 (必要兵力 = 防御側の兵力 × `ai_attack_ratio`。自陣営の総兵力で
+//!      進行中の攻撃戦闘への増援 (必要兵力 = `required_attack_strength`(防御側の兵力) × `ai_attack_ratio`)、敵のいない隣接敵地の占領
+//!    - 段階 2: 敵のいる隣接敵地への攻撃 (必要兵力 = `required_attack_strength`(防御側の兵力) ×
+//!      `ai_attack_ratio`。`ai_attack_ratio` は必要兵力に掛ける余裕の倍率。自陣営の総兵力で
 //!      まかなえるときだけ = 勝算のある攻撃)。勝算のある敵地にいる敵は段階 1 の脅威に数えない
 //!      (攻撃で抑える。防御に兵力を取られて攻め切れない膠着を防ぐ)。割り当てで必要兵力が集まらな
 //!      かった攻撃には突入せず、目標に隣接する自陣営の土地 (ID の最小。既に隣接していればその場) で待つ
@@ -69,6 +71,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use serde::{Deserialize, Serialize};
 
 use crate::adjacency::AdjacencyGraph;
+use crate::combat::required_attack_strength;
 use crate::command::SimCommand;
 use crate::fixed::Fixed;
 use crate::types::{BattleId, CommandError, ProvinceId, RealmId, Unit, UnitId, WorldEvent};
@@ -204,9 +207,10 @@ impl AiDay {
         self.side_units(world, side).map(|u| u.strength).sum()
     }
 
-    /// 陣営が陸地かユニットを持つか (持たない陣営は戦争中でも敵として扱わない)。
+    /// 陣営が脱落していないか (脱落した陣営は戦争中でも敵として扱わない)。判定は
+    /// [`World::is_realm_eliminated`] に一元化する (終局判定・GUI の敗北画面と同じ)。
     fn is_active(&self, world: &World, side: RealmId) -> bool {
-        self.side_provinces.contains_key(&side) || self.side_units(world, side).next().is_some()
+        !world.is_realm_eliminated(side)
     }
 }
 
@@ -508,7 +512,7 @@ pub(crate) fn decide_with(
     cmds
 }
 
-/// 宣戦の相手: 隣接する他の最上位陣営のうち、自陣営の総兵力が相手の総兵力 × 閾値以上のもので、
+/// 宣戦の相手: 隣接する他の最上位陣営のうち、自陣営の総兵力が相手の総兵力に対する必要兵力 × 閾値以上のもので、
 /// 総兵力が最も小さいもの (同じなら ID の小さい方)。
 fn choose_war_target(day: &AiDay, world: &World, realm: RealmId) -> Option<RealmId> {
     let neighbors = day.neighbor_sides.get(&realm)?;
@@ -516,7 +520,8 @@ fn choose_war_target(day: &AiDay, world: &World, realm: RealmId) -> Option<Realm
     if mine <= Fixed::ZERO {
         return None;
     }
-    let ratio = world.scenario.rules.ai_war_strength_ratio();
+    let rules = &world.scenario.rules;
+    let ratio = rules.ai_war_strength_ratio();
     neighbors
         .iter()
         .copied()
@@ -527,7 +532,7 @@ fn choose_war_target(day: &AiDay, world: &World, realm: RealmId) -> Option<Realm
                 && !world.at_war(realm, n)
         })
         .map(|n| (day.side_strength(world, n), n))
-        .filter(|&(theirs, _)| mine >= theirs * ratio)
+        .filter(|&(theirs, _)| mine >= required_attack_strength(theirs, rules) * ratio)
         .min()
         .map(|(_, n)| n)
 }
@@ -592,12 +597,13 @@ fn choose_recruit_site(
 /// 編成をやめる自陣営の総兵力 (モジュール説明の 2.)。`front_len` は前線の自陣営の土地の数、
 /// `own_len` は自陣営が支配する陸プロヴィンス数。
 ///
-/// - 戦線あり: `max(前線 × 兵力上限, 敵陣営の総兵力 × ai_attack_ratio)` (攻め切るのに要る兵力)。
+/// - 戦線あり: `max(前線 × 兵力上限, 必要兵力(敵陣営の総兵力) × ai_attack_ratio)` (攻め切るのに要る兵力)。
 /// - 戦線なし: `min(cap, max(前線 × 兵力上限, 相手 × 比))`。
 ///   `cap` は `max(前線 × 兵力上限 × AI_MAX_STRENGTH_PER_FRONT, 自領土数 × 兵力上限)`。
 ///   狭い海峡や細長い前線でも大国が領土規模に見合う兵力を貯めて宣戦できるようにし、
 ///   同時に平時の AI どうしが際限なく増やし続けないよう領土・前線で頭打ちにする。
-///   相手は宣戦できるとき隣接する最も弱い他陣営の総兵力 (比は `ai_war_strength_ratio`)、それ以外は 0。
+///   相手は宣戦できるとき隣接する最も弱い他陣営の総兵力に対する必要兵力 (倍率は `ai_war_strength_ratio`)、
+///   それ以外は 0。
 fn army_goal(ctx: &Ctx<'_>, front_len: usize, own_len: usize) -> Fixed {
     let (day, world) = (ctx.day, ctx.world);
     let rules = &world.scenario.rules;
@@ -605,7 +611,7 @@ fn army_goal(ctx: &Ctx<'_>, front_len: usize, own_len: usize) -> Fixed {
     let front = max_str.mul_int(front_len as i64);
     if ctx.has_front {
         let total: Fixed = ctx.enemies.iter().map(|&e| day.side_strength(world, e)).sum();
-        return front.max(total * rules.ai_attack_ratio());
+        return front.max(required_attack_strength(total, rules) * rules.ai_attack_ratio());
     }
     let opponent = if rules.ai_declare_war() {
         day.neighbor_sides
@@ -614,7 +620,7 @@ fn army_goal(ctx: &Ctx<'_>, front_len: usize, own_len: usize) -> Fixed {
             .flatten()
             .map(|&n| day.side_strength(world, n))
             .min()
-            .map_or(Fixed::ZERO, |s| s * rules.ai_war_strength_ratio())
+            .map_or(Fixed::ZERO, |s| required_attack_strength(s, rules) * rules.ai_war_strength_ratio())
     } else {
         Fixed::ZERO
     };
@@ -726,12 +732,12 @@ fn assign_targets(
                 .iter()
                 .any(|&a| world.unit(a).is_some_and(|u| day.top(u.owner) == side))
         {
-            let need = strength_of(&b.defenders) * attack_ratio;
+            let need = required_attack_strength(strength_of(&b.defenders), rules) * attack_ratio;
             add_target(&mut raw, b.province, TIER_ATTACK_BATTLE, need);
         }
     }
     let total: Fixed = day.side_strength(world, side);
-    // 隣接する敵地のうち、勝算のある (防御側の兵力 × 攻撃比 <= 自陣営の総兵力) 所。そこにいる敵は
+    // 隣接する敵地のうち、勝算のある (必要兵力(防御側の兵力) × 攻撃比 <= 自陣営の総兵力) 所。そこにいる敵は
     // 攻撃で抑えるので、隣の自陣営の土地への脅威に数えない (防御に兵力を取られて攻め切れなくならないように)。
     let defense_at = |a: ProvinceId| get(&enemy.at, a) + get(&enemy.next, a);
     let mut attack_candidates: BTreeSet<ProvinceId> = BTreeSet::new();
@@ -742,7 +748,8 @@ fn assign_targets(
             }
         }
     }
-    let winnable = |a: ProvinceId| defense_at(a) * attack_ratio <= total;
+    let attack_need = |defense: Fixed| required_attack_strength(defense, rules) * attack_ratio;
+    let winnable = |a: ProvinceId| attack_need(defense_at(a)) <= total;
     for &p in ctx.own_provinces() {
         let mut war_front = false;
         let mut foreign_border = false;
@@ -779,7 +786,7 @@ fn assign_targets(
         if defense <= Fixed::ZERO {
             add_target(&mut raw, a, TIER_CAPTURE_EMPTY, Fixed::ONE);
         } else if winnable(a) {
-            add_target(&mut raw, a, TIER_ATTACK, defense * attack_ratio);
+            add_target(&mut raw, a, TIER_ATTACK, attack_need(defense));
         }
     }
     if raw.is_empty() {

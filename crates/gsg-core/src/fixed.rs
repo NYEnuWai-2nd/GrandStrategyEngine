@@ -120,6 +120,17 @@ impl Fixed {
         saturate_i128(i128::from(self.0) / i128::from(n))
     }
 
+    /// 平方根 (M4a Step 7)。負数は `None`。結果は真値以下で最大の raw (切り捨て)。
+    /// 整数の二分法だけで求め、浮動小数を使わない。
+    pub fn checked_sqrt(self) -> Option<Fixed> {
+        if self.0 < 0 {
+            return None;
+        }
+        // sqrt(raw / 1000) × 1000 = sqrt(raw × 1000)。
+        let n = (self.0 as u128) * (Self::SCALE as u128);
+        Some(Fixed(isqrt_u128(n) as i64))
+    }
+
     /// 絶対値。**飽和**: `Fixed::MIN.abs() == Fixed::MAX`。
     #[inline]
     pub const fn abs(self) -> Fixed {
@@ -349,6 +360,34 @@ impl<'de> Deserialize<'de> for Fixed {
         }
 
         deserializer.deserialize_any(FixedVisitor)
+    }
+}
+
+/// `floor(sqrt(n))` (整数の二分法。浮動小数を使わない)。
+pub(crate) fn isqrt_u128(n: u128) -> u128 {
+    if n < 2 {
+        return n;
+    }
+    // 2^64 の平方は u128 を超えるので、上限は 2^64 - 1。
+    let (mut lo, mut hi) = (1u128, (u64::MAX as u128).min(n));
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if mid.checked_mul(mid).is_some_and(|sq| sq <= n) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+/// `ceil(sqrt(n))`。
+pub(crate) fn isqrt_ceil_u128(n: u128) -> u128 {
+    let r = isqrt_u128(n);
+    if r * r == n {
+        r
+    } else {
+        r + 1
     }
 }
 
@@ -726,4 +765,23 @@ mod tests {
 
     const GOLDEN_ACC_RAW: i64 = 701;
     const GOLDEN_FOLD: u64 = 3_300_574_136_830_034_553;
+
+    #[test]
+    fn sqrt_is_exact_floor_without_floats() {
+        assert_eq!(Fixed::from_int(4).checked_sqrt(), Some(Fixed::from_int(2)));
+        assert_eq!(Fixed::from_milli(1500).checked_sqrt(), Some(Fixed::from_milli(1224)));
+        assert_eq!(Fixed::from_milli(2300).checked_sqrt(), Some(Fixed::from_milli(1516)));
+        assert_eq!(Fixed::ZERO.checked_sqrt(), Some(Fixed::ZERO));
+        assert_eq!(Fixed::from_milli(-1).checked_sqrt(), None);
+        assert!(Fixed::MAX.checked_sqrt().is_some());
+        for n in 0u128..2000 {
+            let c = isqrt_ceil_u128(n);
+            assert!(c * c >= n && (c == 0 || (c - 1) * (c - 1) < n), "{n}");
+        }
+        for n in [0u128, 1, 2, 3, 4, 15, 16, 17, 1 << 40, (1 << 64) - 1, u128::MAX] {
+            let r = isqrt_u128(n);
+            assert!(r * r <= n, "{n}");
+            assert!((r + 1).checked_mul(r + 1).is_none_or(|sq| sq > n), "{n}");
+        }
+    }
 }

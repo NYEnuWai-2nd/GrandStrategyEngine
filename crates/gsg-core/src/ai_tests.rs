@@ -480,14 +480,17 @@ fn ai_declares_war_only_when_enabled_and_strong_enough_on_the_weakest_neighbor()
     };
     // 無効 (既定) なら宣戦しない。
     assert_eq!(declared(&setup("", 0, 1)), None);
-    // 200 >= 100 × 1.5: 総兵力の小さい方 (AAA 0) を選ぶ。同じ兵力なら ID の小さい方。
+    // 200 >= 必要兵力(100) 111.8 × 1.35: 総兵力の小さい方 (AAA 0) を選ぶ。同じ兵力なら ID の小さい方。
     let on = r#""ai_declare_war": true"#;
     assert_eq!(declared(&setup(on, 0, 1)), Some(SimCommand::DeclareWar { a: BBB, b: AAA }));
     assert_eq!(declared(&setup(on, 1, 0)), Some(SimCommand::DeclareWar { a: BBB, b: CCC }));
     assert_eq!(declared(&setup(on, 1, 1)), Some(SimCommand::DeclareWar { a: BBB, b: AAA }));
-    // 200 < 200 × 1.5 なので宣戦しない。閾値を下げれば宣戦する。
+    // 200 < 必要兵力(200) 223.6 × 1.35 なので宣戦しない。同じ兵力では倍率 1 でも宣戦しない
+    // (防御側の補正の分だけ必要兵力が大きい)。倍率を 0.85 まで下げれば宣戦する (223.6 × 0.85 <= 200)。
     assert_eq!(declared(&setup(on, 2, 2)), None);
-    let low = r#""ai_declare_war": true, "ai_war_strength_ratio": 1"#;
+    let even = r#""ai_declare_war": true, "ai_war_strength_ratio": 1"#;
+    assert_eq!(declared(&setup(even, 2, 2)), None);
+    let low = r#""ai_declare_war": true, "ai_war_strength_ratio": "0.85""#;
     assert_eq!(declared(&setup(low, 2, 2)), Some(SimCommand::DeclareWar { a: BBB, b: AAA }));
     // 戦線 (敵と接する土地) があれば新たに宣戦しない (総力戦: 講和もしない)。
     let mut at_war = setup(on, 0, 0);
@@ -580,18 +583,18 @@ fn ai_stops_recruiting_once_its_army_meets_the_goal() {
     assert_eq!(recruits(&w), 1);
     spawn(&mut w, AAA, 1);
     assert_eq!(recruits(&w), 0, "100 >= 100");
-    // 宣戦できるなら最も弱い隣国 × 1.5 まで (ただし前線 × 兵力上限 × 3 で頭打ち)。
+    // 宣戦できるなら最も弱い隣国の必要兵力 × 1.35 まで (ただし前線 × 兵力上限 × 3 で頭打ち)。
     let mut w = strip_with(&format!(r#"{rules}, "ai_declare_war": true"#), None);
     spawn(&mut w, AAA, 1);
     spawn(&mut w, BBB, 5);
-    assert_eq!(recruits(&w), 1, "100 < 100 × 1.5");
+    assert_eq!(recruits(&w), 1, "100 < 111.8 × 1.35");
     for _ in 0..3 {
         spawn(&mut w, BBB, 5);
     }
     spawn(&mut w, AAA, 1);
     spawn(&mut w, AAA, 1);
-    assert_eq!(recruits(&w), 0, "300 >= min(300, 400 × 1.5)");
-    // 戦時: 目標 = max(前線 × 兵力上限, 敵の総兵力 × ai_attack_ratio 1.2) = 480。
+    assert_eq!(recruits(&w), 0, "300 >= min(300, 447.2 × 1.35)");
+    // 戦時: 目標 = max(前線 × 兵力上限, 必要兵力(敵の総兵力 400) 447.2 × ai_attack_ratio 1.1) = 491.9。
     let mut w = strip_with(rules, None);
     war(&mut w, AAA, BBB);
     for _ in 0..4 {
@@ -600,9 +603,9 @@ fn ai_stops_recruiting_once_its_army_meets_the_goal() {
     for _ in 0..4 {
         spawn(&mut w, AAA, 1);
     }
-    assert_eq!(recruits(&w), 1, "400 < 480");
+    assert_eq!(recruits(&w), 1, "400 < 491.9");
     spawn(&mut w, AAA, 1);
-    assert_eq!(recruits(&w), 0, "500 >= 480");
+    assert_eq!(recruits(&w), 0, "500 >= 491.9");
     // 他陣営と接していない (前線が無い) 陣営は編成しない。
     let mut w = strip_with(rules, None);
     for prov in 4..=8 {

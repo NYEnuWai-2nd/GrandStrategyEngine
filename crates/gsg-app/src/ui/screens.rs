@@ -276,7 +276,7 @@ pub enum EndAction {
 pub fn reason_text(reason: MatchEndReason) -> &'static str {
     match reason {
         MatchEndReason::LandControl => "支配率が勝利条件に達しました",
-        MatchEndReason::Elimination => "他の陣営がすべての領土を失いました",
+        MatchEndReason::Elimination => "他の陣営がすべて脱落しました",
         MatchEndReason::TimeLimit => "期限に達しました",
     }
 }

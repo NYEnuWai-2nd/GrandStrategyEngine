@@ -300,7 +300,7 @@ fn event_note(world: &World, e: &gsg_core::WorldEvent, mode: UiMode) -> Option<S
         WorldEvent::MatchEnded { winner, reason } => {
             let why = match reason {
                 MatchEndReason::LandControl => "支配率が勝利条件に達しました",
-                MatchEndReason::Elimination => "他の陣営がすべての領土を失いました",
+                MatchEndReason::Elimination => "他の陣営がすべて脱落しました",
                 MatchEndReason::TimeLimit => "期限に達しました",
             };
             match winner {
@@ -310,6 +310,9 @@ fn event_note(world: &World, e: &gsg_core::WorldEvent, mode: UiMode) -> Option<S
         }
         WorldEvent::WarDeclared { a, b } => {
             format!("{}と{}が戦争状態に入りました", realm(a), realm(b))
+        }
+        WorldEvent::RealmEliminated { realm: r } => {
+            format!("{}はすべての領土と部隊を失い、脱落しました", realm(r))
         }
         WorldEvent::RealmAiChanged { realm: r, enabled } => {
             let state = if enabled { "AI が担当するようになりました" } else { "AI の担当から外れました" };
@@ -1038,10 +1041,14 @@ impl GsgApp {
         if enemy_strength <= Fixed::ZERO {
             return None;
         }
+        // 必要兵力と見通しはコアの関数 (AI の局地攻撃の割り当てと同じ式) で求める。
+        let rules = &self.world.scenario().rules;
         Some(hud::AttackPreview {
             own_strength,
             enemy_strength,
-            defender_bonus: self.world.scenario().rules.defender_bonus(),
+            required: gsg_core::required_attack_strength(enemy_strength, rules),
+            outlook: gsg_core::attack_outlook(own_strength, enemy_strength, rules),
+            defender_bonus: rules.defender_bonus(),
         })
     }
 

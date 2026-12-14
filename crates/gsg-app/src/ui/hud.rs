@@ -1203,30 +1203,33 @@ fn unit_display_name(world: &World, id: UnitId, mode: UiMode) -> String {
     }
 }
 
+/// 攻撃予測 (選択中の自軍で敵のいる土地を攻めたときの見通し)。`required` と `outlook` はコアの
+/// [`gsg_core::required_attack_strength`] / [`gsg_core::attack_outlook`] の結果 (AI と同じ式)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttackPreview {
     pub own_strength: Fixed,
     pub enemy_strength: Fixed,
+    /// 攻め勝つのに要る兵力 (乱数の振れ幅を 0 とみなしたとき)。
+    pub required: Fixed,
+    pub outlook: gsg_core::AttackOutlook,
     pub defender_bonus: Fixed,
 }
 
 fn paint_attack_preview(ui: &mut egui::Ui, preview: AttackPreview) {
-    let effective_def = preview.enemy_strength * preview.defender_bonus;
+    use gsg_core::AttackOutlook;
     let pct = ((preview.defender_bonus.raw() - Fixed::ONE.raw()) * 100 / Fixed::SCALE).max(0);
-    let (verdict, color) = if preview.own_strength >= effective_def {
-        ("有利", theme::POSITIVE)
-    } else if preview.own_strength * Fixed::from_milli(1200) >= effective_def {
-        ("拮抗", theme::TEXT_PRIMARY)
-    } else {
-        ("不利", theme::DANGER)
+    let (verdict, color) = match preview.outlook {
+        AttackOutlook::Favorable => ("有利", theme::POSITIVE),
+        AttackOutlook::Close => ("拮抗", theme::TEXT_PRIMARY),
+        AttackOutlook::Unfavorable => ("不利", theme::DANGER),
     };
     ui.separator();
     ui.label(RichText::new(format!("攻撃見通し: {verdict}")).strong().color(color));
     ui.label(
         RichText::new(format!(
-            "自軍選択 {} vs 敵実効 {} (兵力 {} / 防御 +{pct}%)",
+            "自軍選択 {} / 必要兵力 {} (敵兵力 {} / 防御 +{pct}%)",
             format_fixed1(preview.own_strength),
-            format_fixed1(effective_def),
+            format_fixed1(preview.required),
             format_fixed1(preview.enemy_strength),
         ))
         .font(theme::small())

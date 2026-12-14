@@ -235,6 +235,12 @@ Step 6（`76890e9`）の試遊で見つかった不足のうち、敗北画面�
 - 勝率（報告事項）: `assets/prototype/` の AI 同士 31 シードの勝者・終局理由・決着日数を `b578d05` 時点（シード 1〜30 で九州連合 13・中日本同盟 8・東日本連邦 5・西日本連合 4、土地支配 29・時間切れ 1）と並べて報告する。M4c-1 が先に入っていればそれを使う。偏りは DoD にしない（改訂 2.1 で確定）。
 - AI を使わない `assets/` の `data_hash` と挙動が変わらないこと。継続軌跡テストが通ること。
 
+### 実装結果（2026-12-14）
+- `required_attack_strength` は `combat.rs` にあり、`ceil(√(D² × defender_bonus))` を `Fixed` の整数平方根（二分法）で求める。GUI の攻撃予測と AI は同じ関数と `attack_outlook`（有利 = 必要兵力以上、拮抗 = 必要兵力の 1/1.2 以上）を使う。振れ幅 0 のルールで `defender_bonus` 1.2・1.25・1.5 の境界の前後（例: 1.5 で 5 対 4 は勝ち、11 対 9 は負け）が実際の戦闘と一致することを `combat_tests.rs` で確かめた。
+- 既定値の見直し: `ai_war_strength_ratio` の既定値を 1.5 から 1.35、`ai_attack_ratio` の既定値を 1.2 から 1.1 にした（既定の `defender_bonus` 1.25 で必要兵力は守備兵力の約 1.118 倍なので、旧来の比をこの値で割って丸めた）。`assets/prototype/` は `ai_war_strength_ratio` 1.15 → 1.0、`ai_attack_ratio` 1.55 → 1.27 にした（`defender_bonus` 1.5 で必要兵力は約 1.225 倍。宣戦は必要兵力ちょうど以上、局地攻撃は必要兵力の 1.27 倍）。
+- 脱落は `World::is_realm_eliminated` に一元化し、日次処理の補充の後・勝敗判定の前に `RealmEliminated` を出す。印は `World::eliminated_realms`（`STATE_HASH_VERSION` 6、`SAVE_FORMAT_VERSION` 4）。ロード時点で脱落している陣営には印だけを付ける。`gsg-app` の敗北画面はこの印（= イベントと同じ時点）で出る。
+- 勝率（31 シード、`gsg-cli observe --seeds 0..30`）: `b578d05` 相当は CJP 8・EJP 6・KYU 13・WJP 4、土地支配 30・時間切れ 1、決着日数の中央値 260。Step 7 の後は CJP 4・EJP 4・KYU 17・WJP 6、土地支配 31、中央値 255。詳細と他の倍率の比較は実装報告に書く。
+
 ---
 
 ## Definition of Done（M4a 全体）

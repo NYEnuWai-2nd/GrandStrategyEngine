@@ -46,6 +46,7 @@ pub use clock::{
     DEFAULT_START_DAY, DEFAULT_START_HOUR, DEFAULT_START_MONTH, DEFAULT_START_YEAR,
     MAX_ADVANCE_TICKS, MAX_MONTHS,
 };
+pub use combat::{attack_outlook, required_attack_strength, AttackOutlook};
 pub use command::{CommandResult, SimCommand};
 pub use console_parser::{
     autocomplete_candidates, help_text, parse_console_line, ConsoleAction, Query,

@@ -21,8 +21,8 @@
     "victory_land_ratio": 0.76,
     "max_days": 720,
     "ai_declare_war": true,
-    "ai_war_strength_ratio": 1.15,
-    "ai_attack_ratio": 1.55,
+    "ai_war_strength_ratio": 1.0,
+    "ai_attack_ratio": 1.27,
     "ai_reserve_stockpile": 15
   }
 }

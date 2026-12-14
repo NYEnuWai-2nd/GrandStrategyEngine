@@ -203,7 +203,12 @@ impl GsgApp {
 
     // ---- 終局 ----
 
-    /// プレイヤー陣営が領土も部隊もすべて失ったか (勝利条件が有効なシナリオのみ)。
+    /// プレイヤー陣営が脱落したか (勝利条件が有効なシナリオのみ)。
+    ///
+    /// 脱落の判定 (陸地 0 かつ部隊 0) はコアの `World::is_realm_eliminated` に一元化されており、
+    /// コアは日次処理で初めて満たした陣営に `RealmEliminated` を出して印を残す。ここではその印
+    /// (`World::eliminated_realms`。`WorldSave` にも入る) を見るので、敗北画面はイベントと同じ時点
+    /// (その日の日次処理) で出て、ロード後も同じ判定になる。
     pub(crate) fn is_player_eliminated(&self) -> bool {
         let Some(p) = self.player else {
             return false;
@@ -211,11 +216,7 @@ impl GsgApp {
         if self.phase != Phase::Playing || self.world.scenario().rules.victory_land_ratio.is_none() {
             return false;
         }
-        let land = self.world.side_land_counts().get(usize::from(p.0)).copied().unwrap_or(0);
-        if land > 0 {
-            return false;
-        }
-        !self.world.units().iter().any(|u| self.world.same_top_realm(p, u.owner))
+        self.world.eliminated_realms().contains(&self.world.top_realm(p))
     }
 
     pub(crate) fn check_match_end(&mut self) {
@@ -519,10 +520,17 @@ impl GsgApp {
                 WorldEvent::MatchEnded { .. } => (LogKind::Success, false, false),
                 WorldEvent::WarDeclared { .. } => (LogKind::Error, true, false),
                 WorldEvent::AiCommandFailed { .. } => (LogKind::Error, false, false),
+                WorldEvent::RealmEliminated { .. } => (LogKind::Error, true, false),
                 _ => continue,
             };
             if let Some(text) = event_note(&self.world, e, UiMode::Developer) {
                 self.console.push(kind, text);
+            }
+            // プレイヤー陣営の脱落は敗北画面と専用の通知 (check_match_end) で伝える。
+            if let WorldEvent::RealmEliminated { realm } = *e {
+                if self.is_player_side(realm) {
+                    continue;
+                }
             }
             let relevant = self.event_relevant(e);
             if is_unit && !relevant {

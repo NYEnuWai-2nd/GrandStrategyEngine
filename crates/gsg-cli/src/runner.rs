@@ -272,6 +272,7 @@ fn event_kind_name(event: &WorldEvent) -> Option<&'static str> {
         WorldEvent::MatchEnded { .. } => Some("MatchEnded"),
         WorldEvent::RealmAiChanged { .. } => Some("RealmAiChanged"),
         WorldEvent::AiCommandFailed { .. } => Some("AiCommandFailed"),
+        WorldEvent::RealmEliminated { .. } => Some("RealmEliminated"),
     }
 }
 

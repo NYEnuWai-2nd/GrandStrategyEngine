@@ -13,12 +13,19 @@
 //!    `base_daily_income + province_daily_income × 支配数` を得る。`max_stockpile` で頭打ち。
 //!    陸地を 1 つも支配していない Realm は基本収入も得ない (滅亡扱い)。
 //! 2. **補充**: 兵力の回復 (`recover_units`)。費用があれば所有国の資源から払う。
-//! 3. **勝敗判定** (未決着のときだけ): 最上位陣営ごとの陸地の支配率 ([`World::side_land_ratio`])
-//!    → 全滅 → `max_days` の順に判定する。決着したら `MatchEnded` を出して [`World::match_outcome`]
+//! 3. **脱落** (M4a Step 7): 脱落 = 陣営 (最上位 Realm) が陸地を 1 つも支配せず、陣営のユニットも
+//!    1 つもないこと ([`World::is_realm_eliminated`]。判定はこの 1 か所に置き、AI・終局判定・GUI が使う)。
+//!    初めて満たした陣営について [`WorldEvent::RealmEliminated`] を 1 回だけ出し、印を
+//!    [`World::eliminated_realms`] に残す (`state_hash` と `WorldSave` の対象)。開発者コマンドなどで
+//!    陸地か部隊が戻った陣営は印を外す (イベントは出さない)。最上位でなくなった Realm の印も外す。
+//! 4. **勝敗判定** (未決着のときだけ): 最上位陣営ごとの陸地の支配率 ([`World::side_land_ratio`])
+//!    → 脱落していない陣営が 1 つだけ → `max_days` の順に判定する。決着したら `MatchEnded` を出して [`World::match_outcome`]
 //!    に記録し、以後は判定しない (シミュレーションは止めない)。
-//! 4. **NPC AI** (未決着のときだけ。M4a Step 4、[`crate::ai`])。
+//! 5. **NPC AI** (未決着のときだけ。M4a Step 4、[`crate::ai`])。
 //!
 //! 陸プロヴィンスは `ProvinceKind::Land` (`ProvinceId(0)` と通行不可は数えない)。支配は `controller`。
+
+use std::collections::BTreeSet;
 
 use crate::fixed::Fixed;
 use crate::types::{
@@ -95,6 +102,28 @@ impl World {
             }
         }
         counts
+    }
+
+    /// 脱落の判定 (M4a Step 7。モジュール説明の 3.): `realm` の最上位 Realm の陣営が陸地 (`Land`) を
+    /// 1 つも支配せず、陣営のユニット (所有者の最上位がその陣営) も 1 つもない。無所属 (ID 0) と
+    /// 存在しない Realm は `false`。AI の敵の判定・終局の `Elimination`・GUI の敗北画面がこの関数を使う。
+    pub fn is_realm_eliminated(&self, realm: RealmId) -> bool {
+        let side = self.top_realm(realm);
+        if side.0 == 0 || self.realm(side).is_none() {
+            return false;
+        }
+        let tops = self.top_realm_table();
+        let has_land = self.provinces.iter().any(|p| {
+            p.id.0 != 0
+                && p.kind == ProvinceKind::Land
+                && p.controller.is_some_and(|c| Self::top_of(&tops, c) == side)
+        });
+        !has_land && !self.units.iter().any(|u| Self::top_of(&tops, u.owner) == side)
+    }
+
+    /// `RealmEliminated` を出し済みの陣営 (動的状態。`RealmId` 昇順)。
+    pub fn eliminated_realms(&self) -> &BTreeSet<RealmId> {
+        &self.eliminated_realms
     }
 
     /// 陣営 (`side` の最上位 Realm) の陸地の支配率 = 支配数 ÷ 全陸プロヴィンス数 (`Fixed`、切り捨て)。
@@ -188,14 +217,24 @@ impl World {
             })
             .collect();
         self.match_outcome = None;
+        // 開始時点で脱落している陣営 (陸地も部隊もないデータ) には印だけ付け、イベントは出さない。
+        self.eliminated_realms = BTreeSet::new();
+        let start: BTreeSet<RealmId> = self
+            .realms
+            .iter()
+            .filter(|r| r.id.0 != 0 && r.parent.is_none() && self.is_realm_eliminated(r.id))
+            .map(|r| r.id)
+            .collect();
+        self.eliminated_realms = start;
     }
 
     // ---- 日次処理 ----
 
-    /// 1 日ぶんの日次処理: 収入 → 補充 → 勝敗判定 → NPC AI (モジュール説明と [`crate::ai`] を参照)。
+    /// 1 日ぶんの日次処理: 収入 → 補充 → 脱落 → 勝敗判定 → NPC AI (モジュール説明と [`crate::ai`] を参照)。
     pub(crate) fn run_daily(&mut self, events: &mut Vec<WorldEvent>) {
         self.collect_income();
         self.recover_units(1);
+        self.update_eliminations(events);
         self.check_victory(events);
         self.run_ai(events);
     }
@@ -221,6 +260,26 @@ impl World {
             let delta = next - self.stockpile(realm);
             self.add_stockpile(realm, delta);
         }
+    }
+
+    /// 脱落の印を更新する (モジュール説明の 3.)。最上位陣営を `RealmId` 昇順に見る。
+    fn update_eliminations(&mut self, events: &mut Vec<WorldEvent>) {
+        let tops: Vec<RealmId> = self
+            .realms
+            .iter()
+            .filter(|r| r.id.0 != 0 && r.parent.is_none())
+            .map(|r| r.id)
+            .collect();
+        let mut marks = BTreeSet::new();
+        for side in tops {
+            if self.is_realm_eliminated(side) {
+                if !self.eliminated_realms.contains(&side) {
+                    events.push(WorldEvent::RealmEliminated { realm: side });
+                }
+                marks.insert(side);
+            }
+        }
+        self.eliminated_realms = marks;
     }
 
     /// 勝敗判定 (未決着かつ `victory_land_ratio` があるときだけ)。
@@ -257,9 +316,13 @@ impl World {
             }
         }
         if decided.is_none() {
-            let with_land: Vec<RealmId> =
-                sides.iter().copied().filter(|&r| count_of(r) > 0).collect();
-            if let [only] = with_land.as_slice() {
+            // 脱落していない陣営が 1 つだけ残った (脱落の定義は is_realm_eliminated に一元化)。
+            let alive: Vec<RealmId> = sides
+                .iter()
+                .copied()
+                .filter(|&r| !self.is_realm_eliminated(r))
+                .collect();
+            if let [only] = alive.as_slice() {
                 decided = Some((Some(*only), MatchEndReason::Elimination));
             }
         }

@@ -4,7 +4,7 @@
 //! **動的状態だけ** を保存する: `tick`・PRNG の内部状態・`states[].owner`・`provinces[].controller`・
 //! `realms[].parent`・ユニット (兵力・移動を含む)・`next_unit_id`・戦争・戦闘・`next_battle_id`・
 //! 各 Realm の資源 (`realms[].stockpile`)・決着 (`match_outcome`。v2 で追加)・AI 担当 (`ai_realms`)・
-//! AI の目標の記憶 (`ai_orders`。v3 で追加)。
+//! AI の目標の記憶 (`ai_orders`。v3 で追加)・脱落の印 (`eliminated_realms`。v4 で追加)。
 //! マップ・画素・名前・色・ルールなどの静的データは含めず、ロード先の `World` (同じアセットから
 //! 読み込んだもの) のものを使う。アセットが同じであることは `data_hash` で照合する
 //! (`World::data_hash` は所有・占領・宗主も含みプレイ中に変わるので、ロード時に控えた
@@ -20,8 +20,8 @@
 //!
 //! ```json
 //! {
-//!   "save_format_version": 3,
-//!   "state_hash_version": 5,
+//!   "save_format_version": 4,
+//!   "state_hash_version": 6,
 //!   "data_hash": "0x1234abcd5678ef90",
 //!   "expected_state_hash": "0x0fedcba987654321",
 //!   "tick": 60,
@@ -37,7 +37,8 @@
 //!   "next_battle_id": 2,
 //!   "match_outcome": null,
 //!   "ai_realms": [2, 3],
-//!   "ai_orders": [{ "unit": 4, "target": 27, "attack": true, "battle": null }]
+//!   "ai_orders": [{ "unit": 4, "target": 27, "attack": true, "battle": null }],
+//!   "eliminated_realms": [4]
 //! }
 //! ```
 //!
@@ -47,6 +48,7 @@
 //! ```text
 //! v1 → v2 (M4a Step 3): realms[].stockpile と match_outcome を追加
 //! v2 → v3 (M4a Step 4): ai_realms と ai_orders を追加
+//! v3 → v4 (M4a Step 7): eliminated_realms を追加
 //! ```
 
 use std::collections::BTreeSet;
@@ -67,8 +69,8 @@ use crate::world::World;
 
 /// 現行のセーブ形式。
 /// v1: M4a Step 1。v2: M4a Step 3 (`realms[].stockpile` と `match_outcome`)。
-/// v3: M4a Step 4 (`ai_realms` と `ai_orders`)。
-pub const SAVE_FORMAT_VERSION: u32 = 3;
+/// v3: M4a Step 4 (`ai_realms` と `ai_orders`)。v4: M4a Step 7 (`eliminated_realms`)。
+pub const SAVE_FORMAT_VERSION: u32 = 4;
 
 /// `[u64; 4]` (PRNG の状態語) を `"0x..."` 文字列 4 個の配列で (de)serialize する serde 補助。
 mod hex_u64_array4 {
@@ -208,6 +210,8 @@ pub struct WorldSave {
     pub ai_realms: Vec<RealmId>,
     /// AI の目標の記憶 (`unit` 昇順)。
     pub ai_orders: Vec<SavedAiOrder>,
+    /// `RealmEliminated` を出し済みの陣営 (ID 昇順)。
+    pub eliminated_realms: Vec<RealmId>,
 }
 
 /// [`World::apply_save`] の失敗。どの失敗でも `World` は変更されない。
@@ -327,6 +331,7 @@ impl World {
                     battle: o.battle,
                 })
                 .collect(),
+            eliminated_realms: self.eliminated_realms.iter().copied().collect(),
         }
     }
 
@@ -543,6 +548,21 @@ impl World {
                 },
             );
         }
+        // 脱落の印。開発者コマンドで陸地を戻した直後 (次の日次処理で外れる前) にも保存できるので、
+        // 印の陣営が今も脱落しているかは問わない (ID の妥当性と昇順だけ検査する)。
+        let mut eliminated = BTreeSet::new();
+        for (i, &r) in save.eliminated_realms.iter().enumerate() {
+            if r.0 == 0 || !realm_ok(r) {
+                return invalid(format!("eliminated_realms[{i}] {r} は不正な Realm です"));
+            }
+            if eliminated.last().is_some_and(|&prev| prev >= r) {
+                return invalid(format!(
+                    "eliminated_realms[{i}] {r} が昇順でない (または重複している) です"
+                ));
+            }
+            eliminated.insert(r);
+        }
+        self.eliminated_realms = eliminated;
         Ok(())
     }
 

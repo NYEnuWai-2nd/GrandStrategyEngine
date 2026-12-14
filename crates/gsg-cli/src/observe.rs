@@ -273,6 +273,12 @@ fn run_game(mut world: World, seed: u64, max_days: u64) -> Result<GameReport, St
                 WorldEvent::BattleStarted { .. } => battles += 1,
                 WorldEvent::UnitRecruited { .. } => recruited += 1,
                 WorldEvent::AiCommandFailed { .. } => failed += 1,
+                // 脱落はコアの判定 (World::is_realm_eliminated) が日次処理で 1 回だけ出すイベントで数える。
+                WorldEvent::RealmEliminated { realm } => {
+                    if let Some(t) = trackers.iter_mut().find(|t| t.realm == *realm) {
+                        t.eliminated_day.get_or_insert(day);
+                    }
+                }
                 _ => {}
             }
         }
@@ -280,9 +286,6 @@ fn run_game(mut world: World, seed: u64, max_days: u64) -> Result<GameReport, St
         if new_day {
             sample_provinces(&world, &mut trackers);
             for t in &mut trackers {
-                if t.eliminated_day.is_none() && is_eliminated(&world, t.realm) {
-                    t.eliminated_day = Some(day);
-                }
                 if resources {
                     let s = world.stockpile(t.realm);
                     if s < Fixed::ONE {
@@ -338,16 +341,6 @@ fn sample_provinces(world: &World, trackers: &mut [Tracker]) {
         let n = counts.get(usize::from(t.realm.0)).copied().unwrap_or(0);
         t.max_provinces = t.max_provinces.max(n);
     }
-}
-
-/// 脱落 (陸地 0 かつ部隊 0。陣営 = 最上位 Realm が同じ Realm の合計)。
-fn is_eliminated(world: &World, realm: RealmId) -> bool {
-    let land = world
-        .side_land_counts()
-        .get(usize::from(realm.0))
-        .copied()
-        .unwrap_or(0);
-    land == 0 && !world.units().iter().any(|u| world.top_realm(u.owner) == realm)
 }
 
 fn percentile(sorted: &[u64], num: usize, den: usize) -> u64 {

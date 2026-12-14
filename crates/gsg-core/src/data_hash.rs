@@ -359,7 +359,8 @@ pub(crate) fn compute(world: &World) -> u64 {
 /// 決着 `match_outcome` (有無・勝者 (有無と ID)・理由・tick) を追記。
 /// v5 (M4a Step 4): v4 に続けて、AI 担当の Realm `ai_realms` (昇順の ID 列) と AI の目標の記憶
 /// `ai_orders` (`UnitId` 昇順に unit・target・attack・battle (有無と ID)) を追記。
-pub const STATE_HASH_VERSION: u32 = 5;
+/// v6 (M4a Step 7): v5 に続けて、`RealmEliminated` を出し済みの陣営 `eliminated_realms` (昇順の ID 列) を追記。
+pub const STATE_HASH_VERSION: u32 = 6;
 
 fn opt_id(h: &mut Fnv1a, id: Option<u16>) {
     match id {
@@ -479,6 +480,12 @@ pub(crate) fn compute_state(world: &World) -> u64 {
             }
             None => h.u8(0),
         }
+    }
+
+    // v6: 脱落の印。
+    h.u64(world.eliminated_realms().len() as u64);
+    for r in world.eliminated_realms() {
+        h.u16(r.0);
     }
 
     h.0

@@ -111,6 +111,9 @@ pub struct World {
     /// M4a Step 4: AI がユニットに出した移動命令の目標の記憶 (動的状態。目標が無効になったかの判定用)。
     /// `state_hash` と `WorldSave` の対象。
     pub(crate) ai_orders: BTreeMap<UnitId, AiOrder>,
+    /// M4a Step 7: `RealmEliminated` を出し済みの最上位陣営 (動的状態。イベントを 1 回だけにする印)。
+    /// `state_hash` と `WorldSave` の対象。
+    pub(crate) eliminated_realms: BTreeSet<RealmId>,
     /// ロード直後 (アセットそのもの) の `data_hash`。`None` = ローダーを通していない World。
     /// `data_hash` は所有・占領・宗主も対象にするのでプレイ中に変わる。セーブの照合にはこちらを使う。
     pub(crate) asset_data_hash: Option<u64>,
@@ -172,6 +175,7 @@ impl World {
             initial_ai: vec![false],
             ai_realms: BTreeSet::new(),
             ai_orders: BTreeMap::new(),
+            eliminated_realms: BTreeSet::new(),
             asset_data_hash: None,
         }
     }
@@ -275,11 +279,12 @@ impl World {
 
     /// 動的状態ハッシュ (FNV-1a 64bit)。毎 tick 変わりうる状態だけを対象にする。
     ///
-    /// 対象 ([`STATE_HASH_VERSION`](crate::STATE_HASH_VERSION) = 5): `clock.tick` / `rng.state()` /
+    /// 対象 ([`STATE_HASH_VERSION`](crate::STATE_HASH_VERSION) = 6): `clock.tick` / `rng.state()` /
     /// `states[].owner` / `provinces[].controller` (`None` を区別) / `realms[].parent` /
     /// `units` (ID 昇順に id・owner・location・movement の有無・path・progress) /
     /// `next_unit_id` / `wars` (昇順) / 各ユニットの `strength` / `battles` / `next_battle_id` /
-    /// 各 Realm の資源 (`stockpile`) / 決着 (`match_outcome`) / AI 担当 (`ai_realms`) と AI の目標 (`ai_orders`)。
+    /// 各 Realm の資源 (`stockpile`) / 決着 (`match_outcome`) / AI 担当 (`ai_realms`) と AI の目標 (`ai_orders`) /
+    /// 脱落の印 (`eliminated_realms`。v6)。
     /// 静的データ (名前・色・暦・隣接・`id_grid`) は [`World::data_hash`] 側、
     /// dirty フラグ・LUT・経路探索キャッシュなどの派生状態はどちらにも含まない。
     /// 呼ばれたときだけ計算する (毎 tick 自動では計算しない)。

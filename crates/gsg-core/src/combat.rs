@@ -22,11 +22,62 @@
 //! 壊滅・退却したユニットは参加中のすべての戦闘から外し、片側が空になった **他の** 戦闘はその場で
 //! 終了する。解決中の戦闘は参加ユニットを処理し終えてから終了判定する。
 
-use crate::fixed::Fixed;
+use crate::fixed::{isqrt_ceil_u128, Fixed};
+use crate::scenario::Rules;
 use crate::types::{
     Battle, BattleId, BattleSide, CommandError, ProvinceId, ProvinceKind, UnitId, WorldEvent,
 };
 use crate::world::World;
+
+/// 攻め勝つのに要る兵力 (M4a Step 7)。AI の局地攻撃・宣戦の判断と GUI の攻撃予測が同じこの関数を使う。
+///
+/// 損害は防御側が `S_att × rate`、攻撃側が `S_def × rate × defender_bonus` (乱数の振れ幅を 0 とみなす)。
+/// 1 tick ごとに `S_att² − defender_bonus × S_def²` の符号が保たれる (`(1 − bonus × rate²)` 倍になるだけ)
+/// ので、退却の閾値が双方とも最大兵力に同じ割合を掛けた値 (満兵力の部隊どうし) なら、攻撃側が勝つのは
+/// `S_att > √defender_bonus × S_def` のとき。返すのは `√defender_bonus × defender_strength` の
+/// raw 単位の切り上げ (`Fixed` の整数演算だけで求める)。`defender_bonus` 1.5 で約 1.225 倍、2.3 で約 1.517 倍。
+///
+/// 兵力が損耗した部隊が混ざると退却の閾値が兵力に比例しなくなるので目安になる。乱数の振れ幅
+/// (`combat_spread_permille`) があると 1 局ごとの勝敗は境界の前後で揺れる。
+pub fn required_attack_strength(defender_strength: Fixed, rules: &Rules) -> Fixed {
+    if defender_strength <= Fixed::ZERO {
+        return Fixed::ZERO;
+    }
+    let d = defender_strength.raw() as u128;
+    let b = rules.defender_bonus().raw().max(0) as u128;
+    // raw(√b × D) = √(D_raw² × b_raw / 1000)。D_raw² × b_raw は u128 に収まる範囲で計算し、
+    // あふれる大きさなら D × √b (切り捨ての √b を使う近似) に落とす。
+    match d.checked_mul(d).and_then(|dd| dd.checked_mul(b)) {
+        Some(n) => {
+            let scaled = n.div_ceil(Fixed::SCALE as u128);
+            Fixed::from_milli(i64::try_from(isqrt_ceil_u128(scaled)).unwrap_or(i64::MAX))
+        }
+        None => defender_strength * rules.defender_bonus().checked_sqrt().unwrap_or(Fixed::ONE),
+    }
+}
+
+/// 攻撃予測の判定 (M4a Step 7。GUI の攻撃予測が使う)。
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AttackOutlook {
+    /// 必要兵力以上 (乱数の振れ幅を 0 とみなせば勝つ)。
+    Favorable,
+    /// 必要兵力に届かないが、その 1/1.2 以上 (乱数しだい)。
+    Close,
+    /// それ未満。
+    Unfavorable,
+}
+
+/// `attacker` の兵力で `defender` の兵力を攻めたときの見通し ([`required_attack_strength`] と比べる)。
+pub fn attack_outlook(attacker: Fixed, defender: Fixed, rules: &Rules) -> AttackOutlook {
+    let need = required_attack_strength(defender, rules);
+    if attacker >= need {
+        AttackOutlook::Favorable
+    } else if attacker * Fixed::from_milli(1200) >= need {
+        AttackOutlook::Close
+    } else {
+        AttackOutlook::Unfavorable
+    }
+}
 
 /// 昇順 Vec への挿入 (重複は入れない)。
 fn insert_sorted(list: &mut Vec<UnitId>, id: UnitId) -> bool {

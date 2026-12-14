@@ -571,3 +571,122 @@ fn stockpile_and_outcome_are_part_of_state_hash() {
     undecided.match_outcome = None;
     assert_ne!(undecided.state_hash(), w.state_hash());
 }
+
+// ---- 脱落 (M4a Step 7) ----
+
+fn eliminated_events(events: &[WorldEvent]) -> Vec<RealmId> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            WorldEvent::RealmEliminated { realm } => Some(*realm),
+            _ => None,
+        })
+        .collect()
+}
+
+/// AAA が P1..P7 を支配し、DDD (P8) は無所属にした帯状マップ。BBB には P5 に部隊を 1 つ残す。
+fn eco_after_conquest() -> (World, UnitId) {
+    let mut w = eco(r#""victory_land_ratio": 1"#, None);
+    for prov in 4..=7 {
+        set_controller(&mut w, prov, AAA);
+    }
+    w.provinces[8].controller = None;
+    let u = spawn(&mut w, BBB, 5);
+    (w, u)
+}
+
+#[test]
+fn realm_eliminated_is_emitted_once_only_after_both_land_and_units_are_gone() {
+    let ddd = RealmId(4);
+    let (mut w, u) = eco_after_conquest();
+    assert!(w.eliminated_realms().is_empty(), "開始時点では全陣営が陸地を持つ");
+    assert!(!w.is_realm_eliminated(BBB), "陸地を失っても部隊が残る間は脱落しない");
+    assert!(w.is_realm_eliminated(CCC) && w.is_realm_eliminated(ddd));
+    assert!(!w.is_realm_eliminated(RealmId(0)), "無所属は脱落しない");
+
+    let events = steps(&mut w, DAY);
+    assert_eq!(eliminated_events(&events), vec![CCC, ddd], "RealmId 昇順に 1 回ずつ");
+    assert!(match_events(&events).is_empty(), "部隊の残る BBB がいるので Elimination では決着しない");
+    assert_eq!(w.eliminated_realms().iter().copied().collect::<Vec<_>>(), vec![CCC, ddd]);
+    assert!(eliminated_events(&steps(&mut w, 2 * DAY)).is_empty(), "2 回目は出さない");
+
+    // 最後の部隊を失うと BBB も脱落し、同じ日の勝敗判定で AAA の Elimination 勝ち (イベントは脱落が先)。
+    apply(&mut w, SimCommand::DisbandUnit { unit: u });
+    let events = steps(&mut w, DAY);
+    let order: Vec<&WorldEvent> = events
+        .iter()
+        .filter(|e| matches!(e, WorldEvent::RealmEliminated { .. } | WorldEvent::MatchEnded { .. }))
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            &WorldEvent::RealmEliminated { realm: BBB },
+            &WorldEvent::MatchEnded { winner: Some(AAA), reason: MatchEndReason::Elimination },
+        ]
+    );
+}
+
+#[test]
+fn restoring_land_by_dev_command_or_becoming_a_puppet_clears_the_mark_without_an_event() {
+    let ddd = RealmId(4);
+    let (mut w, _) = eco_after_conquest();
+    steps(&mut w, DAY);
+    assert!(w.eliminated_realms().contains(&CCC));
+    let h = w.state_hash();
+    set_controller(&mut w, 7, CCC);
+    assert!(!w.is_realm_eliminated(CCC));
+    let events = steps(&mut w, DAY);
+    assert!(eliminated_events(&events).is_empty());
+    assert!(!w.eliminated_realms().contains(&CCC), "印は外れる");
+    assert_ne!(w.state_hash(), h);
+    // 傀儡になった Realm は陣営ではないので印を外す (宗主の陣営で判定する)。
+    set_parent(&mut w, ddd, Some(AAA));
+    assert!(!w.is_realm_eliminated(ddd), "宗主 AAA の陣営として判定する");
+    steps(&mut w, DAY);
+    assert!(!w.eliminated_realms().contains(&ddd));
+    // 再び陸地を失えばもう一度だけ出る。
+    set_controller(&mut w, 7, AAA);
+    assert_eq!(eliminated_events(&steps(&mut w, DAY)), vec![CCC]);
+}
+
+#[test]
+fn elimination_mark_is_part_of_state_hash_and_save_and_continues_identically() {
+    let (w, _) = eco_after_conquest();
+    let mut a = w.clone();
+    let mut b = w.clone();
+    steps(&mut a, DAY);
+    steps(&mut b, DAY);
+    b.eliminated_realms.clear();
+    assert_ne!(a.state_hash(), b.state_hash(), "印は state_hash の対象");
+    let save = a.to_save();
+    assert_eq!(save.eliminated_realms, vec![CCC, RealmId(4)]);
+    // 印のある状態でセーブし、ロード後も RealmEliminated を出し直さない。
+    let events = assert_save_load_trajectory_eq(&w, |_| {}, DAY + 5, 3 * DAY);
+    assert!(eliminated_events(&events).is_empty(), "ロード後に出し直さない");
+
+    use serde_json::Value;
+    let bad = |edit: &dyn Fn(&mut Value)| {
+        let mut v: Value = serde_json::from_str(&save.to_json_pretty()).unwrap();
+        edit(&mut v);
+        let s = WorldSave::from_json(&v.to_string()).unwrap();
+        let mut target = w.clone();
+        let before = target.to_save();
+        let r = target.apply_save(&s);
+        assert_eq!(target.to_save(), before);
+        r
+    };
+    for list in [serde_json::json!([4, 3]), serde_json::json!([0]), serde_json::json!([3, 3]), serde_json::json!([99])] {
+        let r = bad(&|v: &mut Value| v["eliminated_realms"] = list.clone());
+        assert!(matches!(r, Err(SaveError::Invalid { .. })), "{list}: {r:?}");
+    }
+}
+
+#[test]
+fn realms_already_eliminated_at_load_are_marked_without_an_event() {
+    // DDD の土地 P8 を CCC の州にしたデータ: DDD は開始時点で陸地も部隊もない。
+    let mut w = eco("", None);
+    w.provinces[8].controller = Some(CCC);
+    w.init_stockpiles();
+    assert!(w.eliminated_realms().contains(&RealmId(4)));
+    assert!(eliminated_events(&steps(&mut w, DAY)).is_empty());
+}

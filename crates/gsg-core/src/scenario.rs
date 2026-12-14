@@ -60,10 +60,18 @@ pub const DEFAULT_COMBAT_SPREAD_PERMILLE: u32 = 200;
 pub const DEFAULT_RETREAT_THRESHOLD: Fixed = Fixed::from_milli(300);
 /// `rules.recovery_per_day` の既定値 (1 日に回復する兵力)。
 pub const DEFAULT_RECOVERY_PER_DAY: Fixed = Fixed::from_int(5);
-/// `rules.ai_war_strength_ratio` の既定値 (AI は総兵力が隣国のこの倍以上なら宣戦する)。
-pub const DEFAULT_AI_WAR_STRENGTH_RATIO: Fixed = Fixed::from_milli(1500);
-/// `rules.ai_attack_ratio` の既定値 (AI は防御側の兵力のこの倍を集めて攻撃する)。
-pub const DEFAULT_AI_ATTACK_RATIO: Fixed = Fixed::from_milli(1200);
+/// `rules.ai_war_strength_ratio` の既定値 (AI は総兵力が隣国の総兵力に対する必要兵力
+/// ([`crate::required_attack_strength`]) のこの倍以上なら宣戦する)。
+///
+/// M4a Step 7 で「総兵力の比」から「必要兵力に掛ける余裕の倍率」に読み替えた。旧既定値 1.5 は
+/// 既定の `defender_bonus` 1.25 (必要兵力 ≈ 守備兵力 × 1.118) で 1.5 ÷ 1.118 ≈ 1.34 に当たるので、
+/// 丸めて 1.35 とする。
+pub const DEFAULT_AI_WAR_STRENGTH_RATIO: Fixed = Fixed::from_milli(1350);
+/// `rules.ai_attack_ratio` の既定値 (AI は防御側の兵力に対する必要兵力のこの倍を集めて攻撃する)。
+///
+/// M4a Step 7 で必要兵力に掛ける余裕の倍率に読み替えた。旧既定値 1.2 は既定の `defender_bonus` で
+/// 1.2 ÷ 1.118 ≈ 1.07 に当たるので、丸めて 1.1 とする。
+pub const DEFAULT_AI_ATTACK_RATIO: Fixed = Fixed::from_milli(1100);
 
 /// シミュレーションのルール定数 (`scenario.json` の `rules`)。
 ///
