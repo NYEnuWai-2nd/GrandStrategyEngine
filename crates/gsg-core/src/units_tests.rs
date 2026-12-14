@@ -1,8 +1,5 @@
 //! `units.rs` の単体テスト (帯状の合成マップを使う)。
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use crate::command::SimCommand;
 use crate::fixed::Fixed;
 use crate::replay::{ReplayLog, ReplayRecorder};
@@ -11,8 +8,6 @@ use crate::types::{
     UnitId, WorldEvent,
 };
 use crate::world::World;
-
-static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) const AAA: RealmId = RealmId(1);
 pub(crate) const BBB: RealmId = RealmId(2);
@@ -31,10 +26,8 @@ pub(crate) fn p(id: u16) -> ProvinceId {
 /// ```
 /// 横に隣り合う陸の辺コストは 1250 (UV 距離 1/8 × 10000)。
 /// 既定の `rules.unit_speed = 500` では 1 辺目は 3 tick (余り 250)、2 辺目は 2 tick で渡れる。
-pub(crate) fn write_strip(scenario: Option<&str>, units: Option<&str>) -> PathBuf {
-    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("gsg_units_test_{}_{}", std::process::id(), n));
-    let _ = std::fs::remove_dir_all(&dir);
+pub(crate) fn write_strip(scenario: Option<&str>, units: Option<&str>) -> crate::test_support::TempDir {
+    let dir = crate::test_support::TempDir::new("gsg_units_test");
     std::fs::create_dir_all(dir.join("data")).unwrap();
     std::fs::create_dir_all(dir.join("map")).unwrap();
     let w = |f: &str, t: &str| std::fs::write(dir.join(f), t).unwrap();
@@ -769,7 +762,7 @@ fn units_json_rejects_bad_entries_and_reload_rolls_back() {
     let mut w = World::load_from_dir(&dir).unwrap();
     let before = format!("{w:?}");
     std::fs::write(
-        Path::new(&dir).join("data/units.json"),
+        dir.join("data/units.json"),
         r#"[{"owner":"AAA","province":9}]"#,
     )
     .unwrap();

@@ -109,10 +109,32 @@ pub fn load_save(world: &mut World, path: &Path) -> Result<(), LoadFailure> {
 mod tests {
     use super::*;
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    struct TempDir(PathBuf);
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TempDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(tag: &str) -> TempDir {
         let dir = std::env::temp_dir().join(format!("gsg_app_saves_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        dir
+        TempDir(dir)
     }
 
     #[test]
@@ -129,7 +151,6 @@ mod tests {
         let names: Vec<String> = list_saves(&dir).into_iter().map(|s| s.name).collect();
         assert_eq!(names.len(), 2, "json だけを列挙する: {names:?}");
         assert!(list_saves(&dir.join("none")).is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -150,6 +171,5 @@ mod tests {
         assert_eq!(world.state_hash(), before);
         let err = load_save(&mut world, &dir.join("missing.json")).unwrap_err();
         assert!(err.player.contains("読み込めません"), "{err:?}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

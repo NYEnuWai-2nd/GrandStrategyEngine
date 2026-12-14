@@ -1,4 +1,4 @@
-//! ユニットのマップ表示 (Rev3 NATO 歩兵カウンター・残り経路) と詳細情報ヘルパ。
+//! ユニットのマップ表示 (Rev3 NATO 歩兵カウンター・残り経路)。
 //!
 //! - マップ上のユニットカード (単独 `36×24 px` / 複数 `48×24 px` 基準、ズーム倍率 `0.85..=1.35`): シャープ影 `2×2` +
 //!   純白カード (`#FFFFFF`) + 黒枠 (`1.5 px`, 選択中は `2.4 px`) + 左端に実測の兵力バー 1 本 (`4 px`) +
@@ -12,11 +12,11 @@ use std::collections::BTreeMap;
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Shape, Stroke, StrokeKind};
 use gsg_core::{ProvinceId, RealmId, UnitId, World};
 
-use super::battles::{format_strength, strength_color, strength_ratio, unit_battle_rows};
+use super::battles::strength_color;
 use super::hud::OverlayView;
+use super::realm_color;
 use super::theme::{self, COUNTER_SHADOW};
 use super::widgets;
-use super::{province_display, realm_color, realm_display, UiMode};
 
 /// 画面上の 1 つのユニットマーカー (1 プロヴィンスの 1 周期コピー)。
 #[derive(Clone, Debug, PartialEq)]
@@ -233,79 +233,4 @@ pub fn draw_unit_paths(
         drawn += segs.len();
     }
     drawn
-}
-
-/// `tick` 時点の日時文字列 (`World::format_datetime` と同じ書式)。
-#[allow(dead_code)]
-pub fn format_tick_datetime(world: &World, tick: u64) -> String {
-    let mut clock = *world.clock();
-    clock.tick = tick;
-    let d = clock.current_date();
-    let month = world.scenario().month_text(d.month);
-    match clock.tick_unit {
-        gsg_core::TickUnit::Hour => format!("{:04}-{}-{:02} {:02}:00", d.year, month, d.day, d.hour),
-        gsg_core::TickUnit::Day => format!("{:04}-{}-{:02}", d.year, month, d.day),
-    }
-}
-
-/// ユニット詳細情報 (ラベル, 値)。テストで参照する。
-#[allow(dead_code)]
-pub fn unit_info_rows(world: &World, id: UnitId, mode: UiMode) -> Option<Vec<(String, String)>> {
-    let u = world.unit(id)?;
-    let labels = &world.scenario().labels;
-    let place = |p: ProvinceId| province_display(world, p, mode);
-    let mut rows = vec![
-        (format!("所有{}", labels.realm), realm_display(world, u.owner, mode)),
-        ("現在地".to_string(), place(u.location)),
-        (
-            "兵力".to_string(),
-            format!(
-                "{} / {} ({}%)",
-                format_strength(u.strength),
-                format_strength(world.scenario().rules.unit_max_strength()),
-                (strength_ratio(world, u.strength) * 100.0).round()
-            ),
-        ),
-    ];
-    rows.extend(unit_battle_rows(world, id, mode));
-    match &u.movement {
-        Some(mv) => {
-            let dest = mv.path.last().copied().unwrap_or(u.location);
-            rows.push((
-                "行き先".into(),
-                format!("{} (残り {} {})", place(dest), mv.path.len(), labels.province),
-            ));
-            if let Some(&next) = mv.path.first() {
-                let cost = world
-                    .adjacency()
-                    .neighbors(u.location)
-                    .iter()
-                    .find(|e| e.to == next)
-                    .map(|e| e.cost);
-                let progress = match cost {
-                    Some(c) => format!("{} / {}", mv.progress, c),
-                    None => mv.progress.to_string(),
-                };
-                rows.push(("次".into(), format!("{} (進捗 {progress})", place(next))));
-            }
-            let eta = match world.unit_eta_ticks(id) {
-                Some(_) if world.attacking_battle(id).is_some() => "戦闘中のため停止 (勝てば進軍)".into(),
-                Some(n) => {
-                    let at = world.clock().tick.saturating_add(n);
-                    match mode {
-                        UiMode::Developer => format!("tick {at} (あと {n} tick, {})", format_tick_datetime(world, at)),
-                        UiMode::Player => format!("あと {n} tick ({})", format_tick_datetime(world, at)),
-                    }
-                }
-                None => "不明".into(),
-            };
-            rows.push(("到着見込み".into(), eta));
-        }
-        None => rows.push(("行き先".into(), "待機中".into())),
-    }
-    let here = world.units_at(u.location).count();
-    if here > 1 {
-        rows.push(("同じ場所".into(), format!("{here} 体 (マーカーを選び直すと切替)")));
-    }
-    Some(rows)
 }

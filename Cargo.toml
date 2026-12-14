@@ -6,3 +6,9 @@ members = [
     "crates/gsg-mapgen",
     "crates/gsg-cli",
 ]
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

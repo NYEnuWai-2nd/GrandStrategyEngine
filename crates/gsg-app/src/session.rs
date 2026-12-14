@@ -6,7 +6,7 @@ use std::path::Path;
 
 use eframe::egui;
 use gsg_core::{
-    CommandError, Fixed, ProvinceId, ProvinceKind, RealmId, SimCommand, TickUnit, UnitId, WorldEvent,
+    CommandError, Fixed, ProvinceId, ProvinceKind, RealmId, SimCommand, UnitId, WorldEvent,
 };
 
 use crate::ui::console::LogKind;
@@ -57,8 +57,6 @@ pub enum EndScreen {
 }
 
 pub const NOTICE_CAP: usize = 64;
-#[cfg_attr(not(test), allow(dead_code))]
-pub const PRIORITY_HOLD_DAYS: u64 = 3;
 
 impl GsgApp {
     // ---- 通知 ----
@@ -88,24 +86,6 @@ impl GsgApp {
     #[cfg(test)]
     pub(crate) fn last_notice(&self) -> Option<&Notice> {
         self.notices.back()
-    }
-
-    /// 優先通知の選択ロジック (履歴や通知の順位づけ用)。
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn strip_notice(&self) -> Option<&Notice> {
-        let newest = self.notices.back()?;
-        if !newest.minor {
-            return Some(newest);
-        }
-        let per_day = match self.world.clock().tick_unit {
-            TickUnit::Hour => 24,
-            TickUnit::Day => 1,
-        };
-        let hold = PRIORITY_HOLD_DAYS * per_day;
-        match self.notices.iter().rev().find(|n| !n.minor) {
-            Some(relevant) if newest.tick.saturating_sub(relevant.tick) <= hold => Some(relevant),
-            _ => Some(newest),
-        }
     }
 
     // ---- 操作する陣営 ----

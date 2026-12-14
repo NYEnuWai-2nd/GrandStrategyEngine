@@ -1257,6 +1257,36 @@ fn main() -> eframe::Result {
 pub(crate) mod tests {
     use super::*;
 
+    pub(crate) struct TestTempDir(pub(crate) PathBuf);
+
+    impl TestTempDir {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("{name}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            Self(path)
+        }
+    }
+
+    impl std::ops::Deref for TestTempDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TestTempDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn parses_assets_and_select_flags() {
         let a = |v: &[&str]| parse_assets_arg(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
@@ -1274,8 +1304,7 @@ pub(crate) mod tests {
 
     #[test]
     fn finds_assets_dir_in_order() {
-        let root = std::env::temp_dir().join(format!("gsg_app_assets_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = TestTempDir::new("gsg_app_assets_test");
         let nested = root.join("crates").join("gsg-app");
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::create_dir_all(root.join("assets").join("data")).unwrap();
@@ -1293,8 +1322,6 @@ pub(crate) mod tests {
         );
         assert!(find_assets_dir(Some(&root.join("nope")), &root, None).is_err());
         assert!(find_assets_dir(None, &root.join("crates"), None).is_err());
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     pub(crate) fn make_test_app() -> GsgApp {
@@ -1597,8 +1624,7 @@ pub(crate) mod tests {
 
         // データが壊れている場合は Staging でロールバックされる。
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
-        let dir = std::env::temp_dir().join(format!("gsg_app_reload_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = TestTempDir::new("gsg_app_reload_test");
         for sub in ["data", "map"] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
             for e in std::fs::read_dir(src.join(sub)).unwrap() {
@@ -1608,7 +1634,7 @@ pub(crate) mod tests {
         }
         let mut app = make_test_app();
         app.world = gsg_core::load_from_dir(&dir).unwrap();
-        app.assets_dir = Some(dir.clone());
+        app.assets_dir = Some(dir.to_path_buf());
         app.run_line("tick 5");
         std::fs::write(dir.join("data/states.json"), "[]garbage").unwrap();
         let before = format!("{:?}", app.world);
@@ -1616,7 +1642,6 @@ pub(crate) mod tests {
         assert_eq!(app.console.last_log().unwrap().kind, LogKind::Error);
         assert_eq!(format!("{:?}", app.world), before, "失敗時は World 無変更");
         assert_eq!(app.world.clock().tick, 5);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1638,13 +1663,11 @@ pub(crate) mod tests {
 
     #[test]
     fn assets_dir_detection_accepts_legacy_countries_json() {
-        let root = std::env::temp_dir().join(format!("gsg_app_legacy_assets_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = TestTempDir::new("gsg_app_legacy_assets");
         std::fs::create_dir_all(root.join("data")).unwrap();
         assert!(!looks_like_assets_dir(&root));
         std::fs::write(root.join("data").join("countries.json"), "[]").unwrap();
         assert!(looks_like_assets_dir(&root), "旧名 countries.json でも assets と判定する");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2159,8 +2182,7 @@ pub(crate) mod tests {
         let mv = app.world.unit(UnitId(1)).unwrap().movement.clone().expect("移動中");
         assert_eq!(mv.path.last(), Some(&ProvinceId(24)));
         let eta = app.world.unit_eta_ticks(UnitId(1)).unwrap();
-        let rows = ui::units::unit_info_rows(&app.world, UnitId(1), app.ui_mode).unwrap();
-        assert!(rows.iter().any(|(k, v)| k == "到着見込み" && v.contains(&format!("あと {eta} tick"))), "{rows:?}");
+        assert!(eta > 0);
 
         // 到着すると占領 (斜線) が付き、講和で戻る。
         app.run_line(&format!("tick {eta}"));
@@ -2267,11 +2289,9 @@ pub(crate) mod tests {
             assert!(ratio_of(&app, 27).unwrap() < before, "防御側の兵力バーが減る");
         }
 
-        // 選択パネルの情報行 (兵力・戦闘) と、戦場バッジのクリックでの選択。
+        // 戦場バッジのクリックで戦闘パネルを選択し、落ちずに描画できる。
         if let Some(b) = app.world.battles().first().cloned() {
-            let rows = ui::units::unit_info_rows(&app.world, b.attackers[0], app.ui_mode).unwrap();
-            assert!(rows.iter().any(|(k, _)| k == "兵力"), "{rows:?}");
-            assert!(rows.iter().any(|(k, v)| k == "戦闘" && v.contains("攻撃中")), "{rows:?}");
+            assert!(app.world.attacking_battle(b.attackers[0]).is_some());
             run_frame(&ctx, &mut app, vec![]);
             let view = OverlayView { camera: &app.camera, rect: app.last_map_rect, map_size };
             let bm = ui::battles::build_battle_markers(&view, &app.world);
@@ -2279,7 +2299,8 @@ pub(crate) mod tests {
             click_at(&ctx, &mut app, badge, egui::PointerButton::Primary);
             assert_eq!(app.selected, ProvinceId(27));
             assert_eq!(app.selection.primary(), None);
-            run_frame(&ctx, &mut app, vec![]); // 戦闘パネルの描画
+            let battle_ui = frame_text(&ctx, &mut app, vec![]); // 戦闘パネルの描画
+            assert!(!battle_ui.is_empty());
         }
 
         // 決着まで進める: 決着の通知が出る。

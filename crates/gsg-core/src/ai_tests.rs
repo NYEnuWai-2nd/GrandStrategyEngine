@@ -6,8 +6,7 @@
 //! ```
 //! と、日本地図 (`assets/` を一時ディレクトリへ写してルールだけ足したもの。`assets/` 自体は変えない)。
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
 
 use super::{decide_daily, unit_needs_orders, AiOrder};
 use crate::command::SimCommand;
@@ -22,8 +21,6 @@ use crate::STATE_HASH_VERSION;
 
 const DAY: u64 = 24;
 
-static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
 /// 資源・編成・勝敗のルール (日本地図の対局用)。
 const MATCH_RULES: &str = r#""initial_stockpile": 100, "max_stockpile": 1000,
     "base_daily_income": 2, "province_daily_income": 1, "reinforce_cost_per_strength": "0.2",
@@ -32,10 +29,7 @@ const MATCH_RULES: &str = r#""initial_stockpile": 100, "max_stockpile": 1000,
 
 /// 日本地図 (`assets/`) を一時ディレクトリへ写し、`scenario.json` の `rules` を差し替える。
 fn japan_with_rules(rules: &str, seed: u64) -> World {
-    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir: PathBuf =
-        std::env::temp_dir().join(format!("gsg_ai_test_{}_{}", std::process::id(), n));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = crate::test_support::TempDir::new("gsg_ai_test");
     std::fs::create_dir_all(dir.join("data")).unwrap();
     std::fs::create_dir_all(dir.join("map")).unwrap();
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");

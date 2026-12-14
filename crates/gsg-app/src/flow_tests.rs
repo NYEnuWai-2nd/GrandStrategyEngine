@@ -7,7 +7,7 @@ use eframe::egui;
 use gsg_core::{ProvinceId, ProvinceKind, RealmId, SimCommand, UnitId};
 
 use crate::session::{Confirm, EndScreen, Phase};
-use crate::tests::{click_at, frame_text, japan_app, key, make_test_app, run_frame, screen_of};
+use crate::tests::{click_at, frame_text, japan_app, key, make_test_app, run_frame, screen_of, TestTempDir};
 use crate::ui::hud::{self, InspectorAction, ProvinceAction};
 use crate::ui::UiMode;
 use crate::GsgApp;
@@ -299,6 +299,7 @@ fn declare_war_needs_confirmation_and_there_is_no_peace_button() {
 fn f5_f9_roundtrip_restores_the_saved_state_and_pauses() {
     let ctx = egui::Context::default();
     let mut app = playing_as("quicksave", "EJP");
+    let _cleanup = TestTempDir(app.saves_dir.clone());
     app.run_line("tick 48");
     let saved_hash = app.world.state_hash();
     run_frame(&ctx, &mut app, vec![key(egui::Key::F5)]);
@@ -320,13 +321,13 @@ fn f5_f9_roundtrip_restores_the_saved_state_and_pauses() {
     app.save_new();
     app.refresh_saves();
     assert!(app.menu_saves.len() >= 2, "{:?}", app.menu_saves);
-    let _ = std::fs::remove_dir_all(&app.saves_dir);
 }
 
 #[test]
 fn failed_load_reports_the_reason_and_keeps_the_current_state() {
     let ctx = egui::Context::default();
     let mut app = playing_as("badload", "EJP");
+    let _cleanup = TestTempDir(app.saves_dir.clone());
     app.run_line("tick 24");
     let hash = app.world.state_hash();
 
@@ -347,7 +348,6 @@ fn failed_load_reports_the_reason_and_keeps_the_current_state() {
     assert!(notice.error && notice.text.contains("ロードに失敗"), "{notice:?}");
     assert!(!app.tick_driver.paused, "失敗したロードで一時停止にもしない");
     assert_eq!(app.phase, Phase::Playing);
-    let _ = std::fs::remove_dir_all(&app.saves_dir);
 }
 
 #[test]
@@ -417,6 +417,7 @@ fn losing_player_sees_a_defeat_and_restart_returns_to_nation_select() {
 fn loading_a_finished_match_does_not_pop_the_end_screen_again() {
     let ctx = egui::Context::default();
     let mut app = playing_as("ended_load", "EJP");
+    let _cleanup = TestTempDir(app.saves_dir.clone());
     let ejp = realm(&app, "EJP");
     let states: Vec<_> = app.world.states.iter().map(|s| s.id).filter(|id| id.0 != 0).collect();
     for state in states {
@@ -430,7 +431,6 @@ fn loading_a_finished_match_does_not_pop_the_end_screen_again() {
     app.end_screen = EndScreen::None;
     app.quick_load();
     assert_eq!(app.end_screen, EndScreen::Dismissed);
-    let _ = std::fs::remove_dir_all(&app.saves_dir);
 }
 
 #[test]
@@ -519,24 +519,6 @@ fn player_mode_screens_show_no_internal_ids_rgb_or_dev_tools() {
     assert!(end.contains("勝利"), "{end}");
     check("終局画面", &end);
     assert!(!app.console.open, "プレイヤーモードにコンソールはない");
-}
-
-#[test]
-fn relevant_notices_outrank_newer_minor_ones_for_a_few_days() {
-    let mut app = playing_as("notices", "EJP");
-    app.notify("自軍の部隊を編成しました", false);
-    app.push_notice("西日本連合が高知県で部隊を編成しました", false, true);
-    assert_eq!(app.strip_notice().unwrap().text, "自軍の部隊を編成しました", "関係する通知を優先して出す");
-    assert_eq!(app.last_notice().unwrap().text, "西日本連合が高知県で部隊を編成しました", "履歴には新しい順に残る");
-
-    // 日数が経って関係ある通知が古くなったら、新しい方を出す。
-    app.run_line("tick 96");
-    app.push_notice("西日本連合が高知県で部隊を編成しました", false, true);
-    assert!(app.strip_notice().unwrap().minor);
-
-    // 新しい関係のある通知は常に最優先。
-    app.notify("宣戦布告しました", true);
-    assert_eq!(app.strip_notice().unwrap().text, "宣戦布告しました");
 }
 
 #[test]

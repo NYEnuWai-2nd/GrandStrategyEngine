@@ -672,8 +672,17 @@ mod tests {
 
     #[test]
     fn finds_assets_dir_like_gsg_app() {
-        let root = std::env::temp_dir().join(format!("gsg_cli_assets_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let guard = TempDir(
+            std::env::temp_dir().join(format!("gsg_cli_assets_test_{}", std::process::id())),
+        );
+        let root = &guard.0;
+        let _ = std::fs::remove_dir_all(root);
         let nested = root.join("crates").join("gsg-cli");
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::create_dir_all(root.join("assets").join("data")).unwrap();
@@ -683,8 +692,6 @@ mod tests {
         assert_eq!(found, nested.join("..").join("..").join("assets"));
 
         let missing = root.join("nonexistent");
-        assert!(find_assets_dir(Some(&missing), &root, None).is_err());
-
-        let _ = std::fs::remove_dir_all(&root);
+        assert!(find_assets_dir(Some(&missing), root, None).is_err());
     }
 }

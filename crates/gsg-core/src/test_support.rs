@@ -1,12 +1,48 @@
 //! テスト用フィクスチャ。
 
-use std::path::PathBuf;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::loader::load_from_dir;
 use crate::world::World;
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// テスト終了時 (panic 時を含む) に自動削除される一時ディレクトリ。
+pub struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    pub fn new(prefix: &str) -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), n));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
 
 /// 4x2 マップ: 行0 = [海, P1, P1, 海], 行1 = [P2, P2, P3, P3]。
 pub struct Fixture {
@@ -52,11 +88,9 @@ impl Default for Fixture {
 }
 
 impl Fixture {
-    /// 一意な一時ディレクトリに assets 構造を書き出して返す。
-    pub fn write(&self) -> PathBuf {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("gsg_core_test_{}_{}", std::process::id(), n));
-        let _ = std::fs::remove_dir_all(&dir);
+    /// 一意な一時ディレクトリに assets 構造を書き出して返す (Drop で自動削除)。
+    pub fn write(&self) -> TempDir {
+        let dir = TempDir::new("gsg_core_test");
         std::fs::create_dir_all(dir.join("data")).unwrap();
         std::fs::create_dir_all(dir.join("map")).unwrap();
         std::fs::write(dir.join(self.realms_file), &self.realms).unwrap();

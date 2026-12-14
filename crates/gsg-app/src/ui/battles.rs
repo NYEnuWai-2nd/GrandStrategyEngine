@@ -2,10 +2,10 @@
 //!
 //! 戦闘タグはユニットカウンターの真上 `4 px` 離れた位置 (水平中央揃え) に置き、重なりを根絶する。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Shape, Stroke, StrokeKind};
-use gsg_core::{Battle, BattleId, Fixed, ProvinceId, RealmId, TickUnit, UnitId, World};
+use gsg_core::{Battle, BattleId, Fixed, ProvinceId, TickUnit, UnitId, World};
 
 use super::hud::OverlayView;
 use super::icons::{self, Icon as Picto, PictogramAtlas};
@@ -13,7 +13,7 @@ use super::theme::{
     self, BATTLE as BATTLE_RED, BATTLE_EDGE, BATTLE_FILL, COUNTER_SHADOW, GAUGE_HIGH, GAUGE_LOW, GAUGE_MID,
 };
 use super::units::{marker_radius, symbol_size};
-use super::{province_display, widgets, UiMode};
+use super::{widgets, UiMode};
 
 /// 画面上の 1 つの戦場マーカー (1 戦闘の 1 周期コピー)。
 #[derive(Clone, Debug, PartialEq)]
@@ -95,23 +95,6 @@ pub fn strength_color(world: &World, ratio: f32) -> Color32 {
     } else {
         GAUGE_HIGH
     }
-}
-
-/// 兵力を小数 1 桁 (0 方向切り捨て) で整形する (`85.1`)。
-#[allow(dead_code)]
-pub fn format_strength(s: Fixed) -> String {
-    super::format_fixed1(s)
-}
-
-#[allow(dead_code)]
-pub fn group_by_realm(world: &World, ids: &[UnitId]) -> Vec<(RealmId, usize, Fixed)> {
-    let mut by: BTreeMap<RealmId, (usize, Fixed)> = BTreeMap::new();
-    for u in ids.iter().filter_map(|&id| world.unit(id)) {
-        let e = by.entry(u.owner).or_insert((0, Fixed::ZERO));
-        e.0 += 1;
-        e.1 += u.strength;
-    }
-    by.into_iter().map(|(r, (n, s))| (r, n, s)).collect()
 }
 
 /// 戦闘ストリップ用の短い経過時間 (時間 tick は `24h`、日 tick は `3日`)。
@@ -273,31 +256,4 @@ pub fn draw_battle_arrows(painter: &egui::Painter, view: &OverlayView<'_>, world
         }
     }
     drawn
-}
-
-/// 選択パネルのユニット情報に足す戦闘の行 (ラベル, 値)。
-#[allow(dead_code)]
-pub fn unit_battle_rows(world: &World, id: UnitId, mode: UiMode) -> Vec<(String, String)> {
-    let now = world.clock().tick;
-    let mut rows = Vec::new();
-    let mut push = |role: &str, b: &Battle| {
-        let elapsed = now.saturating_sub(b.start_tick);
-        let text = match mode {
-            UiMode::Developer => format!(
-                "{role}: {} ({}, 開始から {})",
-                province_display(world, b.province, mode),
-                battle_title(b.id, mode),
-                format_elapsed(world, elapsed)
-            ),
-            UiMode::Player => format!("{role}（{}）", format_elapsed_short(world, elapsed)),
-        };
-        rows.push(("戦闘".to_string(), text));
-    };
-    if let Some(b) = world.attacking_battle(id) {
-        push("攻撃中", b);
-    }
-    if let Some(b) = world.defending_battle(id) {
-        push("防御中", b);
-    }
-    rows
 }
