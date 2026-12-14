@@ -29,7 +29,7 @@ const fn shot(name: &'static str, setup: Option<usize>, size: (f32, f32)) -> Sho
 }
 
 /// UI Rev3 のレビュー用の場面。主要画面は 1920×1200、メインのプレイ画面は 1280×720 / 844×390 の変種も撮る。
-const SHOTS: [Shot; 16] = [
+const SHOTS: [Shot; 18] = [
     shot("01_nation_select", Some(0), DESKTOP),
     shot("02_play_player_mode", Some(1), DESKTOP),
     shot("02_play_player_mode_1280x720", None, LAPTOP),
@@ -46,6 +46,17 @@ const SHOTS: [Shot; 16] = [
     shot("08_match_end", Some(6), DESKTOP),
     shot("08_match_end_844x390", None, PHONE),
     shot("09_developer_mode", Some(7), DESKTOP),
+    // M4b-2: 政策の一覧と出来事の窓 (events.json のあるシナリオだけ。無ければ飛ばす)。
+    shot("10_decisions_and_event", Some(9), DESKTOP),
+    shot("10_decisions_and_event_844x390", None, PHONE),
+];
+
+/// 日本の試作シナリオ以外 (EJP・CJP が無い。例: 架空の大陸) で撮る場面。
+const GENERIC_SHOTS: [Shot; 4] = [
+    shot("01_nation_select", Some(0), DESKTOP),
+    shot("02_play_player_mode", Some(1), DESKTOP),
+    shot("02_play_player_mode_844x390", None, PHONE),
+    shot("09_developer_mode", Some(10), DESKTOP),
 ];
 
 const SETTLE_FRAMES: u32 = 8;
@@ -57,6 +68,8 @@ type Shared = Arc<Mutex<Option<Arc<egui::ColorImage>>>>;
 
 pub struct Capture {
     dir: PathBuf,
+    /// 撮る場面の列 (最初のフレームでシナリオを見て選ぶ)。
+    shots: Option<&'static [Shot]>,
     step: usize,
     frames: u32,
     requested: bool,
@@ -79,6 +92,7 @@ impl Capture {
         let _ = std::fs::create_dir_all(&dir);
         Self {
             dir,
+            shots: None,
             step: 0,
             frames: 0,
             requested: false,
@@ -134,10 +148,21 @@ impl Capture {
             return true;
         }
         ctx.request_repaint();
-        if self.step >= SHOTS.len() {
+        let shots: &'static [Shot] = self.shots.get_or_insert_with(|| {
+            if app.find_top_realm("EJP").is_some() && app.find_top_realm("CJP").is_some() {
+                &SHOTS
+            } else {
+                &GENERIC_SHOTS
+            }
+        });
+        // 台本が「この場面は撮れない」と返したら飛ばす (setup 9 は events.json が無いとき)。
+        while self.step < shots.len() && !self.started && !self.requested && skip_shot(&shots[self.step], app) {
+            self.step += 1;
+        }
+        if self.step >= shots.len() {
             return true;
         }
-        let shot = &SHOTS[self.step];
+        let shot = &shots[self.step];
         if !self.requested {
             if !self.started {
                 if let Some(id) = shot.setup {
@@ -180,6 +205,12 @@ impl Capture {
         }
         false
     }
+}
+
+/// その場面を撮らないか (前の場面を飛ばしたときの大きさ違いも飛ばす)。
+fn skip_shot(shot: &Shot, app: &GsgApp) -> bool {
+    let needs_events = shot.name.starts_with("10_");
+    needs_events && !app.world.scripted().is_present()
 }
 
 fn exec_ok(app: &mut GsgApp, line: &str) -> Result<(), String> {
@@ -307,6 +338,35 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
             app.selected = ProvinceId(23);
             app.selection.clear();
             app.army_panel_open = false;
+        }
+        // 10. M4b-2: 政策の一覧と出来事の窓。新しい対局で厭戦気分を上げて出来事を起こす。
+        9 => {
+            app.restart();
+            app.ui_mode = crate::ui::UiMode::Player;
+            app.show_adjacency_overlay = false;
+            let ejp = app.find_top_realm("EJP").ok_or_else(|| "EJP がありません".to_string())?;
+            app.begin_match(Some(ejp));
+            exec_ok(app, "war EJP CJP")?;
+            exec_ok(app, "setvar realm.war_weariness EJP 65")?;
+            for _ in 0..200 {
+                if app.world.pending_events().iter().any(|p| p.realm == ejp) {
+                    break;
+                }
+                exec_ok(app, "tick 1")?;
+            }
+            if !app.world.pending_events().iter().any(|p| p.realm == ejp) {
+                return Err("場面 10_decisions_and_event で出来事が起きませんでした".to_string());
+            }
+            app.selected = ProvinceId(0);
+            app.selection.clear();
+            app.army_panel_open = false;
+            app.decisions_open = true;
+        }
+        // 架空の大陸などの開発者モード (内部 ID と隣接線)。
+        10 => {
+            app.ui_mode = crate::ui::UiMode::Developer;
+            app.show_adjacency_overlay = true;
+            app.selected = ProvinceId(1);
         }
         _ => {}
     }
