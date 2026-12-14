@@ -58,7 +58,7 @@ M4b-2 では宣言的な Trigger / Effect でイベント（出来事）とデ�
 | `if` | `limit`（bool の式）, `then`, `else` | 条件で分ける |
 | `call` | `name` | `scripted_effects` の名前を呼ぶ。循環はロード時にエラー |
 
-効果の 1 つが失敗したとき（式の評価の失敗・範囲外・コマンドの拒否）は、その効果だけを飛ばして `ScriptEffectFailed` を出し、残りは続けます。
+効果の 1 つが失敗したとき（式の評価の失敗・範囲外・コマンドの拒否）は、その効果だけを飛ばして `ScriptEffectFailed` を出し、残りは続けます。`gsg-cli observe` は失敗の数を `script_errors` に数えます。
 
 ### 条件つきの AI の判断 (`ai_conditions`)
 

@@ -863,3 +863,36 @@ fn observe_rejects_bad_arguments() {
         assert_eq!(out.status.code(), Some(1), "{args:?}");
     }
 }
+
+/// M4c-2: `--jobs` で並列にしても出力はバイト単位で同じ。イベント・決定の回数と勢力の推移を出し、
+/// バランスの基準を外れたら集計を出したうえで終了コード 4 を返す。
+#[test]
+fn observe_long_run_parallel_timeline_and_checks() {
+    let assets = prototype_dir();
+    let a = assets.to_str().unwrap();
+    let base = ["observe", "--assets", a, "--seeds", "0..5", "--timeline", "60", "--json"];
+    let serial = run_cli(&base);
+    let mut par_args = base.to_vec();
+    par_args.extend(["--jobs", "3"]);
+    let parallel = run_cli(&par_args);
+    assert!(serial.status.success(), "{}", String::from_utf8_lossy(&serial.stderr));
+    assert_eq!(serial.stdout, parallel.stdout, "--jobs で出力が変わった");
+    let v: Value = serde_json::from_slice(&serial.stdout).unwrap();
+    assert!(v["summary"]["events_fired"].as_object().is_some_and(|m| !m.is_empty()));
+    assert!(v["summary"]["decisions_taken"].as_object().is_some_and(|m| !m.is_empty()));
+    let g = &v["games"][0];
+    let timeline = g["timeline"].as_array().unwrap();
+    assert_eq!(timeline[0]["day"], 0);
+    assert_eq!(timeline.last().unwrap()["day"], g["end_day"]);
+    assert_eq!(timeline[0]["lands"].as_object().unwrap().len(), g["realms"].as_array().unwrap().len());
+
+    // どの陣営も 100‰ を超えて勝つので、勝率の基準は外れる。
+    let fail = run_cli(&["observe", "--assets", a, "--seeds", "0..5", "--max-win-share", "100", "--json"]);
+    assert_eq!(fail.status.code(), Some(4));
+    let fv: Value = serde_json::from_slice(&fail.stdout).unwrap();
+    assert_eq!(fv["checks"][0]["name"], "max_win_share_permille");
+    assert_eq!(fv["checks"][0]["passed"], false);
+    let pass = run_cli(&["observe", "--assets", a, "--seeds", "0..5", "--max-win-share", "1000", "--max-errors", "1000000"]);
+    assert!(pass.status.success());
+    assert!(String::from_utf8_lossy(&pass.stdout).contains("バランスの基準"));
+}

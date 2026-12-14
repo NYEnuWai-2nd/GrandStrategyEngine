@@ -85,6 +85,14 @@ pub struct ObserveArgs {
     pub json: bool,
     /// `--timing`: 実行時間 (`ms/year`) を出す (決定論の対象外)。
     pub timing: bool,
+    /// M4c-2: `--jobs <n>`。
+    pub jobs: usize,
+    /// M4c-2: `--timeline <日>`。
+    pub timeline: Option<u64>,
+    /// M4c-2: `--max-win-share` / `--max-undecided` / `--max-errors`。
+    pub max_win_share: Option<u64>,
+    pub max_undecided: Option<u64>,
+    pub max_errors: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,7 +113,9 @@ pub fn usage_text(target: HelpTarget) -> &'static str {
              \x20             [--ai-all | --player <TAG>] [--dump-ai <file>] [--eval <式>]...\n\
              \x20 gsg-cli replay [--assets <dir>] --replay <file> [--json]\n\
              \x20 gsg-cli validate [--assets <dir>] [--json]\n\
-             \x20 gsg-cli observe [--assets <dir>] --seeds <a>..<b> [--days <n>] [--json] [--timing]"
+             \x20 gsg-cli observe [--assets <dir>] --seeds <a>..<b> [--days <n> | --years <n>]\n\
+             \x20                [--jobs <n>] [--timeline <日>] [--max-win-share <‰>]\n\
+             \x20                [--max-undecided <‰>] [--max-errors <n>] [--json] [--timing]"
         }
         HelpTarget::Run => {
             "使い方 / Usage:\n\
@@ -145,13 +155,22 @@ pub fn usage_text(target: HelpTarget) -> &'static str {
         }
         HelpTarget::Observe => {
             "使い方 / Usage:\n\
-             \x20 gsg-cli observe [--assets <dir>] --seeds <a>..<b> [--days <n>] [--json] [--timing]\n\n\
+             \x20 gsg-cli observe [--assets <dir>] --seeds <a>..<b> [--days <n> | --years <n>]\n\
+             \x20                [--jobs <n>] [--timeline <日>] [--max-win-share <‰>]\n\
+             \x20                [--max-undecided <‰>] [--max-errors <n>] [--json] [--timing]\n\n\
              複数シードで全陣営を AI 担当にして対局させ、勝者・終局理由・決着日数・陣営ごとの生存と\n\
-             最大支配数・戦争の一覧を集計する (M4c-1)。各局は決着した日で止める。\n\n\
+             最大支配数・戦争の一覧を集計する (M4c-1)。各局は決着した日で止める。\n\
+             M4c-2 で長期の観測 (`--years 100`)・並列実行・勢力の推移・バランスの基準を足した。\n\n\
              オプション:\n\
              \x20 --assets <dir>    アセットディレクトリ (既定: assets/ 自動探索)\n\
              \x20 --seeds <a>..<b>  シードの範囲 (両端を含む。`--seeds 7` は 1 局だけ。必須)\n\
              \x20 --days <n>        1 局の最大日数 (既定: rules.max_days + 1、無ければ 3650)\n\
+             \x20 --years <n>       1 局の最大年数 (365 日 × n。--days と同時には使えない)\n\
+             \x20 --jobs <n>        n 局を並列に走らせる (結果は変わらない。上限 64)\n\
+             \x20 --timeline <日>   陣営ごとの陸地の数をこの間隔で記録する\n\
+             \x20 --max-win-share <‰>  1 陣営の勝ちの割合の上限 (千分率。超えたら終了コード 4)\n\
+             \x20 --max-undecided <‰>  時間切れ・未決着の局の割合の上限 (千分率)\n\
+             \x20 --max-errors <n>     効果の失敗と AI のコマンドの失敗の合計の上限\n\
              \x20 --json            JSON 形式で出力 (同じシード群ならバイト単位で一致)\n\
              \x20 --timing          実行時間と ms/year を出す (決定論の対象外)"
         }
@@ -394,12 +413,40 @@ fn parse_observe_args(args: &[String]) -> Result<CliCommand, String> {
     let mut days: Option<u64> = None;
     let mut json = false;
     let mut timing = false;
+    let mut years: Option<u64> = None;
+    let mut jobs = 1usize;
+    let mut timeline: Option<u64> = None;
+    let (mut max_win_share, mut max_undecided, mut max_errors) = (None, None, None);
 
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let s = arg.as_str();
         if s == "-h" || s == "--help" {
             return Ok(CliCommand::Help(HelpTarget::Observe));
+        } else if let Some(val) = take_flag_value(s, "--years", &mut it)? {
+            let y = parse_u64_opt("--years", val)?;
+            if y == 0 || y > 1000 {
+                return Err("オプション `--years` には 1〜1000 を指定してください".to_string());
+            }
+            years = Some(y);
+        } else if let Some(val) = take_flag_value(s, "--jobs", &mut it)? {
+            let n = parse_u64_opt("--jobs", val)?;
+            if n == 0 || n > 64 {
+                return Err("オプション `--jobs` には 1〜64 を指定してください".to_string());
+            }
+            jobs = n as usize;
+        } else if let Some(val) = take_flag_value(s, "--timeline", &mut it)? {
+            let n = parse_u64_opt("--timeline", val)?;
+            if n == 0 {
+                return Err("オプション `--timeline` には 1 以上を指定してください".to_string());
+            }
+            timeline = Some(n);
+        } else if let Some(val) = take_flag_value(s, "--max-win-share", &mut it)? {
+            max_win_share = Some(parse_permille("--max-win-share", val)?);
+        } else if let Some(val) = take_flag_value(s, "--max-undecided", &mut it)? {
+            max_undecided = Some(parse_permille("--max-undecided", val)?);
+        } else if let Some(val) = take_flag_value(s, "--max-errors", &mut it)? {
+            max_errors = Some(parse_u64_opt("--max-errors", val)?);
         } else if s == "--json" {
             json = true;
         } else if s == "--timing" {
@@ -423,6 +470,12 @@ fn parse_observe_args(args: &[String]) -> Result<CliCommand, String> {
     }
     let (seed_from, seed_to) =
         seeds.ok_or_else(|| "`observe` には `--seeds <a>..<b>` が必要です".to_string())?;
+    if let Some(y) = years {
+        if days.is_some() {
+            return Err("`--days` と `--years` は同時に指定できません".to_string());
+        }
+        days = Some(y * 365);
+    }
     Ok(CliCommand::Observe(ObserveArgs {
         assets,
         seed_from,
@@ -430,7 +483,21 @@ fn parse_observe_args(args: &[String]) -> Result<CliCommand, String> {
         days,
         json,
         timing,
+        jobs,
+        timeline,
+        max_win_share,
+        max_undecided,
+        max_errors,
     }))
+}
+
+/// 千分率 (0〜1000)。
+fn parse_permille(flag: &str, raw: &str) -> Result<u64, String> {
+    let v = parse_u64_opt(flag, raw)?;
+    if v > 1000 {
+        return Err(format!("オプション `{flag}` には 0〜1000 (千分率) を指定してください"));
+    }
+    Ok(v)
 }
 
 /// `<a>..<b>` (両端を含む) または `<n>`。
@@ -863,8 +930,30 @@ mod observe_args_tests {
                 days: Some(100),
                 json: true,
                 timing: false,
+                jobs: 1,
+                timeline: None,
+                max_win_share: None,
+                max_undecided: None,
+                max_errors: None,
             })
         );
+        let c = parse_cli(&s(&[
+            "observe", "--seeds", "0..3", "--years", "100", "--jobs", "4", "--timeline", "365",
+            "--max-win-share", "600", "--max-undecided", "100", "--max-errors", "0",
+        ]))
+        .unwrap();
+        let CliCommand::Observe(o) = c else { panic!("observe") };
+        assert_eq!(o.days, Some(36_500));
+        assert_eq!((o.jobs, o.timeline), (4, Some(365)));
+        assert_eq!((o.max_win_share, o.max_undecided, o.max_errors), (Some(600), Some(100), Some(0)));
+        for bad in [
+            &["observe", "--seeds", "0", "--days", "10", "--years", "1"][..],
+            &["observe", "--seeds", "0", "--jobs", "0"],
+            &["observe", "--seeds", "0", "--max-win-share", "1001"],
+            &["observe", "--seeds", "0", "--timeline", "0"],
+        ] {
+            assert!(parse_cli(&s(bad)).is_err(), "{bad:?}");
+        }
         assert!(parse_cli(&s(&["observe"])).is_err());
         assert_eq!(parse_cli(&s(&["observe", "-h"])), Ok(CliCommand::Help(HelpTarget::Observe)));
     }

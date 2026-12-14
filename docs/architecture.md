@@ -28,7 +28,7 @@ flowchart TB
         F1["crates/gsg-app (eframe + wgpu + egui / TickDriver / AppCommand / ユニット・戦闘表示 [M3済] / UIの土台・プレイヤー操作 [M4a済] / 仕上げ [M4a Step 7])"]
         F2["crates/gsg-mapgen (マップ生成・HoI4変換・海峡/通行不可取り込み) [M1-M3b済]"]
         F3["crates/gsg-cli (run / replay / validate [M3a済] / observe [M4c-1])"]
-        F4["crates/gsg-mcp (MCPサーバー) [M4c-2]"]
+        F4["crates/gsg-mcp (MCPサーバー) [M4c-2済]"]
     end
 
     subgraph Actors["利用者 (Actors / 3層アーキテクチャの外部)"]
@@ -90,7 +90,7 @@ flowchart TB
 
 ## レイヤー別責務と実装ステータス
 
-ステータス凡例: **実装済 (M1–M4a、M4c-1、M4b-1、M4d、M4b-2)** / **予定 (M4c-2)** / **Backlog（必要時昇格）**
+ステータス凡例: **実装済 (M1–M4a、M4c-1、M4b-1、M4d、M4b-2、M4c-2)** / **Backlog（必要時昇格）**
 
 ### Layer 1: Data & Mod Layer（`assets/` & `mods/`）
 
@@ -119,8 +119,8 @@ flowchart TB
 | :--- | :--- | :--- |
 | `crates/gsg-app` | 実装済 (M1–M4a) → M4a Step 7 / M4d | `eframe` + `wgpu` + `egui` GUI。3-LUT＋`flags_lut`＋`map.wgsl`、`TickDriver`、`AppCommand`、2段コンソール、ユニット・戦闘表示。M4a で UI の土台（プレイヤー／開発者モード）とプレイヤー操作。M4a Step 7 で脱落時の敗北画面・一括選択・自動一時停止（`b578d05` で実装済み）、攻撃予測を必要兵力の関数に揃えることと脱落の表示をコアのイベントに切り替えること、M4d で文言の表・兵力と攻撃予測の表示の拡張 |
 | `crates/gsg-mapgen` | 実装済 (M1–M3b) | テストマップ生成、HoI4 Mod マップ変換（海・湖・海峡・通行不可州） |
-| `crates/gsg-cli` | 実装済 (M3a–M4a) → M4b-1 / M4c-1 | `run`（`--cmd` / `--checksum-every` / `--replay-out` / `--dump-units` / `--dump-battles`）、`replay`、`validate`。M4a でセーブ／ロードと AI 指定（`--player` / `--ai-all`）、M4c-1 で `observe`（勝率集計、M4c-2 で長期化）、M4b-1 で `--dump-ai` |
-| `crates/gsg-mcp` | 予定 (M4c-2) | MCP サーバー。`gsg-core` に通信・非同期依存を持ち込まない |
+| `crates/gsg-cli` | 実装済 (M3a–M4a) → M4b-1 / M4c-1 | `run`（`--cmd` / `--checksum-every` / `--replay-out` / `--dump-units` / `--dump-battles`）、`replay`、`validate`。M4a でセーブ／ロードと AI 指定（`--player` / `--ai-all`）、M4c-1 で `observe`（勝率集計）、M4c-2 で `observe` の長期化（`--years`・`--jobs`・`--timeline`・バランスの基準と終了コード 4）、M4b-1 で `--dump-ai` |
+| `crates/gsg-mcp` | 実装済 (M4c-2) | MCP サーバー。`gsg-core` に通信・非同期依存を持ち込まない |
 
 ### 利用者（Actors / 3層アーキテクチャの外部）
 
@@ -152,7 +152,7 @@ M1〜M3c で描画・政治／地理分離・完全決定論基盤・ヘッド�
 | **M4b-1: 変数・式・AI 方針** | 完了（2026-12-14） | 変数スキーマ（Single Source of Truth）・UTF-8 順 `Token` 採番、`Fixed` 中置式評価器、静的検証拡張、名前空間 `resource.<id>`・`realm.resource.<id>`・`unit_type.<id>`・`terrain.<id>` の予約、陣営ごとの AI 方針 `ai_profiles`（固定値と、必要兵力に掛ける余裕の倍率に限る）と判断理由の出力 `--dump-ai`。書き方は `docs/m4b1_reference.md` |
 | **M4d: ルール部品のデータ化** | 完了（2026-12-14。文言の表は一部。書き方は `docs/m4d_reference.md`、見本は `assets/examples/fictional_continent/`） | 部隊の種類・地形補正・複数資源の宣言、文言の表 `loc/ja.json`（Backlog B2 の一部を昇格）、地図上の兵力と攻撃予測の表示の拡張（地形と部隊の種類を含める）。軍の編成は Backlog B10。完了条件は「日本地図以外の小さなシナリオを Rust の変更なしにデータだけで作れる」こと |
 | **M4b-2: イベント・ディシジョン** | 実装済（`docs/m4b2_reference.md`） | 宣言的 `Trigger / Effect` AST（イベント・ディシジョン）、AI の選択重み `ai_weight`（条件つきの AI の判断もここで書く）、データの読み直し（失敗時ロールバック、`data_hash` 変化時はリプレイ記録を打ち切る） |
-| **M4c-2: AI エージェント連携** | 予定（M4b-2 と M4d の後） | 長期自動検証（100 年オブザーバー：`gsg-cli observe` の拡張）、`crates/gsg-mcp`（MCP サーバー＋エージェント用スキル） |
+| **M4c-2: AI エージェント連携** | 実装済（`observe --years/--jobs/--timeline/--max-*`、`crates/gsg-mcp`、`docs/agent_skills/gsg-balance`） | 長期自動検証（100 年オブザーバー：`gsg-cli observe` の拡張）、`crates/gsg-mcp`（MCP サーバー＋エージェント用スキル） |
 | **Backlog: 拡張機能群（必要時昇格）** | 待機 | プロトタイプ開発で必要になった項目から順次昇格：データ駆動マップモード（Direct Realm/Vassal 等）＆国名配置、Mod Overlay（VFS）＆ i18n、海路・海軍・海峡封鎖、高度階層 AI、内蔵ツリー描画、コンテナ型変数（`List` / `Map`）、宣言的カスタム Mod UI、Mod 2 層化＆ Wasm サンドボックス、ホットリロードのリプレイ／セーブ境界管理（B9）、軍の編成（B10） |
 
 ### M4a Step 7〜M4c-2 推奨実装順序（依存関係ベース）
@@ -206,6 +206,7 @@ v0.1 と M4a Step 1〜6 の順序と分担は `docs/roadmap_proposal.md` の 2 �
 - 勝率集計（`gsg-cli observe` の最小版）は M4c-1 として M4b より先に作り、データや AI 方針を変えるたびに複数シードの勝者内訳を確かめられるようにする。
 - MCP サーバーは新規クレート `crates/gsg-mcp`（Layer 3 の薄いクライアント）として分離し、`gsg-core` には通信・非同期依存を持ち込まない。
 - 100 年オブザーバー（M4c-2）の集計ロジックは `gsg-cli observe` と `gsg-mcp` で共有し、複数シードの勝率・決着日数・経済異常・式評価 `Err` 件数・`ms/year` を決定論的に再現可能な JSON で出力する。
+- M4c-2 の実装: 集計は `gsg_cli::observe` を `gsg-cli` と `gsg-mcp` が呼ぶ。並列実行（`--jobs`）でも結果はシード順に並べるので JSON は一致する。自動バランス調整のループは「データを変える → `observe` の基準（`--max-win-share` など）で合否を見る」の形でエージェントに渡し、データの書き換えそのものは人が確かめる（`docs/agent_skills/gsg-balance/SKILL.md`）。基準を外れた数値を自動で探索して書き換える仕組みは Backlog。
 
 ### ルール部品のデータ化と汎用性の確認（M4d）
 - 部隊の種類（`unit_types.json`）、地形補正（`terrains.json` と `provinces.json` の `terrain`）、複数資源（`resources.json`）を宣言できるようにする。未指定のシナリオは今の歩兵 1 種・全体共通の `defender_bonus`・資源 1 種として扱い、`data_hash` と挙動を変えない。

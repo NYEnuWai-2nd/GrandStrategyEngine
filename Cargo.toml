@@ -5,6 +5,7 @@ members = [
     "crates/gsg-app",
     "crates/gsg-mapgen",
     "crates/gsg-cli",
+    "crates/gsg-mcp",
 ]
 
 [profile.dev]

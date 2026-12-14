@@ -17,6 +17,8 @@ pub mod exit_code {
     pub const ARG_OR_LOAD_ERROR: i32 = 1;
     pub const COMMAND_REJECTED: i32 = 2;
     pub const REPLAY_MISMATCH: i32 = 3;
+    /// M4c-2: `observe` のバランスの基準を満たさなかった (集計は標準出力に出す)。
+    pub const BALANCE_CHECK_FAILED: i32 = 4;
 }
 
 /// CLI 実行結果 (出力先と終了コードをテストからも検査できるよう構造化する)。
@@ -803,13 +805,27 @@ pub fn execute_observe(args: &ObserveArgs, assets_dir: &Path) -> CliOutput {
         seed_to: args.seed_to,
         max_days: args.days,
         timing: args.timing,
+        jobs: args.jobs,
+        timeline_every: args.timeline,
+        checks: gsg_cli::observe::BalanceChecks {
+            max_win_share_permille: args.max_win_share,
+            max_undecided_permille: args.max_undecided,
+            max_errors: args.max_errors,
+        },
     };
     match gsg_cli::observe::observe(assets_dir, &config) {
-        Ok(report) => CliOutput::ok(if args.json {
-            serde_json::to_string_pretty(&report).expect("ObserveReport は常に JSON 化できる")
-        } else {
-            gsg_cli::observe::format_human(&report)
-        }),
+        Ok(report) => {
+            let mut out = CliOutput::ok(if args.json {
+                serde_json::to_string_pretty(&report).expect("ObserveReport は常に JSON 化できる")
+            } else {
+                gsg_cli::observe::format_human(&report)
+            });
+            if !report.checks_passed() {
+                out.exit_code = exit_code::BALANCE_CHECK_FAILED;
+                out.stderr = Some("バランスの基準を満たしませんでした (checks を見てください)".to_string());
+            }
+            out
+        }
         Err(e) => CliOutput::err(exit_code::ARG_OR_LOAD_ERROR, e),
     }
 }

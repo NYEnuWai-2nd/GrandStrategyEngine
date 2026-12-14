@@ -1,0 +1,10 @@
+[package]
+name = "gsg-mcp"
+version = "0.1.0"
+edition = "2021"
+description = "GrandStrategyEngine MCP server (stdio, JSON-RPC 2.0): validation, simulation and long-run observation for AI agents"
+
+[dependencies]
+gsg-core = { path = "../gsg-core" }
+gsg-cli = { path = "../gsg-cli" }
+serde_json = "1"
