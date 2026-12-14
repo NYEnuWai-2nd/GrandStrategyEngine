@@ -1,0 +1,509 @@
+//! 勝率集計 `gsg-cli observe` (M4c-1)。
+//!
+//! 複数シードで AI 対 AI の対局をヘッドレスに走らせ、勝者・終局理由・決着日数・陣営ごとの生存と
+//! 最大支配数・戦争の一覧・資源の枯渇と上限張り付きの日数を集計する。
+//!
+//! # 決定論
+//! - 各局は `gsg-cli run --seed <s> --ai-all` と同じ手順で始める (シードで PRNG を初期化し、開始 tick に
+//!   AI 担当でない Realm を `ai <TAG> on` で AI 担当にする)。決着した日 (勝敗判定の日次処理を含む tick)
+//!   で止めるので、`gsg-cli run --seed <s> --ai-all --ticks <end_tick - start_tick>` の `end.state_hash` は
+//!   各局の `end_state_hash` と一致する。
+//! - 集計は整数と `BTreeMap` だけで行い、同じシード群なら JSON 出力はバイト単位で一致する。
+//!   実行時間 (`--timing`) だけは実行環境で変わるので、指定したときだけ別の欄 `timing` に出す。
+//!
+//! # 再利用
+//! M4c-2 の `gsg-mcp` からも呼べるよう、ライブラリの関数 [`observe`] として置く (I/O はしない)。
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Instant;
+
+use gsg_core::{
+    format_hash, load_from_dir, parse_console_line, ConsoleAction, Fixed, RealmId, ReplayRecorder,
+    World, WorldEvent,
+};
+use serde::Serialize;
+
+/// 集計の設定。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObserveConfig {
+    /// 最初のシード (含む)。
+    pub seed_from: u64,
+    /// 最後のシード (含む)。
+    pub seed_to: u64,
+    /// 1 局の最大日数 (省略時は `rules.max_days + 1`、`max_days` が無ければ [`DEFAULT_MAX_DAYS`])。
+    pub max_days: Option<u64>,
+    /// 実行時間を測って `timing` に出す。
+    pub timing: bool,
+}
+
+/// `rules.max_days` が無いシナリオで 1 局を打ち切る日数。
+pub const DEFAULT_MAX_DAYS: u64 = 3650;
+/// 1 回に集計できるシードの数の上限 (誤指定で何時間も回らないように)。
+pub const MAX_SEEDS: u64 = 10_000;
+
+/// 集計結果 (JSON の最上位)。
+#[derive(Clone, Debug, Serialize)]
+pub struct ObserveReport {
+    pub data_hash: String,
+    pub seeds: [u64; 2],
+    pub max_days: u64,
+    pub summary: Summary,
+    pub games: Vec<GameReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timing: Option<Timing>,
+}
+
+/// 全局の集計。
+#[derive(Clone, Debug, Serialize)]
+pub struct Summary {
+    pub games: u64,
+    /// 決着した局 (時間切れを含む。`max_days` までに決着しなかった局は数えない)。
+    pub decided: u64,
+    /// 勝者の国タグ → 勝った局数 (決着しなかった局と勝者なしは `"-"`)。
+    pub winners: BTreeMap<String, u64>,
+    /// 終局理由 → 局数 (決着しなかった局は `"undecided"`)。
+    pub reasons: BTreeMap<String, u64>,
+    /// 決着日数 (決着した局の、開始からの日数)。
+    pub end_day: Option<DayStats>,
+    /// 陣営ごとの集計 (国タグ順)。
+    pub realms: BTreeMap<String, RealmSummary>,
+    /// AI のコマンドが拒否された回数の合計 (AI の不具合の目印。通常 0)。
+    pub ai_command_failed: u64,
+}
+
+/// 日数の分布 (整数。平均は 0.1 日単位の切り捨て)。
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct DayStats {
+    pub min: u64,
+    pub p25: u64,
+    pub median: u64,
+    pub p75: u64,
+    pub max: u64,
+    /// 平均 × 10 (0.1 日単位、切り捨て)。
+    pub mean_x10: u64,
+}
+
+/// 陣営 1 つの全局の集計。
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct RealmSummary {
+    pub wins: u64,
+    /// 局の終わりまで脱落しなかった局数。
+    pub survived: u64,
+    /// 最大支配プロヴィンス数の平均 × 10 (切り捨て)。
+    pub max_provinces_mean_x10: u64,
+    /// 最大支配プロヴィンス数の最大。
+    pub max_provinces_best: u32,
+    /// 戦争に加わった局数。
+    pub games_at_war: u64,
+    /// 資源が 1 未満だった日数の合計 (資源の仕組みが無効なら 0)。
+    pub stockpile_empty_days: u64,
+    /// 資源が上限に張り付いていた日数の合計 (上限が無ければ 0)。
+    pub stockpile_capped_days: u64,
+}
+
+/// 1 局の結果。
+#[derive(Clone, Debug, Serialize)]
+pub struct GameReport {
+    pub seed: u64,
+    /// 勝者の国タグ (決着しなかった・勝者なしは `None`)。
+    pub winner: Option<String>,
+    /// 終局理由 (`land_control` / `elimination` / `time_limit`。決着しなかったら `None`)。
+    pub reason: Option<String>,
+    /// 決着した日 (開始からの日数)。決着しなかった局は打ち切った日。
+    pub end_day: u64,
+    pub start_tick: u64,
+    pub end_tick: u64,
+    pub end_state_hash: String,
+    /// 陣営ごと (最上位 Realm、国タグ順)。
+    pub realms: Vec<RealmGameReport>,
+    /// 宣戦 (日付順。同じ日は発生順)。
+    pub wars: Vec<WarReport>,
+    pub battles: u64,
+    pub recruited: u64,
+    pub ai_command_failed: u64,
+}
+
+/// 1 局の陣営 1 つ。
+#[derive(Clone, Debug, Serialize)]
+pub struct RealmGameReport {
+    pub tag: String,
+    /// 脱落した日 (陸地 0 かつ部隊 0 を初めて満たした日)。脱落しなかったら `None`。
+    pub eliminated_day: Option<u64>,
+    pub max_provinces: u32,
+    pub final_provinces: u32,
+    pub stockpile_empty_days: u64,
+    pub stockpile_capped_days: u64,
+}
+
+/// 宣戦 1 件。
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct WarReport {
+    pub day: u64,
+    pub a: String,
+    pub b: String,
+}
+
+/// 実行時間 (`--timing`。決定論の対象外)。
+#[derive(Clone, Debug, Serialize)]
+pub struct Timing {
+    pub total_ms: u64,
+    /// ゲーム内 1 年 (365 日) あたりの実行時間 (ミリ秒)。
+    pub ms_per_year: u64,
+}
+
+/// `assets_dir` のシナリオで `config` のシード群を集計する。
+pub fn observe(assets_dir: &Path, config: &ObserveConfig) -> Result<ObserveReport, String> {
+    if config.seed_from > config.seed_to {
+        return Err(format!(
+            "シードの範囲が逆です: {}..{}",
+            config.seed_from, config.seed_to
+        ));
+    }
+    let count = config.seed_to - config.seed_from + 1;
+    if count > MAX_SEEDS {
+        return Err(format!("シードは 1 回に {MAX_SEEDS} 個までです (指定: {count} 個)"));
+    }
+    let base = load_from_dir(assets_dir).map_err(|e| format!("アセット読み込み失敗: {e}"))?;
+    let max_days = config.max_days.unwrap_or_else(|| {
+        base.scenario()
+            .rules
+            .max_days
+            .map_or(DEFAULT_MAX_DAYS, |d| u64::from(d) + 1)
+    });
+    if max_days == 0 {
+        return Err("`--days` には 1 以上を指定してください".to_string());
+    }
+    let started = Instant::now();
+    let mut games = Vec::new();
+    let mut total_days = 0u64;
+    for seed in config.seed_from..=config.seed_to {
+        let game = run_game(base.clone(), seed, max_days)?;
+        total_days += game.end_day.max(1);
+        games.push(game);
+    }
+    let timing = config.timing.then(|| {
+        let total_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Timing {
+            total_ms,
+            ms_per_year: total_ms.saturating_mul(365) / total_days.max(1),
+        }
+    });
+    Ok(ObserveReport {
+        data_hash: format_hash(base.data_hash()),
+        seeds: [config.seed_from, config.seed_to],
+        max_days,
+        summary: summarize(&games),
+        games,
+        timing,
+    })
+}
+
+/// 最上位 Realm (ID 0 を除く、ID 昇順)。
+fn top_realms(world: &World) -> Vec<RealmId> {
+    world
+        .realms
+        .iter()
+        .filter(|r| r.id.0 != 0 && r.parent.is_none())
+        .map(|r| r.id)
+        .collect()
+}
+
+fn tag_of(world: &World, id: RealmId) -> String {
+    world
+        .realm(id)
+        .map_or_else(|| id.0.to_string(), |r| r.tag.clone())
+}
+
+/// 1 局ぶんの陣営の集計中の値。
+struct Tracker {
+    realm: RealmId,
+    eliminated_day: Option<u64>,
+    max_provinces: u32,
+    empty_days: u64,
+    capped_days: u64,
+}
+
+fn run_game(mut world: World, seed: u64, max_days: u64) -> Result<GameReport, String> {
+    let mut recorder = ReplayRecorder::start(&mut world, seed);
+    // `gsg-cli run --ai-all` と同じ順 (Realm の並び順) に `ai <TAG> on` を適用する。
+    let setup: Vec<String> = world
+        .realms
+        .iter()
+        .filter(|r| r.id.0 != 0 && !world.is_ai(r.id))
+        .map(|r| format!("ai {} on", r.tag))
+        .collect();
+    for line in setup {
+        match parse_console_line(&world, &line).map_err(|e| e.to_string())? {
+            ConsoleAction::Sim(cmd) => {
+                recorder
+                    .apply(&mut world, cmd)
+                    .map_err(|e| format!("`{line}` を適用できません: {e}"))?;
+            }
+            ConsoleAction::Query(_) => return Err(format!("`{line}` は状態変更コマンドではありません")),
+        }
+    }
+    let start_tick = world.clock().tick;
+    let start_day = world.clock().day_index();
+    let mut trackers: Vec<Tracker> = top_realms(&world)
+        .into_iter()
+        .map(|realm| Tracker {
+            realm,
+            eliminated_day: None,
+            max_provinces: 0,
+            empty_days: 0,
+            capped_days: 0,
+        })
+        .collect();
+    sample_provinces(&world, &mut trackers);
+    let mut wars = Vec::new();
+    let (mut battles, mut recruited, mut failed) = (0u64, 0u64, 0u64);
+    let resources = world.resources_enabled();
+    let cap = world.scenario().rules.max_stockpile;
+    loop {
+        let events = world.step();
+        let day = world.clock().day_index() - start_day;
+        for ev in &events {
+            match ev {
+                WorldEvent::WarDeclared { a, b } => wars.push(WarReport {
+                    day,
+                    a: tag_of(&world, *a),
+                    b: tag_of(&world, *b),
+                }),
+                WorldEvent::BattleStarted { .. } => battles += 1,
+                WorldEvent::UnitRecruited { .. } => recruited += 1,
+                WorldEvent::AiCommandFailed { .. } => failed += 1,
+                _ => {}
+            }
+        }
+        let new_day = events.iter().any(|e| matches!(e, WorldEvent::DayChanged { .. }));
+        if new_day {
+            sample_provinces(&world, &mut trackers);
+            for t in &mut trackers {
+                if t.eliminated_day.is_none() && is_eliminated(&world, t.realm) {
+                    t.eliminated_day = Some(day);
+                }
+                if resources {
+                    let s = world.stockpile(t.realm);
+                    if s < Fixed::ONE {
+                        t.empty_days += 1;
+                    }
+                    if cap.is_some_and(|c| s >= c) {
+                        t.capped_days += 1;
+                    }
+                }
+            }
+        }
+        if world.match_outcome().is_some() || day >= max_days {
+            break;
+        }
+    }
+    let log = recorder.finish(&world);
+    let counts = world.side_land_counts();
+    let outcome = world.match_outcome().copied();
+    let realms = {
+        let mut list: Vec<RealmGameReport> = trackers
+            .iter()
+            .map(|t| RealmGameReport {
+                tag: tag_of(&world, t.realm),
+                eliminated_day: t.eliminated_day,
+                max_provinces: t.max_provinces,
+                final_provinces: counts.get(usize::from(t.realm.0)).copied().unwrap_or(0),
+                stockpile_empty_days: t.empty_days,
+                stockpile_capped_days: t.capped_days,
+            })
+            .collect();
+        list.sort_by(|a, b| a.tag.cmp(&b.tag));
+        list
+    };
+    Ok(GameReport {
+        seed,
+        winner: outcome.and_then(|o| o.winner).map(|w| tag_of(&world, w)),
+        reason: outcome.map(|o| o.reason.as_str().to_string()),
+        end_day: world.clock().day_index() - start_day,
+        start_tick,
+        end_tick: world.clock().tick,
+        end_state_hash: format_hash(log.end_state_hash),
+        realms,
+        wars,
+        battles,
+        recruited,
+        ai_command_failed: failed,
+    })
+}
+
+fn sample_provinces(world: &World, trackers: &mut [Tracker]) {
+    let counts = world.side_land_counts();
+    for t in trackers {
+        let n = counts.get(usize::from(t.realm.0)).copied().unwrap_or(0);
+        t.max_provinces = t.max_provinces.max(n);
+    }
+}
+
+/// 脱落 (陸地 0 かつ部隊 0。陣営 = 最上位 Realm が同じ Realm の合計)。
+fn is_eliminated(world: &World, realm: RealmId) -> bool {
+    let land = world
+        .side_land_counts()
+        .get(usize::from(realm.0))
+        .copied()
+        .unwrap_or(0);
+    land == 0 && !world.units().iter().any(|u| world.top_realm(u.owner) == realm)
+}
+
+fn percentile(sorted: &[u64], num: usize, den: usize) -> u64 {
+    // 最近傍順位法 (ceil(p × n) 番目、1 始まり)。
+    let n = sorted.len();
+    let rank = (num * n).div_ceil(den).max(1);
+    sorted[rank.min(n) - 1]
+}
+
+fn summarize(games: &[GameReport]) -> Summary {
+    let mut winners = BTreeMap::new();
+    let mut reasons = BTreeMap::new();
+    let mut end_days = Vec::new();
+    let mut realms: BTreeMap<String, RealmSummary> = BTreeMap::new();
+    let mut max_sum: BTreeMap<String, u64> = BTreeMap::new();
+    let mut failed = 0;
+    for g in games {
+        failed += g.ai_command_failed;
+        let reason = g.reason.clone().unwrap_or_else(|| "undecided".to_string());
+        *reasons.entry(reason).or_insert(0) += 1;
+        if g.reason.is_some() {
+            end_days.push(g.end_day);
+            *winners
+                .entry(g.winner.clone().unwrap_or_else(|| "-".to_string()))
+                .or_insert(0) += 1;
+        }
+        for r in &g.realms {
+            let s = realms.entry(r.tag.clone()).or_default();
+            if g.winner.as_deref() == Some(r.tag.as_str()) {
+                s.wins += 1;
+            }
+            if r.eliminated_day.is_none() {
+                s.survived += 1;
+            }
+            s.max_provinces_best = s.max_provinces_best.max(r.max_provinces);
+            *max_sum.entry(r.tag.clone()).or_insert(0) += u64::from(r.max_provinces);
+            if g.wars.iter().any(|w| w.a == r.tag || w.b == r.tag) {
+                s.games_at_war += 1;
+            }
+            s.stockpile_empty_days += r.stockpile_empty_days;
+            s.stockpile_capped_days += r.stockpile_capped_days;
+        }
+    }
+    let n = games.len() as u64;
+    for (tag, s) in &mut realms {
+        s.max_provinces_mean_x10 = max_sum.get(tag).copied().unwrap_or(0) * 10 / n.max(1);
+    }
+    end_days.sort_unstable();
+    let end_day = (!end_days.is_empty()).then(|| DayStats {
+        min: end_days[0],
+        p25: percentile(&end_days, 1, 4),
+        median: percentile(&end_days, 1, 2),
+        p75: percentile(&end_days, 3, 4),
+        max: end_days[end_days.len() - 1],
+        mean_x10: end_days.iter().sum::<u64>() * 10 / end_days.len() as u64,
+    });
+    Summary {
+        games: n,
+        decided: end_days.len() as u64,
+        winners,
+        reasons,
+        end_day,
+        realms,
+        ai_command_failed: failed,
+    }
+}
+
+fn x10(v: u64) -> String {
+    format!("{}.{}", v / 10, v % 10)
+}
+
+/// 人が読むテキスト表示。
+pub fn format_human(r: &ObserveReport) -> String {
+    use std::fmt::Write as _;
+    let s = &r.summary;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "data_hash: {}\nシード: {}..{} ({} 局、1 局の上限 {} 日)",
+        r.data_hash, r.seeds[0], r.seeds[1], s.games, r.max_days
+    );
+    let _ = writeln!(out, "決着: {} / {} 局", s.decided, s.games);
+    let join = |m: &BTreeMap<String, u64>| {
+        m.iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let _ = writeln!(out, "勝者: {}", join(&s.winners));
+    let _ = writeln!(out, "終局理由: {}", join(&s.reasons));
+    if let Some(d) = &s.end_day {
+        let _ = writeln!(
+            out,
+            "決着日数: 最小 {} / 25% {} / 中央 {} / 75% {} / 最大 {} / 平均 {}",
+            d.min,
+            d.p25,
+            d.median,
+            d.p75,
+            d.max,
+            x10(d.mean_x10)
+        );
+    }
+    let _ = writeln!(out, "AiCommandFailed: {}", s.ai_command_failed);
+    let _ = writeln!(out, "\n陣営       勝ち 生存 戦争 最大支配(平均/最大) 資源枯渇日 上限日");
+    for (tag, x) in &s.realms {
+        let _ = writeln!(
+            out,
+            "{tag:<10} {:>4} {:>4} {:>4} {:>8} / {:<6} {:>10} {:>6}",
+            x.wins,
+            x.survived,
+            x.games_at_war,
+            x10(x.max_provinces_mean_x10),
+            x.max_provinces_best,
+            x.stockpile_empty_days,
+            x.stockpile_capped_days
+        );
+    }
+    let _ = writeln!(out, "\nシード 勝者     理由          日数  end_state_hash      最初の宣戦");
+    for g in &r.games {
+        let first_war = g
+            .wars
+            .first()
+            .map_or_else(|| "-".to_string(), |w| format!("{}日 {}-{}", w.day, w.a, w.b));
+        let _ = writeln!(
+            out,
+            "{:>6} {:<8} {:<13} {:>5}  {}  {}",
+            g.seed,
+            g.winner.as_deref().unwrap_or("-"),
+            g.reason.as_deref().unwrap_or("undecided"),
+            g.end_day,
+            g.end_state_hash,
+            first_war
+        );
+    }
+    if let Some(t) = &r.timing {
+        let _ = writeln!(out, "\n実行時間: {} ms ({} ms/year)", t.total_ms, t.ms_per_year);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percentile_nearest_rank() {
+        let v = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        assert_eq!(percentile(&v, 1, 2), 5);
+        assert_eq!(percentile(&v, 1, 4), 3);
+        assert_eq!(percentile(&v, 3, 4), 8);
+        assert_eq!(percentile(&[7], 1, 2), 7);
+    }
+
+    #[test]
+    fn x10_formats_one_decimal() {
+        assert_eq!(x10(123), "12.3");
+        assert_eq!(x10(5), "0.5");
+    }
+}

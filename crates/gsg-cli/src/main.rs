@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use args::{find_assets_dir, parse_cli, usage_text, CliCommand};
-use runner::{exit_code, execute_replay, execute_run, CliOutput};
+use runner::{exit_code, execute_observe, execute_replay, execute_run, CliOutput};
 use validate::execute_validate;
 
 fn run_with_args(raw_args: &[String]) -> CliOutput {
@@ -39,6 +39,13 @@ fn run_with_args(raw_args: &[String]) -> CliOutput {
                 Err(e) => return CliOutput::err(exit_code::ARG_OR_LOAD_ERROR, e),
             };
             execute_replay(&args, &assets_dir)
+        }
+        CliCommand::Observe(args) => {
+            let assets_dir = match find_assets_dir(args.assets.as_deref(), &cwd, exe.as_deref()) {
+                Ok(dir) => dir,
+                Err(e) => return CliOutput::err(exit_code::ARG_OR_LOAD_ERROR, e),
+            };
+            execute_observe(&args, &assets_dir)
         }
         CliCommand::Validate(args) => {
             let assets_dir = match find_assets_dir(args.assets.as_deref(), &cwd, exe.as_deref()) {

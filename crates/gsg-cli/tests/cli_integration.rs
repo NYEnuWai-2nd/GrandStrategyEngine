@@ -759,3 +759,56 @@ fn ai_all_match_is_decided_deterministically_and_replays() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("ZZZ"));
 }
+
+fn prototype_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/prototype")
+}
+
+/// M4c-1: `observe` の JSON は 2 回の実行でバイト単位に一致し、各局の `end_state_hash` は
+/// `run --seed <s> --ai-all --ticks <end_tick - start_tick>` の最終ハッシュと一致する。
+#[test]
+fn observe_is_deterministic_and_matches_run_end_state_hash() {
+    let assets = prototype_dir();
+    let a = assets.to_str().unwrap();
+    let out1 = run_cli(&["observe", "--assets", a, "--seeds", "3..5", "--json"]);
+    let out2 = run_cli(&["observe", "--assets", a, "--seeds", "3..5", "--json"]);
+    assert!(out1.status.success(), "{}", String::from_utf8_lossy(&out1.stderr));
+    assert_eq!(out1.stdout, out2.stdout, "observe の出力が再現しない");
+    let v: Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(v["summary"]["games"], 3);
+    assert!(v.get("timing").is_none(), "--timing なしで実行時間を出さない");
+    let games = v["games"].as_array().unwrap();
+    assert_eq!(games.len(), 3);
+    let g = &games[0];
+    assert_eq!(g["seed"], 3);
+    let ticks = g["end_tick"].as_u64().unwrap() - g["start_tick"].as_u64().unwrap();
+    let run = run_cli(&[
+        "run", "--assets", a, "--seed", "3", "--ai-all", "--ticks", &ticks.to_string(), "--json",
+    ]);
+    assert!(run.status.success());
+    let rv: Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(rv["end"]["state_hash"], g["end_state_hash"]);
+    if let Some(w) = g["winner"].as_str() {
+        assert_eq!(rv["end"]["match_outcome"]["winner"], w);
+    }
+    let human = run_cli(&["observe", "--assets", a, "--seeds", "3", "--timing"]);
+    assert!(human.status.success());
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(text.contains("勝者:") && text.contains("ms/year"), "{text}");
+}
+
+#[test]
+fn observe_rejects_bad_arguments() {
+    let a = prototype_dir();
+    let a = a.to_str().unwrap();
+    for args in [
+        vec!["observe", "--assets", a],
+        vec!["observe", "--assets", a, "--seeds", "5..3"],
+        vec!["observe", "--assets", a, "--seeds", "x"],
+        vec!["observe", "--assets", a, "--seeds", "1", "--days", "0"],
+        vec!["observe", "--assets", a, "--seeds", "1", "--bogus"],
+    ] {
+        let out = run_cli(&args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+    }
+}

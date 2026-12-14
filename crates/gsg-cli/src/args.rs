@@ -9,6 +9,7 @@ pub enum HelpTarget {
     Run,
     Replay,
     Validate,
+    Observe,
 }
 
 /// パース済みの CLI サブコマンド。
@@ -18,6 +19,7 @@ pub enum CliCommand {
     Run(RunArgs),
     Replay(ReplayArgs),
     Validate(ValidateArgs),
+    Observe(ObserveArgs),
 }
 
 /// `--cmd` 1 件分の生表現 (`@tick` は省略可)。
@@ -67,6 +69,20 @@ pub struct ReplayArgs {
     pub json: bool,
 }
 
+/// `observe` (M4c-1): 複数シードの AI 対 AI の勝率集計。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObserveArgs {
+    pub assets: Option<PathBuf>,
+    /// `--seeds <a>..<b>` (両端を含む) または `--seeds <n>` (1 局だけ)。
+    pub seed_from: u64,
+    pub seed_to: u64,
+    /// `--days <n>`: 1 局の最大日数。
+    pub days: Option<u64>,
+    pub json: bool,
+    /// `--timing`: 実行時間 (`ms/year`) を出す (決定論の対象外)。
+    pub timing: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidateArgs {
     pub assets: Option<PathBuf>,
@@ -84,7 +100,8 @@ pub fn usage_text(target: HelpTarget) -> &'static str {
              \x20             [--load <file>] [--save-out <file>]\n\
              \x20             [--ai-all | --player <TAG>]\n\
              \x20 gsg-cli replay [--assets <dir>] --replay <file> [--json]\n\
-             \x20 gsg-cli validate [--assets <dir>] [--json]"
+             \x20 gsg-cli validate [--assets <dir>] [--json]\n\
+             \x20 gsg-cli observe [--assets <dir>] --seeds <a>..<b> [--days <n>] [--json] [--timing]"
         }
         HelpTarget::Run => {
             "使い方 / Usage:\n\
@@ -120,6 +137,18 @@ pub fn usage_text(target: HelpTarget) -> &'static str {
              \x20 --replay <file>  再生・検証するリプレイログ JSON (必須)\n\
              \x20 --json           JSON 形式で出力"
         }
+        HelpTarget::Observe => {
+            "使い方 / Usage:\n\
+             \x20 gsg-cli observe [--assets <dir>] --seeds <a>..<b> [--days <n>] [--json] [--timing]\n\n\
+             複数シードで全陣営を AI 担当にして対局させ、勝者・終局理由・決着日数・陣営ごとの生存と\n\
+             最大支配数・戦争の一覧を集計する (M4c-1)。各局は決着した日で止める。\n\n\
+             オプション:\n\
+             \x20 --assets <dir>    アセットディレクトリ (既定: assets/ 自動探索)\n\
+             \x20 --seeds <a>..<b>  シードの範囲 (両端を含む。`--seeds 7` は 1 局だけ。必須)\n\
+             \x20 --days <n>        1 局の最大日数 (既定: rules.max_days + 1、無ければ 3650)\n\
+             \x20 --json            JSON 形式で出力 (同じシード群ならバイト単位で一致)\n\
+             \x20 --timing          実行時間と ms/year を出す (決定論の対象外)"
+        }
         HelpTarget::Validate => {
             "使い方 / Usage:\n\
              \x20 gsg-cli validate [--assets <dir>] [--json]\n\n\
@@ -134,7 +163,7 @@ pub fn usage_text(target: HelpTarget) -> &'static str {
 pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
     let Some((sub, rest)) = args.split_first() else {
         return Err(format!(
-            "サブコマンドを指定してください (`run` / `replay` / `validate`)\n\n{}",
+            "サブコマンドを指定してください (`run` / `replay` / `validate` / `observe`)\n\n{}",
             usage_text(HelpTarget::General)
         ));
     };
@@ -144,8 +173,9 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
         "run" => parse_run_args(rest),
         "replay" => parse_replay_args(rest),
         "validate" => parse_validate_args(rest),
+        "observe" => parse_observe_args(rest),
         other => Err(format!(
-            "不明なサブコマンドです: `{other}` (`run` / `replay` / `validate` を指定してください)"
+            "不明なサブコマンドです: `{other}` (`run` / `replay` / `validate` / `observe` を指定してください)"
         )),
     }
 }
@@ -336,6 +366,69 @@ fn parse_validate_args(args: &[String]) -> Result<CliCommand, String> {
     }
 
     Ok(CliCommand::Validate(ValidateArgs { assets, json }))
+}
+
+fn parse_observe_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut assets: Option<PathBuf> = None;
+    let mut seeds: Option<(u64, u64)> = None;
+    let mut days: Option<u64> = None;
+    let mut json = false;
+    let mut timing = false;
+
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let s = arg.as_str();
+        if s == "-h" || s == "--help" {
+            return Ok(CliCommand::Help(HelpTarget::Observe));
+        } else if s == "--json" {
+            json = true;
+        } else if s == "--timing" {
+            timing = true;
+        } else if let Some(val) = take_flag_value(s, "--assets", &mut it)? {
+            if val.is_empty() {
+                return Err("オプション `--assets` に空のパスは指定できません".to_string());
+            }
+            assets = Some(PathBuf::from(val));
+        } else if let Some(val) = take_flag_value(s, "--seeds", &mut it)? {
+            seeds = Some(parse_seed_range(val)?);
+        } else if let Some(val) = take_flag_value(s, "--days", &mut it)? {
+            let d = parse_u64_opt("--days", val)?;
+            if d == 0 {
+                return Err("オプション `--days` には 1 以上を指定してください".to_string());
+            }
+            days = Some(d);
+        } else {
+            return Err(format!("`observe` の不明なオプションまたは引数です: `{s}`"));
+        }
+    }
+    let (seed_from, seed_to) =
+        seeds.ok_or_else(|| "`observe` には `--seeds <a>..<b>` が必要です".to_string())?;
+    Ok(CliCommand::Observe(ObserveArgs {
+        assets,
+        seed_from,
+        seed_to,
+        days,
+        json,
+        timing,
+    }))
+}
+
+/// `<a>..<b>` (両端を含む) または `<n>`。
+pub(crate) fn parse_seed_range(raw: &str) -> Result<(u64, u64), String> {
+    let (a, b) = match raw.split_once("..") {
+        Some((a, b)) => (
+            parse_u64_opt("--seeds", a.trim())?,
+            parse_u64_opt("--seeds", b.trim_start_matches('=').trim())?,
+        ),
+        None => {
+            let n = parse_u64_opt("--seeds", raw.trim())?;
+            (n, n)
+        }
+    };
+    if a > b {
+        return Err(format!("`--seeds {raw}` の範囲が逆です (小さい方を先に書いてください)"));
+    }
+    Ok((a, b))
 }
 
 /// `--cmd` の 1 引数 (`"@<tick> <コンソール行>"` または `"<コンソール行>"`) を解析する。
@@ -717,5 +810,40 @@ mod tests {
 
         let missing = root.join("nonexistent");
         assert!(find_assets_dir(Some(&missing), root, None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod observe_args_tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn seed_range_accepts_range_and_single() {
+        assert_eq!(parse_seed_range("1..30"), Ok((1, 30)));
+        assert_eq!(parse_seed_range("7"), Ok((7, 7)));
+        assert!(parse_seed_range("3..1").is_err());
+        assert!(parse_seed_range("a..b").is_err());
+    }
+
+    #[test]
+    fn observe_args_parse() {
+        let c = parse_cli(&s(&["observe", "--seeds", "0..30", "--days", "100", "--json"])).unwrap();
+        assert_eq!(
+            c,
+            CliCommand::Observe(ObserveArgs {
+                assets: None,
+                seed_from: 0,
+                seed_to: 30,
+                days: Some(100),
+                json: true,
+                timing: false,
+            })
+        );
+        assert!(parse_cli(&s(&["observe"])).is_err());
+        assert_eq!(parse_cli(&s(&["observe", "-h"])), Ok(CliCommand::Help(HelpTarget::Observe)));
     }
 }

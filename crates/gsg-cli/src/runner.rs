@@ -10,7 +10,7 @@ use gsg_core::{
 };
 use serde::Serialize;
 
-use crate::args::{resolve_cmds, ReplayArgs, RunArgs, ScheduledCmd};
+use crate::args::{resolve_cmds, ObserveArgs, ReplayArgs, RunArgs, ScheduledCmd};
 
 pub mod exit_code {
     pub const SUCCESS: i32 = 0;
@@ -701,5 +701,23 @@ pub fn execute_replay(args: &ReplayArgs, assets_dir: &Path) -> CliOutput {
                 stderr: Some(format!("リプレイ失敗: {err}")),
             }
         }
+    }
+}
+
+/// `observe` (M4c-1): 勝率集計。集計そのものはライブラリの [`gsg_cli::observe`]。
+pub fn execute_observe(args: &ObserveArgs, assets_dir: &Path) -> CliOutput {
+    let config = gsg_cli::observe::ObserveConfig {
+        seed_from: args.seed_from,
+        seed_to: args.seed_to,
+        max_days: args.days,
+        timing: args.timing,
+    };
+    match gsg_cli::observe::observe(assets_dir, &config) {
+        Ok(report) => CliOutput::ok(if args.json {
+            serde_json::to_string_pretty(&report).expect("ObserveReport は常に JSON 化できる")
+        } else {
+            gsg_cli::observe::format_human(&report)
+        }),
+        Err(e) => CliOutput::err(exit_code::ARG_OR_LOAD_ERROR, e),
     }
 }

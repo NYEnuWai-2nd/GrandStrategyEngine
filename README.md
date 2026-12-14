@@ -104,6 +104,9 @@ cargo run --release -p gsg-cli -- run --ticks 48 --cmd "war EJP WJP" --cmd "@24 
 
 # 保存したリプレイを再生して検証する（ハッシュが一致すれば REPLAY OK）
 cargo run --release -p gsg-cli -- replay --replay replay.json
+
+# プロトタイプで AI 同士をシード 1〜30 で対局させ、勝者の内訳と決着日数を集計する
+cargo run --release -p gsg-cli -- observe --assets assets/prototype --seeds 1..30
 ```
 
 主なオプション:
@@ -111,6 +114,7 @@ cargo run --release -p gsg-cli -- replay --replay replay.json
 - `run`: `--ticks <N>`（必須）、`--cmd "[@<tick> ]<コンソール行>"`（繰り返し指定可）、`--seed <u64>`、`--checksum-every <K>`、`--replay-out <file>`、`--strict`（コマンド拒否時に終了コード 2 で止まる）、`--dump-units`、`--dump-battles`、`--json`。
 - `replay`: `--replay <file>`（必須）、`--json`。
 - `validate`: `--json`。
+- `observe`: `--seeds <a>..<b>`（必須）、`--days <n>`（1 局の最大日数）、`--json`（同じシード群なら出力が一致）、`--timing`（実行時間と ms/year）。各局は全陣営を AI 担当にして決着した日で止め、`run --seed <s> --ai-all --ticks <end_tick>` と同じ `end_state_hash` になります。
 
 `--cmd` には状態を変えるコマンドだけを指定できます。`hash` / `units` / `path` などの問い合わせは GUI のコンソールで使います。CLI で一覧を見たい場合は `run --dump-units` / `--dump-battles` を使ってください。
 
