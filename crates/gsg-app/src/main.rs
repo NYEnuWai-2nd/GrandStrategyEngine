@@ -387,6 +387,8 @@ fn player_move_error_text(
 struct GsgApp {
     world: World,
     assets_dir: Option<PathBuf>,
+    /// 再読み込みごとの世代番号 (`ui::gfx::sync_root` がキャッシュ更新を判定するのに使う)。
+    gfx_generation: u64,
     camera: Camera2D,
     console: Console,
     hovered: ProvinceId,
@@ -573,6 +575,7 @@ impl GsgApp {
         let mut app = Self {
             world,
             assets_dir,
+            gfx_generation: 0,
             camera,
             console,
             hovered: ProvinceId(0),
@@ -798,6 +801,7 @@ impl GsgApp {
                 if let Err(e) = ui::loc::install(&dir) {
                     self.console.push(LogKind::Error, format!("文言の表を読めません: {e}"));
                 }
+                self.gfx_generation = self.gfx_generation.wrapping_add(1);
                 self.validate_ids();
                 self.recompute_active_path();
                 // M4b-2: データが変わったら同じログでは再生できないので、記録を区切る。
@@ -1405,6 +1409,9 @@ fn main() -> std::process::ExitCode {
         .with_title("GrandStrategyEngine")
         .with_inner_size([1440.0, 900.0])
         .with_min_inner_size([640.0, 400.0]);
+    if let Some(icon) = ui::gfx::app_icon_data() {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
     if startup.capture_dir.is_some() {
         // キャプチャ中は圧縮レイアウト (844×390) まで縮められるよう最小サイズを外す (内寸は台本が合わせる)。
         viewport = viewport.with_inner_size([1600.0, 900.0]).with_min_inner_size([320.0, 240.0]);
@@ -1530,6 +1537,7 @@ pub(crate) mod tests {
         GsgApp {
             world,
             assets_dir: None,
+            gfx_generation: 0,
             camera: Camera2D::default(),
             console: Console::default(),
             hovered: ProvinceId(0),

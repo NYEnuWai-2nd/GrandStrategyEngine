@@ -15,6 +15,7 @@ use gsg_core::{
     Battle, EdgeKind, Fixed, Labels, MapMode, PathResult, ProvinceId, ProvinceKind, RealmId, ResourceId, UnitId, UnitTypeId, World,
 };
 
+use super::gfx;
 use super::icons::{self, Icon as Picto, PictogramAtlas};
 use super::theme::{
     self, EDGE_CANAL as CANAL_COLOR, EDGE_LAND as LAND_COLOR, EDGE_STRAIT as STRAIT_COLOR, HALO, MARKER_OUTLINE,
@@ -55,6 +56,7 @@ pub enum HudAction {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResourceBar {
+    pub id: String,
     pub label: String,
     pub stockpile: String,
     /// `+14.0` (日次収支の数値)。
@@ -66,6 +68,7 @@ pub struct ResourceBar {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExtraResource {
+    pub id: String,
     pub label: String,
     pub stockpile: String,
     pub income: String,
@@ -87,6 +90,7 @@ pub struct LandBar {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlayerBar {
     pub realm: RealmId,
+    pub tag: String,
     pub name: String,
     pub color: Color32,
     pub resource: Option<ResourceBar>,
@@ -365,6 +369,7 @@ fn enemy_chip_text(enemies: &[String]) -> String {
 pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudAction> {
     let mut actions = Vec::new();
     let atlas = icons::atlas(ctx);
+    let gfx = gfx::current(ctx);
     let active_battles = state.player.as_ref().map_or(state.total_battles, |p| p.battle_count);
     let compact = state.compact;
     let left = if compact { theme::TL_ROW_LEFT_COMPACT } else { theme::TL_ROW_LEFT };
@@ -395,11 +400,18 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                     None => HoiTooltip::new(realm_name).line("現在操作中の陣営はありません"),
                 };
                 if compact {
-                    // 旗枠を畳んだぶん、16×16 の色見本を国名の左へ移す。
-                    let (sw_rect, _) = ui.allocate_exact_size(Vec2::new(theme::SPACE_LG, theme::MIN_TOUCH), Sense::hover());
+                    // 旗枠を畳んだぶん、国旗または色見本を国名の左へ移す。
+                    let player_flag = state.player.as_ref().and_then(|p| gfx.flag(&p.tag));
+                    let box_w = if player_flag.is_some() { 28.0 } else { theme::SPACE_LG };
+                    let (sw_rect, _) = ui.allocate_exact_size(Vec2::new(box_w, theme::MIN_TOUCH), Sense::hover());
                     let color = state.player.as_ref().map_or(theme::TEXT_SECONDARY, |p| p.color);
-                    let sw = Rect::from_center_size(sw_rect.center(), Vec2::splat(theme::SPACE_MD));
-                    widgets::paint_swatch(ui.painter(), sw, color, theme::BORDER);
+                    let rid = state.player.as_ref().map_or(0, |p| p.realm.0);
+                    let sw = if player_flag.is_some() {
+                        Rect::from_center_size(sw_rect.center(), Vec2::new(24.0, 16.0))
+                    } else {
+                        Rect::from_center_size(sw_rect.center(), Vec2::splat(theme::SPACE_MD))
+                    };
+                    widgets::paint_realm_flag_tex(ui.painter(), sw, color, rid, player_flag);
                 }
                 status_cell(
                     ui,
@@ -435,7 +447,7 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                 }
                 if let Some(waiting) = state.decisions {
                     let mut tip = HoiTooltip::new("政策と出来事")
-                        .icon(Picto::Flag, theme::TEXT_PRIMARY)
+                        .icon(Picto::Policy, theme::TEXT_PRIMARY)
                         .line("政策 (決定) の実行と、決めていない出来事の確認を行います")
                         .hint("タップで一覧を開閉");
                     if waiting > 0 {
@@ -444,7 +456,7 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                     let label = if waiting > 0 { format!("政策 ({waiting})") } else { "政策".to_string() };
                     let color = if waiting > 0 { theme::DANGER } else { theme::TEXT_PRIMARY };
                     let mut cell = StatusCell::new(TouchKind::Action, tip)
-                        .glyph(Glyph::Picto(Picto::Flag), color)
+                        .glyph(Glyph::Picto(Picto::Policy), color)
                         .seg(Seg::new(label, theme::body(), color));
                     cell.active = state.decisions_open;
                     cell.danger = waiting > 0;
@@ -479,6 +491,9 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 if let Some(p) = &state.player {
                     if let Some(res) = &p.resource {
+                        let res_glyph = gfx
+                            .icon(&format!("res_{}", res.id))
+                            .map_or(Glyph::Picto(Picto::Supply), |t| Glyph::Tex(t.id()));
                         let tip = HoiTooltip::new(&res.label)
                             .icon(Picto::Supply, theme::POSITIVE)
                             .summary(format!("現在 {}（{}/日）", res.stockpile, res.income), theme::POSITIVE)
@@ -489,13 +504,17 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                             &atlas,
                             "tl_supply",
                             StatusCell::new(TouchKind::Reference, tip)
-                                .glyph(Glyph::Picto(Picto::Supply), theme::POSITIVE)
+                                .glyph(res_glyph, theme::POSITIVE)
                                 .seg(Seg::new(&res.stockpile, body.clone(), theme::TEXT_PRIMARY))
                                 .seg(Seg::new(&res.income, small_mono.clone(), theme::POSITIVE)),
                         );
                         for (i, ex) in res.extras.iter().enumerate() {
+                            let picto = if ex.id == "iron" { Picto::Iron } else { Picto::Supply };
+                            let ex_glyph = gfx
+                                .icon(&format!("res_{}", ex.id))
+                                .map_or(Glyph::Picto(picto), |t| Glyph::Tex(t.id()));
                             let tip = HoiTooltip::new(&ex.label)
-                                .icon(Picto::Supply, theme::TEXT_SECONDARY)
+                                .icon(picto, theme::TEXT_SECONDARY)
                                 .summary(format!("現在 {}（{}/日）", ex.stockpile, ex.income), theme::POSITIVE)
                                 .line("部隊の種類によっては編成と補充にこの資源も使います");
                             status_cell(
@@ -503,6 +522,7 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                                 &atlas,
                                 &format!("tl_res_{i}"),
                                 StatusCell::new(TouchKind::Reference, tip)
+                                    .glyph(ex_glyph, theme::TEXT_SECONDARY)
                                     .seg(Seg::new(&ex.label, small_mono.clone(), theme::TEXT_SECONDARY))
                                     .seg(Seg::new(&ex.stockpile, body.clone(), theme::TEXT_PRIMARY))
                                     .seg(Seg::new(&ex.income, small_mono.clone(), theme::POSITIVE)),
@@ -620,7 +640,8 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                         HoiTooltip::new("観戦中").line("全陣営を AI が操作しています"),
                     ),
                 };
-                widgets::paint_realm_flag(ui.painter(), rect, color, rid);
+                let flag = state.player.as_ref().and_then(|p| gfx.flag(&p.tag));
+                widgets::paint_realm_flag_tex(ui.painter(), rect, color, rid, flag);
                 if widgets::touch(ui, rect, "tl_flag", tip, TouchKind::Action).fired {
                     actions.push(HudAction::FocusCapital);
                 }
@@ -1150,6 +1171,7 @@ pub fn diplomacy_popup(
         return (close, actions);
     }
     let atlas = icons::atlas(ctx);
+    let gfx = gfx::current(ctx);
     let screen = ctx.content_rect();
     let left = if compact { theme::TL_ROW_LEFT_COMPACT } else { theme::TL_ROW_LEFT };
     let width = widgets::ceil4((screen.width() - theme::MODAL_SCREEN_PAD).min(76.0 * theme::U));
@@ -1176,7 +1198,7 @@ pub fn diplomacy_popup(
                             let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::NATION_ROW_H));
                             widgets::paint_bw_cell(ui.painter(), row, theme::BORDER, 1.0);
                             let flag_r = Rect::from_center_size(Pos2::new(row.left() + 20.0, row.center().y), Vec2::new(24.0, 16.0));
-                            widgets::paint_realm_flag(ui.painter(), flag_r, realm_color(world, r.id), r.id.0);
+                            widgets::paint_realm_flag_tex(ui.painter(), flag_r, realm_color(world, r.id), r.id.0, gfx.flag(&r.tag));
                             let name = realm_display(world, r.id, mode);
                             let ratio = super::format_percent1(world.side_land_ratio(r.id));
                             widgets::paint_text_left(ui.painter(), row, flag_r.right() + theme::SPACE_SM, &name, &theme::body(), theme::TEXT_PRIMARY);
@@ -1511,6 +1533,7 @@ pub enum ProvinceAction {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecruitOption {
     pub unit_type: UnitTypeId,
+    pub id: String,
     pub name: String,
     /// 費用の表示 (`10 物資 + 5 燃料`)。
     pub cost_text: String,
@@ -1580,6 +1603,7 @@ pub fn province_action(world: &World, player: Option<RealmId>, prov: ProvinceId)
                     let ut = world.catalog.unit_type(t);
                     RecruitOption {
                         unit_type: t,
+                        id: ut.id.clone(),
                         name: ut.name.clone(),
                         cost_text: amounts_text(world, &ut.recruit_cost),
                         blocked: world.check_recruit_of(holder, prov, t).err().and_then(|e| recruit_blocked_text(world, e)),
@@ -2104,11 +2128,15 @@ fn paint_combat_strip(ui: &mut egui::Ui, atlas: &PictogramAtlas, world: &World, 
     });
 }
 
-/// 編成ボタン 1 行 (兜アイコン + ラベル + 右端に費用)。押されたら `true`。
+/// 編成ボタン 1 行 (アイコン + ラベル + 右端に費用)。押されたら `true`。
+#[allow(clippy::too_many_arguments)]
 fn recruit_button(
     ui: &mut egui::Ui,
     atlas: &PictogramAtlas,
     salt: impl std::hash::Hash + std::fmt::Debug,
+    unit_tex: Option<&egui::TextureHandle>,
+    fallback_picto: Picto,
+    res_tex: Option<&egui::TextureHandle>,
     label: &str,
     cost_txt: &str,
     tip: HoiTooltip,
@@ -2118,8 +2146,13 @@ fn recruit_button(
     let look = widgets::cell_look(false, false, t.hovered || t.pressed);
     let painter = ui.painter();
     widgets::paint_cell(painter, rect, look);
-    let ic = Rect::from_center_size(Pos2::new(rect.left() + theme::SPACE_SM + 8.0, rect.center().y), Vec2::splat(16.0));
-    icons::paint_icon(painter, atlas, Picto::Helmet, ic, look.fg);
+    let ic_sz = if unit_tex.is_some() { 20.0 } else { 16.0 };
+    let ic = Rect::from_center_size(Pos2::new(rect.left() + theme::SPACE_SM + ic_sz * 0.5, rect.center().y), Vec2::splat(ic_sz));
+    if let Some(tex) = unit_tex {
+        gfx::paint_contain(painter, tex, ic);
+    } else {
+        icons::paint_icon(painter, atlas, fallback_picto, ic, look.fg);
+    }
     widgets::paint_text_left(painter, rect, ic.right() + theme::SPACE_SM, label, &theme::body(), look.fg);
     let cost_w = widgets::text_width(painter, cost_txt, &theme::mono());
     widgets::paint_text_right(painter, rect, rect.right() - theme::SPACE_SM, cost_txt, &theme::mono(), look.fg);
@@ -2127,7 +2160,11 @@ fn recruit_button(
         Pos2::new(rect.right() - theme::SPACE_SM - cost_w - theme::SPACE_XS - 8.0, rect.center().y),
         Vec2::splat(16.0),
     );
-    icons::paint_icon(painter, atlas, Picto::Supply, sup, theme::POSITIVE);
+    if let Some(tex) = res_tex {
+        gfx::paint_contain(painter, tex, sup);
+    } else {
+        icons::paint_icon(painter, atlas, Picto::Supply, sup, theme::POSITIVE);
+    }
     t.fired
 }
 
@@ -2210,6 +2247,7 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
     };
 
     let atlas = icons::atlas(ctx);
+    let gfx = gfx::current(ctx);
     let title = province_display(world, p.id, c.mode);
     let state = p.state_id.and_then(|sid| world.state(sid));
     let sub = state.map_or_else(|| province_kind_label(p.kind), |s| s.name.as_str());
@@ -2250,7 +2288,8 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                     let line_y = own_r.bottom() - 0.5;
                     painter.line_segment([Pos2::new(own_r.left(), line_y), Pos2::new(own_r.right(), line_y)], theme::DIVIDER_STROKE);
                     let flag_r = Rect::from_center_size(Pos2::new(own_r.left() + theme::SPACE_SM + 12.0, own_r.center().y), Vec2::new(24.0, 16.0));
-                    widgets::paint_realm_flag(painter, flag_r, realm_color(world, holder), holder.0);
+                    let holder_flag = world.realm(holder).and_then(|r| gfx.flag(&r.tag));
+                    widgets::paint_realm_flag_tex(painter, flag_r, realm_color(world, holder), holder.0, holder_flag);
                     let at_war = matches!(p_act, ProvinceAction::AtWar { .. });
                     let badge_w = if at_war { 24.0 * theme::U } else { 0.0 };
                     let name_g = widgets::layout_truncated(
@@ -2306,6 +2345,17 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                                 .summary(income.clone(), theme::POSITIVE)
                                 .line(format!("この{pl} 1 つが生み出す 1 日あたりの資源収入です", pl = world.scenario().labels.province)),
                         );
+                    }
+                }
+                if let Some(t) = world.province_terrain(p.id) {
+                    if let Some(tex) = gfx.terrain(&t.id) {
+                        let h = if c.compact { 68.0 } else { 88.0 };
+                        let row = widgets::full_width_rect(ui, h + 4.0);
+                        let img_r = Rect::from_min_max(
+                            Pos2::new(row.left(), row.top() + 2.0),
+                            Pos2::new(row.right(), row.bottom() - 2.0),
+                        );
+                        gfx::paint_cover(ui.painter(), tex, img_r, Some(theme::CELL_STROKE));
                     }
                 }
                 let terrain = terrain_text(world, p.id, p.kind);
@@ -2375,13 +2425,24 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                 }
 
                 // 3. 行動枠 (36): 部隊編成 / 不可理由 / 宣戦布告
+                let res_main_id = world.catalog.resource(ResourceId(0)).map_or("main", |r| r.id.as_str());
+                let res_tex = gfx.icon(&format!("res_{res_main_id}"));
+                let unit_icon_for = |ut_id: &str| -> (Option<&egui::TextureHandle>, Picto) {
+                    let picto = match ut_id {
+                        "cavalry" => Picto::Cavalry,
+                        "artillery" => Picto::Artillery,
+                        _ => Picto::Helmet,
+                    };
+                    (gfx.icon(&format!("unit_{ut_id}")), picto)
+                };
                 match p_act {
                     ProvinceAction::Recruit { owner, options, .. } if !options.is_empty() => {
                         for (i, opt) in options.iter().enumerate() {
+                            let (unit_tex, picto) = unit_icon_for(&opt.id);
                             match &opt.blocked {
                                 None => {
                                     let tip = HoiTooltip::new(format!("{}を編成", opt.name))
-                                        .icon(Picto::Helmet, theme::TEXT_PRIMARY)
+                                        .icon(picto, theme::TEXT_PRIMARY)
                                         .summary(format!("コスト: {}", opt.cost_text), theme::POSITIVE)
                                         .line(super::loc::tf(
                                             "recruit.line_typed",
@@ -2390,7 +2451,7 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                                         ))
                                         .hint("タップで即座に編成");
                                     let label = format!("{} 編成", opt.name);
-                                    if recruit_button(ui, &atlas, ("prov_recruit", i), &label, &opt.cost_text, tip) {
+                                    if recruit_button(ui, &atlas, ("prov_recruit", i), unit_tex, picto, res_tex, &label, &opt.cost_text, tip) {
                                         actions.push(InspectorAction::Recruit { owner, province: p.id, unit_type: Some(opt.unit_type) });
                                     }
                                 }
@@ -2402,8 +2463,9 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                     }
                     ProvinceAction::Recruit { owner, cost, blocked: None, .. } => {
                         let cost_txt = format_fixed1(cost);
+                        let (unit_tex, picto) = unit_icon_for(&world.catalog.unit_type(UnitTypeId(0)).id);
                         let tip = HoiTooltip::new("部隊編成")
-                            .icon(Picto::Helmet, theme::TEXT_PRIMARY)
+                            .icon(picto, theme::TEXT_PRIMARY)
                             .summary(format!("コスト: {} {cost_txt}", world.scenario().labels.resource), theme::POSITIVE)
                             .line(super::loc::tf(
                                 "recruit.line",
@@ -2411,7 +2473,7 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                                 &[("province", &world.scenario().labels.province)],
                             ))
                             .hint("タップで即座に編成");
-                        if recruit_button(ui, &atlas, "prov_recruit", "部隊編成", &cost_txt, tip) {
+                        if recruit_button(ui, &atlas, "prov_recruit", unit_tex, picto, res_tex, "部隊編成", &cost_txt, tip) {
                             actions.push(InspectorAction::Recruit { owner, province: p.id, unit_type: None });
                         }
                     }

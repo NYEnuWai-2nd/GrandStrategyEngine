@@ -967,6 +967,7 @@ impl GsgApp {
 
     /// 5 クラスタ HUD とモーダル画面を描画し、入力された操作を反映する。
     pub(crate) fn show_overlays(&mut self, ctx: &egui::Context) {
+        ui::gfx::sync_root(ctx, self.assets_dir.as_deref(), self.gfx_generation);
         let screen = ctx.content_rect().size();
         let compact = theme::is_compact(screen);
         let mut top_state = self.top_bar_state();
@@ -1167,6 +1168,7 @@ impl GsgApp {
         let world = &self.world;
         let rules = &world.scenario().rules;
         let resource = world.resources_enabled().then(|| ResourceBar {
+            id: world.catalog.resource(ResourceId(0)).map_or_else(|| "main".to_string(), |x| x.id.clone()),
             label: world.scenario().labels.resource.clone(),
             stockpile: ui::format_fixed1(world.stockpile(p)),
             income: format!("+{}", ui::format_fixed1(world.daily_income(p))),
@@ -1175,6 +1177,7 @@ impl GsgApp {
                 .map(|i| {
                     let r = ResourceId(i as u16);
                     ui::hud::ExtraResource {
+                        id: world.catalog.resource(r).map_or_else(String::new, |x| x.id.clone()),
                         label: world.catalog.resource(r).map_or_else(String::new, |x| x.name.clone()),
                         stockpile: ui::format_fixed1(world.stockpile_of(p, r)),
                         income: format!("+{}", ui::format_fixed1(world.daily_income_of(p, r))),
@@ -1225,6 +1228,7 @@ impl GsgApp {
 
         Some(PlayerBar {
             realm: p,
+            tag: realm.tag.clone(),
             name: realm.name.clone(),
             color: ui::realm_color(world, p),
             resource,

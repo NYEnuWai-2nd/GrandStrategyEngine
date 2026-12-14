@@ -2,6 +2,7 @@
 
 pub mod battles;
 pub mod console;
+pub mod gfx;
 pub mod hud;
 pub mod loc;
 pub mod icons;

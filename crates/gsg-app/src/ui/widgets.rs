@@ -9,6 +9,7 @@ use eframe::egui::{
     StrokeKind, Vec2,
 };
 
+use super::gfx;
 use super::icons::{self, PictogramAtlas};
 use super::theme::{self, Icon};
 
@@ -209,6 +210,21 @@ pub fn paint_selected_row_frame(painter: &egui::Painter, rect: Rect) {
     paint_bw_cell(painter, r, theme::BORDER, theme::PANEL_BORDER_WIDTH);
     let bar = Rect::from_min_size(r.min, Vec2::new(5.0, r.height()));
     painter.rect_filled(bar, CornerRadius::ZERO, theme::BORDER);
+}
+
+/// 陣営色の長方形国旗 + 幾何紋章、または読み込んだ旗 PNG を描く。
+pub fn paint_realm_flag_tex(
+    painter: &egui::Painter,
+    rect: Rect,
+    color: Color32,
+    realm_id: u16,
+    flag: Option<&egui::TextureHandle>,
+) {
+    if let Some(tex) = flag {
+        gfx::paint_flag_in_box(painter, tex, rect);
+    } else {
+        paint_realm_flag(painter, rect, color, realm_id);
+    }
 }
 
 /// 陣営色の長方形国旗 + 幾何紋章 (`realm_id` ごとに区別可能)。
@@ -518,11 +534,12 @@ pub fn paint_cell(painter: &egui::Painter, rect: Rect, look: CellLook) {
     painter.rect_stroke(rect, CornerRadius::ZERO, look.stroke, StrokeKind::Inside);
 }
 
-/// アイコンの描画元 (ピクトグラム or 幾何シンボル)。
+/// アイコンの描画元 (ピクトグラム or 幾何シンボル or シナリオ固有テクスチャ)。
 #[derive(Clone, Copy)]
 pub enum Glyph {
     Picto(icons::Icon),
     Geo(fn(&egui::Painter, Rect, Color32)),
+    Tex(egui::TextureId),
 }
 
 pub const GLYPH_PX: f32 = 16.0;
@@ -531,6 +548,14 @@ pub fn paint_glyph(painter: &egui::Painter, atlas: &PictogramAtlas, glyph: Glyph
     match glyph {
         Glyph::Picto(i) => icons::paint_icon(painter, atlas, i, rect, color),
         Glyph::Geo(f) => f(painter, rect, color),
+        Glyph::Tex(id) => {
+            painter.image(
+                id,
+                rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
     }
 }
 

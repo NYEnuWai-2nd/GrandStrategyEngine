@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, StrokeKind, Vec2};
 use gsg_core::{Fixed, MatchEndReason, MatchOutcome, RealmId, World};
 
+use super::gfx;
 use super::theme;
 use super::widgets::{self, ButtonStyle};
 use super::{format_fixed1, format_percent1, realm_color, UiMode, UiScale};
@@ -125,6 +126,7 @@ fn standings_table(
     selected: Option<RealmId>,
     clickable: bool,
 ) -> Option<RealmId> {
+    let gfx = gfx::current(ui.ctx());
     let labels = &world.scenario().labels;
     let show_resource = world.resources_enabled();
     let head = widgets::full_width_rect(ui, theme::STRIP_H);
@@ -174,7 +176,8 @@ fn standings_table(
         }
         let mut x = rect.left() + theme::SPACE_MD;
         let flag_r = Rect::from_center_size(Pos2::new(x + 12.0, rect.center().y), Vec2::new(24.0, 16.0));
-        widgets::paint_realm_flag(p, flag_r, s.color, s.realm.0);
+        let flag = world.realm(s.realm).and_then(|r| gfx.flag(&r.tag));
+        widgets::paint_realm_flag_tex(p, flag_r, s.color, s.realm.0, flag);
         x = flag_r.right() + theme::SPACE_SM;
         widgets::paint_text_left(p, rect, x, &s.name, &theme::body(), fg);
         let mut right = rect.right() - theme::SPACE_MD;
@@ -666,6 +669,7 @@ pub fn decisions_popup(ctx: &egui::Context, world: &World, player: Option<RealmI
             return;
         };
         let data = world.scripted();
+        let gfx = gfx::current(ctx);
         egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(0.0, theme::SPACE_XS);
             let pending: Vec<_> = world.pending_events().iter().filter(|p| p.realm == player).copied().collect();
@@ -694,7 +698,17 @@ pub fn decisions_popup(ctx: &egui::Context, world: &World, player: Option<RealmI
                 let check = world.decision_check(player, k);
                 let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::NATION_ROW_H));
                 widgets::paint_bw_cell(ui.painter(), row, theme::BORDER, 1.0);
-                widgets::paint_text_left(ui.painter(), row, row.left() + theme::SPACE_MD, &d.name, &theme::body(), theme::TEXT_PRIMARY);
+                let label_x = if let Some(tex) = gfx.icon("decision_policy") {
+                    let ic_r = Rect::from_center_size(
+                        Pos2::new(row.left() + theme::SPACE_SM + 10.0, row.center().y),
+                        Vec2::splat(20.0),
+                    );
+                    gfx::paint_contain(ui.painter(), tex, ic_r);
+                    row.left() + theme::SPACE_SM + 24.0
+                } else {
+                    row.left() + theme::SPACE_MD
+                };
+                widgets::paint_text_left(ui.painter(), row, label_x, &d.name, &theme::body(), theme::TEXT_PRIMARY);
                 let bw = 20.0 * theme::U;
                 let b = Rect::from_min_max(Pos2::new(row.right() - bw - theme::SPACE_XS, row.top() + 4.0), Pos2::new(row.right() - theme::SPACE_XS, row.bottom() - 4.0));
                 widgets::paint_text_right(ui.painter(), row, b.left() - theme::SPACE_SM, &cost_text(world, &d.cost), &theme::mono_small(), theme::TEXT_SECONDARY);
@@ -731,6 +745,19 @@ pub fn event_modal(ctx: &egui::Context, world: &World, pending: gsg_core::Pendin
     panel(ctx, "gsg_event_modal", egui::Order::Foreground, egui::Align2::CENTER_CENTER, Vec2::ZERO, width, |ui| {
         if header(ui, theme::HEADER_BG, theme::HEADER_FG, &ev.title, true) {
             result = Some(EventAction::Later(pending.id));
+        }
+        if let Some(banner) = gfx::current(ctx).event(&ev.id) {
+            ui.add_space(theme::SPACE_SM);
+            let w = (ui.available_width() - 2.0 * theme::SPACE_MD).max(60.0);
+            let h = (w * 180.0 / 480.0)
+                .min(156.0)
+                .min((ctx.content_rect().height() * 0.24).max(64.0));
+            let row = widgets::full_width_rect(ui, h);
+            let img_r = Rect::from_min_max(
+                Pos2::new(row.left() + theme::SPACE_MD, row.top()),
+                Pos2::new(row.right() - theme::SPACE_MD, row.bottom()),
+            );
+            gfx::paint_cover(ui.painter(), banner, img_r, Some(theme::CELL_STROKE));
         }
         ui.add_space(theme::SPACE_SM);
         wrapped_text(ui, &ev.desc, theme::body(), theme::TEXT_PRIMARY);
