@@ -12,6 +12,8 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::fixed::Fixed;
+
 use crate::types::{LoadError, ProvinceId, ProvinceKind};
 
 /// UV 距離 `1.0` あたりの整数コストスケール。
@@ -162,6 +164,31 @@ impl AdjacencyGraph {
     /// 頂点数 (`ProvinceId(0)` を含む)。
     pub fn num_provinces(&self) -> usize {
         self.centroids.len()
+    }
+
+    /// M4d: 行き先の地形の `move_cost` を辺コストに掛ける (`mult[to]`、`None` は 1 倍)。
+    /// コストは 1 以上に丸め (`Fixed` の乗算の 0 方向切り捨て)、ヒューリスティックの傾きを計算し直す。
+    pub fn apply_target_cost_multipliers(&mut self, mult: &[Option<Fixed>]) {
+        let mut changed = false;
+        for e in &mut self.edges {
+            if let Some(Some(m)) = mult.get(usize::from(e.to.0)) {
+                if *m == Fixed::ONE {
+                    continue;
+                }
+                let scaled = (Fixed::from_int(i64::from(e.cost)) * *m).floor_int().max(1);
+                e.cost = u32::try_from(scaled).unwrap_or(u32::MAX);
+                changed = true;
+            }
+        }
+        if changed {
+            self.heuristic_slope = compute_heuristic_slope(
+                &self.offsets,
+                &self.edges,
+                &self.int_coords,
+                self.wrap_x,
+                self.wrap_y,
+            );
+        }
     }
 
     /// 指定プロヴィンスの隣接エッジスライス。`ProvinceId(0)` や範囲外 ID は `&[]`。
@@ -397,25 +424,7 @@ impl AdjacencyGraph {
             offsets[i + 1] += offsets[i];
         }
         let edges: Vec<AdjacencyEdge> = directed.into_iter().map(|(_, e)| e).collect();
-        let heuristic_slope = {
-            let mut slope = max_heuristic_slope();
-            for from in 0..n {
-                for e in &edges[offsets[from] as usize..offsets[from + 1] as usize] {
-                    let dk = scaled_distance(
-                        int_coords[from],
-                        int_coords[usize::from(e.to.0)],
-                        wrap_x,
-                        wrap_y,
-                    );
-                    slope = slope.min(edge_slope_bound(e.cost, dk));
-                }
-            }
-            if edges.is_empty() {
-                0
-            } else {
-                slope
-            }
-        };
+        let heuristic_slope = compute_heuristic_slope(&offsets, &edges, &int_coords, wrap_x, wrap_y);
 
         Ok(Self {
             offsets,
@@ -599,6 +608,32 @@ fn scaled_distance(a: [i64; 2], b: [i64; 2], wrap_x: bool, wrap_y: bool) -> u64 
 /// 全エッジの乗数が 1.0 以上でも、ヒューリスティックは従来 (`min(1.0, m_min)`) より大きくしない。
 fn max_heuristic_slope() -> u64 {
     (((DIST_SCALE as u128) << SLOPE_FRAC_BITS) / COORD_SCALE as u128) as u64
+}
+
+/// 全エッジについて一貫性の条件を満たすヒューリスティックの傾きの最大値 (エッジが無ければ 0)。
+fn compute_heuristic_slope(
+    offsets: &[u32],
+    edges: &[AdjacencyEdge],
+    int_coords: &[[i64; 2]],
+    wrap_x: bool,
+    wrap_y: bool,
+) -> u64 {
+    if edges.is_empty() {
+        return 0;
+    }
+    let mut slope = max_heuristic_slope();
+    for from in 0..offsets.len().saturating_sub(1) {
+        for e in &edges[offsets[from] as usize..offsets[from + 1] as usize] {
+            let dk = scaled_distance(
+                int_coords[from],
+                int_coords[usize::from(e.to.0)],
+                wrap_x,
+                wrap_y,
+            );
+            slope = slope.min(edge_slope_bound(e.cost, dk));
+        }
+    }
+    slope
 }
 
 /// コスト `cost`、端点間距離 `dk` (`scaled_distance` の単位) のエッジが許す傾きの最大値:

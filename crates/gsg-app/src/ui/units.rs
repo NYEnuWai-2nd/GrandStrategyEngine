@@ -70,7 +70,11 @@ pub fn build_unit_markers(view: &OverlayView<'_>, world: &World, selected: &[Uni
             .and_then(|id| world.unit(id))
             .map_or(RealmId(0), |u| u.owner);
         let total: gsg_core::Fixed = units.iter().filter_map(|&id| world.unit(id)).map(|u| u.strength).sum();
-        let max = world.scenario().rules.unit_max_strength().raw().saturating_mul(units.len() as i64);
+        let max: i64 = units
+            .iter()
+            .filter_map(|&id| world.unit(id))
+            .map(|u| world.catalog.unit_type(u.unit_type).max_strength.raw())
+            .fold(0i64, i64::saturating_add);
         let strength_ratio = if max > 0 { (total.raw() as f32 / max as f32).clamp(0.0, 1.0) } else { 0.0 };
         for pos in positions.into_iter().filter(|p| clip.contains(*p)) {
             out.push(UnitMarker {

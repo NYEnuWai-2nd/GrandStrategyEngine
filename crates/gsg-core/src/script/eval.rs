@@ -446,6 +446,18 @@ impl Evaluator<'_> {
             ),
             Builtin::RealmTop => Value::Realm(w.top_realm(realm(owner)?)),
             Builtin::RealmResourceMain => Value::Fixed(w.stockpile(realm(owner)?)),
+            Builtin::RealmResource(k) => Value::Fixed(
+                w.stockpile_of(realm(owner)?, crate::catalog::ResourceId(k)),
+            ),
+            Builtin::UnitAttack => Value::Fixed(w.catalog.unit_type(unit(owner)?.unit_type).attack),
+            Builtin::UnitDefense => Value::Fixed(w.catalog.unit_type(unit(owner)?.unit_type).defense),
+            Builtin::UnitMaxStrength => {
+                Value::Fixed(w.catalog.unit_type(unit(owner)?.unit_type).max_strength)
+            }
+            Builtin::UnitSpeed => Value::Fixed(w.catalog.unit_type(unit(owner)?.unit_type).speed),
+            Builtin::ProvinceDefenderBonus => {
+                Value::Fixed(w.province_defender_bonus(province(owner)?))
+            }
             Builtin::RealmLandCount => {
                 let r = realm(owner)?;
                 fx(w

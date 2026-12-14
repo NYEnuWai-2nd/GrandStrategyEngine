@@ -1,0 +1,57 @@
+[
+  {
+    "id": "plains",
+    "name": "平原",
+    "defender_bonus": 1.3,
+    "move_cost": 1,
+    "color": [
+      196,
+      206,
+      150
+    ]
+  },
+  {
+    "id": "forest",
+    "name": "森林",
+    "defender_bonus": 1.6,
+    "move_cost": 1.3,
+    "color": [
+      92,
+      140,
+      84
+    ]
+  },
+  {
+    "id": "hills",
+    "name": "丘陵",
+    "defender_bonus": 1.9,
+    "move_cost": 1.5,
+    "color": [
+      170,
+      150,
+      110
+    ]
+  },
+  {
+    "id": "mountains",
+    "name": "山岳",
+    "defender_bonus": 2.4,
+    "move_cost": 2.2,
+    "color": [
+      140,
+      130,
+      125
+    ]
+  },
+  {
+    "id": "marsh",
+    "name": "湿地",
+    "defender_bonus": 1.7,
+    "move_cost": 1.8,
+    "color": [
+      110,
+      150,
+      140
+    ]
+  }
+]

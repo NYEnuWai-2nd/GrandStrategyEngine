@@ -479,16 +479,16 @@ fn multi_battle_run(w: &mut World) -> (Vec<u64>, ReplayLog) {
     let cmds: Vec<(u64, SimCommand)> = vec![
         (0, SimCommand::DeclareWar { a: AAA, b: BBB }),
         (0, SimCommand::DeclareWar { a: DDD, b: CCC }),
-        (0, SimCommand::SpawnUnit { owner: AAA, province: p(3) }), // 1
-        (0, SimCommand::SpawnUnit { owner: AAA, province: p(3) }), // 2
-        (0, SimCommand::SpawnUnit { owner: BBB, province: p(4) }), // 3
-        (0, SimCommand::SpawnUnit { owner: CCC, province: p(7) }), // 4
-        (0, SimCommand::SpawnUnit { owner: DDD, province: p(8) }), // 5
+        (0, SimCommand::SpawnUnit { owner: AAA, province: p(3), unit_type: None }), // 1
+        (0, SimCommand::SpawnUnit { owner: AAA, province: p(3), unit_type: None }), // 2
+        (0, SimCommand::SpawnUnit { owner: BBB, province: p(4), unit_type: None }), // 3
+        (0, SimCommand::SpawnUnit { owner: CCC, province: p(7), unit_type: None }), // 4
+        (0, SimCommand::SpawnUnit { owner: DDD, province: p(8), unit_type: None }), // 5
         (0, SimCommand::MoveUnit { unit: UnitId(1), to: p(6) }),
         (0, SimCommand::MoveUnit { unit: UnitId(5), to: p(7) }),
         (2, SimCommand::MoveUnit { unit: UnitId(2), to: p(5) }),
         (10, SimCommand::SetStrength { unit: UnitId(5), strength: Fixed::from_int(80) }),
-        (60, SimCommand::SpawnUnit { owner: BBB, province: p(5) }),
+        (60, SimCommand::SpawnUnit { owner: BBB, province: p(5), unit_type: None }),
         (61, SimCommand::MoveUnit { unit: UnitId(6), to: p(3) }),
     ];
     let mut hashes = Vec::new();

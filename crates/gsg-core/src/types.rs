@@ -51,8 +51,10 @@ pub struct Unit {
     pub owner: RealmId,
     pub location: ProvinceId,
     pub movement: Option<Movement>,
-    /// 兵力 (`0 < strength <= rules.unit_max_strength`。0 以下になったら壊滅して削除される)。
+    /// 兵力 (`0 < strength <= 種類の max_strength`。0 以下になったら壊滅して削除される)。
     pub strength: Fixed,
+    /// M4d: 部隊の種類 (`World::catalog` の添字。種類が 1 つのシナリオでは常に 0)。
+    pub unit_type: crate::catalog::UnitTypeId,
 }
 
 /// 戦闘 ID。`0` は欠番。採番は単調増加で、終了後も再利用しない。
@@ -562,6 +564,8 @@ pub enum LoadError {
     UnknownAiProfile { tag: String, profile: String },
     #[error("`{file}`: 変数と式の定義に誤りがあります / invalid variables and formulas ({} 件):\n{}", .errors.len(), .errors.join("\n"))]
     Script { file: String, errors: Vec<String> },
+    #[error("`{file}`: {reason} / invalid rule data")]
+    Catalog { file: String, reason: String },
 }
 
 /// コマンド適用エラー。
@@ -621,6 +625,17 @@ pub enum CommandError {
     /// M4b-1: 変数への代入の誤り (未宣言・readonly・型・範囲・式の誤り)。
     #[error("{0}")]
     Script(String),
+    /// M4d: `unit_types.json` に無い部隊の種類。
+    #[error("部隊の種類 `{0}` はありません / unknown unit type")]
+    UnknownUnitType(String),
+    /// M4d: 既定の資源以外の資源が足りない。
+    #[error("国 {realm} の資源 `{resource}` が足りません (必要 {need} / 保有 {have}) / insufficient resource")]
+    InsufficientResource {
+        realm: RealmId,
+        resource: String,
+        need: Fixed,
+        have: Fixed,
+    },
 }
 
 /// コンソール入力のパースエラー。
@@ -653,4 +668,6 @@ pub enum ParseError {
     UnknownRealmTag(String),
     #[error("`{command}`: 不明なオプション `{option}` です / unknown option")]
     UnknownOption { command: String, option: String },
+    #[error("部隊の種類 `{0}` はありません / unknown unit type")]
+    UnknownUnitType(String),
 }

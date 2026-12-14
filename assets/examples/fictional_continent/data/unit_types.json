@@ -1,0 +1,44 @@
+[
+  {
+    "id": "infantry",
+    "name": "歩兵",
+    "max_strength": 100,
+    "speed": 15,
+    "attack": 1,
+    "defense": 1,
+    "recruit_cost": 60,
+    "recruit_initial_strength": 55,
+    "reinforce_cost_per_strength": 0.75,
+    "ai_recruit_weight": 3
+  },
+  {
+    "id": "cavalry",
+    "name": "騎兵",
+    "max_strength": 70,
+    "speed": 26,
+    "attack": 1.1,
+    "defense": 0.7,
+    "recruit_cost": 50,
+    "recruit_initial_strength": 45,
+    "reinforce_cost_per_strength": 0.6,
+    "ai_recruit_weight": 1
+  },
+  {
+    "id": "artillery",
+    "name": "砲兵",
+    "max_strength": 80,
+    "speed": 10,
+    "attack": 1.6,
+    "defense": 0.9,
+    "recruit_cost": {
+      "main": 55,
+      "iron": 20
+    },
+    "recruit_initial_strength": 50,
+    "reinforce_cost_per_strength": {
+      "main": 0.7,
+      "iron": 0.1
+    },
+    "ai_recruit_weight": 2
+  }
+]

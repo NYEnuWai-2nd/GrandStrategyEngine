@@ -40,11 +40,20 @@ use crate::world::World;
 /// 兵力が損耗した部隊が混ざると退却の閾値が兵力に比例しなくなるので目安になる。乱数の振れ幅
 /// (`combat_spread_permille`) があると 1 局ごとの勝敗は境界の前後で揺れる。
 pub fn required_attack_strength(defender_strength: Fixed, rules: &Rules) -> Fixed {
+    required_attack_strength_with(defender_strength, rules.defender_bonus())
+}
+
+/// [`required_attack_strength`] の防御補正を直接渡す版 (M4d)。地形と部隊の種類を含めるときは
+/// 実効の防御補正 [`crate::catalog::effective_bonus`] (= 地形の `defender_bonus × 防御側の平均 defense ÷
+/// 攻撃側の平均 attack`) を渡す。攻撃側の損害が `S_def × rate × bonus × d̄`、防御側の損害が
+/// `S_att × rate × ā` なら `ā × S_att² − bonus × d̄ × S_def²` の符号が保たれるので、境界は
+/// `S_att = √(bonus × d̄ ÷ ā) × S_def`。
+pub fn required_attack_strength_with(defender_strength: Fixed, bonus: Fixed) -> Fixed {
     if defender_strength <= Fixed::ZERO {
         return Fixed::ZERO;
     }
     let d = defender_strength.raw() as u128;
-    let b = rules.defender_bonus().raw().max(0) as u128;
+    let b = bonus.raw().max(0) as u128;
     // raw(√b × D) = √(D_raw² × b_raw / 1000)。D_raw² × b_raw は u128 に収まる範囲で計算し、
     // あふれる大きさなら D × √b (切り捨ての √b を使う近似) に落とす。
     match d.checked_mul(d).and_then(|dd| dd.checked_mul(b)) {
@@ -52,7 +61,7 @@ pub fn required_attack_strength(defender_strength: Fixed, rules: &Rules) -> Fixe
             let scaled = n.div_ceil(Fixed::SCALE as u128);
             Fixed::from_milli(i64::try_from(isqrt_ceil_u128(scaled)).unwrap_or(i64::MAX))
         }
-        None => defender_strength * rules.defender_bonus().checked_sqrt().unwrap_or(Fixed::ONE),
+        None => defender_strength * bonus.checked_sqrt().unwrap_or(Fixed::ONE),
     }
 }
 
@@ -69,7 +78,12 @@ pub enum AttackOutlook {
 
 /// `attacker` の兵力で `defender` の兵力を攻めたときの見通し ([`required_attack_strength`] と比べる)。
 pub fn attack_outlook(attacker: Fixed, defender: Fixed, rules: &Rules) -> AttackOutlook {
-    let need = required_attack_strength(defender, rules);
+    attack_outlook_with(attacker, defender, rules.defender_bonus())
+}
+
+/// [`attack_outlook`] の防御補正を直接渡す版 (M4d。[`required_attack_strength_with`] と比べる)。
+pub fn attack_outlook_with(attacker: Fixed, defender: Fixed, bonus: Fixed) -> AttackOutlook {
+    let need = required_attack_strength_with(defender, bonus);
     if attacker >= need {
         AttackOutlook::Favorable
     } else if attacker * Fixed::from_milli(1200) >= need {
@@ -135,6 +149,67 @@ impl World {
 
     fn strength_of(&self, unit: UnitId) -> Fixed {
         self.unit(unit).map_or(Fixed::ZERO, |u| u.strength)
+    }
+
+    /// M4d: プロヴィンスの防御補正 (地形の `defender_bonus`。地形が無ければ `rules.defender_bonus`)。
+    pub fn province_defender_bonus(&self, province: ProvinceId) -> Fixed {
+        self.province_terrain
+            .get(usize::from(province.0))
+            .copied()
+            .flatten()
+            .and_then(|t| self.catalog.terrain(t))
+            .map_or_else(|| self.scenario.rules.defender_bonus(), |t| t.defender_bonus)
+    }
+
+    /// M4d: プロヴィンスの地形 (無ければ `None`)。
+    pub fn province_terrain(&self, province: ProvinceId) -> Option<&crate::catalog::Terrain> {
+        self.province_terrain
+            .get(usize::from(province.0))
+            .copied()
+            .flatten()
+            .and_then(|t| self.catalog.terrain(t))
+    }
+
+    /// M4d: ユニットの集まりの兵力加重の平均倍率 (`attack` か `defense`。空・兵力 0 なら 1)。
+    pub fn mean_multiplier(&self, units: &[UnitId], defense: bool) -> Fixed {
+        let mut total = Fixed::ZERO;
+        let mut weighted = Fixed::ZERO;
+        for &id in units {
+            let Some(u) = self.unit(id) else { continue };
+            let t = self.catalog.unit_type(u.unit_type);
+            total += u.strength;
+            weighted += u.strength * if defense { t.defense } else { t.attack };
+        }
+        if total <= Fixed::ZERO {
+            return Fixed::ONE;
+        }
+        weighted.checked_div(total).unwrap_or(Fixed::ONE)
+    }
+
+    /// M4d: `attackers` が `province` の `defenders` を攻めるときの実効の防御補正
+    /// ([`crate::catalog::effective_bonus`]。[`required_attack_strength_with`] に渡す)。
+    pub fn attack_bonus(&self, province: ProvinceId, attackers: &[UnitId], defenders: &[UnitId]) -> Fixed {
+        let terrain = self.province_defender_bonus(province);
+        if self.catalog.uniform_types() {
+            return terrain;
+        }
+        crate::catalog::effective_bonus(
+            terrain,
+            self.mean_multiplier(defenders, true),
+            self.mean_multiplier(attackers, false),
+        )
+        .unwrap_or(terrain)
+    }
+
+    /// 兵力 × 倍率の合計 (`attack` か `defense`)。
+    fn power_of(&self, list: &[UnitId], defense: bool) -> Fixed {
+        list.iter()
+            .filter_map(|&id| self.unit(id))
+            .map(|u| {
+                let t = self.catalog.unit_type(u.unit_type);
+                u.strength * if defense { t.defense } else { t.attack }
+            })
+            .sum()
     }
 
     /// `unit` の所有者と `others` のいずれかが戦争中か。
@@ -382,9 +457,8 @@ impl World {
         }
         let rules = &self.scenario.rules;
         let rate = rules.combat_damage_rate();
-        let bonus = rules.defender_bonus();
         let spread = i64::from(rules.combat_spread_permille());
-        let retreat_below = rules.retreat_strength();
+        let threshold = rules.retreat_threshold();
 
         let ids: Vec<BattleId> = self.battles.iter().map(|b| b.id).collect();
         for id in ids {
@@ -403,8 +477,11 @@ impl World {
 
             let r_att = self.rng_mut().range_inclusive(-spread, spread);
             let r_def = self.rng_mut().range_inclusive(-spread, spread);
-            let d_def = s_att * rate * Fixed::from_milli(1000 + r_att);
-            let d_att = s_def * rate * bonus * Fixed::from_milli(1000 + r_def);
+            let bonus = self.province_defender_bonus(province);
+            let p_att = self.power_of(&attackers, false);
+            let p_def = self.power_of(&defenders, true);
+            let d_def = p_att * rate * Fixed::from_milli(1000 + r_att);
+            let d_att = p_def * rate * bonus * Fixed::from_milli(1000 + r_def);
             self.distribute_damage(&attackers, s_att, d_att);
             self.distribute_damage(&defenders, s_def, d_def);
 
@@ -420,6 +497,8 @@ impl World {
                     continue;
                 };
                 let strength = self.units[ui].strength;
+                let retreat_below =
+                    self.catalog.unit_type(self.units[ui].unit_type).max_strength * threshold;
                 if strength <= Fixed::ZERO {
                     self.destroy_unit(unit, id, events);
                 } else if strength < retreat_below {
@@ -520,15 +599,17 @@ impl World {
     /// 費用は `回復量 × コスト` (`Fixed` の乗算、0 方向切り捨て)。
     pub(crate) fn recover_units(&mut self, days: u64) {
         let rules = &self.scenario.rules;
-        let max = rules.unit_max_strength();
-        let cost = rules.reinforce_cost_per_strength();
         let amount = rules
             .recovery_per_day()
             .mul_int(i64::try_from(days).unwrap_or(i64::MAX));
         if amount <= Fixed::ZERO {
             return;
         }
-        let paid = cost > Fixed::ZERO;
+        let paid = self
+            .catalog
+            .unit_types
+            .iter()
+            .any(|t| t.reinforce_cost.iter().any(|&c| c > Fixed::ZERO));
         let mut fighting: Vec<UnitId> = self
             .battles
             .iter()
@@ -539,6 +620,8 @@ impl World {
         let mut exhausted = vec![false; if paid { self.realms.len() } else { 0 }];
         for i in 0..self.units.len() {
             let u = &self.units[i];
+            let ty = self.catalog.unit_type(u.unit_type);
+            let max = ty.max_strength;
             if u.strength >= max || fighting.binary_search(&u.id).is_ok() {
                 continue;
             }
@@ -556,17 +639,32 @@ impl World {
                 if exhausted.get(oi).copied().unwrap_or(true) {
                     continue;
                 }
-                let have = self.stockpile(owner);
-                let full = need * cost;
-                if have >= full {
-                    self.add_stockpile(owner, -full);
-                    need
-                } else {
-                    exhausted[oi] = true;
-                    let gain = have.checked_div(cost).unwrap_or(Fixed::ZERO).min(need);
-                    self.add_stockpile(owner, -(gain * cost));
-                    gain
+                let costs = self.catalog.unit_type(self.units[i].unit_type).reinforce_cost.clone();
+                // 払える回復量 = 資源ごとの `保有 ÷ 費用` の最小 (費用 0 の資源は制約しない)。
+                let mut afford = need;
+                let mut short = false;
+                for (ri, &c) in costs.iter().enumerate() {
+                    if c <= Fixed::ZERO {
+                        continue;
+                    }
+                    let have = self.stockpile_of(owner, crate::catalog::ResourceId(ri as u16));
+                    if have < need * c {
+                        short = true;
+                        afford = afford.min(have.checked_div(c).unwrap_or(Fixed::ZERO));
+                    }
                 }
+                let gain = if short {
+                    exhausted[oi] = true;
+                    afford
+                } else {
+                    need
+                };
+                for (ri, &c) in costs.iter().enumerate() {
+                    if c > Fixed::ZERO {
+                        self.add_stockpile_of(owner, crate::catalog::ResourceId(ri as u16), -(gain * c));
+                    }
+                }
+                gain
             } else {
                 need
             };
@@ -587,7 +685,7 @@ impl World {
         let idx = self
             .unit_index(unit)
             .ok_or(CommandError::UnknownUnit(unit))?;
-        let max = self.scenario.rules.unit_max_strength();
+        let max = self.catalog.unit_type(self.units[idx].unit_type).max_strength;
         if value <= Fixed::ZERO || value > max {
             return Err(CommandError::InvalidStrength { value, max });
         }

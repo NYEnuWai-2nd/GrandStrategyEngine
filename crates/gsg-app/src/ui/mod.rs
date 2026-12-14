@@ -3,6 +3,7 @@
 pub mod battles;
 pub mod console;
 pub mod hud;
+pub mod loc;
 pub mod icons;
 pub mod screens;
 pub mod selection;

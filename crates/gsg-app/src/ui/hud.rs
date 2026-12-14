@@ -12,7 +12,7 @@
 
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2};
 use gsg_core::{
-    Battle, EdgeKind, Fixed, Labels, MapMode, PathResult, ProvinceId, ProvinceKind, RealmId, UnitId, World,
+    Battle, EdgeKind, Fixed, Labels, MapMode, PathResult, ProvinceId, ProvinceKind, RealmId, ResourceId, UnitId, UnitTypeId, World,
 };
 
 use super::icons::{self, Icon as Picto, PictogramAtlas};
@@ -58,10 +58,21 @@ pub struct ResourceBar {
     /// `+14.0` (日次収支の数値)。
     pub income: String,
     pub recruit_cost: String,
+    /// M4d: 既定以外の資源 (名前・備蓄・`+日収`)。資源が 1 つなら空。
+    pub extras: Vec<ExtraResource>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExtraResource {
+    pub label: String,
+    pub stockpile: String,
+    pub income: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LandBar {
+    /// シナリオの `labels.province` (`県` / `州` など)。
+    pub province_label: String,
     /// 支配県数 / 全県数 (`22/47`)。
     pub counts: String,
     /// `46.8%`。
@@ -457,6 +468,21 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                                 .seg(Seg::new(&res.stockpile, body.clone(), theme::TEXT_PRIMARY))
                                 .seg(Seg::new(&res.income, small_mono.clone(), theme::POSITIVE)),
                         );
+                        for (i, ex) in res.extras.iter().enumerate() {
+                            let tip = HoiTooltip::new(&ex.label)
+                                .icon(Picto::Supply, theme::TEXT_SECONDARY)
+                                .summary(format!("現在 {}（{}/日）", ex.stockpile, ex.income), theme::POSITIVE)
+                                .line("部隊の種類によっては編成と補充にこの資源も使います");
+                            status_cell(
+                                ui,
+                                &atlas,
+                                &format!("tl_res_{i}"),
+                                StatusCell::new(TouchKind::Reference, tip)
+                                    .seg(Seg::new(&ex.label, small_mono.clone(), theme::TEXT_SECONDARY))
+                                    .seg(Seg::new(&ex.stockpile, body.clone(), theme::TEXT_PRIMARY))
+                                    .seg(Seg::new(&ex.income, small_mono.clone(), theme::POSITIVE)),
+                            );
+                        }
                     }
                     // 勝利進捗セル (勝利条件があれば `29.7%/70%` + 残日数、なければ県数のフォールバック)
                     match &p.land.target {
@@ -464,7 +490,7 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                             let mut tip = HoiTooltip::new("勝利条件")
                                 .icon(Picto::Crown, theme::TEXT_PRIMARY)
                                 .summary(format!("支配率 {} / 目標 {target}", p.land.ratio), theme::TEXT_PRIMARY)
-                                .line(format!("支配 {} 県（占領中の県を含む）", p.land.counts))
+                                .line(format!("支配 {} {pl}（占領中の{pl}を含む）", p.land.counts, pl = p.land.province_label))
                                 .note("支配率が勝利条件に達すると勝利になります");
                             if let Some(d) = p.land.days_left {
                                 tip = tip.colored(format!("期限まで残り {d} 日"), theme::TEXT_PRIMARY);
@@ -479,11 +505,12 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                             status_cell(ui, &atlas, "tl_victory", cell);
                         }
                         None => {
-                            let tip = HoiTooltip::new("支配県数")
+                            let pl = &p.land.province_label;
+                            let tip = HoiTooltip::new(format!("支配{pl}数"))
                                 .icon(Picto::Flag, theme::TEXT_PRIMARY)
                                 .summary(format!("{}（{}）", p.land.counts, p.land.ratio), theme::TEXT_PRIMARY)
-                                .line("現在実効支配している陸地の県数です")
-                                .note("占領中の県も支配数に含まれます");
+                                .line(format!("現在実効支配している陸地の{pl}数です"))
+                                .note(format!("占領中の{pl}も支配数に含まれます"));
                             status_cell(
                                 ui,
                                 &atlas,
@@ -507,7 +534,7 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                                 format!("{} 部隊（平均兵力 {}%）", p.unit_count, p.avg_strength_pct),
                                 theme::TEXT_PRIMARY,
                             )
-                            .line("現在展開している自陣営の歩兵師団数です")
+                            .line(super::loc::t("hud.units.line", "現在展開している自陣営の部隊数です"))
                             .hint("タップで左の部隊一覧を開閉"),
                     )
                     .glyph(Glyph::Picto(Picto::Helmet), theme::TEXT_PRIMARY)
@@ -1198,7 +1225,15 @@ fn unit_display_name(world: &World, id: UnitId, mode: UiMode) -> String {
                         .map(|i| i + 1)
                 })
                 .unwrap_or(1);
-            format!("第{ordinal}歩兵師団")
+            let n = ordinal.to_string();
+            match world.unit(id) {
+                // M4d: 部隊の種類が 2 つ以上なら種類の名前を入れる (`第3騎兵`)。
+                Some(u) if world.catalog.unit_types.len() >= 2 => {
+                    let ty = &world.catalog.unit_type(u.unit_type).name;
+                    super::loc::tf("unit.name_typed", "第{n}{type}", &[("n", &n), ("type", ty)])
+                }
+                _ => super::loc::tf("unit.name", "第{n}歩兵師団", &[("n", &n)]),
+            }
         }
     }
 }
@@ -1294,9 +1329,7 @@ pub fn hover_tooltip(
                         }
                     }
                     if p.kind == ProvinceKind::Land && world.resources_enabled() {
-                        let def_b = world.scenario().rules.defender_bonus();
-                        let pct = ((def_b.raw() - Fixed::ONE.raw()) * 100 / Fixed::SCALE).max(0);
-                        ui.label(RichText::new(format!("地形: {}（防御補正 +{pct}%）", province_kind_label(p.kind))).color(theme::TEXT_SECONDARY));
+                        ui.label(RichText::new(format!("地形: {}", terrain_text(world, p.id, p.kind))).color(theme::TEXT_SECONDARY));
                     }
                     if p.kind == ProvinceKind::Impassable {
                         ui.label(RichText::new(format!("種別: {}", province_kind_label(p.kind))).color(theme::TEXT_SECONDARY));
@@ -1443,13 +1476,61 @@ pub fn battle_hover_tooltip(
 #[derive(Clone, Debug, PartialEq)]
 pub enum ProvinceAction {
     None,
-    Recruit { owner: RealmId, cost: Fixed, blocked: Option<String> },
+    /// `cost` と `blocked` は既定の種類 (先頭) の値。`options` は種類が 2 つ以上のときだけ並ぶ (M4d)。
+    Recruit { owner: RealmId, cost: Fixed, blocked: Option<String>, options: Vec<RecruitOption> },
     DeclareWar { target: RealmId },
     AtWar { with: RealmId },
 }
 
-pub fn province_action(world: &World, player: Option<RealmId>, prov: ProvinceId) -> ProvinceAction {
+/// 部隊の種類ごとの編成の選択肢 (M4d。種類が 2 つ以上のシナリオ)。
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecruitOption {
+    pub unit_type: UnitTypeId,
+    pub name: String,
+    /// 費用の表示 (`10 物資 + 5 燃料`)。
+    pub cost_text: String,
+    pub blocked: Option<String>,
+}
+
+/// 資源ごとの量を `10 物資 + 5 燃料` の形にする (0 の資源は省く。全部 0 なら `0`)。
+pub fn amounts_text(world: &World, amounts: &[Fixed]) -> String {
+    let parts: Vec<String> = amounts
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| **a != Fixed::ZERO)
+        .map(|(i, a)| {
+            let name = world
+                .catalog
+                .resource(ResourceId(i as u16))
+                .map_or_else(|| world.scenario().labels.resource.clone(), |r| r.name.clone());
+            format!("{} {name}", format_fixed1(*a))
+        })
+        .collect();
+    if parts.is_empty() {
+        "0".to_string()
+    } else {
+        parts.join(" + ")
+    }
+}
+
+fn recruit_blocked_text(world: &World, err: gsg_core::CommandError) -> Option<String> {
     use gsg_core::CommandError;
+    let resource = &world.scenario().labels.resource;
+    match err {
+        CommandError::InsufficientStockpile { need, have, .. } => {
+            Some(format!("{resource}が足りません (必要 {} / 現在 {})", format_fixed1(need), format_fixed1(have)))
+        }
+        CommandError::InsufficientResource { resource, need, have, .. } => {
+            let name = world.catalog.resource_by_id(&resource).and_then(|r| world.catalog.resource(r)).map_or(resource.clone(), |r| r.name.clone());
+            Some(format!("{name}が足りません (必要 {} / 現在 {})", format_fixed1(need), format_fixed1(have)))
+        }
+        CommandError::BattleInProgress(_) => Some("戦闘中のため編成できません".to_string()),
+        CommandError::ProvinceNotOwned { .. } => Some("占領地では編成できません".to_string()),
+        _ => Some("ここでは編成できません".to_string()),
+    }
+}
+
+pub fn province_action(world: &World, player: Option<RealmId>, prov: ProvinceId) -> ProvinceAction {
     let Some(player) = player.filter(|p| p.0 != 0) else {
         return ProvinceAction::None;
     };
@@ -1464,18 +1545,26 @@ pub fn province_action(world: &World, player: Option<RealmId>, prov: ProvinceId)
         if !world.resources_enabled() {
             return ProvinceAction::None;
         }
-        let cost = world.scenario().rules.recruit_cost();
-        let resource = &world.scenario().labels.resource;
-        let blocked = match world.check_recruit(holder, prov) {
-            Ok(()) => None,
-            Err(CommandError::InsufficientStockpile { need, have, .. }) => {
-                Some(format!("{resource}が足りません (必要 {} / 現在 {})", format_fixed1(need), format_fixed1(have)))
-            }
-            Err(CommandError::BattleInProgress(_)) => Some("戦闘中のため編成できません".to_string()),
-            Err(CommandError::ProvinceNotOwned { .. }) => Some("占領地では編成できません".to_string()),
-            Err(_) => Some("ここでは編成できません".to_string()),
+        let first = UnitTypeId(0);
+        let cost = world.catalog.unit_type(first).recruit_cost.first().copied().unwrap_or(Fixed::ZERO);
+        let blocked = world.check_recruit_of(holder, prov, first).err().and_then(|e| recruit_blocked_text(world, e));
+        let options = if world.catalog.unit_types.len() >= 2 {
+            (0..world.catalog.unit_types.len())
+                .map(|i| {
+                    let t = UnitTypeId(i as u16);
+                    let ut = world.catalog.unit_type(t);
+                    RecruitOption {
+                        unit_type: t,
+                        name: ut.name.clone(),
+                        cost_text: amounts_text(world, &ut.recruit_cost),
+                        blocked: world.check_recruit_of(holder, prov, t).err().and_then(|e| recruit_blocked_text(world, e)),
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
         };
-        return ProvinceAction::Recruit { owner: holder, cost, blocked };
+        return ProvinceAction::Recruit { owner: holder, cost, blocked, options };
     }
     let target = world.top_realm(holder);
     if world.at_war(player, target) {
@@ -1516,7 +1605,8 @@ pub struct InspectorCtx<'a> {
 pub enum InspectorAction {
     CloseProvince,
     CloseArmy,
-    Recruit { owner: RealmId, province: ProvinceId },
+    /// `unit_type` が `None` なら既定の種類 (M4d)。
+    Recruit { owner: RealmId, province: ProvinceId, unit_type: Option<UnitTypeId> },
     DeclareWar(RealmId),
     PickMoveTarget,
     CancelMovePick,
@@ -1602,7 +1692,7 @@ fn army_row_tip(world: &World, c: &InspectorCtx<'_>, id: UnitId, name: &str) -> 
     let Some(u) = world.unit(id) else {
         return HoiTooltip::new(name);
     };
-    let max = world.scenario().rules.unit_max_strength();
+    let max = world.catalog.unit_type(u.unit_type).max_strength;
     let mut tip = HoiTooltip::new(name)
         .icon(Picto::Helmet, theme::TEXT_PRIMARY)
         .summary(
@@ -1610,6 +1700,16 @@ fn army_row_tip(world: &World, c: &InspectorCtx<'_>, id: UnitId, name: &str) -> 
             theme::TEXT_PRIMARY,
         )
         .line(format!("現在地: {}", province_display(world, u.location, c.mode)));
+    if world.catalog.unit_types.len() >= 2 {
+        let ut = world.catalog.unit_type(u.unit_type);
+        tip = tip.line(format!(
+            "兵科: {} (攻撃 ×{} / 防御 ×{} / 速度 {})",
+            ut.name,
+            format_fixed1(ut.attack),
+            format_fixed1(ut.defense),
+            format_fixed1(ut.speed)
+        ));
+    }
     tip = match u.movement.as_ref().and_then(|mv| mv.path.last()) {
         Some(&to) => tip.line(format!("目的地: {}", province_display(world, to, c.mode))),
         None => tip.note("待機中"),
@@ -1696,7 +1796,7 @@ fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, provin
                         let left_x = if is_sel { row.left() + theme::SPACE_SM + 2.0 } else { row.left() + theme::SPACE_SM };
 
                         // 兵力バー 1 本 (4 px 幅、GAUGE_* で色分け)
-                        let sr = battles::strength_ratio(world, u.strength);
+                        let sr = battles::strength_ratio(world, u);
                         let bar = Rect::from_center_size(Pos2::new(left_x + 2.0, row.center().y), Vec2::new(4.0, 28.0));
                         widgets::paint_strength_bar(painter, bar, sr, battles::strength_color(world, sr));
                         let ic_r = Rect::from_center_size(Pos2::new(bar.right() + theme::SPACE_SM + 8.0, row.center().y), Vec2::splat(16.0));
@@ -1973,38 +2073,75 @@ fn paint_combat_strip(ui: &mut egui::Ui, atlas: &PictogramAtlas, world: &World, 
             HoiTooltip::new("防御側総戦力")
                 .icon(Picto::Shield, theme::DANGER)
                 .summary(format!("{}（{} 部隊）", format_fixed1(def), battle.defenders.len()), theme::DANGER)
-                .line("この県を守っている防御側部隊の合計兵力です（地形防御補正が適用されます）"),
+                .line(format!("この{pl}を守っている防御側部隊の合計兵力です（地形防御補正が適用されます）", pl = world.scenario().labels.province)),
             TouchKind::Reference,
         );
     });
 }
 
-// ---- 3. 左下: 県ビュー (`bottom: 0, left: 0, width: 280`。この県の事実だけ) ----
-
-/// 県の日収 (`物資/日`)。資源が無効なら `None`。
-pub fn province_income_text(world: &World) -> Option<String> {
-    world.resources_enabled().then(|| {
-        format!(
-            "+{} {}/日",
-            format_fixed1(world.scenario().rules.province_daily_income()),
-            world.scenario().labels.resource
-        )
-    })
+/// 編成ボタン 1 行 (兜アイコン + ラベル + 右端に費用)。押されたら `true`。
+fn recruit_button(
+    ui: &mut egui::Ui,
+    atlas: &PictogramAtlas,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
+    cost_txt: &str,
+    tip: HoiTooltip,
+) -> bool {
+    let rect = widgets::snap_rect(widgets::full_width_rect(ui, theme::ACTION_H));
+    let t = widgets::touch(ui, rect, salt, tip, TouchKind::Action);
+    let look = widgets::cell_look(false, false, t.hovered || t.pressed);
+    let painter = ui.painter();
+    widgets::paint_cell(painter, rect, look);
+    let ic = Rect::from_center_size(Pos2::new(rect.left() + theme::SPACE_SM + 8.0, rect.center().y), Vec2::splat(16.0));
+    icons::paint_icon(painter, atlas, Picto::Helmet, ic, look.fg);
+    widgets::paint_text_left(painter, rect, ic.right() + theme::SPACE_SM, label, &theme::body(), look.fg);
+    let cost_w = widgets::text_width(painter, cost_txt, &theme::mono());
+    widgets::paint_text_right(painter, rect, rect.right() - theme::SPACE_SM, cost_txt, &theme::mono(), look.fg);
+    let sup = Rect::from_center_size(
+        Pos2::new(rect.right() - theme::SPACE_SM - cost_w - theme::SPACE_XS - 8.0, rect.center().y),
+        Vec2::splat(16.0),
+    );
+    icons::paint_icon(painter, atlas, Picto::Supply, sup, theme::POSITIVE);
+    t.fired
 }
 
-/// 地形行の値 (`陸地（防御 +25%）`。海域・進入不可は補正を省く)。
-pub fn terrain_text(world: &World, kind: ProvinceKind) -> String {
-    let label = province_kind_label(kind);
+/// 編成できない理由の注記 (折り返して途切れさせない。最小 32 px)。
+fn recruit_blocked_note(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, reason: &str) {
+    let width = ui.available_width();
+    let g = ui.painter().layout(reason.to_string(), theme::small(), theme::DANGER, width - 2.0 * theme::SPACE_SM);
+    let h = widgets::ceil4(g.size().y + 2.0 * theme::SPACE_SM).max(theme::MIN_TOUCH);
+    let note = widgets::snap_rect(widgets::full_width_rect(ui, h));
+    let tip = HoiTooltip::new("編成不可")
+        .icon(Picto::Helmet, theme::DANGER)
+        .colored(reason.to_string(), theme::DANGER)
+        .line("条件を満たすと部隊を編成できます");
+    let t = widgets::touch(ui, note, salt, tip, TouchKind::Reference);
+    widgets::paint_cell(ui.painter(), note, widgets::cell_look(false, true, t.hovered));
+    let pos = Pos2::new(note.left() + theme::SPACE_SM, note.center().y - g.size().y * 0.5);
+    ui.painter().galley(widgets::snap_pos(pos), g, theme::DANGER);
+}
+
+// ---- 3. 左下: 県ビュー (`bottom: 0, left: 0, width: 280`。この県の事実だけ) ----
+
+/// 県の日収 (`物資/日`。M4d では資源ごと)。資源が無効なら `None`。
+pub fn province_income_text(world: &World, prov: ProvinceId) -> Option<String> {
+    world.resources_enabled().then(|| format!("+{}/日", amounts_text(world, &world.province_daily_yield(prov))))
+}
+
+/// 地形行の値 (`陸地（防御 +25%）`。M4d で地形が付いた県は `山地（防御 +50%）`。海域・進入不可は補正を省く)。
+pub fn terrain_text(world: &World, prov: ProvinceId, kind: ProvinceKind) -> String {
     if kind == ProvinceKind::Land {
-        let def_b = world.scenario().rules.defender_bonus();
+        let label = world.province_terrain(prov).map_or_else(|| province_kind_label(kind).to_string(), |t| t.name.clone());
+        let def_b = world.province_defender_bonus(prov);
         let pct = ((def_b.raw() - Fixed::ONE.raw()) * 100 / Fixed::SCALE).max(0);
         format!("{label}（防御 +{pct}%）")
     } else {
-        label.to_string()
+        province_kind_label(kind).to_string()
     }
 }
 
-/// `label … value` の 32 px 行。`boxed` ならタップできる行として枠を付ける。タップされたら `true`。
+// `label … value` の 32 px 行。`boxed` ならタップできる行として枠を付ける。タップされたら `true`。
 #[allow(clippy::too_many_arguments)]
 fn info_row(
     ui: &mut egui::Ui,
@@ -2077,7 +2214,7 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                     let holder_name = realm_display(world, holder, c.mode);
                     let mut own_tip = HoiTooltip::new(format!("実効支配国: {holder_name}"))
                         .icon(Picto::Flag, theme::TEXT_PRIMARY)
-                        .line("この県を現在支配している陣営です");
+                        .line(format!("この{pl}を現在支配している陣営です", pl = world.scenario().labels.province));
                     let mut own_name = holder_name.clone();
                     if is_occupied(world, p) {
                         own_name.push_str("（占領）");
@@ -2129,7 +2266,7 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
 
                 // 2. 県情報 3 行 (日収・地形・駐留)
                 if p.kind == ProvinceKind::Land && holder.0 != 0 {
-                    if let Some(income) = province_income_text(world) {
+                    if let Some(income) = province_income_text(world, p.id) {
                         info_row(
                             ui,
                             "prov_income",
@@ -2139,14 +2276,14 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                             TouchKind::Reference,
                             false,
                             false,
-                            HoiTooltip::new("この県の日次収入")
+                            HoiTooltip::new(format!("この{pl}の日次収入", pl = world.scenario().labels.province))
                                 .icon(Picto::Supply, theme::POSITIVE)
                                 .summary(income.clone(), theme::POSITIVE)
-                                .line("この県 1 つが生み出す 1 日あたりの資源収入です"),
+                                .line(format!("この{pl} 1 つが生み出す 1 日あたりの資源収入です", pl = world.scenario().labels.province)),
                         );
                     }
                 }
-                let terrain = terrain_text(world, p.kind);
+                let terrain = terrain_text(world, p.id, p.kind);
                 info_row(
                     ui,
                     "prov_terrain",
@@ -2160,9 +2297,9 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                         .icon(Picto::MapTer, theme::TEXT_PRIMARY)
                         .summary(terrain.clone(), theme::TEXT_PRIMARY)
                         .line(if p.kind == ProvinceKind::Land {
-                            "この県で防御側として戦う部隊に加算される戦闘力補正です"
+                            format!("この{pl}で防御側として戦う部隊に加算される戦闘力補正です", pl = world.scenario().labels.province)
                         } else {
-                            "この地形には陸戦の防御補正がありません"
+                            "この地形には陸戦の防御補正がありません".to_string()
                         }),
                 );
                 if !p.kind.is_water() && holder.0 != 0 {
@@ -2183,8 +2320,8 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                             HoiTooltip::new("戦闘の優劣")
                                 .icon(Picto::Swords, theme::DANGER)
                                 .summary(format!("攻撃側 {pct}%"), theme::DANGER)
-                                .line("この県で進行中の戦闘の戦力比です")
-                                .hint("タップでこの県の部隊を選択"),
+                                .line(format!("この{pl}で進行中の戦闘の戦力比です", pl = world.scenario().labels.province))
+                                .hint(format!("タップでこの{pl}の部隊を選択", pl = world.scenario().labels.province)),
                         ) {
                             actions.push(InspectorAction::SelectProvinceUnits(p.id));
                         }
@@ -2199,7 +2336,7 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                         let mut tip = HoiTooltip::new("駐留部隊数")
                             .icon(Picto::Helmet, theme::TEXT_PRIMARY)
                             .summary(value.clone(), theme::TEXT_PRIMARY)
-                            .line("現在この県に駐留している部隊の数です");
+                            .line(format!("現在この{pl}に駐留している部隊の数です", pl = world.scenario().labels.province));
                         let kind = if garrison > 0 {
                             tip = tip.hint("タップで駐留部隊を選択");
                             TouchKind::Action
@@ -2214,46 +2351,47 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
 
                 // 3. 行動枠 (36): 部隊編成 / 不可理由 / 宣戦布告
                 match p_act {
-                    ProvinceAction::Recruit { owner, cost, blocked: None } => {
-                        let rect = widgets::snap_rect(widgets::full_width_rect(ui, theme::ACTION_H));
+                    ProvinceAction::Recruit { owner, options, .. } if !options.is_empty() => {
+                        for (i, opt) in options.iter().enumerate() {
+                            match &opt.blocked {
+                                None => {
+                                    let tip = HoiTooltip::new(format!("{}を編成", opt.name))
+                                        .icon(Picto::Helmet, theme::TEXT_PRIMARY)
+                                        .summary(format!("コスト: {}", opt.cost_text), theme::POSITIVE)
+                                        .line(super::loc::tf(
+                                            "recruit.line_typed",
+                                            "この{province}に{type}を 1 部隊編成します",
+                                            &[("province", &world.scenario().labels.province), ("type", &opt.name)],
+                                        ))
+                                        .hint("タップで即座に編成");
+                                    let label = format!("{} 編成", opt.name);
+                                    if recruit_button(ui, &atlas, ("prov_recruit", i), &label, &opt.cost_text, tip) {
+                                        actions.push(InspectorAction::Recruit { owner, province: p.id, unit_type: Some(opt.unit_type) });
+                                    }
+                                }
+                                Some(reason) => {
+                                    recruit_blocked_note(ui, ("prov_blocked", i), &format!("{}: {reason}", opt.name));
+                                }
+                            }
+                        }
+                    }
+                    ProvinceAction::Recruit { owner, cost, blocked: None, .. } => {
                         let cost_txt = format_fixed1(cost);
                         let tip = HoiTooltip::new("部隊編成")
                             .icon(Picto::Helmet, theme::TEXT_PRIMARY)
                             .summary(format!("コスト: {} {cost_txt}", world.scenario().labels.resource), theme::POSITIVE)
-                            .line("この県に新しい歩兵師団を 1 部隊編成します")
+                            .line(super::loc::tf(
+                                "recruit.line",
+                                "この{province}に新しい部隊を 1 つ編成します",
+                                &[("province", &world.scenario().labels.province)],
+                            ))
                             .hint("タップで即座に編成");
-                        let t = widgets::touch(ui, rect, "prov_recruit", tip, TouchKind::Action);
-                        let look = widgets::cell_look(false, false, t.hovered || t.pressed);
-                        let painter = ui.painter();
-                        widgets::paint_cell(painter, rect, look);
-                        let ic = Rect::from_center_size(Pos2::new(rect.left() + theme::SPACE_SM + 8.0, rect.center().y), Vec2::splat(16.0));
-                        icons::paint_icon(painter, &atlas, Picto::Helmet, ic, look.fg);
-                        widgets::paint_text_left(painter, rect, ic.right() + theme::SPACE_SM, "部隊編成", &theme::body(), look.fg);
-                        let cost_w = widgets::text_width(painter, &cost_txt, &theme::mono());
-                        widgets::paint_text_right(painter, rect, rect.right() - theme::SPACE_SM, &cost_txt, &theme::mono(), look.fg);
-                        let sup = Rect::from_center_size(
-                            Pos2::new(rect.right() - theme::SPACE_SM - cost_w - theme::SPACE_XS - 8.0, rect.center().y),
-                            Vec2::splat(16.0),
-                        );
-                        icons::paint_icon(painter, &atlas, Picto::Supply, sup, theme::POSITIVE);
-                        if t.fired {
-                            actions.push(InspectorAction::Recruit { owner, province: p.id });
+                        if recruit_button(ui, &atlas, "prov_recruit", "部隊編成", &cost_txt, tip) {
+                            actions.push(InspectorAction::Recruit { owner, province: p.id, unit_type: None });
                         }
                     }
                     ProvinceAction::Recruit { blocked: Some(reason), .. } => {
-                        // 折り返して途切れさせない (最小 32 px)。
-                        let width = ui.available_width();
-                        let g = ui.painter().layout(reason.clone(), theme::small(), theme::DANGER, width - 2.0 * theme::SPACE_SM);
-                        let h = widgets::ceil4(g.size().y + 2.0 * theme::SPACE_SM).max(theme::MIN_TOUCH);
-                        let note = widgets::snap_rect(widgets::full_width_rect(ui, h));
-                        let tip = HoiTooltip::new("編成不可")
-                            .icon(Picto::Helmet, theme::DANGER)
-                            .colored(reason.clone(), theme::DANGER)
-                            .line("条件を満たすと部隊を編成できます");
-                        let t = widgets::touch(ui, note, "prov_blocked", tip, TouchKind::Reference);
-                        widgets::paint_cell(ui.painter(), note, widgets::cell_look(false, true, t.hovered));
-                        let pos = Pos2::new(note.left() + theme::SPACE_SM, note.center().y - g.size().y * 0.5);
-                        ui.painter().galley(widgets::snap_pos(pos), g, theme::DANGER);
+                        recruit_blocked_note(ui, "prov_blocked", &reason);
                     }
                     ProvinceAction::DeclareWar { target } => {
                         let rect = widgets::snap_rect(widgets::full_width_rect(ui, theme::ACTION_H));

@@ -39,6 +39,7 @@ use crate::types::{
     CommandError, MoveBlockReason, MoveCancelReason, Movement, ProvinceId, ProvinceKind, RealmId,
     Unit, UnitId, WorldEvent,
 };
+use crate::catalog::UnitTypeId;
 use crate::world::World;
 
 impl World {
@@ -52,7 +53,7 @@ impl World {
     pub fn unit_eta_ticks(&self, id: UnitId) -> Option<u64> {
         let unit = self.unit(id)?;
         let mv = unit.movement.as_ref()?;
-        let speed = self.scenario.rules.unit_speed().raw();
+        let speed = self.catalog.unit_type(unit.unit_type).speed.raw();
         if speed <= 0 {
             return None;
         }
@@ -86,7 +87,6 @@ impl World {
     /// 敵対ユニットがいれば戦闘を始めるか合流し ([`World::engage`])、合流できなければ
     /// `UnitMoveBlocked { HostileUnit }` で止める。
     pub(crate) fn process_units(&mut self, events: &mut Vec<WorldEvent>) {
-        let speed = self.scenario.rules.unit_speed();
         for i in 0..self.units.len() {
             if self.units[i].movement.is_none() {
                 continue;
@@ -95,6 +95,7 @@ impl World {
             if !self.battles.is_empty() && self.attacking_battle(id).is_some() {
                 continue;
             }
+            let speed = self.catalog.unit_type(self.units[i].unit_type).speed;
             let unit = &mut self.units[i];
             let Some(mv) = unit.movement.as_mut() else {
                 continue;
@@ -215,13 +216,26 @@ impl World {
             .map_or_else(|| id.to_string(), |p| format!("{} ({})", p.name, id))
     }
 
-    /// 検証なしでユニットを末尾に追加して採番する (ロード時の初期配置と `SpawnUnit` から)。
-    /// `strength` が `None` なら `rules.unit_max_strength`。
-    pub(crate) fn push_unit(
+    /// 部隊の種類の id を引く (`None` は先頭の種類)。
+    pub(crate) fn resolve_unit_type(&self, id: Option<&str>) -> Result<UnitTypeId, CommandError> {
+        match id {
+            None => Ok(UnitTypeId(0)),
+            Some(t) => self
+                .catalog
+                .unit_type_by_id(t)
+                .ok_or_else(|| CommandError::UnknownUnitType(t.to_string())),
+        }
+    }
+
+
+    /// 検証なしでユニットを末尾に追加して採番する (ロード時の初期配置・`SpawnUnit`・`RecruitUnit` から)。
+    /// `strength` が `None` なら種類の `max_strength`。
+    pub(crate) fn push_unit_of(
         &mut self,
         owner: RealmId,
         province: ProvinceId,
         strength: Option<Fixed>,
+        unit_type: UnitTypeId,
     ) -> Result<UnitId, CommandError> {
         let id = UnitId(self.next_unit_id);
         self.next_unit_id = self
@@ -234,7 +248,8 @@ impl World {
             owner,
             location: province,
             movement: None,
-            strength: strength.unwrap_or_else(|| self.scenario.rules.unit_max_strength()),
+            strength: strength.unwrap_or_else(|| self.catalog.unit_type(unit_type).max_strength),
+            unit_type,
         });
         Ok(id)
     }
@@ -244,10 +259,12 @@ impl World {
         &mut self,
         owner: RealmId,
         province: ProvinceId,
+        unit_type: Option<&str>,
     ) -> Result<(String, Vec<WorldEvent>), CommandError> {
         self.check_realm(owner)?;
         self.check_province(province)?;
-        let id = self.push_unit(owner, province, None)?;
+        let unit_type = self.resolve_unit_type(unit_type)?;
+        let id = self.push_unit_of(owner, province, None, unit_type)?;
         let mut events = vec![WorldEvent::UnitSpawned {
             unit: id,
             owner,

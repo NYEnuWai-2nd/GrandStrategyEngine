@@ -39,6 +39,9 @@ pub enum SimCommand {
     SpawnUnit {
         owner: RealmId,
         province: ProvinceId,
+        /// M4d: 部隊の種類の id (省略時は先頭の種類)。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unit_type: Option<String>,
     },
     /// ユニットを解散する (ID は再利用しない)。
     DisbandUnit {
@@ -77,6 +80,9 @@ pub enum SimCommand {
     RecruitUnit {
         owner: RealmId,
         province: ProvinceId,
+        /// M4d: 部隊の種類の id (省略時は先頭の種類)。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unit_type: Option<String>,
     },
     /// M4a Step 4: Realm の AI 担当を切り替える (`{"kind":"set_realm_ai","realm":2,"enabled":true}`)。
     /// 外部コマンドなのでリプレイに記録される (AI 自身のコマンドは記録しない)。日次処理で評価されるのは
@@ -162,9 +168,11 @@ impl World {
             }
             SimCommand::Annex { target, by } => self.cmd_annex(target, by),
             SimCommand::SetParent { realm, parent } => self.cmd_set_parent(realm, parent),
-            SimCommand::SpawnUnit { owner, province } => {
-                Self::wrap(self.cmd_spawn_unit(owner, province))
-            }
+            SimCommand::SpawnUnit {
+                owner,
+                province,
+                unit_type,
+            } => Self::wrap(self.cmd_spawn_unit(owner, province, unit_type.as_deref())),
             SimCommand::DisbandUnit { unit } => Self::wrap(self.cmd_disband_unit(unit)),
             SimCommand::MoveUnit { unit, to } => Self::wrap(self.cmd_move_unit(unit, to)),
             SimCommand::StopUnit { unit } => Self::wrap(self.cmd_stop_unit(unit)),
@@ -173,9 +181,11 @@ impl World {
             SimCommand::SetStrength { unit, strength } => {
                 Self::wrap(self.cmd_set_strength(unit, strength))
             }
-            SimCommand::RecruitUnit { owner, province } => {
-                Self::wrap(self.cmd_recruit_unit(owner, province))
-            }
+            SimCommand::RecruitUnit {
+                owner,
+                province,
+                unit_type,
+            } => Self::wrap(self.cmd_recruit_unit(owner, province, unit_type.as_deref())),
             SimCommand::SetRealmAi { realm, enabled } => {
                 Self::wrap(self.cmd_set_realm_ai(realm, enabled))
             }

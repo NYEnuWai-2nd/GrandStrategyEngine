@@ -27,6 +27,8 @@ pub struct InitialUnit {
     pub province: ProvinceId,
     /// 初期兵力 (`None` = 省略 = `rules.unit_max_strength`)。
     pub strength: Option<Fixed>,
+    /// M4d: 部隊の種類 (`units.json` の `type`。省略時は先頭の種類)。
+    pub unit_type: crate::catalog::UnitTypeId,
 }
 
 /// LUT テクスチャの幅(固定)。座標は `(id % 256, id / 256)`。
@@ -127,6 +129,19 @@ pub struct World {
     pub(crate) script: Arc<Script>,
     /// M4b-1: カスタム変数の値 (動的状態。既定値と同じ値は持たない)。`state_hash` と `WorldSave` の対象。
     pub(crate) variables: BTreeMap<(u32, ScopeKey), Value>,
+    /// M4d: 部隊の種類・地形・資源 (静的データ。[`crate::catalog`])。宣言されたファイルの分だけ `data_hash` の対象。
+    pub catalog: crate::catalog::Catalog,
+    /// M4d: 各プロヴィンスの地形 (`provinces.json` の `terrain`。`index == ProvinceId.0`)。
+    pub(crate) province_terrain: Vec<Option<crate::catalog::TerrainId>>,
+    /// M4d: 各プロヴィンスの資源の産出 (`provinces.json` の `production`。`index == ProvinceId.0`)。
+    pub(crate) province_production: Vec<Vec<(crate::catalog::ResourceId, Fixed)>>,
+    /// M4d: `realms.json` の `stockpile` のうち既定の資源以外 (`[realm][資源の添字 - 1]`、`None` = 省略)。
+    pub(crate) initial_extra_stockpiles: Vec<Vec<Option<Fixed>>>,
+    /// M4d: 既定の資源以外の資源の量 (動的状態。`[realm][資源の添字 - 1]`)。資源が 2 種類以上のときだけ
+    /// `state_hash` と `WorldSave` に書く。
+    pub(crate) extra_stockpiles: Vec<Vec<Fixed>>,
+    /// M4d: `province_production` に 1 つでも産出があるか (ロード時に決まるキャッシュ)。
+    pub(crate) has_production: bool,
     /// ロード直後 (アセットそのもの) の `data_hash`。`None` = ローダーを通していない World。
     /// `data_hash` は所有・占領・宗主も対象にするのでプレイ中に変わる。セーブの照合にはこちらを使う。
     pub(crate) asset_data_hash: Option<u64>,
@@ -193,6 +208,12 @@ impl World {
             eliminated_realms: BTreeSet::new(),
             script: Arc::new(Script::default()),
             variables: BTreeMap::new(),
+            catalog: crate::catalog::Catalog::default(),
+            province_terrain: vec![None],
+            province_production: vec![Vec::new()],
+            initial_extra_stockpiles: vec![Vec::new()],
+            extra_stockpiles: vec![Vec::new()],
+            has_production: false,
             asset_data_hash: None,
         }
     }
@@ -752,8 +773,8 @@ mod tests {
         // マップモードを切り替えて LUT を作っても World は変化しない。
         assert_eq!(format!("{w:?}"), before);
         assert!(!before.contains("map_mode"));
-        // `rules.unit_speed` はルール定数で、app の再生速度 (`speed`) とは別物。
-        assert!(!before.contains(" speed:") && !before.contains("paused"));
+        // `rules.unit_speed` と部隊の種類の `speed` はシミュレーションの値で、app の再生速度とは別物。
+        assert!(!before.contains("paused"));
     }
 
     #[test]

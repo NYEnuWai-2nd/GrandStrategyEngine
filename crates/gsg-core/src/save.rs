@@ -137,6 +137,9 @@ pub struct SavedRealm {
     pub parent: Option<RealmId>,
     /// 資源 (`Fixed` の文字列表現。資源の仕組みが無効なら常に 0)。
     pub stockpile: Fixed,
+    /// M4d: 既定の資源以外の資源の量 (`resources.json` の 2 つ目からの順)。資源が 1 種類なら書かない。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<Fixed>,
 }
 
 /// ユニットの移動状態 ([`Movement`] と同じ)。
@@ -156,6 +159,13 @@ pub struct SavedUnit {
     pub location: ProvinceId,
     pub strength: Fixed,
     pub movement: Option<SavedMovement>,
+    /// M4d: 部隊の種類の添字 (先頭の種類 0 なら書かない)。
+    #[serde(default, skip_serializing_if = "is_first_unit_type")]
+    pub unit_type: crate::catalog::UnitTypeId,
+}
+
+fn is_first_unit_type(t: &crate::catalog::UnitTypeId) -> bool {
+    t.0 == 0
 }
 
 /// 戦闘 ([`Battle`] と同じ)。
@@ -322,6 +332,13 @@ impl World {
                     id: r.id,
                     parent: r.parent,
                     stockpile: self.stockpile(r.id),
+                    resources: if self.catalog.resources.len() > 1 {
+                        (1..self.catalog.resources.len())
+                            .map(|k| self.stockpile_of(r.id, crate::catalog::ResourceId(k as u16)))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
                 })
                 .collect(),
             units: self
@@ -332,6 +349,7 @@ impl World {
                     owner: u.owner,
                     location: u.location,
                     strength: u.strength,
+                    unit_type: u.unit_type,
                     movement: u.movement.as_ref().map(|mv| SavedMovement {
                         path: mv.path.clone(),
                         progress: mv.progress,
@@ -517,6 +535,20 @@ impl World {
             realm.parent = saved.parent;
         }
         self.stockpiles = save.realms.iter().map(|r| r.stockpile).collect();
+        let n_extra = self.catalog.resources.len() - 1;
+        for (i, r) in save.realms.iter().enumerate() {
+            if r.resources.len() != n_extra && !(r.resources.is_empty() && n_extra == 0) {
+                return invalid(format!(
+                    "realms[{i}].resources の件数 {} が資源の数 {n_extra} と合いません",
+                    r.resources.len()
+                ));
+            }
+        }
+        self.extra_stockpiles = save
+            .realms
+            .iter()
+            .map(|r| if n_extra == 0 { Vec::new() } else { r.resources.clone() })
+            .collect();
         self.match_outcome = save.match_outcome;
 
         let rng = SimRng::from_state(save.rng)
@@ -536,6 +568,7 @@ impl World {
                     progress: mv.progress,
                 }),
                 strength: u.strength,
+                unit_type: u.unit_type,
             })
             .collect();
         self.next_unit_id = save.next_unit_id;
@@ -691,7 +724,6 @@ impl World {
         if self.next_unit_id == 0 {
             return invalid("next_unit_id は 1 以上です");
         }
-        let max_strength = self.scenario.rules.unit_max_strength();
         let mut prev_unit: Option<UnitId> = None;
         for (i, u) in self.units.iter().enumerate() {
             if u.id.0 == 0 || u.id.0 >= self.next_unit_id {
@@ -713,6 +745,10 @@ impl World {
                     u.id, u.location
                 ));
             }
+            if usize::from(u.unit_type.0) >= self.catalog.unit_types.len() {
+                return invalid(format!("ユニット {} の種類 {} はありません", u.id, u.unit_type.0));
+            }
+            let max_strength = self.catalog.unit_type(u.unit_type).max_strength;
             if u.strength <= Fixed::ZERO || u.strength > max_strength {
                 return invalid(format!(
                     "ユニット {} の兵力 {} が範囲 (0, {max_strength}] の外です",
@@ -736,7 +772,15 @@ impl World {
         }
 
         let resources = self.resources_enabled();
-        let max_stockpile = self.scenario.rules.max_stockpile;
+        let max_stockpile = self.catalog.resources[0].max;
+        for (i, row) in self.extra_stockpiles.iter().enumerate() {
+            for (k, &s) in row.iter().enumerate() {
+                let res = &self.catalog.resources[k + 1];
+                if s < Fixed::ZERO || res.max.is_some_and(|m| s > m) || (i == 0 && s != Fixed::ZERO) {
+                    return invalid(format!("realms[{i}].resources[{k}] ({}) {s} が範囲の外です", res.id));
+                }
+            }
+        }
         for (i, &s) in self.stockpiles.iter().enumerate() {
             if s < Fixed::ZERO {
                 return invalid(format!("realms[{i}].stockpile {s} が負です"));

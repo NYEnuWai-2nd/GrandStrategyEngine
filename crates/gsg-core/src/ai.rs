@@ -82,7 +82,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::adjacency::AdjacencyGraph;
 use crate::ai_profile::AiProfile;
-use crate::combat::required_attack_strength;
+use crate::catalog::UnitTypeId;
+use crate::combat::required_attack_strength_with;
 use crate::command::SimCommand;
 use crate::fixed::Fixed;
 use crate::types::{BattleId, CommandError, ProvinceId, RealmId, Unit, UnitId, WorldEvent};
@@ -157,6 +158,8 @@ pub struct AiRecruitTrace {
     /// 目標の総兵力 (資源が足りた日だけ)。
     pub goal: Option<Fixed>,
     pub site: Option<u16>,
+    /// M4d: 編成する部隊の種類の id (払える種類が無ければ `None`)。
+    pub unit_type: Option<String>,
     pub reason: &'static str,
 }
 
@@ -284,6 +287,74 @@ impl AiDay {
     fn is_active(&self, world: &World, side: RealmId) -> bool {
         !world.is_realm_eliminated(side)
     }
+}
+
+/// M4d: 陣営 `attacker` が陣営 `defenders` を攻めるときの防御補正 (宣戦と編成の目標用)。地形は
+/// `rules.defender_bonus` で代表し、部隊の種類は双方の陣営の兵力加重の平均倍率を使う
+/// ([`crate::catalog::effective_bonus`])。種類が 1 つなら `rules.defender_bonus` そのもの。
+fn side_bonus(day: &AiDay, world: &World, attacker: RealmId, defenders: &[RealmId]) -> Fixed {
+    let base = world.scenario.rules.defender_bonus();
+    if world.catalog.uniform_types() {
+        return base;
+    }
+    let mine: Vec<UnitId> = day.side_units(world, attacker).map(|u| u.id).collect();
+    let theirs: Vec<UnitId> = defenders
+        .iter()
+        .flat_map(|&d| day.side_units(world, d).map(|u| u.id))
+        .collect();
+    crate::catalog::effective_bonus(
+        base,
+        world.mean_multiplier(&theirs, true),
+        world.mean_multiplier(&mine, false),
+    )
+    .unwrap_or(base)
+}
+
+/// M4d: 編成する部隊の種類を選ぶ。
+///
+/// 自国の部隊の種類ごとの数を `ai_recruit_weight` の比に近づける: 「数 ÷ 重み」が小さい種類から順に見て
+/// (同じなら添字の小さい種類)、払えればその種類にする。既定の資源 (予備を含む) が足りなければ貯めるため
+/// `None` (今日は編成しない)。既定以外の資源だけが足りなければ次の種類を見る。重み 0 の種類は編成しない。
+/// 種類が 1 つなら M4c までと同じ (払えればその種類)。
+fn choose_recruit_type(world: &World, realm: RealmId, profile: &AiProfile) -> Option<UnitTypeId> {
+    let types = &world.catalog.unit_types;
+    let mut counts = vec![0u64; types.len()];
+    for u in world.units() {
+        if u.owner == realm {
+            if let Some(c) = counts.get_mut(usize::from(u.unit_type.0)) {
+                *c += 1;
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..types.len()).filter(|&i| types[i].ai_recruit_weight > 0).collect();
+    // counts[a] / w[a] < counts[b] / w[b] を掛け算で比べる (整数で決定論)。
+    order.sort_by(|&a, &b| {
+        let lhs = counts[a] * u64::from(types[b].ai_recruit_weight);
+        let rhs = counts[b] * u64::from(types[a].ai_recruit_weight);
+        lhs.cmp(&rhs).then(a.cmp(&b))
+    });
+    for i in order {
+        let t = &types[i];
+        let mut main_short = false;
+        let mut extra_short = false;
+        for (ri, &c) in t.recruit_cost.iter().enumerate() {
+            let need = if ri == 0 { c + profile.reserve_stockpile } else { c };
+            if world.stockpile_of(realm, crate::catalog::ResourceId(ri as u16)) < need {
+                if ri == 0 {
+                    main_short = true;
+                } else {
+                    extra_short = true;
+                }
+            }
+        }
+        if main_short {
+            return None;
+        }
+        if !extra_short {
+            return Some(UnitTypeId(i as u16));
+        }
+    }
+    None
 }
 
 fn is_land(world: &World, p: ProvinceId) -> bool {
@@ -449,6 +520,8 @@ struct Ctx<'a> {
     battles: &'a BattleIndex,
     /// この陣営の AI の調整値 (M4b-1)。
     profile: &'a AiProfile,
+    /// M4d: 自陣営のユニット (部隊の種類が複数あるときだけ。必要兵力の平均倍率に使う)。
+    own_units: Vec<UnitId>,
 }
 
 /// 判断の時点の戦闘の参加状況 (`World` の線形探索を避ける索引)。AI のコマンドで戦闘が変わるのは
@@ -585,19 +658,32 @@ pub(crate) fn decide_with(
         enemies,
         battles,
         profile: &profile,
+        own_units: if world.catalog.uniform_types() {
+            Vec::new()
+        } else {
+            day.side_units(world, realm).map(|u| u.id).collect()
+        },
     };
     let enemy = ctx.enemy_strengths();
+    let recruit_type = choose_recruit_type(world, realm, &profile);
     let mut recruit_trace = trace.is_some().then(|| AiRecruitTrace {
         stockpile: world.stockpile(realm),
-        threshold: world.scenario.rules.recruit_cost() + profile.reserve_stockpile,
+        threshold: world.catalog.unit_type(recruit_type.unwrap_or_default()).recruit_cost[0]
+            + profile.reserve_stockpile,
         goal: None,
         site: None,
+        unit_type: recruit_type.map(|t| world.catalog.unit_type(t).id.clone()),
         reason: "",
     });
-    if let Some(province) = choose_recruit_site(&ctx, scratch, &enemy.at, recruit_trace.as_mut()) {
+    if let Some(province) =
+        choose_recruit_site(&ctx, scratch, &enemy.at, recruit_type, recruit_trace.as_mut())
+    {
         cmds.push(SimCommand::RecruitUnit {
             owner: realm,
             province,
+            unit_type: (world.catalog.unit_types_declared)
+                .then(|| recruit_type.map(|t| world.catalog.unit_type(t).id.clone()))
+                .flatten(),
         });
     }
     let mut units_trace = AiUnitsTrace::default();
@@ -633,7 +719,6 @@ fn choose_war_target(
     if mine <= Fixed::ZERO {
         return None;
     }
-    let rules = &world.scenario.rules;
     let ratio = profile.war_margin;
     neighbors
         .iter()
@@ -646,7 +731,7 @@ fn choose_war_target(
         })
         .map(|n| (day.side_strength(world, n), n))
         .filter(|&(theirs, n)| {
-            let required = required_attack_strength(theirs, rules);
+            let required = required_attack_strength_with(theirs, side_bonus(day, world, realm, &[n]));
             let needed = required * ratio;
             let ok = mine >= needed;
             if let Some(t) = trace.as_deref_mut() {
@@ -669,6 +754,7 @@ fn choose_recruit_site(
     ctx: &Ctx<'_>,
     scratch: &mut AiScratch,
     enemy_at: &BTreeMap<ProvinceId, Fixed>,
+    unit_type: Option<UnitTypeId>,
     mut trace: Option<&mut AiRecruitTrace>,
 ) -> Option<ProvinceId> {
     let mut note = |reason: &'static str| {
@@ -685,11 +771,10 @@ fn choose_recruit_site(
         note("profile_no_recruit");
         return None;
     }
-    let rules = &world.scenario.rules;
-    if world.stockpile(ctx.realm) < rules.recruit_cost() + ctx.profile.reserve_stockpile {
+    let Some(unit_type) = unit_type else {
         note("stockpile_below_threshold");
         return None;
-    }
+    };
     let graph = world.adjacency();
     let own = ctx.own_provinces();
     let side = ctx.realm;
@@ -719,7 +804,7 @@ fn choose_recruit_site(
     let eligible = |p: ProvinceId| {
         world.province(p).and_then(|q| q.controller) == Some(ctx.realm)
             && !threatened(p)
-            && world.check_recruit(ctx.realm, p).is_ok()
+            && world.check_recruit_of(ctx.realm, p, unit_type).is_ok()
     };
     // 前線からの距離の昇順 (同じなら ID の小さい方) に確定するので、最初に見つかった所が最小。
     let mut found = None;
@@ -757,21 +842,24 @@ fn choose_recruit_site(
 ///   それ以外は 0。
 fn army_goal(ctx: &Ctx<'_>, front_len: usize, own_len: usize) -> Fixed {
     let (day, world) = (ctx.day, ctx.world);
-    let rules = &world.scenario.rules;
-    let max_str = rules.unit_max_strength();
+    let max_str = world.catalog.unit_types[0].max_strength;
     let front = max_str.mul_int(front_len as i64);
     if ctx.has_front {
         let total: Fixed = ctx.enemies.iter().map(|&e| day.side_strength(world, e)).sum();
-        return front.max(required_attack_strength(total, rules) * ctx.profile.attack_margin);
+        let bonus = side_bonus(day, world, ctx.realm, &ctx.enemies);
+        return front.max(required_attack_strength_with(total, bonus) * ctx.profile.attack_margin);
     }
     let opponent = if ctx.profile.declare_war {
         day.neighbor_sides
             .get(&ctx.realm)
             .into_iter()
             .flatten()
-            .map(|&n| day.side_strength(world, n))
+            .map(|&n| (day.side_strength(world, n), n))
             .min()
-            .map_or(Fixed::ZERO, |s| required_attack_strength(s, rules) * ctx.profile.war_margin)
+            .map_or(Fixed::ZERO, |(s, n)| {
+                required_attack_strength_with(s, side_bonus(day, world, ctx.realm, &[n]))
+                    * ctx.profile.war_margin
+            })
     } else {
         Fixed::ZERO
     };
@@ -808,11 +896,13 @@ fn plan_units(
     let (day, world, side) = (ctx.day, ctx.world, ctx.realm);
     // 再判断するユニットと、それ以外の自陣営のユニットが押さえている (向かっている) 兵力。
     let rules = &world.scenario.rules;
-    let max_strength = rules.unit_max_strength();
-    let rest_below = if rules.recovery_per_day() > Fixed::ZERO {
-        max_strength.div_int(2)
-    } else {
-        Fixed::ZERO
+    let resting = rules.recovery_per_day() > Fixed::ZERO;
+    let rest_below = |u: &Unit| {
+        if resting {
+            world.catalog.unit_type(u.unit_type).max_strength.div_int(2)
+        } else {
+            Fixed::ZERO
+        }
     };
     let mut pending: Vec<&Unit> = Vec::new();
     let mut committed: BTreeMap<ProvinceId, Fixed> = BTreeMap::new();
@@ -823,7 +913,7 @@ fn plan_units(
         if controlled && needs_orders(world, u, ctx.battles.defending.contains(&u.id)) {
             // 再判断したのに行き先が決まらないユニットは、無効になった経路を捨ててその場に留まる。
             orders.insert(u.id, (u.location, u.movement.is_some()));
-            if u.strength < rest_below
+            if u.strength < rest_below(u)
                 && day.side_of(u.location) == side
                 && !ctx.battles.fighting.contains(&u.id)
             {
@@ -872,8 +962,7 @@ fn assign_targets(
         return;
     }
     let (day, world, side) = (ctx.day, ctx.world, ctx.realm);
-    let rules = &world.scenario.rules;
-    let max_strength = rules.unit_max_strength();
+    let max_strength = world.catalog.unit_types[0].max_strength;
     let graph = world.adjacency();
 
     // 目標の収集。
@@ -896,7 +985,8 @@ fn assign_targets(
                 .iter()
                 .any(|&a| world.unit(a).is_some_and(|u| day.top(u.owner) == side))
         {
-            let need = required_attack_strength(strength_of(&b.defenders), rules) * attack_ratio;
+            let bonus = world.attack_bonus(b.province, &ctx.own_units, &b.defenders);
+            let need = required_attack_strength_with(strength_of(&b.defenders), bonus) * attack_ratio;
             add_target(&mut raw, b.province, tiers.attack_battle, need);
         }
     }
@@ -912,8 +1002,30 @@ fn assign_targets(
             }
         }
     }
-    let attack_need = |defense: Fixed| required_attack_strength(defense, rules) * attack_ratio;
-    let winnable = |a: ProvinceId| attack_need(defense_at(a)) <= total;
+    // M4d: 地形と部隊の種類を含めた実効の防御補正 (種類が 1 つで地形が無ければ `rules.defender_bonus`)。
+    let bonus_at: BTreeMap<ProvinceId, Fixed> = attack_candidates
+        .iter()
+        .map(|&a| {
+            let defenders: Vec<UnitId> = if world.catalog.uniform_types() {
+                Vec::new()
+            } else {
+                world
+                    .units_at(a)
+                    .filter(|u| ctx.is_enemy(day.top(u.owner)))
+                    .map(|u| u.id)
+                    .collect()
+            };
+            (a, world.attack_bonus(a, &ctx.own_units, &defenders))
+        })
+        .collect();
+    let attack_need = |a: ProvinceId, defense: Fixed| {
+        let bonus = bonus_at
+            .get(&a)
+            .copied()
+            .unwrap_or_else(|| world.province_defender_bonus(a));
+        required_attack_strength_with(defense, bonus) * attack_ratio
+    };
+    let winnable = |a: ProvinceId| attack_need(a, defense_at(a)) <= total;
     for &p in ctx.own_provinces() {
         let mut war_front = false;
         let mut foreign_border = false;
@@ -950,7 +1062,7 @@ fn assign_targets(
         if defense <= Fixed::ZERO {
             add_target(&mut raw, a, tiers.capture_empty, Fixed::ONE);
         } else if winnable(a) {
-            add_target(&mut raw, a, tiers.attack, attack_need(defense));
+            add_target(&mut raw, a, tiers.attack, attack_need(a, defense));
             attack_targets.insert(a);
         }
     }

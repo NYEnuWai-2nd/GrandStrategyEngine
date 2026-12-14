@@ -89,7 +89,7 @@ pub(crate) fn apply(w: &mut World, cmd: SimCommand) -> Vec<WorldEvent> {
 }
 
 pub(crate) fn spawn(w: &mut World, owner: RealmId, at: u16) -> UnitId {
-    apply(w, SimCommand::SpawnUnit { owner, province: p(at) });
+    apply(w, SimCommand::SpawnUnit { owner, province: p(at), unit_type: None });
     w.units().last().unwrap().id
 }
 
@@ -192,17 +192,17 @@ fn command_validation_errors_leave_world_unchanged() {
     let before = format!("{w:?}");
     let err = |w: &mut World, cmd| w.apply_command(cmd).unwrap_err();
 
-    let e = err(&mut w, SpawnUnit { owner: AAA, province: p(9) });
+    let e = err(&mut w, SpawnUnit { owner: AAA, province: p(9), unit_type: None });
     assert!(matches!(e, CommandError::NonLandProvince { .. }), "{e}");
-    let e = err(&mut w, SpawnUnit { owner: AAA, province: p(10) });
+    let e = err(&mut w, SpawnUnit { owner: AAA, province: p(10), unit_type: None });
     assert!(matches!(e, CommandError::NonLandProvince { .. }), "{e}");
-    let e = err(&mut w, SpawnUnit { owner: AAA, province: p(0) });
+    let e = err(&mut w, SpawnUnit { owner: AAA, province: p(0), unit_type: None });
     assert!(matches!(e, CommandError::ReservedProvince), "{e}");
-    let e = err(&mut w, SpawnUnit { owner: AAA, province: p(99) });
+    let e = err(&mut w, SpawnUnit { owner: AAA, province: p(99), unit_type: None });
     assert!(matches!(e, CommandError::UnknownProvince(_)), "{e}");
-    let e = err(&mut w, SpawnUnit { owner: RealmId(0), province: p(1) });
+    let e = err(&mut w, SpawnUnit { owner: RealmId(0), province: p(1), unit_type: None });
     assert!(matches!(e, CommandError::ReservedRealm), "{e}");
-    let e = err(&mut w, SpawnUnit { owner: RealmId(9), province: p(1) });
+    let e = err(&mut w, SpawnUnit { owner: RealmId(9), province: p(1), unit_type: None });
     assert!(matches!(e, CommandError::UnknownRealm(_)), "{e}");
     let e = err(&mut w, DisbandUnit { unit: UnitId(9) });
     assert!(matches!(e, CommandError::UnknownUnit(UnitId(9))), "{e}");
@@ -632,9 +632,9 @@ fn scenario_run(w: &mut World) -> (Vec<u64>, ReplayLog) {
     let mut hashes = Vec::new();
     let cmds: Vec<(u64, SimCommand)> = vec![
         (0, SimCommand::DeclareWar { a: AAA, b: BBB }),
-        (0, SimCommand::SpawnUnit { owner: AAA, province: p(1) }),
-        (0, SimCommand::SpawnUnit { owner: AAA, province: p(2) }),
-        (0, SimCommand::SpawnUnit { owner: BBB, province: p(6) }),
+        (0, SimCommand::SpawnUnit { owner: AAA, province: p(1), unit_type: None }),
+        (0, SimCommand::SpawnUnit { owner: AAA, province: p(2), unit_type: None }),
+        (0, SimCommand::SpawnUnit { owner: BBB, province: p(6), unit_type: None }),
         (0, SimCommand::MoveUnit { unit: UnitId(1), to: p(5) }),
         (0, SimCommand::MoveUnit { unit: UnitId(2), to: p(4) }),
         (0, SimCommand::MoveUnit { unit: UnitId(3), to: p(3) }),

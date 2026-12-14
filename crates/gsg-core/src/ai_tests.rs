@@ -436,14 +436,14 @@ fn ai_recruits_once_a_day_near_the_front_keeping_the_reserve() {
     // 平時の前線 = 他陣営と接する P3。直接支配する P1..P3 のうち P3 が最も前線に近い。
     assert_eq!(
         decide_daily(&w, AAA),
-        vec![SimCommand::RecruitUnit { owner: AAA, province: p(3) }]
+        vec![SimCommand::RecruitUnit { owner: AAA, province: p(3), unit_type: None }]
     );
     // 敵ユニットが隣接する土地は安全でないので避ける (P2 が次に近い)。
     let mut threatened = w.clone();
     war(&mut threatened, AAA, BBB);
     spawn(&mut threatened, BBB, 4);
     let cmds = decide_daily(&threatened, AAA);
-    assert_eq!(cmds.first(), Some(&SimCommand::RecruitUnit { owner: AAA, province: p(2) }));
+    assert_eq!(cmds.first(), Some(&SimCommand::RecruitUnit { owner: AAA, province: p(2), unit_type: None }));
 
     set_ai(&mut w, AAA, true);
     let events = steps(&mut w, DAY);
@@ -559,13 +559,13 @@ fn without_war_declarations_the_ai_rallies_to_foreign_borders_after_its_enemy_is
     let w = strip_with_destroyed_bbb(rules);
     assert_eq!(
         decide_daily(&w, AAA),
-        vec![SimCommand::RecruitUnit { owner: AAA, province: p(3) }]
+        vec![SimCommand::RecruitUnit { owner: AAA, province: p(3), unit_type: None }]
     );
     // `recruit_in_occupied` なら占領地の P6 で編成する。
     let w = strip_with_destroyed_bbb(&format!(r#"{rules}, "recruit_in_occupied": true"#));
     assert_eq!(
         decide_daily(&w, AAA),
-        vec![SimCommand::RecruitUnit { owner: AAA, province: p(6) }]
+        vec![SimCommand::RecruitUnit { owner: AAA, province: p(6), unit_type: None }]
     );
 }
 

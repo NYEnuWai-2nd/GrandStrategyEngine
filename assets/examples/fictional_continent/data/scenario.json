@@ -1,0 +1,54 @@
+{
+  "start": {
+    "year": 1650,
+    "month": 1,
+    "day": 1,
+    "hour": 0
+  },
+  "tick_unit": "hour",
+  "calendar": {
+    "month_days": [
+      30,
+      30,
+      30,
+      30,
+      30,
+      30,
+      30,
+      30,
+      30,
+      30,
+      30,
+      30
+    ],
+    "month_names": null
+  },
+  "labels": {
+    "realm": "国",
+    "state": "地域",
+    "province": "州",
+    "resource": "資金"
+  },
+  "rules": {
+    "unit_speed": 15,
+    "unit_max_strength": 100,
+    "combat_damage_rate": 0.022,
+    "defender_bonus": 1.3,
+    "combat_spread_permille": 950,
+    "retreat_threshold": 0.45,
+    "recovery_per_day": 6,
+    "initial_stockpile": 80,
+    "max_stockpile": 240,
+    "base_daily_income": 2.2,
+    "province_daily_income": 0.08,
+    "reinforce_cost_per_strength": 0.75,
+    "recruit_cost": 60,
+    "recruit_initial_strength": 55,
+    "victory_land_ratio": 0.7,
+    "max_days": 720,
+    "ai_declare_war": true,
+    "ai_war_strength_ratio": 1.0,
+    "ai_attack_ratio": 1.27,
+    "ai_reserve_stockpile": 15
+  }
+}

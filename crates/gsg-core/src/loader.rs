@@ -5,7 +5,8 @@
 //! - `data/adjacencies.json` (任意。無ければ陸路のみ)
 //! - `data/scenario.json` (任意。無ければ既定の暦・ラベル・ルール定数)
 //! - `data/units.json` (任意。初期ユニット配置。無ければユニットなし)
-//! - `map/japan_provinces.png` (8bit RGB PNG)
+//! - `data/unit_types.json` / `data/terrains.json` / `data/resources.json` (任意。M4d の部隊の種類・地形・資源。[`crate::catalog`])
+//! - `map/provinces.png` (8bit RGB PNG。無ければ旧名 `map/japan_provinces.png`)
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -32,7 +33,20 @@ pub const ADJACENCIES_FILE: &str = "data/adjacencies.json";
 pub const SCENARIO_FILE: &str = "data/scenario.json";
 /// 任意の初期ユニット配置 `[{ "owner": "EJP", "province": 12, "strength": 80 }, ...]` (`strength` は任意)。
 pub const UNITS_FILE: &str = "data/units.json";
+/// 地図の画像の旧名 (M4d より前のアセット。`map/provinces.png` が無いときだけ読む)。
 pub const MAP_FILE: &str = "map/japan_provinces.png";
+/// 地図の画像 (M4d。日本以外のシナリオでも使える名前)。
+pub const GENERIC_MAP_FILE: &str = "map/provinces.png";
+
+/// 地図の画像のパス (`map/provinces.png` があればそれ、無ければ旧名)。
+pub fn map_file_path(dir: &Path) -> std::path::PathBuf {
+    let generic = dir.join(GENERIC_MAP_FILE);
+    if generic.is_file() {
+        generic
+    } else {
+        dir.join(MAP_FILE)
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +56,9 @@ struct UnitDef {
     /// 初期兵力 (任意。省略時は `rules.unit_max_strength`。0 以下・上限超過はロードエラー)。
     #[serde(default)]
     strength: Option<crate::fixed::Fixed>,
+    /// M4d: 部隊の種類の id (省略時は先頭の種類)。
+    #[serde(default, rename = "type")]
+    unit_type: Option<String>,
 }
 
 /// `units.json` (任意) を読み、検証して `world.initial_units` と `world.units` を設定する。
@@ -79,7 +96,14 @@ fn load_units(world: &mut World, dir: &Path) -> Result<(), LoadError> {
                 kind,
             });
         }
-        let max = world.scenario.rules.unit_max_strength();
+        let unit_type = match &def.unit_type {
+            None => crate::catalog::UnitTypeId(0),
+            Some(t) => world.catalog.unit_type_by_id(t).ok_or_else(|| LoadError::Catalog {
+                file: UNITS_FILE.to_string(),
+                reason: format!("{index} 番目の type `{t}` は unit_types.json にありません"),
+            })?,
+        };
+        let max = world.catalog.unit_type(unit_type).max_strength;
         if let Some(value) = def.strength {
             if value <= crate::fixed::Fixed::ZERO || value > max {
                 return Err(LoadError::InvalidUnitStrength { index, value, max });
@@ -89,11 +113,12 @@ fn load_units(world: &mut World, dir: &Path) -> Result<(), LoadError> {
             owner,
             province,
             strength: def.strength,
+            unit_type,
         });
     }
     for unit in &initial {
         world
-            .push_unit(unit.owner, unit.province, unit.strength)
+            .push_unit_of(unit.owner, unit.province, unit.strength, unit.unit_type)
             .map_err(|_| LoadError::TooManyEntries {
                 kind: "units",
                 count: initial.len(),
@@ -112,8 +137,9 @@ struct RealmDef {
     #[serde(default)]
     parent: Option<String>,
     /// M4a: 資源の初期値 (省略時は `rules.initial_stockpile`)。指定すると資源の仕組みが有効になる。
+    /// M4d: 数値なら既定の資源、オブジェクトなら資源の id ごと。
     #[serde(default)]
-    stockpile: Option<Fixed>,
+    stockpile: Option<crate::catalog::AmountDef>,
     /// M4a Step 4: 開始時に AI が担当するか (省略 = `false`)。
     #[serde(default)]
     ai: bool,
@@ -151,6 +177,19 @@ struct ProvinceDef {
     state_id: Option<u16>,
     #[serde(default)]
     controller: Option<String>,
+    /// M4d: 地形の id (`terrains.json`)。
+    #[serde(default)]
+    terrain: Option<String>,
+    /// M4d: この土地を直接支配する Realm が毎日得る資源 (資源の id → 量)。
+    #[serde(default)]
+    production: Option<BTreeMap<String, Fixed>>,
+}
+
+/// M4d: [`crate::catalog::Catalog::load`] 用 (ファイルが無ければ `None`)。
+pub(crate) fn read_optional_json_pub<T: DeserializeOwned>(
+    path: &Path,
+) -> Result<Option<T>, LoadError> {
+    read_optional_json(path)
 }
 
 fn parse_json<T: DeserializeOwned>(file: String, text: &str) -> Result<T, LoadError> {
@@ -302,9 +341,13 @@ fn build_world(
     realm_defs: Vec<RealmDef>,
     state_defs: Vec<StateDef>,
     provinces_file: ProvincesFile,
+    catalog: crate::catalog::Catalog,
 ) -> Result<World, LoadError> {
     let sea_rgb = provinces_file.sea_rgb;
     let mut world = World::empty(sea_rgb);
+    world.catalog = catalog;
+    let n_extra = world.catalog.resources.len() - 1;
+    world.initial_extra_stockpiles = vec![vec![None; n_extra]];
     world.wrap_x = provinces_file.wrap_x;
     world.wrap_y = provinces_file.wrap_y;
 
@@ -327,7 +370,29 @@ fn build_world(
         if let Some(parent) = def.parent {
             parent_tags.push((id, parent));
         }
-        world.initial_stockpiles.push(def.stockpile);
+        let (main, extra) = match def.stockpile {
+            None => (None, vec![None; n_extra]),
+            Some(crate::catalog::AmountDef::Main(v)) => (Some(v), vec![None; n_extra]),
+            Some(crate::catalog::AmountDef::PerResource(map)) => {
+                let mut main = None;
+                let mut extra = vec![None; n_extra];
+                for (rid, v) in map {
+                    match world.catalog.resource_by_id(&rid) {
+                        Some(r) if r.0 == 0 => main = Some(v),
+                        Some(r) => extra[usize::from(r.0) - 1] = Some(v),
+                        None => {
+                            return Err(LoadError::Catalog {
+                                file: REALMS_FILE.to_string(),
+                                reason: format!("`{tag}` の stockpile の資源 `{rid}` は resources.json にありません"),
+                            })
+                        }
+                    }
+                }
+                (main, extra)
+            }
+        };
+        world.initial_stockpiles.push(main);
+        world.initial_extra_stockpiles.push(extra);
         world.initial_ai.push(def.ai);
         world.realm_ai_profiles.push(def.ai_profile);
         world.realms.push(Realm {
@@ -421,6 +486,31 @@ fn build_world(
         if let Some(sid) = state_id {
             world.states[usize::from(sid.0)].provinces.push(id);
         }
+        let terrain = match &def.terrain {
+            None => None,
+            Some(t) => Some(world.catalog.terrain_by_id(t).ok_or_else(|| LoadError::Catalog {
+                file: PROVINCES_FILE.to_string(),
+                reason: format!("プロヴィンス {} の terrain `{t}` は terrains.json にありません", def.id),
+            })?),
+        };
+        let mut production = Vec::new();
+        for (rid, v) in def.production.iter().flatten() {
+            let r = world.catalog.resource_by_id(rid).ok_or_else(|| LoadError::Catalog {
+                file: PROVINCES_FILE.to_string(),
+                reason: format!("プロヴィンス {} の production の資源 `{rid}` は resources.json にありません", def.id),
+            })?;
+            if *v < Fixed::ZERO {
+                return Err(LoadError::Catalog {
+                    file: PROVINCES_FILE.to_string(),
+                    reason: format!("プロヴィンス {} の production は 0 以上にしてください", def.id),
+                });
+            }
+            if *v > Fixed::ZERO {
+                production.push((r, *v));
+            }
+        }
+        world.province_terrain.push(terrain);
+        world.province_production.push(production);
         world.provinces.push(Province {
             id,
             name: def.name,
@@ -513,7 +603,19 @@ fn read_realm_defs(dir: &Path, warnings: &mut Vec<String>) -> Result<Vec<RealmDe
 
 /// `realms.json` の `stockpile` の値域 (0 以上、`rules.max_stockpile` 以下)。
 fn check_realm_stockpiles(world: &World) -> Result<(), LoadError> {
-    let max = world.scenario.rules.max_stockpile;
+    let max = world.catalog.resources[0].max;
+    for (realm, extra) in world.realms.iter().zip(&world.initial_extra_stockpiles) {
+        for (i, v) in extra.iter().enumerate() {
+            let Some(v) = *v else { continue };
+            let res = &world.catalog.resources[i + 1];
+            if v < Fixed::ZERO || res.max.is_some_and(|m| v > m) {
+                return Err(LoadError::Catalog {
+                    file: REALMS_FILE.to_string(),
+                    reason: format!("`{}` の stockpile.{} は 0 以上・max 以下にしてください", realm.tag, res.id),
+                });
+            }
+        }
+    }
     for (realm, value) in world.realms.iter().zip(&world.initial_stockpiles) {
         let Some(value) = *value else {
             continue;
@@ -578,9 +680,10 @@ pub fn load_from_dir_with_warnings(
     let scenario = read_optional_json::<ScenarioFile>(&dir.join(SCENARIO_FILE))?
         .unwrap_or_default()
         .into_scenario()?;
+    let catalog = crate::catalog::Catalog::load(dir, &scenario.rules, Some(&scenario.labels.resource))?;
     let states: Vec<StateDef> = read_json(&dir.join(STATES_FILE))?;
     let provinces: ProvincesFile = read_json(&dir.join(PROVINCES_FILE))?;
-    let mut world = build_world(realms, states, provinces)?;
+    let mut world = build_world(realms, states, provinces, catalog)?;
     world.clock = scenario.new_clock();
     world.reseed(scenario.seed);
     world.scenario = scenario;
@@ -589,8 +692,11 @@ pub fn load_from_dir_with_warnings(
     world.init_stockpiles();
     world.init_ai();
     load_units(&mut world, dir)?;
+    // M4d: 式から `realm.resource.<id>` を引けるように、資源の id を写しておく (install より前)。
+    std::sync::Arc::make_mut(&mut world.script).resource_ids =
+        world.catalog.resources.iter().skip(1).map(|r| r.id.clone()).collect();
     load_variables(&mut world, dir)?;
-    load_id_grid(&mut world, &dir.join(MAP_FILE))?;
+    load_id_grid(&mut world, &map_file_path(dir))?;
     let extra: Vec<AdjacencyEntry> =
         read_optional_json(&dir.join(ADJACENCIES_FILE))?.unwrap_or_default();
     let kinds: Vec<ProvinceKind> = world.provinces.iter().map(|p| p.kind).collect();
@@ -604,6 +710,14 @@ pub fn load_from_dir_with_warnings(
         &extra,
         &mut warnings,
     )?;
+    if world.province_terrain.iter().flatten().next().is_some() {
+        let mult: Vec<Option<Fixed>> = world
+            .province_terrain
+            .iter()
+            .map(|t| t.and_then(|t| world.catalog.terrain(t)).map(|t| t.move_cost))
+            .collect();
+        world.adjacency.apply_target_cost_multipliers(&mult);
+    }
     world.id_texture_dirty = true;
     world.lookup_dirty = true;
     world.asset_data_hash = Some(world.data_hash());

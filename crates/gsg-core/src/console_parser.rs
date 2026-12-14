@@ -171,7 +171,7 @@ pub fn help_text() -> &'static str {
      \x20 path <from_id> <to_id> [same_owner] 経路探索 (same_owner: 同一占領国のみ通行) / find a path\n\
      \x20 path clear                          経路表示を消去 / clear the path overlay\n\
      \x20 hash                                data_hash / state_hash を表示 / show data & state hashes\n\
-     \x20 spawn <TAG> <province_id>           ユニットを配置 / spawn a unit\n\
+     \x20 spawn <TAG> <province_id> [type]    ユニットを配置 / spawn a unit\n\
      \x20 move <unit_id> <province_id>        ユニットを移動 / move a unit\n\
      \x20 stop <unit_id>                      ユニットの移動を中止 / stop a unit\n\
      \x20 disband <unit_id>                   ユニットを解散 / disband a unit\n\
@@ -181,7 +181,7 @@ pub fn help_text() -> &'static str {
      \x20 battles                             進行中の戦闘の一覧 / list ongoing battles\n\
      \x20 setstrength <unit_id> <value>       兵力を設定 (デバッグ) / set unit strength\n\
      \x20   (alias: set_strength)\n\
-     \x20 recruit <TAG> <province_id>         部隊を編成 (資源を払う) / recruit a unit\n\
+     \x20 recruit <TAG> <province_id> [type]  部隊を編成 (資源を払う) / recruit a unit\n\
      \x20 realms                              資源・支配率・決着を表示 / list stockpiles & land control\n\
      \x20 ai <TAG> <on|off>                   AI 担当を切り替え / toggle NPC AI control\n\
      \x20   (alias: setai, set_ai)\n\
@@ -242,6 +242,20 @@ fn realm_arg(
     world
         .realm_by_tag(tag)
         .ok_or_else(|| ParseError::UnknownRealmTag(tag.to_string()))
+}
+
+/// M4d: 任意の部隊の種類の id (`unit_types.json` にあるもの)。
+fn unit_type_arg(world: &World, args: &[&str], idx: usize) -> Result<Option<String>, ParseError> {
+    match args.get(idx) {
+        None => Ok(None),
+        Some(t) => {
+            let t = t.to_lowercase();
+            if world.catalog.unit_type_by_id(&t).is_none() {
+                return Err(ParseError::UnknownUnitType(t));
+            }
+            Ok(Some(t))
+        }
+    }
 }
 
 /// 海域/未定義 ID (`0`) と存在しない ID を区別せず拒否する。
@@ -397,10 +411,15 @@ pub fn parse_console_line(world: &World, input: &str) -> Result<ConsoleAction, P
             Ok(ConsoleAction::Query(Query::Hash))
         }
         "spawn" => {
-            expect_max(command, &args, 2)?;
+            expect_max(command, &args, 3)?;
             let owner = realm_arg(world, command, &args, 0, "realm_tag")?;
             let province = province_arg(command, &args, 1, "province_id", world)?;
-            Ok(ConsoleAction::Sim(SimCommand::SpawnUnit { owner, province }))
+            let unit_type = unit_type_arg(world, &args, 2)?;
+            Ok(ConsoleAction::Sim(SimCommand::SpawnUnit {
+                owner,
+                province,
+                unit_type,
+            }))
         }
         "move" => {
             expect_max(command, &args, 2)?;
@@ -442,10 +461,15 @@ pub fn parse_console_line(world: &World, input: &str) -> Result<ConsoleAction, P
             Ok(ConsoleAction::Query(Query::Battles))
         }
         "recruit" => {
-            expect_max(command, &args, 2)?;
+            expect_max(command, &args, 3)?;
             let owner = realm_arg(world, command, &args, 0, "realm_tag")?;
             let province = province_arg(command, &args, 1, "province_id", world)?;
-            Ok(ConsoleAction::Sim(SimCommand::RecruitUnit { owner, province }))
+            let unit_type = unit_type_arg(world, &args, 2)?;
+            Ok(ConsoleAction::Sim(SimCommand::RecruitUnit {
+                owner,
+                province,
+                unit_type,
+            }))
         }
         "realms" => {
             expect_max(command, &args, 0)?;
@@ -948,12 +972,13 @@ mod tests {
         w.apply_command(SimCommand::SpawnUnit {
             owner: RealmId(1),
             province: ProvinceId(1),
+            unit_type: None,
         })
         .unwrap();
         let cmd = |w: &World, l: &str| parse_console_line(w, l).unwrap();
         assert_eq!(
             cmd(&w, "spawn aaa 2"),
-            sim(SimCommand::SpawnUnit { owner: RealmId(1), province: ProvinceId(2) })
+            sim(SimCommand::SpawnUnit { owner: RealmId(1), province: ProvinceId(2), unit_type: None })
         );
         assert_eq!(
             cmd(&w, "MOVE 1 3"),
@@ -998,6 +1023,7 @@ mod tests {
         w.apply_command(SimCommand::SpawnUnit {
             owner: RealmId(1),
             province: ProvinceId(1),
+            unit_type: None,
         })
         .unwrap();
         assert_eq!(parse_console_line(&w, "battles").unwrap(), ConsoleAction::Query(Query::Battles));
@@ -1033,7 +1059,7 @@ mod tests {
         let w = sample_world();
         assert_eq!(
             parse_console_line(&w, "recruit aaa 2").unwrap(),
-            sim(SimCommand::RecruitUnit { owner: RealmId(1), province: ProvinceId(2) })
+            sim(SimCommand::RecruitUnit { owner: RealmId(1), province: ProvinceId(2), unit_type: None })
         );
         assert_eq!(parse_console_line(&w, "realms").unwrap(), ConsoleAction::Query(Query::Realms));
         assert!(matches!(
@@ -1103,6 +1129,7 @@ mod tests {
             w.apply_command(SimCommand::SpawnUnit {
                 owner: RealmId(1),
                 province: ProvinceId(p),
+                unit_type: None,
             })
             .unwrap();
         }

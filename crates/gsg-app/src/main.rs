@@ -495,6 +495,11 @@ impl GsgApp {
                     for warning in warnings {
                         console.push(LogKind::Info, format!("警告: {warning}"));
                     }
+                    match ui::loc::install(&dir) {
+                        Ok(0) => {}
+                        Ok(n) => console.push(LogKind::Info, format!("文言の表: {n} 項目")),
+                        Err(e) => console.push(LogKind::Error, format!("文言の表を読めません: {e}")),
+                    }
                     console.push(
                         LogKind::Success,
                         format!(
@@ -752,6 +757,9 @@ impl GsgApp {
             Ok((_events, warnings)) => {
                 for warning in warnings {
                     self.console.push(LogKind::Info, format!("警告: {warning}"));
+                }
+                if let Err(e) = ui::loc::install(&dir) {
+                    self.console.push(LogKind::Error, format!("文言の表を読めません: {e}"));
                 }
                 self.validate_ids();
                 self.recompute_active_path();
@@ -1019,12 +1027,14 @@ impl GsgApp {
         }
         let mut own_strength = Fixed::ZERO;
         let mut attacker_side: Option<RealmId> = None;
+        let mut own_ids = Vec::new();
         for &id in self.selection.ids() {
             if !self.can_command_unit(id) {
                 continue;
             }
             if let Some(u) = self.world.unit(id) {
                 own_strength += u.strength;
+                own_ids.push(id);
                 attacker_side.get_or_insert_with(|| self.world.top_realm(u.owner));
             }
         }
@@ -1033,22 +1043,25 @@ impl GsgApp {
             return None;
         }
         let mut enemy_strength = Fixed::ZERO;
+        let mut enemy_ids = Vec::new();
         for u in self.world.units_at(prov) {
             if self.world.at_war(attacker, u.owner) {
                 enemy_strength += u.strength;
+                enemy_ids.push(u.id);
             }
         }
         if enemy_strength <= Fixed::ZERO {
             return None;
         }
         // 必要兵力と見通しはコアの関数 (AI の局地攻撃の割り当てと同じ式) で求める。
-        let rules = &self.world.scenario().rules;
+        // 地形の防御補正と兵科の攻撃・防御倍率は実効補正 1 つにまとめる (M4d)。
+        let bonus = self.world.attack_bonus(prov, &own_ids, &enemy_ids);
         Some(hud::AttackPreview {
             own_strength,
             enemy_strength,
-            required: gsg_core::required_attack_strength(enemy_strength, rules),
-            outlook: gsg_core::attack_outlook(own_strength, enemy_strength, rules),
-            defender_bonus: rules.defender_bonus(),
+            required: gsg_core::required_attack_strength_with(enemy_strength, bonus),
+            outlook: gsg_core::attack_outlook_with(own_strength, enemy_strength, bonus),
+            defender_bonus: bonus,
         })
     }
 
@@ -1657,8 +1670,8 @@ pub(crate) mod tests {
     fn console_app_commands_change_app_state_not_world() {
         let mut app = japan_app();
         let before = format!("{:?}", app.world);
-        // `rules.unit_speed` (シミュレーションのルール定数) は app の再生速度とは別物。
-        assert!(!before.contains("map_mode") && !before.contains("paused") && !before.contains(" speed:"));
+        // `rules.unit_speed` と部隊の種類の `speed` (シミュレーションの値) は app の再生速度とは別物。
+        assert!(!before.contains("map_mode") && !before.contains("paused"));
 
         app.run_line("mapmode state");
         assert_eq!(app.map_mode, MapMode::State);

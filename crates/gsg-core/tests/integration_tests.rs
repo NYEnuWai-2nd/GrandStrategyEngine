@@ -1621,7 +1621,7 @@ fn assets_without_m4a_rules_keep_resources_and_victory_disabled() {
     }
     let unit = world.units()[0].clone();
     assert!(matches!(
-        world.apply_command(SimCommand::RecruitUnit { owner: unit.owner, province: unit.location }),
+        world.apply_command(SimCommand::RecruitUnit { owner: unit.owner, province: unit.location, unit_type: None }),
         Err(gsg_core::CommandError::RecruitDisabled)
     ));
 }
@@ -1722,4 +1722,74 @@ fn hoi4_state_hash_timing() {
         gsg_core::format_hash(world.data_hash()),
         gsg_core::format_hash(world.state_hash()),
     );
+}
+
+// ---------------------------------------------------------------------------
+// M4d: 架空の大陸のシナリオ (データだけで作った第二シナリオ)
+// ---------------------------------------------------------------------------
+
+fn fictional_dir() -> PathBuf {
+    assets_dir().join("examples/fictional_continent")
+}
+
+fn ai_all(w: &mut World) {
+    let realms: Vec<RealmId> = w.realms.iter().skip(1).map(|r| r.id).collect();
+    for realm in realms {
+        w.apply_command(SimCommand::SetRealmAi { realm, enabled: true }).unwrap();
+    }
+}
+
+#[test]
+fn fictional_continent_loads_with_types_terrains_and_two_resources() {
+    let w = World::load_from_dir(fictional_dir()).unwrap();
+    assert_eq!(w.realms.len() - 1, 3);
+    assert!(w.catalog.unit_types.len() >= 2);
+    assert!(w.catalog.terrains.len() >= 2);
+    assert_eq!(w.catalog.resources.len(), 2);
+    assert!(w.resources_enabled());
+    // 日本の行政用語を使わない。
+    let labels = &w.scenario().labels;
+    for word in ["県", "地方", "都", "府", "道"] {
+        assert!(!labels.province.contains(word) && !labels.state.contains(word), "{word}");
+    }
+    let lands = w.provinces.iter().filter(|p| p.kind == ProvinceKind::Land).count();
+    assert!(lands >= 20, "{lands}");
+    assert!(w.provinces.iter().skip(1).all(|p| w.province_terrain(p.id).is_some()));
+}
+
+#[test]
+fn fictional_continent_ai_game_is_deterministic_and_recruits_several_types() {
+    let run = || {
+        let mut w = World::load_from_dir(fictional_dir()).unwrap();
+        ai_all(&mut w);
+        let mut hashes = Vec::new();
+        for t in 0..(60 * 24) {
+            w.step();
+            if t % 240 == 0 {
+                hashes.push(w.state_hash());
+            }
+        }
+        (w, hashes)
+    };
+    let (a, ha) = run();
+    let (b, hb) = run();
+    assert_eq!(ha, hb);
+    assert_eq!(a.state_hash(), b.state_hash());
+    let types: std::collections::BTreeSet<u16> = a.units().iter().map(|u| u.unit_type.0).collect();
+    assert!(types.len() >= 2, "{types:?}");
+
+    // 途中でセーブして読み直しても、続きの軌跡は同じ。
+    let mut first = World::load_from_dir(fictional_dir()).unwrap();
+    ai_all(&mut first);
+    for _ in 0..(20 * 24) {
+        first.step();
+    }
+    let save = first.to_save().to_json_pretty();
+    let mut loaded = World::load_from_dir(fictional_dir()).unwrap();
+    loaded.apply_save(&gsg_core::WorldSave::from_json(&save).unwrap()).unwrap();
+    for _ in 0..(10 * 24) {
+        first.step();
+        loaded.step();
+        assert_eq!(first.state_hash(), loaded.state_hash());
+    }
 }

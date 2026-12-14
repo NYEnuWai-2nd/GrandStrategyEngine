@@ -42,7 +42,7 @@ fn steps(w: &mut World, n: u64) -> Vec<WorldEvent> {
 }
 
 fn recruit(w: &mut World, owner: RealmId, at: u16) -> Result<Vec<WorldEvent>, CommandError> {
-    w.apply_command(SimCommand::RecruitUnit { owner, province: p(at) })
+    w.apply_command(SimCommand::RecruitUnit { owner, province: p(at), unit_type: None })
         .map(|r| r.events)
 }
 

@@ -6,7 +6,7 @@ use std::path::Path;
 
 use eframe::egui;
 use gsg_core::{
-    CommandError, Fixed, ProvinceId, ProvinceKind, RealmId, SimCommand, UnitId, WorldEvent,
+    CommandError, Fixed, ProvinceId, ProvinceKind, RealmId, SimCommand, ResourceId, UnitId, UnitTypeId, WorldEvent,
 };
 
 use crate::ui::console::LogKind;
@@ -352,8 +352,10 @@ impl GsgApp {
 
     // ---- 編成・宣戦・ユニット命令 ----
 
-    pub(crate) fn recruit_at(&mut self, owner: RealmId, province: ProvinceId) {
-        match self.world.apply_command(SimCommand::RecruitUnit { owner, province }) {
+    pub(crate) fn recruit_at(&mut self, owner: RealmId, province: ProvinceId, unit_type: Option<UnitTypeId>) {
+        // 種類はコマンドに id 文字列で載せる (リプレイと同じ形)。
+        let unit_type = unit_type.map(|t| self.world.catalog.unit_type(t).id.clone());
+        match self.world.apply_command(SimCommand::RecruitUnit { owner, province, unit_type }) {
             Ok(result) => {
                 self.console.push(LogKind::Success, result.message);
                 self.report_tick_events(&result.events);
@@ -363,6 +365,15 @@ impl GsgApp {
                 let text = match e {
                     CommandError::InsufficientStockpile { .. } => {
                         format!("{}が足りません", self.world.scenario().labels.resource)
+                    }
+                    CommandError::InsufficientResource { resource, .. } => {
+                        let name = self
+                            .world
+                            .catalog
+                            .resource_by_id(&resource)
+                            .and_then(|r| self.world.catalog.resource(r))
+                            .map_or(resource.clone(), |r| r.name.clone());
+                        format!("{name}が足りません")
                     }
                     CommandError::BattleInProgress(_) => "戦闘中のため編成できません".to_string(),
                     CommandError::ProvinceNotOwned { .. } => "占領地では編成できません".to_string(),
@@ -700,7 +711,7 @@ impl GsgApp {
                     self.selection.clear();
                     self.move_pick = false;
                 }
-                InspectorAction::Recruit { owner, province } => self.recruit_at(owner, province),
+                InspectorAction::Recruit { owner, province, unit_type } => self.recruit_at(owner, province, unit_type),
                 InspectorAction::DeclareWar(target) => self.confirm = Some(Confirm::DeclareWar(target)),
                 InspectorAction::PickMoveTarget => {
                     self.move_pick = self.selection.ids().iter().any(|&u| self.can_command_unit(u));
@@ -998,7 +1009,17 @@ impl GsgApp {
             label: world.scenario().labels.resource.clone(),
             stockpile: ui::format_fixed1(world.stockpile(p)),
             income: format!("+{}", ui::format_fixed1(world.daily_income(p))),
-            recruit_cost: ui::format_fixed1(rules.recruit_cost()),
+            recruit_cost: ui::hud::amounts_text(world, &world.catalog.unit_type(UnitTypeId(0)).recruit_cost),
+            extras: (1..world.catalog.resources.len())
+                .map(|i| {
+                    let r = ResourceId(i as u16);
+                    ui::hud::ExtraResource {
+                        label: world.catalog.resource(r).map_or_else(String::new, |x| x.name.clone()),
+                        stockpile: ui::format_fixed1(world.stockpile_of(p, r)),
+                        income: format!("+{}", ui::format_fixed1(world.daily_income_of(p, r))),
+                    }
+                })
+                .collect(),
         });
         let count = world.side_land_counts().get(usize::from(p.0)).copied().unwrap_or(0);
         let total = world.land_province_count();
@@ -1019,12 +1040,16 @@ impl GsgApp {
             .collect();
         let own_units: Vec<_> = world.units().iter().filter(|u| world.same_top_realm(p, u.owner)).collect();
         let unit_count = own_units.len();
-        let max_str = rules.unit_max_strength().raw().max(1);
         let avg_strength_pct = if unit_count == 0 {
             0
         } else {
             let sum: i128 = own_units.iter().map(|u| i128::from(u.strength.raw())).sum();
-            let pct = (sum * 100) / (i128::from(max_str) * unit_count as i128);
+            let max_sum: i128 = own_units
+                .iter()
+                .map(|u| i128::from(world.catalog.unit_type(u.unit_type).max_strength.raw()))
+                .sum::<i128>()
+                .max(1);
+            let pct = (sum * 100) / max_sum;
             pct.clamp(0, 100) as u8
         };
         let battle_count = world
@@ -1043,6 +1068,7 @@ impl GsgApp {
             color: ui::realm_color(world, p),
             resource,
             land: LandBar {
+                province_label: world.scenario().labels.province.clone(),
                 counts: format!("{count}/{total}"),
                 ratio: ui::format_percent1(ratio),
                 target,

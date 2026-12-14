@@ -371,6 +371,56 @@ pub(crate) fn compute(world: &World) -> u64 {
         h.u64(bytes.len() as u64);
         h.write(&bytes);
     }
+    // M4d: 部隊の種類・地形・資源と、土地の地形・産出・初期配置の種類・Realm の他の資源の初期値。
+    // どれも指定があるときだけ書く (M4d のデータを使わないアセットのハッシュを変えない)。
+    if let Some(bytes) = world.catalog.canonical_bytes() {
+        h.string("catalog");
+        h.u64(bytes.len() as u64);
+        h.write(&bytes);
+    }
+    if world.province_terrain.iter().any(Option::is_some) {
+        h.string("provinces.terrain");
+        h.u64(world.province_terrain.len() as u64);
+        for t in &world.province_terrain {
+            opt_id(&mut h, t.map(|t| t.0));
+        }
+    }
+    if world.province_production.iter().any(|v| !v.is_empty()) {
+        h.string("provinces.production");
+        h.u64(world.province_production.len() as u64);
+        for list in &world.province_production {
+            h.u64(list.len() as u64);
+            for &(r, v) in list {
+                h.u16(r.0);
+                h.i64(v.raw());
+            }
+        }
+    }
+    if let Some(units) = &world.initial_units {
+        if units.iter().any(|u| u.unit_type.0 != 0) {
+            h.string("units.type");
+            h.u64(units.len() as u64);
+            for unit in units {
+                h.u16(unit.unit_type.0);
+            }
+        }
+    }
+    if world.initial_extra_stockpiles.iter().flatten().any(Option::is_some) {
+        h.string("realms.stockpile.resources");
+        h.u64(world.initial_extra_stockpiles.len() as u64);
+        for row in &world.initial_extra_stockpiles {
+            h.u64(row.len() as u64);
+            for v in row {
+                match v {
+                    Some(v) => {
+                        h.u8(1);
+                        h.i64(v.raw());
+                    }
+                    None => h.u8(0),
+                }
+            }
+        }
+    }
 
     h.0
 }
@@ -389,6 +439,10 @@ pub(crate) fn compute(world: &World) -> u64 {
 /// v6 (M4a Step 7): v5 に続けて、`RealmEliminated` を出し済みの陣営 `eliminated_realms` (昇順の ID 列) を追記。
 /// v7 (M4b-1): v6 に続けて、カスタム変数の値 `variables` (件数、`(変数の添字, 持ち主)` 昇順に
 /// 添字・持ち主・値の正規の並び) を追記。
+///
+/// M4d (版は 7 のまま): 部隊の種類が 2 つ以上あるときだけ `unit_types` (件数、ID 昇順に id・種類の添字)、
+/// 資源が 2 種類以上あるときだけ `resources` (Realm ごとに既定以外の資源の raw `i64`) を、それぞれ
+/// 見出しの文字列つきで追記する。どちらも無いシナリオのハッシュは M4b-1 と同じ。
 pub const STATE_HASH_VERSION: u32 = 7;
 
 fn opt_id(h: &mut Fnv1a, id: Option<u16>) {
@@ -527,6 +581,25 @@ pub(crate) fn compute_state(world: &World) -> u64 {
         value.encode(&mut buf);
         h.u64(buf.len() as u64);
         h.write(&buf);
+    }
+
+    // M4d: 部隊の種類・他の資源 (該当があるときだけ)。
+    if world.catalog.unit_types.len() > 1 {
+        h.string("unit_types");
+        h.u64(world.units().len() as u64);
+        for unit in world.units() {
+            h.u32(unit.id.0);
+            h.u16(unit.unit_type.0);
+        }
+    }
+    if world.catalog.resources.len() > 1 {
+        h.string("resources");
+        h.u64(world.realms.len() as u64);
+        for realm in &world.realms {
+            for k in 1..world.catalog.resources.len() {
+                h.i64(world.stockpile_of(realm.id, crate::catalog::ResourceId(k as u16)).raw());
+            }
+        }
     }
 
     h.0

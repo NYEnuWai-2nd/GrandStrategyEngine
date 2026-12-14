@@ -18,10 +18,13 @@
 //! - [`script`][]: 変数スキーマと式 (M4b-1。`data/variables.json`、[`World::eval_expr`])
 //! - [`ai`]: 決定論 NPC AI ([`ai::decide_daily`]。日次処理で [`World::ai_realms`] を評価する)
 //! - [`ai_profile`]: 陣営ごとの AI の調整値 (M4b-1。`scenario.json` の `ai_profiles`)
+//! - [`loc`]: 文言の表 `loc/ja.json` (M4d。表示専用でハッシュに入らない)
+//! - [`catalog`][]: 部隊の種類・地形・資源の定義 (M4d。`unit_types.json` / `terrains.json` / `resources.json`)
 
 pub mod adjacency;
 pub mod ai;
 pub mod ai_profile;
+pub mod catalog;
 pub mod clock;
 mod combat;
 pub mod command;
@@ -29,6 +32,7 @@ pub mod console_parser;
 mod data_hash;
 mod economy;
 pub mod fixed;
+pub mod loc;
 pub mod loader;
 pub mod pathfind;
 pub mod replay;
@@ -51,7 +55,8 @@ pub use clock::{
     DEFAULT_START_DAY, DEFAULT_START_HOUR, DEFAULT_START_MONTH, DEFAULT_START_YEAR,
     MAX_ADVANCE_TICKS, MAX_MONTHS,
 };
-pub use combat::{attack_outlook, required_attack_strength, AttackOutlook};
+pub use catalog::{Catalog, ResourceId, TerrainId, UnitType, UnitTypeId};
+pub use combat::{attack_outlook, attack_outlook_with, required_attack_strength, required_attack_strength_with, AttackOutlook};
 pub use command::{CommandResult, SimCommand};
 pub use console_parser::{
     autocomplete_candidates, help_text, parse_console_line, ConsoleAction, Query,

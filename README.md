@@ -119,7 +119,7 @@ cargo run --release -p gsg-cli -- run --assets assets/prototype --ticks 2400 --a
 - `validate`: `--json`。
 - `observe`: `--seeds <a>..<b>`（必須）、`--days <n>`（1 局の最大日数）、`--json`（同じシード群なら出力が一致）、`--timing`（実行時間と ms/year）。各局は全陣営を AI 担当にして決着した日で止め、`run --seed <s> --ai-all --ticks <end_tick>` と同じ `end_state_hash` になります。
 
-`--cmd` には状態を変えるコマンドだけを指定できます。`hash` / `units` / `path` などの問い合わせは GUI のコンソールで使います。CLI で一覧を見たい場合は `run --dump-units` / `--dump-battles` を、式の値は `run --eval` を使ってください。変数・式・AI 方針（`data/variables.json`・`ai_profiles`）の書き方は `docs/m4b1_reference.md` にあります。
+`--cmd` には状態を変えるコマンドだけを指定できます。`hash` / `units` / `path` などの問い合わせは GUI のコンソールで使います。CLI で一覧を見たい場合は `run --dump-units` / `--dump-battles` を、式の値は `run --eval` を使ってください。変数・式・AI 方針（`data/variables.json`・`ai_profiles`）の書き方は `docs/m4b1_reference.md` に、部隊の種類・地形・複数資源・文言の表の書き方は `docs/m4d_reference.md` にあります。データだけで作った第二シナリオ（架空の大陸）は `--assets assets/examples/fictional_continent` で起動できます。
 
 ## テストと clippy
 
@@ -150,6 +150,7 @@ GrandStrategyEngine-<ref>-windows-x64/
 ## ドキュメント
 
 - [docs/architecture.md](docs/architecture.md): 全体アーキテクチャ・開発ロードマップ・将来の方針（計画の正本）
+- [docs/m4b1_reference.md](docs/m4b1_reference.md) / [docs/m4d_reference.md](docs/m4d_reference.md): M4b-1・M4d のデータ形式の手引き
 - [docs/roadmap_proposal.md](docs/roadmap_proposal.md): ロードマップの改訂提案（改訂の経緯と各段階の範囲・DoD の詳細。改訂 2.1 まで）
 - [docs/milestone2_plan.md](docs/milestone2_plan.md): M2 の計画
 - [docs/milestone2_5_instructions.md](docs/milestone2_5_instructions.md): M2.5 の実装指示

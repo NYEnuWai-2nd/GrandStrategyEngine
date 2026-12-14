@@ -90,7 +90,7 @@ flowchart TB
 
 ## レイヤー別責務と実装ステータス
 
-ステータス凡例: **実装済 (M1–M4a、M4c-1、M4b-1)** / **予定 (M4d・M4b-2・M4c-2)** / **Backlog（必要時昇格）**
+ステータス凡例: **実装済 (M1–M4a、M4c-1、M4b-1、M4d)** / **予定 (M4b-2・M4c-2)** / **Backlog（必要時昇格）**
 
 ### Layer 1: Data & Mod Layer（`assets/` & `mods/`）
 
@@ -99,8 +99,8 @@ flowchart TB
 | シナリオ・暦・ルール・UI定義 | 実装済 (M2.5–M4a) | `scenario.json` で独自暦（`month_days`）、UIラベル、乱数シード、移動・戦闘ルール定数をデータ駆動化。資源・勝敗・AI ルールを M4a で追加。陣営ごとの AI 方針 `ai_profiles`（固定値と倍率）を M4b-1 で追加 |
 | マップ・トポロジー定義 | 実装済 (M1–M3b) | プロビンスID画像、`adjacencies.json`（海峡・`blocked`・`through`）、`ProvinceKind`、初期ユニット `units.json`。HoI4 変換は海峡・通行不可州まで取り込み |
 | イベント・ディシジョン | 予定 (M4b-2) | 宣言的 `Trigger / Effect AST`。静的検証可能で、人間・AIエージェント双方が安全に生成可能 |
-| ルール部品（部隊の種類・地形・資源） | 予定 (M4d) | `unit_types.json`・`terrains.json`・`resources.json` で部隊・地形補正・資源を宣言。未指定のシナリオは現在の歩兵 1 種・全体共通の防御補正・資源 1 種として扱う |
-| i18n & Mod Overlay | M4d / Backlog | 日本語の文言の表 `loc/ja.json` とシナリオ `labels` による用語の上書きは M4d。多言語の切り替えと、VFSによるID単位パッチ合成（Mod間競合回避・ホットリロード）は Backlog |
+| ルール部品（部隊の種類・地形・資源） | 実装済 (M4d) | `unit_types.json`・`terrains.json`・`resources.json` で部隊・地形補正・資源を宣言。未指定のシナリオは現在の歩兵 1 種・全体共通の防御補正・資源 1 種として扱う |
+| i18n & Mod Overlay | M4d（一部）/ Backlog | 日本語の文言の表 `loc/ja.json` の読み込みと一部のキー、シナリオ `labels` による用語の上書きは M4d（GUI の文言の大半を表へ移すのは続きの作業）。多言語の切り替えと、VFSによるID単位パッチ合成（Mod間競合回避・ホットリロード）は Backlog |
 
 ### Layer 2: Simulation Core（`crates/gsg-core`）
 
@@ -150,7 +150,7 @@ M1〜M3c で描画・政治／地理分離・完全決定論基盤・ヘッド�
 | **M4a: 遊べる最小プロトタイプ** | 完了（Step 1〜7。Step 7 の残りは 2026-12-14 に実装） | UI の土台（プレイヤー／開発者モード分離・最小デザイントークン・表記統一）、セーブ／ロード（ロード後および継続実行の `state_hash` 完全一致）、最小の資源・補充・部隊編成・勝敗判定、決定論 NPC AI、プレイヤー操作の GUI 統合、プロトタイプシナリオ（日本地図を流用した `assets/prototype/`、1 人対 AI で 1 局完走）。**Step 7（仕上げ）**: プレイヤー陣営の脱落時の敗北画面・重なった部隊の一括選択・移動できない理由の区別・自動一時停止・README の更新（以上 `b578d05` で完了）、戦闘ルールから必要兵力を求める関数を AI の局地攻撃と GUI の攻撃予測で使うこと、脱落（陸地 0 かつ部隊 0）の定義の統一と `WorldEvent::RealmEliminated`（以上 2026-12-14 に完了）。AI 同士の勝率は DoD にせず報告事項とする |
 | **M4c-1: 勝率集計** | 完了（2026-12-14） | `gsg-cli observe` の最小版。複数シードの AI 対 AI の勝者・終局理由・決着日数・勢力ごとの生存と最大支配数・戦争の一覧を決定論的に再現可能な JSON で出す |
 | **M4b-1: 変数・式・AI 方針** | 完了（2026-12-14） | 変数スキーマ（Single Source of Truth）・UTF-8 順 `Token` 採番、`Fixed` 中置式評価器、静的検証拡張、名前空間 `resource.<id>`・`realm.resource.<id>`・`unit_type.<id>`・`terrain.<id>` の予約、陣営ごとの AI 方針 `ai_profiles`（固定値と、必要兵力に掛ける余裕の倍率に限る）と判断理由の出力 `--dump-ai`。書き方は `docs/m4b1_reference.md` |
-| **M4d: ルール部品のデータ化** | 予定（M4b-1 の後、M4b-2 の前。並行も可） | 部隊の種類・地形補正・複数資源の宣言、文言の表 `loc/ja.json`（Backlog B2 の一部を昇格）、地図上の兵力と攻撃予測の表示の拡張（地形と部隊の種類を含める）。軍の編成は Backlog B10。完了条件は「日本地図以外の小さなシナリオを Rust の変更なしにデータだけで作れる」こと |
+| **M4d: ルール部品のデータ化** | 完了（2026-12-14。文言の表は一部。書き方は `docs/m4d_reference.md`、見本は `assets/examples/fictional_continent/`） | 部隊の種類・地形補正・複数資源の宣言、文言の表 `loc/ja.json`（Backlog B2 の一部を昇格）、地図上の兵力と攻撃予測の表示の拡張（地形と部隊の種類を含める）。軍の編成は Backlog B10。完了条件は「日本地図以外の小さなシナリオを Rust の変更なしにデータだけで作れる」こと |
 | **M4b-2: イベント・ディシジョン** | 予定（M4d の後） | 宣言的 `Trigger / Effect` AST（イベント・ディシジョン）、AI の選択重み `ai_weight`（条件つきの AI の判断もここで書く）、データの読み直し（失敗時ロールバック、`data_hash` 変化時はリプレイ記録を打ち切る） |
 | **M4c-2: AI エージェント連携** | 予定（M4b-2 と M4d の後） | 長期自動検証（100 年オブザーバー：`gsg-cli observe` の拡張）、`crates/gsg-mcp`（MCP サーバー＋エージェント用スキル） |
 | **Backlog: 拡張機能群（必要時昇格）** | 待機 | プロトタイプ開発で必要になった項目から順次昇格：データ駆動マップモード（Direct Realm/Vassal 等）＆国名配置、Mod Overlay（VFS）＆ i18n、海路・海軍・海峡封鎖、高度階層 AI、内蔵ツリー描画、コンテナ型変数（`List` / `Map`）、宣言的カスタム Mod UI、Mod 2 層化＆ Wasm サンドボックス、ホットリロードのリプレイ／セーブ境界管理（B9）、軍の編成（B10） |

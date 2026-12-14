@@ -1,0 +1,341 @@
+{
+  "sea_rgb": [
+    18,
+    38,
+    64
+  ],
+  "provinces": [
+    {
+      "id": 1,
+      "name": "カイセ州",
+      "rgb": [
+        179,
+        194,
+        195
+      ],
+      "state_id": 4,
+      "terrain": "marsh"
+    },
+    {
+      "id": 2,
+      "name": "ノロ州",
+      "rgb": [
+        163,
+        232,
+        145
+      ],
+      "state_id": 6,
+      "terrain": "plains"
+    },
+    {
+      "id": 3,
+      "name": "マカ州",
+      "rgb": [
+        110,
+        110,
+        200
+      ],
+      "state_id": 6,
+      "terrain": "forest"
+    },
+    {
+      "id": 4,
+      "name": "ラド州",
+      "rgb": [
+        155,
+        127,
+        42
+      ],
+      "state_id": 4,
+      "terrain": "plains"
+    },
+    {
+      "id": 5,
+      "name": "ドイロ州",
+      "rgb": [
+        77,
+        177,
+        140
+      ],
+      "state_id": 4,
+      "terrain": "plains"
+    },
+    {
+      "id": 6,
+      "name": "ノイノ州",
+      "rgb": [
+        216,
+        179,
+        131
+      ],
+      "state_id": 3,
+      "terrain": "forest"
+    },
+    {
+      "id": 7,
+      "name": "ガベド州",
+      "rgb": [
+        72,
+        229,
+        169
+      ],
+      "state_id": 5,
+      "terrain": "plains"
+    },
+    {
+      "id": 8,
+      "name": "ノカヴ州",
+      "rgb": [
+        86,
+        170,
+        56
+      ],
+      "state_id": 6,
+      "terrain": "plains"
+    },
+    {
+      "id": 9,
+      "name": "テミミ州",
+      "rgb": [
+        91,
+        64,
+        124
+      ],
+      "state_id": 4,
+      "terrain": "forest"
+    },
+    {
+      "id": 10,
+      "name": "ハエセ州",
+      "rgb": [
+        222,
+        238,
+        139
+      ],
+      "state_id": 3,
+      "terrain": "hills",
+      "production": {
+        "iron": 0.6
+      }
+    },
+    {
+      "id": 11,
+      "name": "ベカ州",
+      "rgb": [
+        53,
+        223,
+        108
+      ],
+      "state_id": 3,
+      "terrain": "hills",
+      "production": {
+        "iron": 0.6
+      }
+    },
+    {
+      "id": 12,
+      "name": "イロ州",
+      "rgb": [
+        186,
+        33,
+        121
+      ],
+      "state_id": 5,
+      "terrain": "mountains",
+      "production": {
+        "iron": 0.6
+      }
+    },
+    {
+      "id": 13,
+      "name": "ルア州",
+      "rgb": [
+        49,
+        52,
+        248
+      ],
+      "state_id": 5,
+      "terrain": "hills",
+      "production": {
+        "iron": 0.6
+      }
+    },
+    {
+      "id": 14,
+      "name": "アドエ州",
+      "rgb": [
+        66,
+        47,
+        62
+      ],
+      "state_id": 4,
+      "terrain": "forest"
+    },
+    {
+      "id": 15,
+      "name": "テカド州",
+      "rgb": [
+        100,
+        74,
+        97
+      ],
+      "state_id": 3,
+      "terrain": "hills",
+      "production": {
+        "iron": 0.6
+      }
+    },
+    {
+      "id": 16,
+      "name": "ハガ州",
+      "rgb": [
+        210,
+        135,
+        118
+      ],
+      "state_id": 1,
+      "terrain": "forest"
+    },
+    {
+      "id": 17,
+      "name": "オテ州",
+      "rgb": [
+        41,
+        74,
+        201
+      ],
+      "state_id": 5,
+      "terrain": "mountains",
+      "production": {
+        "iron": 0.6
+      }
+    },
+    {
+      "id": 18,
+      "name": "ドテ州",
+      "rgb": [
+        145,
+        95,
+        46
+      ],
+      "state_id": 5,
+      "terrain": "plains"
+    },
+    {
+      "id": 19,
+      "name": "フセヴ州",
+      "rgb": [
+        82,
+        54,
+        212
+      ],
+      "state_id": 6,
+      "terrain": "plains"
+    },
+    {
+      "id": 20,
+      "name": "セイテ州",
+      "rgb": [
+        134,
+        123,
+        194
+      ],
+      "state_id": 4,
+      "terrain": "plains"
+    },
+    {
+      "id": 21,
+      "name": "ドベ州",
+      "rgb": [
+        153,
+        117,
+        153
+      ],
+      "state_id": 1,
+      "terrain": "plains"
+    },
+    {
+      "id": 22,
+      "name": "ハウ州",
+      "rgb": [
+        195,
+        82,
+        32
+      ],
+      "state_id": 1,
+      "terrain": "hills",
+      "production": {
+        "iron": 0.6
+      }
+    },
+    {
+      "id": 23,
+      "name": "ウセオ州",
+      "rgb": [
+        42,
+        46,
+        109
+      ],
+      "state_id": 1,
+      "terrain": "hills",
+      "production": {
+        "iron": 0.6
+      }
+    },
+    {
+      "id": 24,
+      "name": "ガマル州",
+      "rgb": [
+        82,
+        175,
+        244
+      ],
+      "state_id": 2,
+      "terrain": "plains"
+    },
+    {
+      "id": 25,
+      "name": "ルオフ州",
+      "rgb": [
+        172,
+        123,
+        193
+      ],
+      "state_id": 2,
+      "terrain": "forest"
+    },
+    {
+      "id": 26,
+      "name": "テハア州",
+      "rgb": [
+        107,
+        244,
+        65
+      ],
+      "state_id": 2,
+      "terrain": "marsh"
+    },
+    {
+      "id": 27,
+      "name": "ハカ州",
+      "rgb": [
+        235,
+        138,
+        146
+      ],
+      "state_id": 2,
+      "terrain": "plains"
+    },
+    {
+      "id": 28,
+      "name": "テカ州",
+      "rgb": [
+        237,
+        234,
+        216
+      ],
+      "state_id": 2,
+      "terrain": "forest"
+    }
+  ]
+}

@@ -77,9 +77,10 @@ pub fn battle_progress_pct(world: &World, battle: &Battle) -> u8 {
     ((atk as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0) as u8
 }
 
-/// 兵力の上限に対する割合 (0.0..=1.0、表示専用)。
-pub fn strength_ratio(world: &World, strength: Fixed) -> f32 {
-    let max = world.scenario().rules.unit_max_strength().raw();
+/// 兵力の上限 (部隊の種類の `max_strength`) に対する割合 (0.0..=1.0、表示専用)。
+pub fn strength_ratio(world: &World, unit: &gsg_core::Unit) -> f32 {
+    let strength = unit.strength;
+    let max = world.catalog.unit_type(unit.unit_type).max_strength.raw();
     if max <= 0 {
         return 0.0;
     }

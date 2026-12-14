@@ -285,6 +285,15 @@ pub(crate) enum Builtin {
     UnitStrength,
     UnitIsMoving,
     UnitInBattle,
+    /// M4d: `realm.resource.<id>` (資源の添字。0 は既定の資源で `RealmResourceMain` と同じ)。
+    RealmResource(u16),
+    /// M4d: 部隊の種類の値。
+    UnitAttack,
+    UnitDefense,
+    UnitMaxStrength,
+    UnitSpeed,
+    /// M4d: 土地の防御補正 (地形の `defender_bonus`。無ければ `rules.defender_bonus`)。
+    ProvinceDefenderBonus,
 }
 
 /// 組み込みのフィールドの表 (スコープ・名前・型・中身)。ここが組み込み状態の唯一の登録先。
@@ -314,6 +323,11 @@ pub(crate) const BUILTINS: &[(ScopeKind, &str, ValueType, Builtin)] = &[
     (ScopeKind::Unit, "strength", ValueType::Fixed, Builtin::UnitStrength),
     (ScopeKind::Unit, "is_moving", ValueType::Bool, Builtin::UnitIsMoving),
     (ScopeKind::Unit, "in_battle", ValueType::Bool, Builtin::UnitInBattle),
+    (ScopeKind::Unit, "attack", ValueType::Fixed, Builtin::UnitAttack),
+    (ScopeKind::Unit, "defense", ValueType::Fixed, Builtin::UnitDefense),
+    (ScopeKind::Unit, "max_strength", ValueType::Fixed, Builtin::UnitMaxStrength),
+    (ScopeKind::Unit, "speed", ValueType::Fixed, Builtin::UnitSpeed),
+    (ScopeKind::Province, "defender_bonus", ValueType::Fixed, Builtin::ProvinceDefenderBonus),
 ];
 
 /// 予約済みの名前空間の先頭 (カスタム変数・式の名前に使えない)。
@@ -401,6 +415,9 @@ pub struct Script {
     /// (スコープ, フィールド名) → カスタム変数か式の添字。
     pub(crate) custom: BTreeMap<(ScopeKind, String), FieldSrc>,
     pub(crate) limits: EvalLimits,
+    /// M4d: 既定以外の資源の id (`resources.json` の 2 つ目からの順。`realm.resource.<id>` を引く)。
+    /// 静的データの写しで、`data_hash` には `catalog` として別に書く。
+    pub(crate) resource_ids: Vec<String>,
 }
 
 impl Script {
@@ -448,6 +465,17 @@ impl Script {
                 src: FieldSrc::Builtin(b),
                 access: Access::Readonly,
             });
+        }
+        if scope == ScopeKind::Realm {
+            if let Some(id) = name.strip_prefix("resource.") {
+                if let Some(k) = self.resource_ids.iter().position(|r| r == id) {
+                    return Some(FieldInfo {
+                        ty: ValueType::Fixed,
+                        src: FieldSrc::Builtin(Builtin::RealmResource(k as u16 + 1)),
+                        access: Access::Readonly,
+                    });
+                }
+            }
         }
         match self.custom.get(&(scope, name.to_string()))? {
             &FieldSrc::Var(i) => {

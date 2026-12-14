@@ -203,7 +203,7 @@ fn province_action_appears_only_in_the_right_context() {
     let (own, foe, other) = (land_of(&app, "EJP"), land_of(&app, "CJP"), land_of(&app, "WJP"));
     let w = &app.world;
     match hud::province_action(w, Some(ejp), own) {
-        ProvinceAction::Recruit { owner, cost, blocked } => {
+        ProvinceAction::Recruit { owner, cost, blocked, .. } => {
             assert_eq!(owner, ejp);
             assert_eq!(cost, w.scenario().rules.recruit_cost());
             assert!(blocked.is_none());
@@ -240,7 +240,7 @@ fn recruit_button_is_shown_on_own_land_and_issues_recruit_unit() {
 
     let units_before = app.world.units().len();
     let stock_before = app.world.stockpile(ejp);
-    app.apply_inspector_actions(vec![InspectorAction::Recruit { owner: ejp, province }]);
+    app.apply_inspector_actions(vec![InspectorAction::Recruit { owner: ejp, province, unit_type: None }]);
     assert_eq!(app.world.units().len(), units_before + 1);
     assert_eq!(stock_before - app.world.stockpile(ejp), app.world.scenario().rules.recruit_cost());
 
@@ -251,7 +251,7 @@ fn recruit_button_is_shown_on_own_land_and_issues_recruit_unit() {
     assert!(text.contains("物資が足りません"), "理由が出る:\n{text}");
     // それでも命令が来たら (古い画面からの操作など) エンジンが拒否し、通知する。
     let hash = app.world.state_hash();
-    app.apply_inspector_actions(vec![InspectorAction::Recruit { owner: ejp, province }]);
+    app.apply_inspector_actions(vec![InspectorAction::Recruit { owner: ejp, province, unit_type: None }]);
     assert_eq!(app.world.state_hash(), hash);
     assert!(app.last_notice().is_some_and(|n| n.error));
 }

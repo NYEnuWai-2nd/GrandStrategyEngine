@@ -157,6 +157,9 @@ struct RealmDump {
     controlled_land: u32,
     /// 最上位 Realm のみ: 陣営 (傀儡を含む) の陸地の支配率 (`Fixed` の文字列表現)。傀儡は `null`。
     side_land_ratio: Option<String>,
+    /// M4d: 既定以外の資源の量 (資源の id → `Fixed` の文字列表現。資源が 1 つなら出力しない)。
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    resources: std::collections::BTreeMap<String, String>,
     /// 直接所有しているユニットの数。
     units: usize,
     /// AI 担当か。
@@ -180,6 +183,16 @@ fn dump_realms(world: &World) -> Vec<RealmDump> {
                 .parent
                 .is_none()
                 .then(|| world.side_land_ratio(r.id).to_string()),
+            resources: world
+                .catalog
+                .resources
+                .iter()
+                .enumerate()
+                .skip(1)
+                .map(|(i, res)| {
+                    (res.id.clone(), world.stockpile_of(r.id, gsg_core::ResourceId(i as u16)).to_string())
+                })
+                .collect(),
             units: world.units().iter().filter(|u| u.owner == r.id).count(),
             ai: world.is_ai(r.id),
         })
@@ -219,6 +232,9 @@ struct UnitDump {
     moving_to: Option<u16>,
     /// 兵力 (`Fixed` の文字列表現)。
     strength: String,
+    /// M4d: 部隊の種類の id (種類が 2 つ以上のシナリオだけ。それ以外は出力しない)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unit_type: Option<String>,
 }
 
 fn dump_units(world: &World) -> Vec<UnitDump> {
@@ -237,6 +253,8 @@ fn dump_units(world: &World) -> Vec<UnitDump> {
                 .and_then(|mv| mv.path.last())
                 .map(|p| p.0),
             strength: u.strength.to_string(),
+            unit_type: (world.catalog.unit_types.len() >= 2)
+                .then(|| world.catalog.unit_type(u.unit_type).id.clone()),
         })
         .collect()
 }
@@ -367,10 +385,11 @@ fn format_run_human(r: &RunReport) -> String {
         let _ = writeln!(out, "units ({}):", units.len());
         for u in units {
             let moving = u.moving_to.map_or_else(String::new, |p| format!(" -> {p}"));
+            let ty = u.unit_type.as_ref().map_or_else(String::new, |t| format!(" type={t}"));
             let _ = writeln!(
                 out,
-                "  #{} {} @{} str={}{}",
-                u.id, u.owner, u.location, u.strength, moving
+                "  #{} {} @{} str={}{}{}",
+                u.id, u.owner, u.location, u.strength, ty, moving
             );
         }
     }
@@ -402,11 +421,12 @@ fn format_run_human(r: &RunReport) -> String {
                 .map_or_else(String::new, |v| format!(" side_ratio={v}"));
             let _ = writeln!(
                 out,
-                "  {}{} stockpile={} income={}/day land={}{} units={}{}",
+                "  {}{} stockpile={} income={}/day{} land={}{} units={}{}",
                 realm.tag,
                 parent,
                 realm.stockpile,
                 realm.daily_income,
+                realm.resources.iter().map(|(k, v)| format!(" {k}={v}")).collect::<String>(),
                 realm.controlled_land,
                 ratio,
                 realm.units,

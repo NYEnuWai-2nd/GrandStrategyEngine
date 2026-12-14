@@ -69,6 +69,7 @@ fn spawn(w: &mut World, owner: RealmId, p: u16) {
     w.apply_command(SimCommand::SpawnUnit {
         owner,
         province: ProvinceId(p),
+        unit_type: None,
     })
     .unwrap();
 }

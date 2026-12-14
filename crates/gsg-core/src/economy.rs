@@ -27,6 +27,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::catalog::{ResourceId, UnitTypeId};
 use crate::fixed::Fixed;
 use crate::types::{
     CommandError, MatchEndReason, MatchOutcome, ProvinceId, ProvinceKind, RealmId, WorldEvent,
@@ -39,7 +40,61 @@ impl World {
     /// 資源の仕組みが有効か (モジュール説明を参照)。
     pub fn resources_enabled(&self) -> bool {
         self.scenario.rules.resource_rules_specified()
+            || self.catalog.resources_declared
             || self.initial_stockpiles.iter().any(Option::is_some)
+    }
+
+    /// M4d: Realm の資源 `resource` の量 (存在しない Realm・資源は 0)。
+    pub fn stockpile_of(&self, realm: RealmId, resource: ResourceId) -> Fixed {
+        if resource.0 == 0 {
+            return self.stockpile(realm);
+        }
+        self.extra_stockpiles
+            .get(usize::from(realm.0))
+            .and_then(|v| v.get(usize::from(resource.0) - 1))
+            .copied()
+            .unwrap_or(Fixed::ZERO)
+    }
+
+    /// M4d: 資源 `resource` を `delta` だけ増減する (内部用)。
+    pub(crate) fn add_stockpile_of(&mut self, realm: RealmId, resource: ResourceId, delta: Fixed) {
+        if resource.0 == 0 {
+            self.add_stockpile(realm, delta);
+            return;
+        }
+        let (i, k) = (usize::from(realm.0), usize::from(resource.0) - 1);
+        if self.extra_stockpiles.len() <= i {
+            self.extra_stockpiles.resize(i + 1, Vec::new());
+        }
+        let row = &mut self.extra_stockpiles[i];
+        if row.len() <= k {
+            row.resize(k + 1, Fixed::ZERO);
+        }
+        row[k] += delta;
+    }
+
+    /// M4d: 資源の費用の列 (資源の添字ごと) を払えるか。払えなければ最初に足りない資源のエラー。
+    pub(crate) fn check_costs(&self, realm: RealmId, costs: &[Fixed]) -> Result<(), CommandError> {
+        for (i, &need) in costs.iter().enumerate() {
+            if need <= Fixed::ZERO {
+                continue;
+            }
+            let r = ResourceId(i as u16);
+            let have = self.stockpile_of(realm, r);
+            if have < need {
+                return Err(if i == 0 {
+                    CommandError::InsufficientStockpile { realm, need, have }
+                } else {
+                    CommandError::InsufficientResource {
+                        realm,
+                        resource: self.catalog.resources[i].id.clone(),
+                        need,
+                        have,
+                    }
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Realm の資源 (存在しない Realm・無効時は 0)。
@@ -139,8 +194,13 @@ impl World {
         Fixed::checked_ratio(i64::from(count), i64::from(total)).unwrap_or(Fixed::ZERO)
     }
 
-    /// Realm の 1 日あたりの収入 (資源の仕組みが無効なら 0。上限による頭打ちは含まない)。
+    /// Realm の 1 日あたりの収入 (既定の資源。資源の仕組みが無効なら 0。上限による頭打ちは含まない)。
     pub fn daily_income(&self, realm: RealmId) -> Fixed {
+        self.daily_income_of(realm, ResourceId::MAIN)
+    }
+
+    /// M4d: Realm の資源 `resource` の 1 日あたりの収入 (上限による頭打ちは含まない)。
+    pub fn daily_income_of(&self, realm: RealmId, resource: ResourceId) -> Fixed {
         if !self.resources_enabled() || realm.0 == 0 {
             return Fixed::ZERO;
         }
@@ -149,14 +209,46 @@ impl World {
             .get(usize::from(realm.0))
             .copied()
             .unwrap_or(0);
-        Self::income_for(&self.scenario.rules, count)
+        self.income_for(realm, resource, count)
     }
 
-    fn income_for(rules: &crate::scenario::Rules, count: u32) -> Fixed {
+    /// M4d: 陸地 1 つが支配者にもたらす 1 日あたりの量 (資源の添字ごと。`province_daily_income` と
+    /// その土地の `production` の和。`base_daily_income` は含まない)。GUI の県ビュー用。
+    pub fn province_daily_yield(&self, province: ProvinceId) -> Vec<Fixed> {
+        let mut out: Vec<Fixed> = self.catalog.resources.iter().map(|r| r.province_daily_income).collect();
+        if let Some(list) = self.province_production.get(usize::from(province.0)) {
+            for &(rid, v) in list {
+                if let Some(slot) = out.get_mut(usize::from(rid.0)) {
+                    *slot += v;
+                }
+            }
+        }
+        out
+    }
+
+    /// 収入 = `base_daily_income + province_daily_income × 支配数 + 支配している土地の production`
+    /// (陸地を 1 つも支配していなければ 0)。
+    fn income_for(&self, realm: RealmId, resource: ResourceId, count: u32) -> Fixed {
         if count == 0 {
             return Fixed::ZERO;
         }
-        rules.base_daily_income() + rules.province_daily_income().mul_int(i64::from(count))
+        let Some(r) = self.catalog.resource(resource) else {
+            return Fixed::ZERO;
+        };
+        let mut income = r.base_daily_income + r.province_daily_income.mul_int(i64::from(count));
+        if self.has_production {
+            for p in &self.provinces {
+                if p.controller != Some(realm) || p.kind != ProvinceKind::Land {
+                    continue;
+                }
+                for &(rid, v) in &self.province_production[usize::from(p.id.0)] {
+                    if rid == resource {
+                        income += v;
+                    }
+                }
+            }
+        }
+        income
     }
 
     /// `RecruitUnit { owner, province }` が今できるか (状態は変えない。GUI のボタンの可否・理由用)。
@@ -166,6 +258,16 @@ impl World {
     /// (親ステートの `owner`) も `owner` (占領地では編成できない)・そこで戦闘が起きていない・
     /// 資源 `>= recruit_cost`。
     pub fn check_recruit(&self, owner: RealmId, province: ProvinceId) -> Result<(), CommandError> {
+        self.check_recruit_of(owner, province, UnitTypeId(0))
+    }
+
+    /// M4d: [`World::check_recruit`] の部隊の種類つき版 (費用は種類の `recruit_cost`)。
+    pub fn check_recruit_of(
+        &self,
+        owner: RealmId,
+        province: ProvinceId,
+        unit_type: UnitTypeId,
+    ) -> Result<(), CommandError> {
         if !self.resources_enabled() {
             return Err(CommandError::RecruitDisabled);
         }
@@ -186,23 +288,37 @@ impl World {
         if self.battle_at(province).is_some() {
             return Err(CommandError::BattleInProgress(province));
         }
-        let need = self.scenario.rules.recruit_cost();
-        let have = self.stockpile(owner);
-        if have < need {
-            return Err(CommandError::InsufficientStockpile {
-                realm: owner,
-                need,
-                have,
-            });
-        }
-        Ok(())
+        self.check_costs(owner, &self.catalog.unit_type(unit_type).recruit_cost)
     }
 
     // ---- ロード ----
 
     /// 資源を初期値にする (ロード時。`realms.json` の `stockpile` → `rules.initial_stockpile` → 0)。
     pub(crate) fn init_stockpiles(&mut self) {
-        let default = self.scenario.rules.initial_stockpile();
+        self.has_production = self.province_production.iter().any(|v| !v.is_empty());
+        let extra_defaults: Vec<Fixed> =
+            self.catalog.resources.iter().skip(1).map(|r| r.initial).collect();
+        self.extra_stockpiles = (0..self.realms.len())
+            .map(|i| {
+                if i == 0 {
+                    vec![Fixed::ZERO; extra_defaults.len()]
+                } else {
+                    extra_defaults
+                        .iter()
+                        .enumerate()
+                        .map(|(k, &d)| {
+                            self.initial_extra_stockpiles
+                                .get(i)
+                                .and_then(|v| v.get(k))
+                                .copied()
+                                .flatten()
+                                .unwrap_or(d)
+                        })
+                        .collect()
+                }
+            })
+            .collect();
+        let default = self.catalog.resources[0].initial;
         self.stockpiles = (0..self.realms.len())
             .map(|i| {
                 if i == 0 {
@@ -243,22 +359,30 @@ impl World {
         if !self.resources_enabled() {
             return;
         }
-        let rules = &self.scenario.rules;
-        if rules.base_daily_income() <= Fixed::ZERO && rules.province_daily_income() <= Fixed::ZERO {
-            return;
-        }
-        let max = rules.max_stockpile;
         let counts = self.controlled_land_counts();
-        for (i, &count) in counts.iter().enumerate().skip(1) {
-            let income = Self::income_for(&self.scenario.rules, count);
-            if income <= Fixed::ZERO {
+        for ri in 0..self.catalog.resources.len() {
+            let resource = ResourceId(ri as u16);
+            let r = &self.catalog.resources[ri];
+            let produced = self.has_production
+                && self
+                    .province_production
+                    .iter()
+                    .any(|v| v.iter().any(|&(id, _)| id == resource));
+            if r.base_daily_income <= Fixed::ZERO && r.province_daily_income <= Fixed::ZERO && !produced {
                 continue;
             }
-            let realm = RealmId(i as u16);
-            let next = self.stockpile(realm) + income;
-            let next = max.map_or(next, |m| next.min(m));
-            let delta = next - self.stockpile(realm);
-            self.add_stockpile(realm, delta);
+            let max = r.max;
+            for (i, &count) in counts.iter().enumerate().skip(1) {
+                let realm = RealmId(i as u16);
+                let income = self.income_for(realm, resource, count);
+                if income <= Fixed::ZERO {
+                    continue;
+                }
+                let have = self.stockpile_of(realm, resource);
+                let next = have + income;
+                let next = max.map_or(next, |m| next.min(m));
+                self.add_stockpile_of(realm, resource, next - have);
+            }
         }
     }
 
@@ -352,12 +476,19 @@ impl World {
         &mut self,
         owner: RealmId,
         province: ProvinceId,
+        unit_type: Option<&str>,
     ) -> Result<(String, Vec<WorldEvent>), CommandError> {
-        self.check_recruit(owner, province)?;
-        let cost = self.scenario.rules.recruit_cost();
-        let strength = self.scenario.rules.recruit_initial_strength();
-        let unit = self.push_unit(owner, province, Some(strength))?;
-        self.add_stockpile(owner, -cost);
+        let ty = self.resolve_unit_type(unit_type)?;
+        self.check_recruit_of(owner, province, ty)?;
+        let costs = self.catalog.unit_type(ty).recruit_cost.clone();
+        let cost = costs[0];
+        let strength = self.catalog.unit_type(ty).recruit_initial_strength;
+        let unit = self.push_unit_of(owner, province, Some(strength), ty)?;
+        for (i, &c) in costs.iter().enumerate() {
+            if c > Fixed::ZERO {
+                self.add_stockpile_of(owner, ResourceId(i as u16), -c);
+            }
+        }
         let place = self
             .province(province)
             .map_or_else(|| province.to_string(), |p| format!("{} ({})", p.name, province));

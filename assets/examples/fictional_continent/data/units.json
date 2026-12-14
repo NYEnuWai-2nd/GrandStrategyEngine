@@ -1,0 +1,53 @@
+[
+  {
+    "owner": "ALD",
+    "province": 16
+  },
+  {
+    "owner": "ALD",
+    "province": 21
+  },
+  {
+    "owner": "ALD",
+    "province": 22
+  },
+  {
+    "owner": "ALD",
+    "province": 23,
+    "type": "cavalry"
+  },
+  {
+    "owner": "BEL",
+    "province": 1
+  },
+  {
+    "owner": "BEL",
+    "province": 4
+  },
+  {
+    "owner": "BEL",
+    "province": 5
+  },
+  {
+    "owner": "BEL",
+    "province": 6,
+    "type": "cavalry"
+  },
+  {
+    "owner": "KAR",
+    "province": 2
+  },
+  {
+    "owner": "KAR",
+    "province": 3
+  },
+  {
+    "owner": "KAR",
+    "province": 7
+  },
+  {
+    "owner": "KAR",
+    "province": 8,
+    "type": "cavalry"
+  }
+]

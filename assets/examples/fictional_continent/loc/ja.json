@@ -1,0 +1,6 @@
+{
+  "unit.name": "第{n}連隊",
+  "unit.name_typed": "第{n}{type}連隊",
+  "hud.units.line": "現在展開している自国の連隊数です",
+  "recruit.line_typed": "この{province}で{type}連隊を 1 つ募集します"
+}

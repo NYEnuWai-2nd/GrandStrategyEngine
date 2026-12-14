@@ -290,6 +290,7 @@ pub(crate) fn install(world: &mut World, file: VariablesFile) -> Result<(), Vec<
         limits: super::EvalLimits {
             max_steps: file.max_steps.unwrap_or(super::DEFAULT_MAX_STEPS),
         },
+        resource_ids: world.script.resource_ids.clone(),
         ..Script::default()
     };
     if script.limits.max_steps == 0 {
