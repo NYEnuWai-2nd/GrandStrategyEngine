@@ -927,6 +927,28 @@ impl GsgApp {
         }
     }
 
+    fn web_fullscreen(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::web::is_fullscreen()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            false
+        }
+    }
+
+    fn toggle_web_fullscreen(&self, ctx: &egui::Context) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::web::toggle_fullscreen(ctx);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = ctx;
+        }
+    }
+
     pub(crate) fn apply_menu_actions(&mut self, actions: Vec<MenuAction>) {
         for action in actions {
             match action {
@@ -949,6 +971,8 @@ impl GsgApp {
                 MenuAction::Spectate => self.begin_match(None),
                 MenuAction::PlayAs(realm) => self.begin_match(Some(realm)),
                 MenuAction::SwitchScenario(target) => self.switch_web_scenario(target),
+                // 全画面切替は Egui コンテキストが必要なため呼び出し側の show_overlays で処理する。
+                MenuAction::ToggleFullscreen => {}
             }
         }
     }
@@ -1026,13 +1050,25 @@ impl GsgApp {
         self.apply_hud_actions(ctx, dev_actions);
 
         if self.phase == Phase::NationSelect {
-            let actions = screens::nation_select(ctx, &self.world, self.nation_choice, self.ui_mode, self.web_scenario());
+            let actions = screens::nation_select(
+                ctx,
+                &self.world,
+                self.nation_choice,
+                self.ui_mode,
+                self.web_scenario(),
+                self.web_fullscreen(),
+            );
             for a in actions {
                 match a {
                     NationAction::Choose(r) => self.nation_choice = Some(r),
-                    NationAction::Start(r) => self.begin_match(Some(r)),
+                    NationAction::Start(r) => {
+                        #[cfg(target_arch = "wasm32")]
+                        crate::web::try_auto_fullscreen_landscape();
+                        self.begin_match(Some(r));
+                    }
                     NationAction::Spectate => self.begin_match(None),
                     NationAction::SwitchScenario(target) => self.switch_web_scenario(target),
+                    NationAction::ToggleFullscreen => self.toggle_web_fullscreen(ctx),
                 }
             }
             return;
@@ -1122,8 +1158,12 @@ impl GsgApp {
                     auto_pause: self.auto_pause,
                     top_offset: theme::TR_ROW2_TOP + theme::TR_ROW_H + theme::SPACE_XS,
                     web_scenario: self.web_scenario(),
+                    web_fullscreen: self.web_fullscreen(),
                 },
             );
+            if actions.contains(&MenuAction::ToggleFullscreen) {
+                self.toggle_web_fullscreen(ctx);
+            }
             self.apply_menu_actions(actions);
         }
 

@@ -1356,6 +1356,10 @@ impl GsgApp {
                 self.notify(msg, is_err);
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        if let Some((msg, is_err)) = crate::web::take_display_feedback() {
+            self.notify(msg, is_err);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_share_screenshot();
 

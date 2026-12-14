@@ -2,7 +2,11 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#111111">
 <title>GrandStrategyEngine — Web デモ</title>
 <meta name="description" content="GrandStrategyEngine の Web デモ版。Rust と WebAssembly で動く決定論的 2D グランドストラテジーエンジン。日本を 4 陣営に分けた試作シナリオと架空の大陸シナリオをブラウザで試遊できます。">
 <meta property="og:type" content="website">
@@ -14,14 +18,27 @@
 <meta name="twitter:title" content="GrandStrategyEngine — Web デモ">
 <meta name="twitter:description" content="Rust と WebAssembly で動く決定論的 2D グランドストラテジーエンジン。">
 <meta name="twitter:image" content="https://nyenuwai-2nd.github.io/GrandStrategyEngine/ogp.png">
+<link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" type="image/png" href="favicon.png">
 <style>
-html,body{margin:0;height:100%;overflow:hidden;background:#f4f2ec;font:15px/1.5 system-ui,sans-serif;color:#1d2330}
-#gsg_canvas{position:absolute;inset:0;width:100%;height:100%;display:block;outline:none}
+html,body{margin:0;width:100%;height:100%;height:100dvh;overflow:hidden;background:#f4f2ec;font:15px/1.5 system-ui,sans-serif;color:#1d2330;overscroll-behavior:none;touch-action:none;-webkit-user-select:none;user-select:none}
+#gsg_canvas{position:fixed;inset:0;width:100%;height:100%;display:block;outline:none;touch-action:none}
 #gsg_loading{position:absolute;inset:0;display:grid;place-content:center;gap:10px;text-align:center;padding:24px;background:#f4f2ec}
 #gsg_loading h1{margin:0;font-size:28px}
 #gsg_loading nav a{margin:0 8px;color:#1f4fa0}
 #gsg_status{color:#4a5263;min-height:1.5em}
+#gsg_rotate_prompt{display:none;position:fixed;inset:0;z-index:20;background:rgba(17,17,17,0.72);place-items:center;padding:20px}
+@media (pointer: coarse) and (orientation: portrait){
+  body:not(.gsg-portrait-ok) #gsg_rotate_prompt{display:grid}
+}
+.gsg-rotate-card{width:min(360px,100%);background:#fff;border:2px solid #111;box-shadow:3px 3px 0 #111;color:#111;text-align:left}
+.gsg-rotate-head{background:#111;color:#fff;padding:8px 14px;font-weight:700;font-size:16px}
+.gsg-rotate-body{padding:14px;display:grid;gap:10px;font-size:14px}
+.gsg-rotate-body p{margin:0}
+.gsg-rotate-hint{color:#b02020;font-size:13px;display:none}
+.gsg-btn{appearance:none;border:2px solid #111;padding:10px 14px;font:700 14px/1.2 system-ui,sans-serif;cursor:pointer;border-radius:0}
+.gsg-btn-primary{background:#111;color:#fff}
+.gsg-btn-normal{background:#fff;color:#111}
 </style>
 </head>
 <body>
@@ -31,6 +48,17 @@ html,body{margin:0;height:100%;overflow:hidden;background:#f4f2ec;font:15px/1.5 
   <p>技術デモです。勝敗のバランスは未調整です。</p>
   <p id="gsg_status">読み込んでいます</p>
   <nav><a href="#prototype">試作シナリオ</a><a href="#fictional">架空の大陸</a><a href="#webgl">WebGL2 で描く</a></nav>
+</div>
+<div id="gsg_rotate_prompt" role="dialog" aria-modal="true" aria-label="横画面の案内">
+  <div class="gsg-rotate-card">
+    <div class="gsg-rotate-head">横画面でプレイ</div>
+    <div class="gsg-rotate-body">
+      <p>横画面・全画面表示での操作に最適化されています。</p>
+      <p id="gsg_rotate_hint" class="gsg-rotate-hint">端末を横に傾けてください（iPhone Safari は共有 →「ホーム画面に追加」で全画面になります）</p>
+      <button id="gsg_enter_fs_landscape" type="button" class="gsg-btn gsg-btn-primary">全画面＆横画面にする</button>
+      <button id="gsg_keep_portrait" type="button" class="gsg-btn gsg-btn-normal">このまま縦で続ける</button>
+    </div>
+  </div>
 </div>
 <script type="module">
 import init from "./gsg-app.js";
@@ -248,6 +276,88 @@ window.__gsgShare = {
     }
   },
 };
+
+window.__gsgDisplay = {
+  isFullscreen() {
+    return Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+  },
+  isTouchDevice() {
+    return Boolean(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
+  },
+  async enterFullscreenLandscape() {
+    const el = document.documentElement;
+    const req = el.requestFullscreen || el.webkitRequestFullscreen;
+    if (typeof req !== "function") {
+      return "UNSUPPORTED";
+    }
+    try {
+      let p;
+      try {
+        p = req.call(el, { navigationUI: "hide" });
+      } catch {
+        p = req.call(el);
+      }
+      if (p && typeof p.then === "function") {
+        await p;
+      }
+      if (screen.orientation && typeof screen.orientation.lock === "function") {
+        try {
+          await screen.orientation.lock("landscape");
+        } catch {
+          // 既に横画面またはデスクトップ等では orientation.lock 失敗を無視する。
+        }
+      }
+      return "OK";
+    } catch (e) {
+      return String(e);
+    }
+  },
+  async toggleFullscreen() {
+    if (this.isFullscreen()) {
+      try {
+        screen.orientation?.unlock?.();
+      } catch {}
+      const exit = document.exitFullscreen || document.webkitExitFullscreen;
+      if (typeof exit === "function") {
+        try {
+          const p = exit.call(document);
+          if (p && typeof p.then === "function") {
+            await p;
+          }
+          return "EXITED";
+        } catch (e) {
+          return String(e);
+        }
+      }
+      return "UNSUPPORTED";
+    }
+    return this.enterFullscreenLandscape();
+  },
+};
+
+const syncCanvasResize = () => {
+  setTimeout(() => window.dispatchEvent(new Event("resize")), 50);
+};
+addEventListener("fullscreenchange", syncCanvasResize);
+addEventListener("webkitfullscreenchange", syncCanvasResize);
+addEventListener("orientationchange", syncCanvasResize);
+
+const rotateBtn = document.getElementById("gsg_enter_fs_landscape");
+const keepBtn = document.getElementById("gsg_keep_portrait");
+const rotateHint = document.getElementById("gsg_rotate_hint");
+if (rotateBtn) {
+  rotateBtn.addEventListener("click", async () => {
+    const res = await window.__gsgDisplay.enterFullscreenLandscape();
+    if (res !== "OK" && rotateHint) {
+      rotateHint.style.display = "block";
+    }
+  });
+}
+if (keepBtn) {
+  keepBtn.addEventListener("click", () => {
+    document.body.classList.add("gsg-portrait-ok");
+  });
+}
 
 const st = document.getElementById("gsg_status");
 addEventListener("hashchange", () => location.reload());

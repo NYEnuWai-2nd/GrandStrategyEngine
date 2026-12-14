@@ -25,6 +25,7 @@ const SAVES_DIR: &str = "saves";
 thread_local! {
     static STORAGE_WARNING: RefCell<Option<String>> = const { RefCell::new(None) };
     static SHARE_FEEDBACK: RefCell<Option<(String, bool)>> = const { RefCell::new(None) };
+    static DISPLAY_FEEDBACK: RefCell<Option<(String, bool)>> = const { RefCell::new(None) };
 }
 
 fn set_storage_warning(user_msg: String, console_detail: String) {
@@ -44,6 +45,15 @@ fn set_share_feedback(msg: String, is_err: bool) {
 /// 結果共有カード処理の非同期通知を取り出す。
 pub fn take_share_feedback() -> Option<(String, bool)> {
     SHARE_FEEDBACK.with(|slot| slot.borrow_mut().take())
+}
+
+fn set_display_feedback(msg: String, is_err: bool) {
+    DISPLAY_FEEDBACK.with(|slot| *slot.borrow_mut() = Some((msg, is_err)));
+}
+
+/// 全画面・画面向き切替の非同期通知を取り出す。
+pub fn take_display_feedback() -> Option<(String, bool)> {
+    DISPLAY_FEEDBACK.with(|slot| slot.borrow_mut().take())
 }
 
 #[wasm_bindgen::prelude::wasm_bindgen]
@@ -177,6 +187,57 @@ pub fn native_share_result_card(
         "このブラウザは画像付きネイティブ共有に未対応です",
         "共有できませんでした",
     );
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = ["window", "__gsgDisplay"], js_name = isFullscreen)]
+    fn js_is_fullscreen() -> bool;
+
+    #[wasm_bindgen(js_namespace = ["window", "__gsgDisplay"], js_name = isTouchDevice)]
+    fn js_is_touch_device() -> bool;
+
+    #[wasm_bindgen(js_namespace = ["window", "__gsgDisplay"], js_name = toggleFullscreen)]
+    fn js_toggle_fullscreen() -> js_sys::Promise;
+
+    #[wasm_bindgen(js_namespace = ["window", "__gsgDisplay"], js_name = enterFullscreenLandscape)]
+    fn js_enter_fullscreen_landscape() -> js_sys::Promise;
+}
+
+pub fn is_fullscreen() -> bool {
+    js_is_fullscreen()
+}
+
+pub fn toggle_fullscreen(ctx: &eframe::egui::Context) {
+    let ctx = ctx.clone();
+    let promise = js_toggle_fullscreen();
+    wasm_bindgen_futures::spawn_local(async move {
+        match JsFuture::from(promise).await {
+            Ok(v) => match v.as_string().as_deref() {
+                Some("OK") => set_display_feedback("全画面表示にしました".to_string(), false),
+                Some("EXITED") => set_display_feedback("全画面表示を終了しました".to_string(), false),
+                Some("UNSUPPORTED") => set_display_feedback(
+                    "このブラウザは全画面 API に未対応です（iPhone Safari は共有 →「ホーム画面に追加」で全画面になります）"
+                        .to_string(),
+                    true,
+                ),
+                Some(err) => set_display_feedback(format!("全画面表示に切り替えられませんでした: {err}"), true),
+                None => {}
+            },
+            Err(e) => set_display_feedback(format!("全画面表示に切り替えられませんでした: {e:?}"), true),
+        }
+        ctx.request_repaint();
+    });
+}
+
+/// タッチ端末の開始操作時に全画面＆横画面ロックを試みる（非対応環境では静かにスキップ）。
+pub fn try_auto_fullscreen_landscape() {
+    if js_is_touch_device() && !js_is_fullscreen() {
+        let promise = js_enter_fullscreen_landscape();
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = JsFuture::from(promise).await;
+        });
+    }
 }
 
 fn status(text: &str) {

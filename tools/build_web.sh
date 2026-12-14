@@ -31,6 +31,9 @@ if [ "${GSG_SKIP_WASM_OPT:-0}" != "1" ] && command -v wasm-opt >/dev/null 2>&1; 
   fi
 fi
 cp "$root/crates/gsg-app/web/index.html" "$out/"
+if [ -f "$root/crates/gsg-app/web/manifest.webmanifest" ]; then
+  cp "$root/crates/gsg-app/web/manifest.webmanifest" "$out/manifest.webmanifest"
+fi
 if [ -f "$root/crates/gsg-app/assets/app_icon.png" ]; then
   cp "$root/crates/gsg-app/assets/app_icon.png" "$out/favicon.png"
 fi

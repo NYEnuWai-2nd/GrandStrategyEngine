@@ -229,6 +229,7 @@ pub enum NationAction {
     Start(RealmId),
     Spectate,
     SwitchScenario(WebScenario),
+    ToggleFullscreen,
 }
 
 pub fn nation_select(
@@ -237,6 +238,7 @@ pub fn nation_select(
     choice: Option<RealmId>,
     mode: UiMode,
     web_scenario: Option<WebScenario>,
+    web_fullscreen: bool,
 ) -> Vec<NationAction> {
     let mut actions = Vec::new();
     let rows = standings(world);
@@ -331,6 +333,12 @@ pub fn nation_select(
                 let spec = Rect::from_min_size(inner.min, egui::vec2(36.0 * theme::U, inner.height()));
                 if widgets::button(ui, spec, "nation_spectate", "観戦 (全陣営 AI)", ButtonStyle::NORMAL).clicked() {
                     actions.push(NationAction::Spectate);
+                }
+            } else if web_scenario.is_some() {
+                let fs_label = if web_fullscreen { "全画面を終了" } else { "全画面表示" };
+                let fs_r = Rect::from_min_size(inner.min, egui::vec2(32.0 * theme::U, inner.height()));
+                if widgets::button(ui, fs_r, "nation_fullscreen", fs_label, ButtonStyle::NORMAL).clicked() {
+                    actions.push(NationAction::ToggleFullscreen);
                 }
             }
         },
@@ -504,6 +512,7 @@ pub enum MenuAction {
     Spectate,
     PlayAs(RealmId),
     SwitchScenario(WebScenario),
+    ToggleFullscreen,
 }
 
 pub struct MenuCtx<'a> {
@@ -516,6 +525,7 @@ pub struct MenuCtx<'a> {
     pub auto_pause: bool,
     pub top_offset: f32,
     pub web_scenario: Option<WebScenario>,
+    pub web_fullscreen: bool,
 }
 
 fn menu_row(ui: &mut egui::Ui, key: &str, label: &str, hint: &str, enabled: bool, selected: bool) -> bool {
@@ -631,6 +641,12 @@ pub fn menu(ctx: &egui::Context, c: &MenuCtx<'_>) -> Vec<MenuAction> {
                 widgets::paint_text_left(ui.painter(), label_r, label_r.left() + theme::SPACE_MD, "UI 倍率", &theme::small(), theme::TEXT_SECONDARY);
                 if let Some(s) = ui_scale_segment(ui, c.ui_scale) {
                     actions.push(MenuAction::SetUiScale(s));
+                }
+                if c.web_scenario.is_some() {
+                    let fs_hint = if c.web_fullscreen { "オン" } else { "オフ" };
+                    if menu_row(ui, "web_fullscreen", "全画面表示（横画面）", fs_hint, true, c.web_fullscreen) {
+                        actions.push(MenuAction::ToggleFullscreen);
+                    }
                 }
                 menu_section(ui, "対局");
                 let ap_hint = if c.auto_pause { "オン" } else { "オフ" };
@@ -1280,6 +1296,7 @@ mod tests {
                         auto_pause: true,
                         top_offset: 64.0,
                         web_scenario,
+                        web_fullscreen: false,
                     },
                 );
             })
@@ -1288,6 +1305,7 @@ mod tests {
         let web_text = run_menu(Some(WebScenario::Prototype));
         assert!(!web_text.contains("ゲームを終了"), "Web メニューに終了は出さない:\n{web_text}");
         assert!(web_text.contains("※F5はブラウザ更新のためここから保存"), "{web_text}");
+        assert!(web_text.contains("全画面表示（横画面）"), "{web_text}");
         assert!(web_text.contains("架空の大陸"), "{web_text}");
         assert!(web_text.contains("試作シナリオ（日本）"), "{web_text}");
 
@@ -1295,6 +1313,7 @@ mod tests {
         assert!(native_text.contains("ゲームを終了"), "{native_text}");
         assert!(native_text.contains("F5"), "{native_text}");
         assert!(!native_text.contains("架空の大陸"), "{native_text}");
+        assert!(!native_text.contains("全画面表示（横画面）"), "{native_text}");
     }
 
     #[test]
@@ -1304,7 +1323,7 @@ mod tests {
             let ctx = egui::Context::default();
             theme::apply(&ctx);
             render_texts(&ctx, |c| {
-                let _ = nation_select(c, &world, None, UiMode::Player, web_scenario);
+                let _ = nation_select(c, &world, None, UiMode::Player, web_scenario, false);
             })
         };
 
@@ -1312,9 +1331,11 @@ mod tests {
         assert!(web_text.contains("シナリオ"), "{web_text}");
         assert!(web_text.contains("試作シナリオ"), "{web_text}");
         assert!(web_text.contains("架空の大陸"), "{web_text}");
+        assert!(web_text.contains("全画面表示"), "{web_text}");
 
         let native_text = run_select(None);
         assert!(!native_text.contains("架空の大陸"), "{native_text}");
+        assert!(!native_text.contains("全画面表示"), "{native_text}");
     }
 
     #[test]
