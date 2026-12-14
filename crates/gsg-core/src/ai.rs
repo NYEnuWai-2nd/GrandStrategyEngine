@@ -121,6 +121,9 @@ pub struct AiTraceEntry {
     pub war: Option<AiWarTrace>,
     pub recruit: AiRecruitTrace,
     pub units: AiUnitsTrace,
+    /// M4b-2: その日に検討した決定とイベントの選択肢 (`events.json` が無ければ空で、出力にも出ない)。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<crate::scripted::AiChoiceTrace>,
 }
 
 fn tag_of(world: &World, realm: RealmId) -> String {
@@ -135,6 +138,9 @@ pub struct AiWarTrace {
     /// 隣接する他の最上位陣営 (戦争中のものを除く)。
     pub candidates: Vec<AiWarCandidate>,
     pub declared: Option<String>,
+    /// M4b-2: `events.json` の `ai_conditions.declare_war` の値 (書かれていなければ出さない)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub condition: Option<bool>,
 }
 
 /// 宣戦の候補 1 つ。`ok` は `自陣営の総兵力 >= needed`。
@@ -636,12 +642,19 @@ pub(crate) fn decide_with(
 
     let mut war_trace = None;
     if profile.declare_war && !has_front(day, realm, &enemies) {
+        let condition = world.ai_condition(realm, crate::scripted::AiCondition::DeclareWar);
         war_trace = trace.is_some().then(|| AiWarTrace {
             margin: profile.war_margin,
             candidates: Vec::new(),
             declared: None,
+            condition,
         });
-        if let Some(target) = choose_war_target(day, world, realm, &profile, war_trace.as_mut()) {
+        let target = if condition == Some(false) {
+            None
+        } else {
+            choose_war_target(day, world, realm, &profile, war_trace.as_mut())
+        };
+        if let Some(target) = target {
             cmds.push(SimCommand::DeclareWar { a: realm, b: target });
             enemies.push(target);
             enemies.sort_unstable();
@@ -675,8 +688,16 @@ pub(crate) fn decide_with(
         unit_type: recruit_type.map(|t| world.catalog.unit_type(t).id.clone()),
         reason: "",
     });
-    if let Some(province) =
-        choose_recruit_site(&ctx, scratch, &enemy.at, recruit_type, recruit_trace.as_mut())
+    let recruit_allowed =
+        world.ai_condition(realm, crate::scripted::AiCondition::Recruit) != Some(false);
+    if !recruit_allowed {
+        if let Some(t) = recruit_trace.as_mut() {
+            t.reason = "condition";
+        }
+    }
+    if let Some(province) = recruit_allowed
+        .then(|| choose_recruit_site(&ctx, scratch, &enemy.at, recruit_type, recruit_trace.as_mut()))
+        .flatten()
     {
         cmds.push(SimCommand::RecruitUnit {
             owner: realm,
@@ -700,6 +721,7 @@ pub(crate) fn decide_with(
             war: war_trace,
             recruit: recruit_trace.unwrap_or_default(),
             units: units_trace,
+            choices: Vec::new(),
         };
     }
     cmds

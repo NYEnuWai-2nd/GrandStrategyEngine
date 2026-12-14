@@ -394,6 +394,31 @@ pub enum WorldEvent {
     RealmEliminated {
         realm: RealmId,
     },
+    /// M4b-2: イベントが起きた (保留になった。`pending` は `ChooseEventOption` で使う ID)。
+    EventFired {
+        realm: RealmId,
+        pending: u32,
+        event: String,
+    },
+    /// M4b-2: イベントの選択肢が選ばれた (`timeout` = 期限切れで先頭を選んだ)。
+    EventOptionChosen {
+        realm: RealmId,
+        pending: u32,
+        event: String,
+        option: u8,
+        timeout: bool,
+    },
+    /// M4b-2: 決定が実行された。
+    DecisionTaken {
+        realm: RealmId,
+        decision: String,
+    },
+    /// M4b-2: 効果・trigger の 1 つが失敗したので飛ばした (`source` は決定・イベントの id)。
+    ScriptEffectFailed {
+        realm: RealmId,
+        source: String,
+        reason: String,
+    },
 }
 
 /// 決着の理由 ([`WorldEvent::MatchEnded`] / [`MatchOutcome`])。
@@ -636,6 +661,21 @@ pub enum CommandError {
         need: Fixed,
         have: Fixed,
     },
+    /// M4b-2: `events.json` に無い決定。
+    #[error("決定 `{0}` はありません / unknown decision")]
+    UnknownDecision(String),
+    /// M4b-2: 決定を今は実行できない (`reason` に理由)。
+    #[error("決定 `{decision}` は実行できません: {reason} / decision unavailable")]
+    DecisionUnavailable { decision: String, reason: String },
+    /// M4b-2: 保留中のイベントの ID が無い (解決済みを含む)。
+    #[error("保留中のイベント {0} はありません / unknown pending event")]
+    UnknownPendingEvent(u32),
+    /// M4b-2: 保留中のイベントは別の陣営のもの。
+    #[error("保留中のイベント {pending} は国 {realm} のものではありません / pending event belongs to another realm")]
+    PendingEventNotOwned { pending: u32, realm: RealmId },
+    /// M4b-2: 選択肢の番号が範囲の外。
+    #[error("保留中のイベント {pending} に選択肢 {option} はありません / unknown event option")]
+    UnknownEventOption { pending: u32, option: u8 },
 }
 
 /// コンソール入力のパースエラー。

@@ -58,6 +58,8 @@ pub enum Query {
         realm: Option<RealmId>,
         expr: String,
     },
+    /// `decisions [realm_tag]` (M4b-2): 決定 (実行できるか) と保留中のイベントの一覧。
+    Decisions(Option<RealmId>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,6 +76,9 @@ const COMMAND_NAMES: &[&str] = &[
     "ai",
     "annex",
     "battles",
+    "choose",
+    "decide",
+    "decisions",
     "disband",
     "eval",
     "hash",
@@ -126,6 +131,9 @@ fn canonical_command(name: &str) -> Option<&'static str> {
         "ai" | "setai" | "set_ai" => Some("ai"),
         "eval" => Some("eval"),
         "setvar" | "set_var" => Some("setvar"),
+        "decide" | "decision" | "execute_decision" => Some("decide"),
+        "choose" | "choose_event_option" => Some("choose"),
+        "decisions" | "events" => Some("decisions"),
         _ => None,
     }
 }
@@ -145,9 +153,9 @@ fn arg_kind(command: &str, idx: usize) -> Option<ArgKind> {
         ("setowner", 1) | ("setcontroller", 1) | ("annex", 0 | 1) | ("setparent", 0 | 1) => {
             Some(ArgKind::Realm)
         }
-        ("spawn" | "recruit" | "ai", 0) | ("war" | "peace", 0 | 1) | ("units", 0) => {
-            Some(ArgKind::Realm)
-        }
+        ("spawn" | "recruit" | "ai" | "decide" | "choose" | "decisions", 0)
+        | ("war" | "peace", 0 | 1)
+        | ("units", 0) => Some(ArgKind::Realm),
         ("setcontroller", 0) | ("info", 0) | ("adj", 0) | ("spawn" | "move" | "recruit", 1) => {
             Some(ArgKind::ProvinceId)
         }
@@ -185,6 +193,9 @@ pub fn help_text() -> &'static str {
      \x20 realms                              資源・支配率・決着を表示 / list stockpiles & land control\n\
      \x20 ai <TAG> <on|off>                   AI 担当を切り替え / toggle NPC AI control\n\
      \x20   (alias: setai, set_ai)\n\
+     \x20 decisions [TAG]                     決定と保留中のイベントを表示 / list decisions & pending events\n\
+     \x20 decide <TAG> <decision_id>          決定を実行 / execute a decision\n\
+     \x20 choose <TAG> <pending_id> <option>  イベントの選択肢を選ぶ (0 始まり) / choose an event option\n\
      \n\
      例 / Examples:\n\
      \x20 setowner 6 EJP\n\
@@ -474,6 +485,51 @@ pub fn parse_console_line(world: &World, input: &str) -> Result<ConsoleAction, P
         "realms" => {
             expect_max(command, &args, 0)?;
             Ok(ConsoleAction::Query(Query::Realms))
+        }
+        "decisions" => {
+            expect_max(command, &args, 1)?;
+            match args.first() {
+                None => Ok(ConsoleAction::Query(Query::Decisions(None))),
+                Some(_) => Ok(ConsoleAction::Query(Query::Decisions(Some(realm_arg(
+                    world,
+                    command,
+                    &args,
+                    0,
+                    "realm_tag",
+                )?)))),
+            }
+        }
+        "decide" => {
+            expect_max(command, &args, 2)?;
+            let realm = realm_arg(world, command, &args, 0, "realm_tag")?;
+            let decision = arg(command, &args, 1, "decision_id")?.to_string();
+            Ok(ConsoleAction::Sim(SimCommand::ExecuteDecision {
+                realm,
+                decision,
+            }))
+        }
+        "choose" => {
+            expect_max(command, &args, 3)?;
+            let realm = realm_arg(world, command, &args, 0, "realm_tag")?;
+            let pending_text = arg(command, &args, 1, "pending_id")?;
+            let option_text = arg(command, &args, 2, "option")?;
+            let pending = pending_text
+                .parse::<u32>()
+                .map_err(|_| ParseError::UnknownOption {
+                    command: command.to_string(),
+                    option: pending_text.to_string(),
+                })?;
+            let option = option_text
+                .parse::<u8>()
+                .map_err(|_| ParseError::UnknownOption {
+                    command: command.to_string(),
+                    option: option_text.to_string(),
+                })?;
+            Ok(ConsoleAction::Sim(SimCommand::ChooseEventOption {
+                realm,
+                pending,
+                option,
+            }))
         }
         "ai" => {
             expect_max(command, &args, 2)?;
@@ -792,7 +848,8 @@ mod tests {
         assert_eq!(
             autocomplete_candidates(&w, ""),
             vec![
-                "adj", "ai", "annex", "battles", "disband", "eval", "hash", "info", "move", "path",
+                "adj", "ai", "annex", "battles", "choose", "decide", "decisions", "disband", "eval",
+                "hash", "info", "move", "path",
                 "peace", "realms", "recruit", "setcontroller", "setowner", "setparent",
                 "setstrength", "setvar", "spawn", "stop", "units", "war"
             ]
@@ -1156,6 +1213,9 @@ mod tests {
         assert!(autocomplete_candidates(&w, "stop 1 ").is_empty());
         assert_eq!(autocomplete_candidates(&w, "w"), vec!["war"]);
         assert_eq!(autocomplete_candidates(&w, "u"), vec!["units"]);
-        assert_eq!(autocomplete_candidates(&w, "d"), vec!["disband"]);
+        assert_eq!(
+            autocomplete_candidates(&w, "d"),
+            vec!["decide", "decisions", "disband"]
+        );
     }
 }

@@ -231,6 +231,41 @@ pub struct WorldSave {
     pub eliminated_realms: Vec<RealmId>,
     /// カスタム変数のうち既定値と違う値 (`(変数の宣言順, 持ち主)` 昇順)。
     pub variables: Vec<SavedVariable>,
+    /// M4b-2: 決定の最後の実行日 (`(陣営, 決定の宣言順)` 昇順。`events.json` が無ければ空で、書かない)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decision_uses: Vec<SavedScriptedDay>,
+    /// M4b-2: イベントの最後の発火日 (`(陣営, イベントの宣言順)` 昇順)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub event_fires: Vec<SavedScriptedDay>,
+    /// M4b-2: 保留中のイベント (ID 昇順)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_events: Vec<SavedPendingEvent>,
+    /// M4b-2: 次に採番する保留の ID。
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub next_pending_event: u32,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+/// セーブの決定の実行日・イベントの発火日 1 件 (id は決定・イベントの id)。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedScriptedDay {
+    pub realm: RealmId,
+    pub id: String,
+    pub day: u64,
+}
+
+/// セーブの保留中のイベント 1 件。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedPendingEvent {
+    pub id: u32,
+    pub realm: RealmId,
+    pub event: String,
+    pub day: u64,
 }
 
 /// セーブのカスタム変数 1 件。
@@ -402,6 +437,35 @@ impl World {
                     },
                 })
                 .collect(),
+            decision_uses: self
+                .decision_uses
+                .iter()
+                .map(|(&(realm, d), &day)| SavedScriptedDay {
+                    realm,
+                    id: self.scripted.decisions[usize::from(d)].id.clone(),
+                    day,
+                })
+                .collect(),
+            event_fires: self
+                .event_fires
+                .iter()
+                .map(|(&(realm, e), &day)| SavedScriptedDay {
+                    realm,
+                    id: self.scripted.events[usize::from(e)].id.clone(),
+                    day,
+                })
+                .collect(),
+            pending_events: self
+                .pending_events
+                .iter()
+                .map(|p| SavedPendingEvent {
+                    id: p.id,
+                    realm: p.realm,
+                    event: self.scripted.events[usize::from(p.event)].id.clone(),
+                    day: p.day,
+                })
+                .collect(),
+            next_pending_event: self.next_pending_event,
         }
     }
 
@@ -689,6 +753,60 @@ impl World {
             }
         }
         self.variables = variables;
+
+        // M4b-2: イベント・ディシジョン。id を添字に引き直し、昇順・重複・陣営を検査する。
+        let today = self.clock.day_index();
+        let realm_top_ok = |r: RealmId| r.0 != 0 && realm_ok(r);
+        let mut uses = std::collections::BTreeMap::new();
+        for (i, u) in save.decision_uses.iter().enumerate() {
+            let d = self
+                .scripted
+                .decision_index(&u.id)
+                .ok_or_else(|| format!("decision_uses[{i}]: 決定 `{}` はありません", u.id))?;
+            if !realm_top_ok(u.realm) || u.day > today {
+                return invalid(format!("decision_uses[{i}] の陣営か日が不正です"));
+            }
+            if uses.insert((u.realm, d as u16), u.day).is_some() {
+                return invalid(format!("decision_uses[{i}] が重複しています"));
+            }
+        }
+        let mut fires = std::collections::BTreeMap::new();
+        for (i, u) in save.event_fires.iter().enumerate() {
+            let e = self
+                .scripted
+                .event_index(&u.id)
+                .ok_or_else(|| format!("event_fires[{i}]: イベント `{}` はありません", u.id))?;
+            if !realm_top_ok(u.realm) || u.day > today {
+                return invalid(format!("event_fires[{i}] の陣営か日が不正です"));
+            }
+            if fires.insert((u.realm, e as u16), u.day).is_some() {
+                return invalid(format!("event_fires[{i}] が重複しています"));
+            }
+        }
+        let mut pending: Vec<crate::scripted::PendingEvent> = Vec::new();
+        for (i, p) in save.pending_events.iter().enumerate() {
+            let e = self.scripted.event_index(&p.event).ok_or_else(|| {
+                format!("pending_events[{i}]: イベント `{}` はありません", p.event)
+            })?;
+            if !realm_top_ok(p.realm) || p.day > today || p.id >= save.next_pending_event {
+                return invalid(format!("pending_events[{i}] の陣営・日・ID が不正です"));
+            }
+            if pending.last().is_some_and(|q| q.id >= p.id) {
+                return invalid(format!(
+                    "pending_events[{i}] の ID が昇順でない (または重複している) です"
+                ));
+            }
+            pending.push(crate::scripted::PendingEvent {
+                id: p.id,
+                realm: p.realm,
+                event: e as u16,
+                day: p.day,
+            });
+        }
+        self.decision_uses = uses;
+        self.event_fires = fires;
+        self.pending_events = pending;
+        self.next_pending_event = save.next_pending_event;
         Ok(())
     }
 

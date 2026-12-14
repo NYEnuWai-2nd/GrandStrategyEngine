@@ -145,6 +145,16 @@ pub struct World {
     /// ロード直後 (アセットそのもの) の `data_hash`。`None` = ローダーを通していない World。
     /// `data_hash` は所有・占領・宗主も対象にするのでプレイ中に変わる。セーブの照合にはこちらを使う。
     pub(crate) asset_data_hash: Option<u64>,
+    /// M4b-2: イベント・ディシジョン (`data/events.json`。静的データ)。ファイルがあるときだけ `data_hash` の対象。
+    pub(crate) scripted: Arc<crate::scripted::Scripted>,
+    /// M4b-2: 決定を最後に実行した日 (動的状態。`(陣営, 決定の添字)`)。
+    pub(crate) decision_uses: BTreeMap<(RealmId, u16), u64>,
+    /// M4b-2: イベントが最後に起きた日 (動的状態。`(陣営, イベントの添字)`)。
+    pub(crate) event_fires: BTreeMap<(RealmId, u16), u64>,
+    /// M4b-2: 保留中のイベント (動的状態。ID 昇順)。
+    pub(crate) pending_events: Vec<crate::scripted::PendingEvent>,
+    /// M4b-2: 次に採番する保留の ID。
+    pub(crate) next_pending_event: u32,
 }
 
 impl World {
@@ -208,6 +218,11 @@ impl World {
             eliminated_realms: BTreeSet::new(),
             script: Arc::new(Script::default()),
             variables: BTreeMap::new(),
+            scripted: Arc::new(crate::scripted::Scripted::default()),
+            decision_uses: BTreeMap::new(),
+            event_fires: BTreeMap::new(),
+            pending_events: Vec::new(),
+            next_pending_event: 0,
             catalog: crate::catalog::Catalog::default(),
             province_terrain: vec![None],
             province_production: vec![Vec::new()],

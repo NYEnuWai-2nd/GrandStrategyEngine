@@ -100,6 +100,19 @@ pub enum SimCommand {
         target: Option<u32>,
         value: String,
     },
+    /// M4b-2: 陣営 `realm` (最上位) が決定 `decision` (id) を実行する
+    /// (`{"kind":"execute_decision","realm":2,"decision":"mobilize"}`)。条件・費用・cooldown を満たさなければエラー。
+    ExecuteDecision {
+        realm: RealmId,
+        decision: String,
+    },
+    /// M4b-2: 保留中のイベント `pending` の選択肢 `option` (0 始まり) を選ぶ
+    /// (`{"kind":"choose_event_option","realm":2,"pending":0,"option":1}`)。
+    ChooseEventOption {
+        realm: RealmId,
+        pending: u32,
+        option: u8,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -200,6 +213,14 @@ impl World {
                     message,
                 })
                 .map_err(CommandError::Script),
+            SimCommand::ExecuteDecision { realm, decision } => {
+                Self::wrap(self.cmd_execute_decision(realm, &decision))
+            }
+            SimCommand::ChooseEventOption {
+                realm,
+                pending,
+                option,
+            } => Self::wrap(self.cmd_choose_event_option(realm, pending, option)),
         }
     }
 

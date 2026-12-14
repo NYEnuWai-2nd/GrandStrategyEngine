@@ -378,6 +378,12 @@ pub(crate) fn compute(world: &World) -> u64 {
         h.u64(bytes.len() as u64);
         h.write(&bytes);
     }
+    // M4b-2: `events.json` があるときだけ。
+    if world.scripted.present {
+        h.string("events");
+        h.u64(world.scripted.canonical.len() as u64);
+        h.write(&world.scripted.canonical);
+    }
     if world.province_terrain.iter().any(Option::is_some) {
         h.string("provinces.terrain");
         h.u64(world.province_terrain.len() as u64);
@@ -600,6 +606,14 @@ pub(crate) fn compute_state(world: &World) -> u64 {
                 h.i64(world.stockpile_of(realm.id, crate::catalog::ResourceId(k as u16)).raw());
             }
         }
+    }
+    // M4b-2: イベント・ディシジョンの動的状態 (`events.json` があるときだけ)。
+    if world.scripted.present {
+        h.string("scripted");
+        let mut buf = Vec::new();
+        world.scripted_hash_bytes(&mut buf);
+        h.u64(buf.len() as u64);
+        h.write(&buf);
     }
 
     h.0

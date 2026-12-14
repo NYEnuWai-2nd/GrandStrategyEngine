@@ -40,6 +40,7 @@ pub mod rng;
 pub mod save;
 pub mod scenario;
 pub mod script;
+pub mod scripted;
 pub mod types;
 mod units;
 pub mod world;
@@ -79,6 +80,10 @@ pub use scenario::{
     DEFAULT_COMBAT_DAMAGE_RATE, DEFAULT_COMBAT_SPREAD_PERMILLE,
     DEFAULT_DEFENDER_BONUS, DEFAULT_RECOVERY_PER_DAY, DEFAULT_RESOURCE_LABEL,
     DEFAULT_RETREAT_THRESHOLD, DEFAULT_UNIT_MAX_STRENGTH, DEFAULT_UNIT_SPEED,
+};
+pub use scripted::{
+    AiChoiceCandidate, AiChoiceTrace, Decision, EventsFile, PendingEvent, Scripted, ScriptedEvent,
+    EVENTS_FILE,
 };
 pub use types::{
     format_rgb_hex, Battle, BattleId, BattleSide, CommandError, LoadError, MapMode, MatchEndReason,

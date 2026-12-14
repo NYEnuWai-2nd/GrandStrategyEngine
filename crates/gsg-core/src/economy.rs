@@ -353,6 +353,7 @@ impl World {
         self.update_eliminations(events);
         self.check_victory(events);
         self.run_ai(events);
+        self.run_scripted(events);
     }
 
     fn collect_income(&mut self) {

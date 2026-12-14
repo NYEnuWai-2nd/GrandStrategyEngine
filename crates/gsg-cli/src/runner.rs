@@ -328,6 +328,10 @@ fn event_kind_name(event: &WorldEvent) -> Option<&'static str> {
         WorldEvent::RealmAiChanged { .. } => Some("RealmAiChanged"),
         WorldEvent::AiCommandFailed { .. } => Some("AiCommandFailed"),
         WorldEvent::RealmEliminated { .. } => Some("RealmEliminated"),
+        WorldEvent::EventFired { .. } => Some("EventFired"),
+        WorldEvent::EventOptionChosen { .. } => Some("EventOptionChosen"),
+        WorldEvent::DecisionTaken { .. } => Some("DecisionTaken"),
+        WorldEvent::ScriptEffectFailed { .. } => Some("ScriptEffectFailed"),
     }
 }
 
