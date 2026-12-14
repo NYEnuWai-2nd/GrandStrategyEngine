@@ -4,8 +4,6 @@
 //! 状態の検査はすべて `World::apply_save` に任せる (どこで失敗しても `World` は変わらない)。
 
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
-
 use gsg_core::{SaveError, World, WorldSave};
 
 /// クイックセーブのファイル名 (`F5` / `F9`)。
@@ -17,7 +15,8 @@ pub struct SaveEntry {
     /// 拡張子を除いたファイル名。
     pub name: String,
     pub path: PathBuf,
-    pub modified: Option<SystemTime>,
+    /// 新しさの比較用 (大きいほど新しい)。ネイティブは更新時刻、Web は書き込み順。
+    pub modified: Option<u128>,
 }
 
 pub fn quicksave_path(dir: &Path) -> PathBuf {
@@ -28,30 +27,29 @@ pub fn quicksave_path(dir: &Path) -> PathBuf {
 pub fn new_save_path(dir: &Path, tick: u64) -> PathBuf {
     let base = format!("save_{tick:08}");
     let first = dir.join(format!("{base}.json"));
-    if !first.exists() {
+    if !gsg_core::vfs::is_file(&first) {
         return first;
     }
     (2..)
         .map(|n| dir.join(format!("{base}_{n}.json")))
-        .find(|p| !p.exists())
+        .find(|p| !gsg_core::vfs::is_file(p))
         .unwrap_or(first)
 }
 
 /// `saves/` 内の `*.json` を新しい順に並べる (更新時刻が同じなら名前の降順)。ディレクトリが無ければ空。
 pub fn list_saves(dir: &Path) -> Vec<SaveEntry> {
-    let Ok(read) = std::fs::read_dir(dir) else {
+    let Ok(read) = gsg_core::vfs::list_dir(dir) else {
         return Vec::new();
     };
     let mut out: Vec<SaveEntry> = read
-        .filter_map(Result::ok)
+        .into_iter()
         .filter_map(|e| {
-            let path = e.path();
-            if path.extension().and_then(|x| x.to_str()) != Some("json") || !path.is_file() {
+            let path = e.path;
+            if path.extension().and_then(|x| x.to_str()) != Some("json") {
                 return None;
             }
             let name = path.file_stem()?.to_str()?.to_string();
-            let modified = e.metadata().ok().and_then(|m| m.modified().ok());
-            Some(SaveEntry { name, path, modified })
+            Some(SaveEntry { name, path, modified: e.modified })
         })
         .collect();
     out.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.name.cmp(&a.name)));
@@ -61,13 +59,13 @@ pub fn list_saves(dir: &Path) -> Vec<SaveEntry> {
 /// `world` の動的状態を `path` に書く (一時ファイルへ書いてから置き換える。失敗しても `world` は変えない)。
 pub fn write_save(world: &World, path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("フォルダを作成できません ({}): {e}", parent.display()))?;
+        gsg_core::vfs::create_dir_all(parent).map_err(|e| format!("フォルダを作成できません ({}): {e}", parent.display()))?;
     }
     let json = world.to_save().to_json_pretty();
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json).map_err(|e| format!("書き込めません ({}): {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
+    gsg_core::vfs::write(&tmp, json).map_err(|e| format!("書き込めません ({}): {e}", tmp.display()))?;
+    gsg_core::vfs::rename(&tmp, path).map_err(|e| {
+        let _ = gsg_core::vfs::remove_file(&tmp);
         format!("保存先を置き換えられません ({}): {e}", path.display())
     })
 }
@@ -91,7 +89,7 @@ fn save_error_player_text(e: &SaveError) -> &'static str {
 
 /// `path` のセーブを読んで `world` に反映する。失敗したら理由を返し、`world` は変わらない。
 pub fn load_save(world: &mut World, path: &Path) -> Result<(), LoadFailure> {
-    let raw = std::fs::read_to_string(path).map_err(|e| LoadFailure {
+    let raw = gsg_core::vfs::read_to_string(path).map_err(|e| LoadFailure {
         player: "セーブファイルを読み込めません".to_string(),
         detail: format!("`{}` を読み込めません: {e}", path.display()),
     })?;

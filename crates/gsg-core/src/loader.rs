@@ -41,7 +41,7 @@ pub const GENERIC_MAP_FILE: &str = "map/provinces.png";
 /// 地図の画像のパス (`map/provinces.png` があればそれ、無ければ旧名)。
 pub fn map_file_path(dir: &Path) -> std::path::PathBuf {
     let generic = dir.join(GENERIC_MAP_FILE);
-    if generic.is_file() {
+    if crate::vfs::is_file(&generic) {
         generic
     } else {
         dir.join(MAP_FILE)
@@ -205,7 +205,7 @@ fn parse_json<T: DeserializeOwned>(file: String, text: &str) -> Result<T, LoadEr
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, LoadError> {
     let file = path.display().to_string();
-    let text = std::fs::read_to_string(path).map_err(|source| LoadError::Io {
+    let text = crate::vfs::read_to_string(path).map_err(|source| LoadError::Io {
         file: file.clone(),
         source,
     })?;
@@ -215,7 +215,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, LoadError> {
 /// ファイルが存在しない (`NotFound`) ときのみ `None`。それ以外の IO・JSON エラーは `Err`。
 fn read_optional_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, LoadError> {
     let file = path.display().to_string();
-    let text = match std::fs::read_to_string(path) {
+    let text = match crate::vfs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(source) => return Err(LoadError::Io { file, source }),
@@ -526,7 +526,14 @@ fn build_world(
 /// PNG を読み、全ピクセルを走査して `id_grid` を構築する。
 fn load_id_grid(world: &mut World, path: &Path) -> Result<(), LoadError> {
     let file = path.display().to_string();
-    let img = match image::open(path) {
+    // wasm32 ではファイルシステムが無いので、メモリ上のファイルから読む (ネイティブは従来どおり)。
+    #[cfg(not(target_arch = "wasm32"))]
+    let opened = image::open(path);
+    #[cfg(target_arch = "wasm32")]
+    let opened = crate::vfs::read(path)
+        .map_err(image::ImageError::IoError)
+        .and_then(|bytes| image::load_from_memory_with_format(&bytes, image::ImageFormat::Png));
+    let img = match opened {
         Ok(img) => img,
         Err(image::ImageError::IoError(source)) => return Err(LoadError::Io { file, source }),
         Err(e) => {

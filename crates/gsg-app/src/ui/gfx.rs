@@ -19,6 +19,7 @@ const FULL_UV: Rect = Rect {
     max: Pos2::new(1.0, 1.0),
 };
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/app_icon.png");
 
 /// アセットディレクトリ (`<assets>/gfx/`) から読み込んだテクスチャ群 (`Arc` で軽量 `Clone`)。
@@ -121,17 +122,16 @@ fn load_folder(
     generation: u64,
     uppercase_key: bool,
 ) -> BTreeMap<String, TextureHandle> {
-    let Ok(rd) = std::fs::read_dir(dir) else {
+    let Ok(rd) = gsg_core::vfs::list_dir(dir) else {
         return BTreeMap::new();
     };
     let mut paths: Vec<PathBuf> = rd
-        .filter_map(Result::ok)
-        .map(|e| e.path())
+        .into_iter()
+        .map(|e| e.path)
         .filter(|p| {
-            p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
         })
         .collect();
     paths.sort();
@@ -146,7 +146,7 @@ fn load_folder(
         } else {
             stem.to_ascii_lowercase()
         };
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Ok(bytes) = gsg_core::vfs::read(&path) else {
             continue;
         };
         let Ok(dyn_img) = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png) else {
@@ -223,6 +223,7 @@ pub fn paint_flag_in_box(painter: &Painter, tex: &TextureHandle, rect: Rect) {
 }
 
 /// ウィンドウ用の埋め込みアプリアイコン (`256×256` RGBA PNG) をデコードして返す。
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn app_icon_data() -> Option<egui::IconData> {
     let dyn_img = image::load_from_memory_with_format(APP_ICON_PNG, image::ImageFormat::Png).ok()?;
     let rgba = dyn_img.to_rgba8();

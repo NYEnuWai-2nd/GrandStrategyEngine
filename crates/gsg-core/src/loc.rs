@@ -25,7 +25,7 @@ pub const MAX_LOC_VALUE_BYTES: usize = 1024;
 pub fn load_loc_table(dir: &Path) -> Result<BTreeMap<String, String>, LoadError> {
     let path = dir.join(LOC_FILE);
     let err = |reason: String| LoadError::Catalog { file: LOC_FILE.to_string(), reason };
-    let text = match std::fs::read_to_string(&path) {
+    let text = match crate::vfs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(e) => return Err(err(e.to_string())),

@@ -145,6 +145,19 @@ GrandStrategyEngine-<ref>-windows-x64/
 
 展開後、フォルダ内で引数なしに `gsg-app.exe` を起動すれば、隣の `assets/` が使われます。
 
+## Web 版（試作）
+
+`gsg-app` は WebAssembly（`wasm32-unknown-unknown`）にも書き出せます。描画はブラウザの WebGPU を優先し、使えなければ WebGL2 に切り替わります。
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130   # Cargo.lock の wasm-bindgen と同じ版
+tools/build_web.sh web_out path/to/NotoSansJP.otf  # 日本語フォントは別に用意する
+python3 -m http.server -d web_out 8000             # http://localhost:8000/ を開く
+```
+
+ページは起動時に `manifest.txt` に並んだアセットとフォントを取得します。URL の末尾に `#fictional` を付けると架空の大陸、`#dev` で開発者モード、`#webgl` で WebGL2 での描画になります。セーブはブラウザの localStorage に保存されます。ブラウザでは F5 がページの再読み込みになるため、クイックセーブはメニューから行ってください。
+
 ## ローカル専用データ
 
 `local_maps/` はローカル専用で、git の管理対象外です（`.gitignore` で除外）。リポジトリにも配布パッケージにも含まれません。

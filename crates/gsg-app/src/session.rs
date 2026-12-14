@@ -406,14 +406,14 @@ impl GsgApp {
         let Some(rec) = self.replay.clone() else {
             return Err("リプレイを記録していません (対局を始めると記録します)".to_string());
         };
-        std::fs::create_dir_all(&self.saves_dir).map_err(|e| e.to_string())?;
+        gsg_core::vfs::create_dir_all(&self.saves_dir).map_err(|e| e.to_string())?;
         let log = rec.finish(&self.world);
         let path = self.saves_dir.join("replay_current.json");
-        std::fs::write(&path, log.to_json_pretty()).map_err(|e| e.to_string())?;
+        gsg_core::vfs::write(&path, log.to_json_pretty()).map_err(|e| e.to_string())?;
         let mut text = format!("リプレイ ({} コマンド) を保存しました: {}", log.commands.len(), path.display());
         if let Some(prev) = &self.replay_previous {
             let prev_path = self.saves_dir.join("replay_previous.json");
-            std::fs::write(&prev_path, prev.to_json_pretty()).map_err(|e| e.to_string())?;
+            gsg_core::vfs::write(&prev_path, prev.to_json_pretty()).map_err(|e| e.to_string())?;
             text.push_str(&format!(" / 区切る前の記録: {}", prev_path.display()));
         }
         Ok(text)
@@ -1073,7 +1073,7 @@ impl GsgApp {
                     mode: self.ui_mode,
                     player: self.player,
                     saves: &self.menu_saves,
-                    has_quicksave: saves::quicksave_path(&self.saves_dir).is_file(),
+                    has_quicksave: gsg_core::vfs::is_file(&saves::quicksave_path(&self.saves_dir)),
                     ui_scale: self.ui_scale,
                     auto_pause: self.auto_pause,
                     top_offset: theme::TR_ROW2_TOP + theme::TR_ROW_H + theme::SPACE_XS,

@@ -137,6 +137,8 @@ const JAPANESE_FONT_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
+    // Web 版: 起動時に HTTP で取ってきてメモリ上のファイルとして置く (crate::web)。
+    "fonts/ja.otf",
 ];
 
 /// 存在する最初の日本語フォントを egui のフォールバックとして登録する。
@@ -147,7 +149,7 @@ const JAPANESE_FONT_CANDIDATES: &[&str] = &[
 pub fn install_japanese_fonts(ctx: &egui::Context) -> Option<PathBuf> {
     let (path, bytes) = JAPANESE_FONT_CANDIDATES.iter().find_map(|p| {
         let path = Path::new(p);
-        std::fs::read(path).ok().map(|b| (path.to_path_buf(), b))
+        gsg_core::vfs::read(path).ok().map(|b| (path.to_path_buf(), b))
     })?;
 
     let mut fonts = egui::FontDefinitions::default();

@@ -13,3 +13,12 @@ gsg-core = { path = "../gsg-core" }
 eframe = "0.38.0"
 bytemuck = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+# Web (wasm32) 版だけで使う依存。どれも eframe の Web 実行が既に使っているクレートで、Cargo.lock の版に揃える。
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4.80"
+js-sys = "0.3.107"
+web-sys = { version = "0.3.107", features = ["Window", "Document", "Element", "HtmlCanvasElement", "Location", "Response", "Storage"] }
+# std::time::Instant は wasm32-unknown-unknown で panic するため。
+web-time = "1.1.0"

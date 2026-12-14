@@ -11,6 +11,8 @@ mod render;
 mod saves;
 mod session;
 mod ui;
+#[cfg(target_arch = "wasm32")]
+mod web;
 
 #[cfg(test)]
 mod flow_tests;
@@ -18,7 +20,13 @@ mod flow_tests;
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+// `std::time::Instant::now()` は wasm32-unknown-unknown で panic するので、Web では web-time の同名型を使う。
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
 
 use eframe::egui;
 use gsg_core::{
@@ -163,15 +171,17 @@ fn compute_path(
 /// `realms.json` の旧名 `countries.json` (互換) も受け付ける。
 fn looks_like_assets_dir(dir: &Path) -> bool {
     let data = dir.join("data");
-    data.join("realms.json").is_file() || data.join("countries.json").is_file()
+    gsg_core::vfs::is_file(&data.join("realms.json")) || gsg_core::vfs::is_file(&data.join("countries.json"))
 }
 
 /// CLI 引数から `--assets <dir>` / `--assets=<dir>` を取り出す。
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn parse_assets_arg(args: &[String]) -> Option<PathBuf> {
     parse_flag_value(args, "--assets").map(PathBuf::from)
 }
 
 /// CLI 引数から `--select <province_id>` / `--select=<province_id>` を取り出す。
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn parse_select_arg(args: &[String]) -> Option<ProvinceId> {
     parse_flag_value(args, "--select")
         .and_then(|v| v.parse::<u16>().ok())
@@ -179,10 +189,12 @@ fn parse_select_arg(args: &[String]) -> Option<ProvinceId> {
 }
 
 /// CLI 引数に `--dev` (開発者モードで起動) があるか。
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn parse_dev_arg(args: &[String]) -> bool {
     args.iter().any(|a| a == "--dev")
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn parse_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     let eq_prefix = format!("{flag}=");
     let mut it = args.iter();
@@ -500,7 +512,7 @@ impl GsgApp {
 
         let custom_shader = assets.as_ref().ok().and_then(|dir| {
             let p = dir.join("shaders").join("map.wgsl");
-            p.is_file().then(|| std::fs::read_to_string(p).ok()).flatten()
+            gsg_core::vfs::read_to_string(&p).ok()
         });
 
         let gpu_ready = match &cc.wgpu_render_state {
@@ -1390,6 +1402,7 @@ impl eframe::App for GsgApp {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -1443,6 +1456,12 @@ fn main() -> std::process::ExitCode {
         }
     }
     std::process::ExitCode::SUCCESS
+}
+
+/// Web 版の入口 (wasm-bindgen が読み込み直後に呼ぶ)。実体は [`web::start`]。
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    web::start();
 }
 
 #[cfg(test)]

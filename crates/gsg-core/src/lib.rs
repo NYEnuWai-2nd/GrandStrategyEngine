@@ -43,6 +43,7 @@ pub mod script;
 pub mod scripted;
 pub mod types;
 mod units;
+pub mod vfs;
 pub mod world;
 
 #[cfg(test)]
