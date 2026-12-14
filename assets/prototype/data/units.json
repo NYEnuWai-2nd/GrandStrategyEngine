@@ -1,11 +1,14 @@
 [
-  { "owner": "EJP", "province": 13 },
-  { "owner": "EJP", "province": 10 },
-  { "owner": "EJP", "province": 4 },
-  { "owner": "CJP", "province": 23 },
-  { "owner": "CJP", "province": 20 },
-  { "owner": "CJP", "province": 28 },
-  { "owner": "WJP", "province": 33 },
-  { "owner": "WJP", "province": 36 },
-  { "owner": "WJP", "province": 40 }
+  { "owner": "EJP", "province": 13, "strength": 100 },
+  { "owner": "EJP", "province": 10, "strength": 95 },
+  { "owner": "EJP", "province": 4, "strength": 95 },
+  { "owner": "CJP", "province": 23, "strength": 100 },
+  { "owner": "CJP", "province": 20, "strength": 95 },
+  { "owner": "CJP", "province": 28, "strength": 95 },
+  { "owner": "WJP", "province": 33, "strength": 100 },
+  { "owner": "WJP", "province": 36, "strength": 85 },
+  { "owner": "WJP", "province": 34, "strength": 75 },
+  { "owner": "KYU", "province": 40, "strength": 100 },
+  { "owner": "KYU", "province": 43, "strength": 80 },
+  { "owner": "KYU", "province": 46, "strength": 55 }
 ]

@@ -1,5 +1,6 @@
 [
-  { "tag": "EJP", "name": "東日本連邦", "color": [68, 122, 188] },
-  { "tag": "CJP", "name": "中日本同盟", "color": [214, 152, 56] },
-  { "tag": "WJP", "name": "西日本連合", "color": [198, 88, 76] }
+  { "tag": "EJP", "name": "東日本連邦", "color": [68, 122, 188], "stockpile": 80 },
+  { "tag": "CJP", "name": "中日本同盟", "color": [214, 152, 56], "stockpile": 70 },
+  { "tag": "WJP", "name": "西日本連合", "color": [198, 88, 76], "stockpile": 70 },
+  { "tag": "KYU", "name": "九州連合", "color": [110, 155, 92], "stockpile": 65 }
 ]

@@ -6,5 +6,5 @@
   { "id": 5, "name": "近畿", "owner": "CJP", "color": [206, 142, 68] },
   { "id": 6, "name": "中国", "owner": "WJP", "color": [200, 118, 102] },
   { "id": 7, "name": "四国", "owner": "WJP", "color": [222, 138, 114] },
-  { "id": 8, "name": "九州・沖縄", "owner": "WJP", "color": [182, 92, 84] }
+  { "id": 8, "name": "九州・沖縄", "owner": "KYU", "color": [134, 178, 114] }
 ]
