@@ -72,11 +72,15 @@ gsg-cli run --assets assets/prototype --ticks 2400 --ai-all \
 | `max_strength_per_front` | 平時に貯める兵力の上限（前線の土地 1 つあたり兵力上限の何倍か） | 1..=100 | 3 |
 | `assign_rounds` | 部隊の割り当てを繰り返す最大回数 | 1..=16 | 4 |
 | `priorities.*` | 目標の優先度の段階（小さいほど優先）。`defend_battle` / `defend_threat` / `attack_battle` / `capture_empty` / `attack` / `garrison` | 0..=16 | 0 / 1 / 1 / 1 / 2 / 4 |
+| `province_tags.<tag>.attack` | M5a: 敵の支配するそのタグの州への目標（攻撃・攻撃戦闘への増援・空き地の占領）の段階を上げる数 | 0..=16 | 0 |
+| `province_tags.<tag>.defend` | M5a: 自陣営の支配するそのタグの州の目標（防衛戦闘・脅威への守り・駐屯）の段階を上げる数 | 0..=16 | 0 |
+| `province_tags.<tag>.garrison` | M5a: 前線（平時は国境）のそのタグの州の駐屯に求める兵力（兵力上限の何倍か。通常の値より大きいときだけ） | 0..=10 | 0 |
 
 - 値は `rules.ai_*` → `ai_profiles.default`（あれば）→ 陣営に割り当てたプロファイルの順に重ね、後のものが書いた項目だけを上書きする。`default` は `ai_profile` を書かない陣営にも効く。
 - 使われるのは、その日に判断する最上位の陣営に割り当てたものだけ。属国に書いた `ai_profile` は独立したときに効く。
 - 名前は英小文字で始まる 32 文字以内の `[a-z0-9_]`。未知の項目、範囲外の値、定義の無い名前の割り当てはロード時のエラーになる。
 - プロファイルは静的データで、定義と割り当ては書いたときだけ `data_hash` に入る。`state_hash` とセーブには入らない。
+- `province_tags` のタグは `provinces.json` のどこかの州の `tags` に無ければロード時のエラーになる。州が複数のタグを持つときは `attack` / `defend` を足し、`garrison` は大きい方を使う。`--dump-ai` の `units.tagged` に、重みで段階か必要兵力を変えた目標が出る。
 - 条件で値を変える判断（例: 資源が少ないときは宣戦しない）は M4b-1 では書けない。M4b-2 の `ai_weight` で式として書く。
 
 ## 3. 判断理由の出力 `gsg-cli run --dump-ai`

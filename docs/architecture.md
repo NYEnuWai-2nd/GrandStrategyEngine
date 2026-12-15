@@ -223,6 +223,8 @@ v0.1 と M4a Step 1〜6 の順序と分担は `docs/roadmap_proposal.md` の 2 �
 - **`on_actions`**（`data/events.json` の任意の節）: `on_startup`（ロード時、各陣営）/ `on_monthly`（毎月 1 日、各陣営）/ `on_war_declared`（宣戦した側 → された側）/ `on_province_controller_changed`（旧支配者 → 新支配者。`province` と `this` に州を束縛）/ `on_realm_eliminated`（脱落した陣営）。効果は既存の scripted effects をそのまま使い、`realm` は上記の陣営に束縛される。発火は tick の処理・日次処理・コマンド適用の後に、出たイベントの順に幅優先で行い、連鎖は 8 世代まで。決着後は発火しない。
 - **決定論と互換**: 修正値・タグ・`on_actions` の無いシナリオは `data_hash`・`state_hash`・セーブの形が変わらない（それぞれ「あるときだけ足す節」）。`SAVE_FORMAT_VERSION` は 6 で、期限つき修正値を `modifiers` に保存する。同じ `data_hash` の v5 セーブは修正値なしとして読める。
 - **診断**: 効果の失敗と `on_actions` の発火を `gsg-core` が構造化して貯め（I/O はしない）、`gsg-cli run/observe --diagnostics <file>` と `gsg-mcp simulate` の `diagnostics: true` が JSON Lines で出す。診断は状態にもセーブにも入らない。
+- **AI の要所評価**（M5a Step 3）: `ai_profiles.<name>.province_tags.<tag>` に `attack` / `defend`（優先度の段階を上げる数、0..=16）と `garrison`（前線・国境のその州の駐屯に求める兵力、兵力上限の倍率 0..=10）を書く。敵の支配するタグの州への目標（攻撃・攻撃戦闘への増援・空き地の占領）は `attack`、自陣営の支配するタグの州の目標（防衛戦闘・脅威への守り・駐屯）は `defend` だけ段階から引く。タグと重みはどちらもデータで、首都の意味は Rust に持たない。重みを書かないシナリオの判断と `data_hash` は変わらない。`--dump-ai` の `units.tagged` に重みで変えた目標（州・タグ・種類・段階の前後・必要兵力）を出す。
+- **式の追加**（M5a Step 3）: `realm.free_land_count`（支配している陸地のうち戦闘の無いものの数。`spawn_units` が部隊を置けるのは 1 以上のとき）。
 
 ### Backlog 設計メモ（必要になったものから昇格）
 - **データ駆動マップモード・Mod Overlay・海路**: Direct Realm / Vassal 色分けや変数ヒートマップの LUT 投影、VFS による ID 単位パッチ合成と `loc/*.json` 多言語化、`adjacencies.json` の `through` を用いた海峡封鎖・海軍移動は、プロトタイプの規模拡大に伴い必要になった時点で昇格させる。

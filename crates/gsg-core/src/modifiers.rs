@@ -666,11 +666,26 @@ impl World {
 
     // ---- 部隊・経済の値 (結線用) ----
 
-    /// 戦闘の計算を部隊の種類も修正値も無い単純な形にできるか (種類が 1 つで攻防 1、攻防の修正値なし)。
+    /// 戦闘の計算を部隊の種類も修正値も無い単純な形にできるか (種類が 1 つで攻防 1、攻防の修正値が
+    /// いまどの陣営にも効いていない)。
+    ///
+    /// M5a Step 3: 攻防の修正値が定義にあるだけでは単純な形をやめない。州タグの静的な寄与がある修正値は
+    /// 常に効くものとみなし、動的なものは付いている間だけ効くとみなす。倍率がすべて 1 なら単純な形と
+    /// 一般の形 (`地形 × 1 ÷ 1`、平均倍率 1) は同じ値になるので、結果は変わらず速さだけが変わる。
     pub(crate) fn combat_uniform(&self) -> bool {
-        self.catalog.uniform_types()
-            && !self.modifiers.affects(ModifierKind::UnitAttack)
-            && !self.modifiers.affects(ModifierKind::UnitDefense)
+        self.catalog.uniform_types() && !self.combat_modifiers_in_effect()
+    }
+
+    /// 攻撃・防御の修正値が、いまどこかの陣営に寄与しうるか ([`World::combat_uniform`])。
+    fn combat_modifiers_in_effect(&self) -> bool {
+        let mods = &*self.modifiers;
+        [ModifierKind::UnitAttack, ModifierKind::UnitDefense]
+            .into_iter()
+            .flat_map(|k| mods.by_kind[k.index()].iter().copied())
+            .any(|m| {
+                !mods.static_sources[usize::from(m)].is_empty()
+                    || self.active_modifiers.keys().any(|&(_, a)| a == m)
+            })
     }
 
     /// 部隊の攻撃の倍率 (種類の `attack` に所有者の `unit_attack` を合成)。

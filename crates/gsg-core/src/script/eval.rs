@@ -477,6 +477,20 @@ impl Evaluator<'_> {
                     .filter(|p| p.kind == ProvinceKind::Land && p.controller == Some(r))
                     .count() as i64)
             }
+            Builtin::RealmFreeLandCount => {
+                let r = realm(owner)?;
+                let busy: std::collections::BTreeSet<_> = w.battles().iter().map(|b| b.province).collect();
+                fx(w
+                    .provinces
+                    .iter()
+                    .filter(|p| {
+                        p.id.0 != 0
+                            && p.kind == ProvinceKind::Land
+                            && p.controller == Some(r)
+                            && !busy.contains(&p.id)
+                    })
+                    .count() as i64)
+            }
             Builtin::RealmSideLandCount => {
                 let side = w.top_realm(realm(owner)?);
                 let tops = w.top_realm_table();

@@ -60,6 +60,14 @@
 //!    行き先が決まらないユニットはその場に留まる (無効になった経路で移動中なら `StopUnit`)。兵力が上限の半分未満のユニット (`recovery_per_day > 0` のとき)
 //!    は、自陣営の土地にいれば行き先を割り当てずにその場で回復を待つ (移動中なら止める)。
 //!
+//! # 州タグの重み (M5a Step 3)
+//! プロファイルの `province_tags` ([`crate::ai_profile`] の「州タグの重み」) に書いたタグを持つ州では、
+//! 3. の目標の段階を上げる: 敵の支配する州への目標 (攻撃・攻撃戦闘への増援・空き地の占領) は `attack`、
+//! 自陣営の支配する州の目標 (防衛戦闘・脅威への守り・駐屯) は `defend` だけ段階から引く (0 で止まる)。
+//! 前線 (平時は国境) のその州の守り・駐屯の必要兵力は、少なくとも `兵力上限 × garrison` にする。
+//! どのタグが首都かは Rust に書かない (タグと重みはシナリオのデータ)。重みを書かないシナリオの判断は
+//! M5a Step 1 と同じ。`--dump-ai` では [`AiUnitsTrace::tagged`] に、重みで変えた目標を出す。
+//!
 //! # 目標が無効になる条件 ([`unit_needs_orders`])
 //! 止まっている (移動の取り消し・停止・`UnitMoveBlocked`・退却・到着を含む) / 行き先に入れない /
 //! 攻撃の行き先が自陣営の支配になった / 向かっていた戦闘が終わり、行き先がもう敵地でない。
@@ -81,7 +89,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use serde::{Deserialize, Serialize};
 
 use crate::adjacency::AdjacencyGraph;
-use crate::ai_profile::AiProfile;
+use crate::ai_profile::{AiProfile, AiTagWeight};
 use crate::catalog::UnitTypeId;
 use crate::combat::required_attack_strength_with;
 use crate::command::SimCommand;
@@ -180,6 +188,24 @@ pub struct AiUnitsTrace {
     pub assigned: usize,
     pub moves: usize,
     pub stops: usize,
+    /// M5a Step 3: 州タグの重みで段階か必要兵力を変えた目標 (重みが無ければ空で、出力にも出ない)。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tagged: Vec<AiTagTargetTrace>,
+}
+
+/// M5a Step 3: 州タグの重みを反映した目標 1 つ (`--dump-ai`)。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AiTagTargetTrace {
+    pub province: u16,
+    /// 重みを書いたタグのうち、この州が持つもの (名前昇順)。
+    pub tags: Vec<String>,
+    /// 目標の種類 (`defend_battle` / `defend_threat` / `garrison` / `attack_battle` / `capture_empty` / `attack`)。
+    pub kind: &'static str,
+    /// 重みを反映する前の段階。
+    pub base_tier: u64,
+    pub tier: u64,
+    /// 重みを反映した必要兵力。
+    pub demand: Fixed,
 }
 
 /// 1 日の AI の評価で共有する集計。AI のコマンドでは変わらない内容 (支配・陣営・隣接) と、
@@ -527,6 +553,10 @@ struct Ctx<'a> {
     profile: &'a AiProfile,
     /// M4d: 自陣営のユニット (部隊の種類が複数あるときだけ。必要兵力の平均倍率に使う)。
     own_units: Vec<UnitId>,
+    /// M5a Step 3: 州タグの添字 → 重み (添字昇順。プロファイルに重みが無ければ空)。
+    tag_weights: Vec<(u16, AiTagWeight)>,
+    /// `--dump-ai` の記録中か (記録しない日は重みの記録を作らない)。
+    tracing: bool,
 }
 
 /// 判断の時点の戦闘の参加状況 (`World` の線形探索を避ける索引)。AI のコマンドで戦闘が変わるのは
@@ -575,6 +605,73 @@ fn has_front(day: &AiDay, realm: RealmId, enemies: &[RealmId]) -> bool {
 }
 
 impl Ctx<'_> {
+    /// M5a Step 3: 州 `p` のタグの重みの合計 (`attack` / `defend` は和、`garrison` は最大)。重みのある
+    /// タグを持たなければ `None`。
+    fn tag_weight(&self, p: ProvinceId) -> Option<AiTagWeight> {
+        if self.tag_weights.is_empty() {
+            return None;
+        }
+        let mut acc: Option<AiTagWeight> = None;
+        for t in self.world.province_tags.get(usize::from(p.0)).into_iter().flatten() {
+            if let Ok(i) = self.tag_weights.binary_search_by_key(t, |x| x.0) {
+                let w = self.tag_weights[i].1;
+                let a = acc.get_or_insert_with(AiTagWeight::default);
+                a.attack += w.attack;
+                a.defend += w.defend;
+                a.garrison = a.garrison.max(w.garrison);
+            }
+        }
+        acc
+    }
+
+    /// M5a Step 3: 目標 `p` に州タグの重みを反映して `targets` に足す。`offensive` は敵の支配する州への
+    /// 目標、`front` は前線 (平時は国境) の守り・駐屯 (必要兵力の下限 `garrison` が効く)。
+    #[allow(clippy::too_many_arguments)]
+    fn add_tagged_target(
+        &self,
+        targets: &mut BTreeMap<ProvinceId, (u64, Fixed)>,
+        trace: &mut AiUnitsTrace,
+        p: ProvinceId,
+        kind: &'static str,
+        base_tier: u64,
+        demand: Fixed,
+        offensive: bool,
+        front: bool,
+    ) {
+        let Some(w) = self.tag_weight(p) else {
+            add_target(targets, p, base_tier, demand);
+            return;
+        };
+        let tier = base_tier.saturating_sub(if offensive { w.attack } else { w.defend });
+        let weighted = if front && !offensive && w.garrison > Fixed::ZERO {
+            let max_strength = self.world.catalog.unit_types[0].max_strength;
+            demand.max(max_strength * w.garrison)
+        } else {
+            demand
+        };
+        add_target(targets, p, tier, weighted);
+        if self.tracing && weighted > Fixed::ZERO && (tier != base_tier || weighted != demand) {
+            let demand = weighted;
+            let world = self.world;
+            let tags = world
+                .province_tags
+                .get(usize::from(p.0))
+                .into_iter()
+                .flatten()
+                .filter(|t| self.tag_weights.binary_search_by_key(*t, |x| x.0).is_ok())
+                .map(|&t| world.tag_names[usize::from(t)].clone())
+                .collect();
+            trace.tagged.push(AiTagTargetTrace {
+                province: p.0,
+                tags,
+                kind,
+                base_tier,
+                tier,
+                demand,
+            });
+        }
+    }
+
     fn is_enemy(&self, side: RealmId) -> bool {
         self.enemies.binary_search(&side).is_ok()
     }
@@ -675,6 +772,18 @@ pub(crate) fn decide_with(
         } else {
             day.side_units(world, realm).map(|u| u.id).collect()
         },
+        tag_weights: profile
+            .tag_weights
+            .iter()
+            .filter_map(|(tag, &w)| {
+                world
+                    .tag_names
+                    .binary_search(tag)
+                    .ok()
+                    .map(|i| (i as u16, w))
+            })
+            .collect(),
+        tracing: trace.is_some(),
     };
     let enemy = ctx.enemy_strengths();
     let recruit_type = choose_recruit_type(world, realm, &profile);
@@ -998,7 +1107,8 @@ fn assign_targets(
     for b in world.battles() {
         let s = day.side_of(b.province);
         if s == side {
-            add_target(&mut raw, b.province, tiers.defend_battle, strength_of(&b.attackers));
+            let need = strength_of(&b.attackers);
+            ctx.add_tagged_target(&mut raw, trace, b.province, "defend_battle", tiers.defend_battle, need, false, false);
         } else if ctx.is_enemy(s)
             && b
                 .attackers
@@ -1007,7 +1117,7 @@ fn assign_targets(
         {
             let bonus = world.attack_bonus(b.province, &ctx.own_units, &b.defenders);
             let need = required_attack_strength_with(strength_of(&b.defenders), bonus) * attack_ratio;
-            add_target(&mut raw, b.province, tiers.attack_battle, need);
+            ctx.add_tagged_target(&mut raw, trace, b.province, "attack_battle", tiers.attack_battle, need, true, false);
         }
     }
     let total: Fixed = day.side_strength(world, side);
@@ -1023,29 +1133,25 @@ fn assign_targets(
         }
     }
     // M4d: 地形と部隊の種類を含めた実効の防御補正 (種類が 1 つで地形が無ければ `rules.defender_bonus`)。
-    let bonus_at: BTreeMap<ProvinceId, Fixed> = attack_candidates
+    // 一般の形では候補の州にいる敵ユニットを ID 昇順に集める (全ユニットを 1 回だけ走査する)。
+    let mut defenders_at: BTreeMap<ProvinceId, Vec<UnitId>> = BTreeMap::new();
+    if !world.combat_uniform() {
+        for u in world.units() {
+            if attack_candidates.contains(&u.location) && ctx.is_enemy(day.top(u.owner)) {
+                defenders_at.entry(u.location).or_default().push(u.id);
+            }
+        }
+    }
+    // 候補ごとの攻撃の必要兵力 (`必要兵力(防御側の兵力) × 攻撃比`)。何度も引くので先に 1 回ずつ求める。
+    let need_at: BTreeMap<ProvinceId, Fixed> = attack_candidates
         .iter()
         .map(|&a| {
-            let defenders: Vec<UnitId> = if world.combat_uniform() {
-                Vec::new()
-            } else {
-                world
-                    .units_at(a)
-                    .filter(|u| ctx.is_enemy(day.top(u.owner)))
-                    .map(|u| u.id)
-                    .collect()
-            };
-            (a, world.attack_bonus(a, &ctx.own_units, &defenders))
+            let defenders = defenders_at.get(&a).map_or(&[][..], Vec::as_slice);
+            let bonus = world.attack_bonus(a, &ctx.own_units, defenders);
+            (a, required_attack_strength_with(defense_at(a), bonus) * attack_ratio)
         })
         .collect();
-    let attack_need = |a: ProvinceId, defense: Fixed| {
-        let bonus = bonus_at
-            .get(&a)
-            .copied()
-            .unwrap_or_else(|| world.province_defender_bonus(a));
-        required_attack_strength_with(defense, bonus) * attack_ratio
-    };
-    let winnable = |a: ProvinceId| attack_need(a, defense_at(a)) <= total;
+    let winnable = |a: ProvinceId| need_at.get(&a).is_some_and(|&n| n <= total);
     for &p in ctx.own_provinces() {
         let mut war_front = false;
         let mut foreign_border = false;
@@ -1066,12 +1172,13 @@ fn assign_targets(
         }
         if war_front {
             if threat > Fixed::ZERO {
-                add_target(&mut raw, p, tiers.defend_threat, threat);
+                ctx.add_tagged_target(&mut raw, trace, p, "defend_threat", tiers.defend_threat, threat, false, true);
             } else {
-                add_target(&mut raw, p, tiers.garrison, max_strength.div_int(2));
+                let need = max_strength.div_int(2);
+                ctx.add_tagged_target(&mut raw, trace, p, "garrison", tiers.garrison, need, false, true);
             }
         } else if !ctx.has_front && foreign_border {
-            add_target(&mut raw, p, tiers.garrison, max_strength);
+            ctx.add_tagged_target(&mut raw, trace, p, "garrison", tiers.garrison, max_strength, false, true);
         }
     }
     for &a in &attack_candidates {
@@ -1080,9 +1187,10 @@ fn assign_targets(
         }
         let defense = defense_at(a);
         if defense <= Fixed::ZERO {
-            add_target(&mut raw, a, tiers.capture_empty, Fixed::ONE);
+            ctx.add_tagged_target(&mut raw, trace, a, "capture_empty", tiers.capture_empty, Fixed::ONE, true, false);
         } else if winnable(a) {
-            add_target(&mut raw, a, tiers.attack, attack_need(a, defense));
+            let need = need_at[&a];
+            ctx.add_tagged_target(&mut raw, trace, a, "attack", tiers.attack, need, true, false);
             attack_targets.insert(a);
         }
     }

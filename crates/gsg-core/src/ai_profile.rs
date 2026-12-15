@@ -22,6 +22,25 @@
 //! Realm にも効く。プロファイルを使うのは、その日に判断する最上位の Realm に書かれたものだけ
 //! (属国の `ai_profile` は、独立したときに効く)。
 //! プロファイルは静的データで、定義と割り当ては指定があるときだけ `data_hash` の対象。
+//!
+//! # 州タグの重み (M5a Step 3)
+//! `province_tags` に州タグ (`provinces.json` の `tags`) ごとの重みを書くと、AI はそのタグの州を
+//! 守る・取る目標を優先する。タグの意味 (首都など) は Rust に持たず、重みもデータで決める。
+//!
+//! ```json
+//! "default": { "province_tags": {
+//!   "capital":    { "attack": 1, "defend": 1, "garrison": "1.0" },
+//!   "metropolis": { "attack": 1 } } }
+//! ```
+//!
+//! - `attack` (0..=16): 敵の支配するそのタグの州への目標 (攻撃・攻撃戦闘への増援・空き地の占領) の
+//!   優先度の段階をこの数だけ上げる (段階から引く。0 で止まる)。
+//! - `defend` (0..=16): 自陣営の支配するそのタグの州の目標 (防衛戦闘・脅威への守り・駐屯) の段階を上げる。
+//! - `garrison` (0..=10): 前線 (平時は国境) にあるそのタグの州の駐屯に、兵力上限のこの倍を求める
+//!   (通常の駐屯の値より大きいときだけ)。
+//!
+//! 州が複数のタグを持つときは `attack` / `defend` を足し、`garrison` は大きい方を使う。
+//! `default` と Realm のプロファイルはタグごと・項目ごとに重ねる。タグの重みを書かないシナリオの判断は変わらない。
 
 use std::collections::BTreeMap;
 
@@ -97,6 +116,29 @@ impl AiPrioritiesDef {
     }
 }
 
+/// M5a Step 3: `province_tags.<tag>` の生表現 (モジュール説明の「州タグの重み」)。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AiTagWeightDef {
+    pub attack: Option<u32>,
+    pub defend: Option<u32>,
+    pub garrison: Option<Fixed>,
+}
+
+/// 解決済みの州タグの重み。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct AiTagWeight {
+    /// 敵の支配するそのタグの州への目標の段階を上げる数。
+    pub attack: u64,
+    /// 自陣営の支配するそのタグの州の目標の段階を上げる数。
+    pub defend: u64,
+    /// 前線のそのタグの州の駐屯に求める兵力 (兵力上限の倍率。0 = 通常どおり)。
+    pub garrison: Fixed,
+}
+
+/// `province_tags.<tag>.garrison` の上限。
+pub const MAX_AI_TAG_GARRISON: i64 = 10;
+
 /// `ai_profiles.<name>` の生表現。すべて任意で、省略は `rules.ai_*` か既定値。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -117,6 +159,9 @@ pub struct AiProfileDef {
     pub assign_rounds: Option<u32>,
     /// 目標の優先度の段階 (各 0..=16)。
     pub priorities: AiPrioritiesDef,
+    /// M5a Step 3: 州タグ → 重み (書かなければ出力にも出ない)。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub province_tags: BTreeMap<String, AiTagWeightDef>,
 }
 
 /// すべての Realm の土台になるプロファイルの名前。
@@ -135,6 +180,9 @@ pub struct AiProfile {
     pub max_strength_per_front: i64,
     pub assign_rounds: usize,
     pub priorities: AiPriorities,
+    /// M5a Step 3: 州タグ → 重み (タグ名昇順。空なら州タグを見ない)。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tag_weights: BTreeMap<String, AiTagWeight>,
 }
 
 impl AiProfile {
@@ -150,6 +198,7 @@ impl AiProfile {
             max_strength_per_front: i64::from(DEFAULT_AI_MAX_STRENGTH_PER_FRONT),
             assign_rounds: DEFAULT_AI_ASSIGN_ROUNDS as usize,
             priorities: AiPriorities::default(),
+            tag_weights: BTreeMap::new(),
         }
     }
 
@@ -204,6 +253,18 @@ impl AiProfile {
         for (slot, value) in slots {
             if let Some(v) = value {
                 *slot = u64::from(v);
+            }
+        }
+        for (tag, w) in &def.province_tags {
+            let slot = p.tag_weights.entry(tag.clone()).or_default();
+            if let Some(v) = w.attack {
+                slot.attack = u64::from(v);
+            }
+            if let Some(v) = w.defend {
+                slot.defend = u64::from(v);
+            }
+            if let Some(v) = w.garrison {
+                slot.garrison = v;
             }
         }
     }
@@ -274,6 +335,47 @@ pub(crate) fn validate_profiles(profiles: &BTreeMap<String, AiProfileDef>) -> Re
                 }
             }
         }
+        for (tag, w) in &def.province_tags {
+            if !crate::catalog::is_valid_id(tag) {
+                return Err(invalid(name, format!("province_tags.{tag}: タグ名が不正です / invalid tag")));
+            }
+            for (key, value) in [("attack", w.attack), ("defend", w.defend)] {
+                if let Some(v) = value {
+                    if v > MAX_AI_PRIORITY {
+                        return Err(invalid(
+                            name,
+                            format!("province_tags.{tag}.{key} {v} は 0..={MAX_AI_PRIORITY} / out of range"),
+                        ));
+                    }
+                }
+            }
+            if let Some(v) = w.garrison {
+                if v < Fixed::ZERO || v > Fixed::from_int(MAX_AI_TAG_GARRISON) {
+                    return Err(invalid(
+                        name,
+                        format!("province_tags.{tag}.garrison {v} は 0..={MAX_AI_TAG_GARRISON} / out of range"),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// M5a Step 3: `province_tags` のタグが `provinces.json` のどこかの州にあるか (ロードの州タグの後)。
+pub(crate) fn check_profile_tags(
+    profiles: &BTreeMap<String, AiProfileDef>,
+    tag_names: &[String],
+) -> Result<(), LoadError> {
+    for (name, def) in profiles {
+        for tag in def.province_tags.keys() {
+            if !tag_names.iter().any(|t| t == tag) {
+                return Err(invalid(
+                    name,
+                    format!("province_tags.{tag}: タグ `{tag}` を持つ州が provinces.json にありません / unknown province tag"),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -312,6 +414,25 @@ pub(crate) fn canonical_bytes(profiles: &BTreeMap<String, AiProfileDef>) -> Vec<
             if let Some(v) = value {
                 put_str(&mut out, key);
                 out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        // M5a Step 3: 書かれたときだけ足す (既存のシナリオの data_hash を変えない)。
+        if !def.province_tags.is_empty() {
+            put_str(&mut out, "province_tags");
+            out.extend_from_slice(&(def.province_tags.len() as u64).to_le_bytes());
+            for (tag, w) in &def.province_tags {
+                put_str(&mut out, tag);
+                for (key, value) in [("attack", w.attack), ("defend", w.defend)] {
+                    if let Some(v) = value {
+                        put_str(&mut out, key);
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                if let Some(v) = w.garrison {
+                    put_str(&mut out, "garrison");
+                    out.extend_from_slice(&v.raw().to_le_bytes());
+                }
+                out.push(0xfe);
             }
         }
         out.push(0xff);

@@ -608,3 +608,48 @@ fn eliminated_or_unknown_realm_gets_no_contributions() {
     assert_eq!(w.modified_value(RealmId(0), t, Fixed::ONE), Fixed::ONE);
     assert_eq!(w.modified_value(CCC, t, Fixed::ONE), Fixed::ONE, "CCC はタグ州を持たない");
 }
+
+// ---- M5a Step 3 ----
+
+#[test]
+fn tag_and_modifier_names_survive_a_variables_file() {
+    // `variables.json` があっても `province.tag.<tag>` と `realm.has_modifier.<id>` を式から引ける
+    // (変数の読み込みで名前の表を作り直したときに消えていた)。
+    let d = dir(SCENARIO, Some(MODIFIERS), Some(CAPITAL_EVENTS));
+    std::fs::write(
+        d.join("data/variables.json"),
+        r#"{ "variables": [ { "name": "realm.morale", "type": "fixed", "access": "readwrite", "default": 1 } ] }"#,
+    )
+    .unwrap();
+    let w = World::load_from_dir(d).unwrap_or_else(|e| panic!("{e}"));
+    let eval = |src: &str, b| w.eval_expr(src, b).unwrap();
+    assert_eq!(
+        eval("province.tag.capital", crate::script::Bindings { province: Some(p(1)), ..Default::default() }),
+        crate::script::Value::Bool(true)
+    );
+    assert_eq!(
+        eval("realm.has_modifier.capital_lost", crate::script::Bindings::realm(BBB)),
+        crate::script::Value::Bool(false)
+    );
+}
+
+#[test]
+fn free_land_count_excludes_provinces_with_battles() {
+    let mut w = load(None, None);
+    let free = |w: &World, r| w.eval_expr("realm.free_land_count", crate::script::Bindings::realm(r)).unwrap();
+    assert_eq!(free(&w, BBB), crate::script::Value::Fixed(Fixed::from_int(3)));
+    // AAA が BBB の P4 を攻めて戦闘が起きると、BBB の P4 は数えない。
+    war(&mut w, AAA, BBB);
+    spawn(&mut w, BBB, 4);
+    let a = spawn(&mut w, AAA, 3);
+    mv(&mut w, a, 4).unwrap();
+    for _ in 0..DAY {
+        w.step();
+        if !w.battles().is_empty() {
+            break;
+        }
+    }
+    assert!(!w.battles().is_empty());
+    assert_eq!(free(&w, BBB), crate::script::Value::Fixed(Fixed::from_int(2)));
+    assert_eq!(free(&w, AAA), crate::script::Value::Fixed(Fixed::from_int(3)));
+}

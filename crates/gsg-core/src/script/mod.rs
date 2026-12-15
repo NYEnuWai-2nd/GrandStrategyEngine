@@ -299,6 +299,9 @@ pub(crate) enum Builtin {
     ProvinceHasTag(u16),
     /// M5a: `realm.has_modifier.<id>` (修正値の番号)。
     RealmHasModifier(u16),
+    /// M5a Step 3: `realm.free_land_count` (支配している陸地のうち戦闘の無いものの数。`spawn_units` が
+    /// 部隊を置けるのは 1 以上のとき)。
+    RealmFreeLandCount,
 }
 
 /// 組み込みのフィールドの表 (スコープ・名前・型・中身)。ここが組み込み状態の唯一の登録先。
@@ -333,6 +336,7 @@ pub(crate) const BUILTINS: &[(ScopeKind, &str, ValueType, Builtin)] = &[
     (ScopeKind::Unit, "max_strength", ValueType::Fixed, Builtin::UnitMaxStrength),
     (ScopeKind::Unit, "speed", ValueType::Fixed, Builtin::UnitSpeed),
     (ScopeKind::Province, "defender_bonus", ValueType::Fixed, Builtin::ProvinceDefenderBonus),
+    (ScopeKind::Realm, "free_land_count", ValueType::Fixed, Builtin::RealmFreeLandCount),
 ];
 
 /// 予約済みの名前空間の先頭 (カスタム変数・式の名前に使えない)。

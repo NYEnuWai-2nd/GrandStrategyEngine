@@ -770,6 +770,7 @@ pub fn load_from_dir_with_warnings(
     world.scenario = scenario;
     check_realm_stockpiles(&world)?;
     check_realm_ai_profiles(&world)?;
+    crate::ai_profile::check_profile_tags(&world.scenario.ai_profiles, &world.tag_names)?;
     world.init_stockpiles();
     world.init_ai();
     load_units(&mut world, dir)?;

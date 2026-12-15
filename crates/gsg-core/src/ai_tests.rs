@@ -1190,3 +1190,162 @@ fn default_profile_is_the_base_for_every_realm() {
     assert_eq!((b.attack_margin, b.assign_rounds), (Fixed::from_milli(1300), 2));
     assert_eq!(b.name.as_deref(), Some("bold"));
 }
+
+// ---- M5a Step 3: 州タグの重み ----
+
+/// 帯状マップの P6・P7 にタグ `hq` を付け、`ai_profiles` を足したもの。
+fn strip_tagged(profiles: &str) -> Result<World, LoadError> {
+    let scenario = format!(r#"{{ "rules": {{ "unit_speed": 500 }}, "ai_profiles": {{ {profiles} }} }}"#);
+    let dir = write_strip(Some(&scenario), None);
+    let provinces = r#"{"sea_rgb":[0,0,255],"provinces":[
+        {"id":1,"name":"P1","rgb":[1,1,1],"state_id":1},
+        {"id":2,"name":"P2","rgb":[2,2,2],"state_id":1},
+        {"id":3,"name":"P3","rgb":[3,3,3],"state_id":1},
+        {"id":4,"name":"P4","rgb":[4,4,4],"state_id":2},
+        {"id":5,"name":"P5","rgb":[5,5,5],"state_id":2},
+        {"id":6,"name":"P6","rgb":[6,6,6],"state_id":2,"tags":["hq"]},
+        {"id":7,"name":"P7","rgb":[7,7,7],"state_id":3,"tags":["hq"]},
+        {"id":8,"name":"P8","rgb":[8,8,8],"state_id":4},
+        {"id":9,"name":"Sea","rgb":[9,9,9],"kind":"sea"},
+        {"id":10,"name":"Alps","rgb":[10,10,10],"kind":"impassable","state_id":2}]}"#;
+    std::fs::write(dir.join("data/provinces.json"), provinces).unwrap();
+    World::load_from_dir(dir)
+}
+
+#[test]
+fn tag_weights_raise_the_priority_of_attacking_tagged_provinces() {
+    // BBB (P4..P6) の部隊は P5。AAA の P3 と CCC の P7 はどちらも空き地で、距離も段階も同じなら ID の小さい P3。
+    let setup = |profiles: &str| {
+        let mut w = strip_tagged(profiles).unwrap();
+        let u = spawn(&mut w, BBB, 5);
+        war(&mut w, BBB, AAA);
+        war(&mut w, BBB, CCC);
+        (w, u)
+    };
+    let (w, u) = setup("");
+    assert_eq!(decide_daily(&w, BBB), vec![SimCommand::MoveUnit { unit: u, to: p(3) }]);
+    // `hq` の州を取る目標の段階を 1 上げると、CCC の P7 (hq) を先に取りに行く。
+    let (w, u) = setup(r#""default": { "province_tags": { "hq": { "attack": 1 } } }"#);
+    assert_eq!(w.ai_profile(BBB).tag_weights["hq"].attack, 1);
+    assert_eq!(decide_daily(&w, BBB), vec![SimCommand::MoveUnit { unit: u, to: p(7) }]);
+    // `defend` は自陣営の P6 (hq) の駐屯を上げる (段階 4 → 1。P3 の占領 (段階 1・距離 2) より近い)。
+    let (w, u) = setup(r#""default": { "province_tags": { "hq": { "defend": 3 } } }"#);
+    assert_eq!(decide_daily(&w, BBB), vec![SimCommand::MoveUnit { unit: u, to: p(6) }]);
+}
+
+#[test]
+fn tag_weights_raise_the_priority_and_garrison_of_defending_tagged_provinces() {
+    // BBB の部隊は P5。AAA の大軍が P3、CCC の大軍が P7 にいて、P4 と P6 がどちらも脅かされている
+    // (勝算が無いので攻撃せず守る)。重みが無ければ ID の小さい P4 を守る。
+    let setup = |profiles: &str| {
+        let mut w = strip_tagged(profiles).unwrap();
+        let u = spawn(&mut w, BBB, 5);
+        for _ in 0..3 {
+            spawn(&mut w, AAA, 3);
+            spawn(&mut w, CCC, 7);
+        }
+        war(&mut w, BBB, AAA);
+        war(&mut w, BBB, CCC);
+        (w, u)
+    };
+    let (w, u) = setup("");
+    assert_eq!(decide_daily(&w, BBB), vec![SimCommand::MoveUnit { unit: u, to: p(4) }]);
+    let (w, u) = setup(r#""default": { "province_tags": { "hq": { "defend": 1 } } }"#);
+    assert_eq!(decide_daily(&w, BBB), vec![SimCommand::MoveUnit { unit: u, to: p(6) }]);
+    // `attack` だけでは守りの目標は変わらない。
+    let (w, u) = setup(r#""default": { "province_tags": { "hq": { "attack": 2 } } }"#);
+    assert_eq!(decide_daily(&w, BBB), vec![SimCommand::MoveUnit { unit: u, to: p(4) }]);
+
+    // 平時の国境の駐屯: 重みが無ければ P4・P6 に兵力上限 1 つずつで、3 部隊目は留まる。P6 (hq) に兵力上限の
+    // 2 倍を求めると、3 部隊目も P6 へ行く。
+    let rally = |profiles: &str| {
+        let mut w = strip_tagged(profiles).unwrap();
+        let units = [spawn(&mut w, BBB, 5), spawn(&mut w, BBB, 5), spawn(&mut w, BBB, 5)];
+        (decide_daily(&w, BBB), units)
+    };
+    let (cmds, [a, b, c]) = rally(r#""default": { "province_tags": { "hq": { "garrison": 2 } } }"#);
+    assert_eq!(
+        cmds,
+        vec![
+            SimCommand::MoveUnit { unit: a, to: p(4) },
+            SimCommand::MoveUnit { unit: b, to: p(6) },
+            SimCommand::MoveUnit { unit: c, to: p(6) },
+        ]
+    );
+    let (cmds, [a, b, _]) = rally("");
+    assert_eq!(
+        cmds,
+        vec![SimCommand::MoveUnit { unit: a, to: p(4) }, SimCommand::MoveUnit { unit: b, to: p(6) }]
+    );
+}
+
+#[test]
+fn tag_weights_are_validated_hashed_only_when_present_and_traced() {
+    // タグの重みを書かないプロファイルはハッシュも判断も変えない。
+    let plain = strip_tagged(r#""default": {}"#).unwrap();
+    let empty = strip_tagged(r#""default": { "province_tags": {} }"#).unwrap();
+    assert_eq!(plain.data_hash(), empty.data_hash());
+    let weighted = strip_tagged(r#""default": { "province_tags": { "hq": { "attack": 1 } } }"#).unwrap();
+    assert_ne!(weighted.data_hash(), plain.data_hash());
+    let other = strip_tagged(r#""default": { "province_tags": { "hq": { "attack": 2 } } }"#).unwrap();
+    assert_ne!(weighted.data_hash(), other.data_hash());
+    assert_eq!(weighted.state_hash(), plain.state_hash());
+
+    // default と割り当てたプロファイルはタグごと・項目ごとに重なる。
+    let profiles = r#""default": { "province_tags": { "hq": { "attack": 1, "garrison": "1.5" } } },
+        "bold": { "province_tags": { "hq": { "attack": 3 } } }"#;
+    let w = {
+        let scenario = format!(r#"{{ "rules": {{ "unit_speed": 500 }}, "ai_profiles": {{ {profiles} }} }}"#);
+        let dir = write_strip(Some(&scenario), None);
+        let text = std::fs::read_to_string(dir.join("data/provinces.json")).unwrap();
+        let text = text.replace(r#""state_id":3}"#, r#""state_id":3,"tags":["hq"]}"#);
+        std::fs::write(dir.join("data/provinces.json"), text).unwrap();
+        let realms = std::fs::read_to_string(dir.join("data/realms.json")).unwrap();
+        let realms = realms.replace(r#""name":"Beta","#, r#""name":"Beta","ai_profile":"bold","#);
+        std::fs::write(dir.join("data/realms.json"), realms).unwrap();
+        World::load_from_dir(dir).unwrap()
+    };
+    let hq = |r: RealmId| w.ai_profile(r).tag_weights["hq"];
+    assert_eq!((hq(AAA).attack, hq(AAA).garrison), (1, Fixed::from_milli(1500)));
+    assert_eq!((hq(BBB).attack, hq(BBB).defend, hq(BBB).garrison), (3, 0, Fixed::from_milli(1500)));
+
+    // 誤り: 範囲外、未知の項目、州に無いタグ。
+    for (body, needle) in [
+        (r#""x": { "province_tags": { "hq": { "attack": 17 } } }"#, "province_tags.hq.attack"),
+        (r#""x": { "province_tags": { "hq": { "defend": 99 } } }"#, "province_tags.hq.defend"),
+        (r#""x": { "province_tags": { "hq": { "garrison": -1 } } }"#, "province_tags.hq.garrison"),
+        (r#""x": { "province_tags": { "hq": { "garrison": 11 } } }"#, "province_tags.hq.garrison"),
+        (r#""x": { "province_tags": { "capital": { "attack": 1 } } }"#, "province_tags.capital"),
+        (r#""x": { "province_tags": { "Bad Tag": {} } }"#, "province_tags.Bad Tag"),
+    ] {
+        let err = strip_tagged(body).unwrap_err();
+        assert!(
+            matches!(&err, LoadError::InvalidAiProfile { reason, .. } if reason.contains(needle)),
+            "{body}: {err}"
+        );
+    }
+    assert!(strip_tagged(r#""x": { "province_tags": { "hq": { "atack": 1 } } }"#).is_err());
+
+    // `--dump-ai`: 重みで変えた目標だけを `tagged` に出す (重みが無ければ出力にも出ない)。
+    let run = |profiles: &str| {
+        let mut w = strip_tagged(profiles).unwrap();
+        spawn(&mut w, BBB, 5);
+        war(&mut w, BBB, AAA);
+        war(&mut w, BBB, CCC);
+        set_ai(&mut w, BBB, true);
+        w.set_ai_trace(true);
+        steps(&mut w, DAY);
+        w.take_ai_trace()
+    };
+    let trace = run(r#""default": { "province_tags": { "hq": { "attack": 1 } } }"#);
+    let entry = trace.iter().find(|e| e.realm == "BBB").unwrap();
+    let t = &entry.units.tagged;
+    assert_eq!(t.len(), 1, "{t:?}");
+    assert_eq!((t[0].province, t[0].kind, t[0].base_tier, t[0].tier), (7, "capture_empty", 1, 0));
+    assert_eq!(t[0].tags, ["hq"]);
+    let json = serde_json::to_string(entry).unwrap();
+    assert!(json.contains(r#""tagged":[{"province":7"#), "{json}");
+    let plain = run("");
+    let json = serde_json::to_string(plain.iter().find(|e| e.realm == "BBB").unwrap()).unwrap();
+    assert!(!json.contains("tagged"), "{json}");
+}

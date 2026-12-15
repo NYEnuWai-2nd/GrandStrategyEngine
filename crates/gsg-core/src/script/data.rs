@@ -291,6 +291,9 @@ pub(crate) fn install(world: &mut World, file: VariablesFile) -> Result<(), Vec<
             max_steps: file.max_steps.unwrap_or(super::DEFAULT_MAX_STEPS),
         },
         resource_ids: world.script.resource_ids.clone(),
+        // M5a: ローダーが先に写した州タグ・修正値の名前も引き継ぐ (`province.tag.<tag>` / `realm.has_modifier.<id>`)。
+        tag_ids: world.script.tag_ids.clone(),
+        modifier_ids: world.script.modifier_ids.clone(),
         ..Script::default()
     };
     if script.limits.max_steps == 0 {
