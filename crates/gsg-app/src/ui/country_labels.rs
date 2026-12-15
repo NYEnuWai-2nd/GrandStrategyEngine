@@ -8,13 +8,13 @@
 //! - **背骨**: 塊の主軸 (2 次モーメント) を横切る帯ごとに陸の幅と中点を測り、幅の 2 乗で重みを付けた 2 次曲線で
 //!   なぞる。曲がりは弦の 12% (サジッタ) まで。海峡の短い切れ目は背骨の途中としてつなぐ。
 //! - **向き**: 横書きは背骨の接線に沿って 1 字ずつ回す (±70° まで)。漢字・かなの国名は縦書き (上から下) も試す
-//!   (軸が垂直から 35° 以内なら主軸に沿って、そうでなければ真下へ)。良さが 1.25 倍を超えて勝つときだけ縦書き。
+//!   (軸が垂直から 35° 以内なら主軸に沿って、そうでなければ真下へ)。良さが 1.6 倍を超えて勝つときだけ縦書き。
 //! - **大きさと字間**: 文字の高さは陸の幅の 72% まで、長さは背骨の 95% まで。字間を広げて背骨の 8 割を埋める
-//!   (HoI4 の広い字間)。置ける最大の大きさを探し、その大きさと 2 段下までの全候補から「良さ」が最大のものを選ぶ。
+//!   (HoI4 の広い字間)。背骨ごとに置ける最大の大きさを探し、その大きさと 2 段下までの全候補から「良さ」が最大のものを選ぶ。
 //!   良さ = 大きさ × (1 − マーカーに隠れる割合)² × 海に出た字・陸の外の隅・中心からのずれ・傾きの減点。
 //! - **置ける条件**: 字の中心は自国の陸 (半分以上の字) か、いちばん近い陸が自国の海。他国の陸には字も四隅
 //!   (字の 42%) もかけない。先に置いた国名には重ならない (回した箱で判定)。部隊のカウンターと要所のマーカーは
-//!   国名の上に描くので、字 1 つの 55% までは重なってよい。小さな国から先に置く。
+//!   国名の上に描くので、字 1 つの 45% までは重なってよい。小さな国から先に置く。
 //! - **入りきらないとき**: 最小の大きさ (12 px) でも背骨より長い国名だけ、両端が自国の海へはみ出してよい。
 //!   それでも置けない国名は出さない (海の上には置かない)。近づくと陸に出る。
 //! - **安定**: 配置は地図上の座標で持ち、パンしても動かない。拡大率は 1.12 倍刻みの段で計算し直す。部隊が動いて
@@ -49,9 +49,9 @@ const VERTICAL_WITHIN_DEG: f64 = 35.0;
 /// 背骨の曲がりの上限 (サジッタ / 弦)。
 const MAX_SAGITTA: f64 = 0.12;
 /// 字 1 つがマーカー (部隊・要所) に隠れてよい割合の上限。マーカーは国名の上に描く。
-const MAX_COVER: f32 = 0.55;
+const MAX_COVER: f32 = 0.45;
 /// 縦書きは、横書きより良さがこの倍率を超えるときだけ選ぶ。
-const VERTICAL_HANDICAP: f64 = 1.25;
+const VERTICAL_HANDICAP: f64 = 1.6;
 /// 横書きの傾き 90° あたりの減点 (水平に近いほど良い)。
 const TILT_HANDICAP: f64 = 0.3;
 /// 文字の高さの上限 (陸の幅に対する割合)。
@@ -907,6 +907,11 @@ fn glyph_eval(env: &Env<'_>, realm: u16, g: &PlacedGlyph, h: f32) -> Option<Glyp
     if !land && (foreign(center) || !env.inside_map(x, y) || env.near(x, y) != realm) {
         return None;
     }
+    // セルの粗さで国境をまたがないよう、中心の周り半セルにも他国の陸がないこと。
+    let half = 0.5 * env.cell_px;
+    if [(-half, 0.0), (half, 0.0), (0.0, -half), (0.0, half)].iter().any(|&(dx, dy)| foreign(env.holder(x + dx, y + dy))) {
+        return None;
+    }
     let (s, c) = (f64::from(g.angle).sin(), f64::from(g.angle).cos());
     let (hw, hh) = (CORNER * f64::from(g.w), CORNER * f64::from(h));
     let mut corners_out = 0u8;
@@ -1079,11 +1084,11 @@ fn shape_bounds(shape: &RealmShape, cell_px: f64, opts: Options) -> Rect {
 fn quality(h: f64, st: PlaceStats, spine: &Spine, (k, t, shift, perp): (usize, usize, f64, f64)) -> f64 {
     let penalty = 0.35 * k as f64 + 0.5 * t as f64 + 1.2 * shift.abs() + 1.5 * perp.abs();
     let family = if spine.vertical { 1.0 / VERTICAL_HANDICAP } else { 1.0 - TILT_HANDICAP * (spine.tilt_deg() / 90.0) };
-    h * (1.0 - st.cover).powi(2) * (1.0 - 0.6 * st.water) * (1.0 - 0.1 * st.outside) * (1.0 - 0.04 * penalty) * family
+    h * (1.0 - st.cover).powi(2) * (1.0 - st.water) * (1.0 - 0.4 * st.outside) * (1.0 - 0.04 * penalty) * family
 }
 
 /// 塊 1 つの陸の上で、いちばん良い配置と、その良さ。
-/// 置ける最大の大きさを二分探索で求め、その大きさと 2 段下までの全候補から良さが最大のものを選ぶ。
+/// 背骨ごとに置ける最大の大きさを二分探索で求め、その大きさと 2 段下までの全候補から良さが最大のものを選ぶ。
 fn search_part(env: &Env<'_>, shape: &RealmShape, part: &Part, em_min: f64, opts: Options, order: &[(usize, usize, f64, f64)]) -> Option<(PlacedLabel, f64)> {
     let cell = env.cell_px;
     // 背骨ごとの大きさの上限 (陸の幅の 72%、背骨の 95%、画面の上限)。
@@ -1095,30 +1100,26 @@ fn search_part(env: &Env<'_>, shape: &RealmShape, part: &Part, em_min: f64, opts
             (HEIGHT_OF_WIDTH * s.max_width * cell).min(LENGTH_OF_SPAN * (s.u1 - s.u0) * cell / len_em).min(opts.max_px).max(f64::from(MIN_PX))
         })
         .collect();
-    let start = caps.iter().copied().fold(0.0, f64::max);
-    let feasible = |h: f64| -> bool {
-        part.spines.iter().zip(&caps).any(|(spine, &cap)| h <= cap + 1e-6 && order.iter().any(|&cand| try_place(env, shape, spine, h, cand).is_some()))
-    };
-    // 小さいほど置きやすいので、置ける最大の大きさを二分探索で探す (大きさの候補は大きい順)。
-    let sizes = sizes_from(start);
-    let (mut lo, mut hi) = (0usize, sizes.len());
-    let mut first = None;
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        if feasible(sizes[mid]) {
-            first = Some(mid);
-            hi = mid;
-        } else {
-            lo = mid + 1;
-        }
-    }
-    let first = first?;
+    // 背骨ごとに、置ける最大の大きさを二分探索で探し (小さいほど置きやすい)、その大きさと 2 段下までの全候補から選ぶ。
     let mut best: Option<(PlacedLabel, f64)> = None;
-    for &h in sizes.iter().skip(first).take(3) {
-        for (spine, &cap) in part.spines.iter().zip(&caps) {
-            if h > cap + 1e-6 {
-                continue;
+    for (spine, &cap) in part.spines.iter().zip(&caps) {
+        let feasible = |h: f64| order.iter().any(|&cand| try_place(env, shape, spine, h, cand).is_some());
+        let sizes = sizes_from(cap);
+        let (mut lo, mut hi) = (0usize, sizes.len());
+        let mut first = None;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if feasible(sizes[mid]) {
+                first = Some(mid);
+                hi = mid;
+            } else {
+                lo = mid + 1;
             }
+        }
+        let Some(first) = first else {
+            continue;
+        };
+        for &h in sizes.iter().skip(first).take(3) {
             for &cand in order {
                 if let Some((glyphs, st)) = try_place(env, shape, spine, h, cand) {
                     let q = quality(h, st, spine, cand);
