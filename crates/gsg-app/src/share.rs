@@ -80,6 +80,8 @@ pub fn share_label_px(label: &ShareMapLabel, image_h: f32) -> Option<f32> {
 pub const SHARE_CARD_MAP_H: f32 = 392.0;
 /// 同じく地図を描く幅の上限 (px)。
 pub const SHARE_CARD_MAP_W: f32 = 632.0;
+/// 国名の配置を決めるときの地図の高さ (px。共有モーダルの地図の大きさの目安)。
+pub const SHARE_LAYOUT_MAP_H: f32 = 220.0;
 
 /// 共有モーダル (Native) のように地図を小さく描くときの国名の大きさ。出すかどうかと大きさの比は
 /// 1200×630 のカード ([`SHARE_CARD_MAP_H`]) と同じにし、`image_h` に縮めても 12 px は下回らない。
@@ -371,8 +373,8 @@ impl ShareSummary {
 }
 
 impl MapSnapshot {
-    /// 地図の国名ラベル (`ui::country_labels`) を、このスナップショットの切り抜き範囲に置く。カードの地図枠
-    /// (`632×392` px) に内接させた大きさで、地図の上と同じ規則 (背骨に沿う・字間・縦書き) で配置する。
+    /// 地図の国名ラベル (`ui::country_labels`) を、このスナップショットの切り抜き範囲に置く。地図の上と同じ規則
+    /// (背骨に沿う・字間・縦書き・入らなければすぐ外の海) で配置する。
     /// 中心が切り抜きの外に出るものは落とす。
     pub fn labels_for(&self, world: &World) -> Vec<ShareMapLabel> {
         let (mw, mh) = (world.map_width as f32, world.map_height as f32);
@@ -381,10 +383,14 @@ impl MapSnapshot {
         }
         let [x0, y0, x1, y1] = self.crop.map(|v| v as f32);
         let (cw, ch) = (x1 - x0 + 1.0, y1 - y0 + 1.0);
-        let scale = (SHARE_CARD_MAP_W / cw).min(SHARE_CARD_MAP_H / ch);
+        // 配置は共有モーダルの地図の大きさ (高さ `SHARE_LAYOUT_MAP_H`) で決め、カードではそのまま拡大する
+        // (小さく描くモーダルでも 12 px の字が重ならず、カードでは字も間隔も大きくなる)。
+        let card_scale = (SHARE_CARD_MAP_W / cw).min(SHARE_CARD_MAP_H / ch);
+        let grow = SHARE_CARD_MAP_H / SHARE_LAYOUT_MAP_H;
+        let scale = card_scale / grow;
         // 周期のある軸では、中心を切り抜きの範囲へ寄せる (字は中心からの相対で置く)。
         let into = |v: f32, lo: f32, size: f32, wrap: bool| if wrap { lo + (v - lo).rem_euclid(size) } else { v };
-        crate::ui::country_labels::labels_at_scale(world, scale, SHARE_LABEL_MAX_PX)
+        crate::ui::country_labels::labels_at_scale(world, scale, SHARE_LABEL_MAX_PX / grow)
             .into_iter()
             .filter_map(|l| {
                 let ax = into(l.anchor[0] / scale, x0, mw, world.wrap_x);
@@ -406,7 +412,7 @@ impl MapSnapshot {
                 Some(ShareMapLabel {
                     angle_rad: l.glyphs.first().map_or(0.0, |g| g.angle),
                     // カードでは `h × 地図の高さ × 1.5` px で描くので、置いた大きさになるよう割り戻す。
-                    uv_height: l.px / (SHARE_LABEL_SCALE * ch * scale),
+                    uv_height: l.px * grow / (SHARE_LABEL_SCALE * ch * card_scale),
                     name: l.name,
                     u,
                     v,

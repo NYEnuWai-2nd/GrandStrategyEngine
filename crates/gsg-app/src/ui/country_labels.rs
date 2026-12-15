@@ -837,8 +837,8 @@ fn sizes_from(start: f64) -> Vec<f64> {
     v
 }
 
-/// 陣営 1 つの国名を置く。どこにも置けなければ `None`。
-fn search(env: &Env<'_>, shape: &RealmShape, opts: Options, order: &[(usize, usize, f64, f64)]) -> Option<PlacedLabel> {
+/// 陣営 1 つの国名を陸の上に置く。どこにも置けなければ `None`。
+fn search_land(env: &Env<'_>, shape: &RealmShape, opts: Options, order: &[(usize, usize, f64, f64)]) -> Option<PlacedLabel> {
     let main_area = shape.parts[0].area as f64;
     let parts = (0..shape.parts.len()).filter(|&i| i == 0 || shape.parts[i].area as f64 >= SECOND_PART_RATIO * main_area);
     let em_min = em_width(&shape.name);
@@ -852,10 +852,26 @@ fn search(env: &Env<'_>, shape: &RealmShape, opts: Options, order: &[(usize, usi
             best = Some(found);
         }
     }
-    if best.is_some() {
-        return best;
+    best
+}
+
+/// 陣営の国名が出うる範囲 (px): 塊の岸の点の外接箱を、陸の上の最大の文字と、海に出すときの距離と長さだけ広げる。
+fn shape_bounds(shape: &RealmShape, cell_px: f64, opts: Options) -> Rect {
+    let pts = shape.parts.iter().flat_map(|p| p.samples.iter());
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &(x, y) in pts {
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
     }
-    search_offshore(env, shape, opts)
+    let reach = OFFSHORE_STEPS[OFFSHORE_STEPS.len() - 1] * OFFSHORE_MAX_PX;
+    let length = shape.chars.len() as f64 * OFFSHORE_MAX_PX * (1.0 + f64::from(TRACKING));
+    let m = 2.0 * opts.max_px + reach + length;
+    Rect::from_min_max(
+        Pos2::new(((x0 + 0.5) * cell_px - m) as f32, ((y0 + 0.5) * cell_px - m) as f32),
+        Pos2::new(((x1 + 0.5) * cell_px + m) as f32, ((y1 + 0.5) * cell_px + m) as f32),
+    )
 }
 
 /// 塊 1 つの陸の上で、いちばん大きく置ける配置。
@@ -871,7 +887,7 @@ fn search_part(env: &Env<'_>, shape: &RealmShape, part: &Part, em_min: f64, opts
         })
         .collect();
     let start = caps.iter().copied().fold(0.0, f64::max);
-    for h in sizes_from(start) {
+    let place_at = |h: f64| -> Option<PlacedLabel> {
         for (spine, &cap) in part.spines.iter().zip(&caps) {
             if h > cap + 1e-6 {
                 continue;
@@ -882,8 +898,23 @@ fn search_part(env: &Env<'_>, shape: &RealmShape, part: &Part, em_min: f64, opts
                 }
             }
         }
+        None
+    };
+    // 小さいほど置きやすいので、置ける最大の大きさを二分探索で探す (大きさの候補は大きい順)。
+    let sizes = sizes_from(start);
+    let (mut lo, mut hi) = (0usize, sizes.len());
+    let mut found = None;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        match place_at(sizes[mid]) {
+            Some(label) => {
+                found = Some(label);
+                hi = mid;
+            }
+            None => lo = mid + 1,
+        }
     }
-    None
+    found
 }
 
 /// 陸に収まらない国名を、最大の塊のすぐ外 (海か自国の陸。他国の陸にはかけない) に水平に置く。
@@ -971,13 +1002,25 @@ fn compute_layout(world: &World, territory: &Territory, scale: f64, obstacles: &
     let order = candidate_order();
     let mut labels = Vec::new();
     for shape in &territory.shapes {
-        let fresh = search(&env, shape, opts, &order);
-        let kept = prev
-            .and_then(|p| p.labels.iter().find(|l| l.realm == shape.realm && l.name == shape.name))
-            .filter(|l| still_fits(&env, l))
-            .filter(|l| fresh.as_ref().is_none_or(|f| f.px <= l.px * 1.2 && (!l.offshore || f.offshore)))
-            .cloned();
-        if let Some(label) = kept.or(fresh) {
+        // この陣営の近くの障害物と国名だけを見る (周期のある地図では全部)。
+        let near = shape_bounds(shape, cell_px, opts);
+        let keep = |r: &&Rect| grid.wrap_x || grid.wrap_y || near.intersects(**r);
+        let local_obstacles: Vec<Rect> = obstacles.iter().filter(keep).copied().collect();
+        let local = Env {
+            grid,
+            cell_px,
+            map_px: env.map_px,
+            obstacles: &local_obstacles,
+            placed: env.placed.iter().filter(keep).copied().collect(),
+        };
+        let prev_label = prev.and_then(|p| p.labels.iter().find(|l| l.realm == shape.realm && l.name == shape.name)).filter(|l| still_fits(&local, l));
+        // 前の配置が置ける条件を満たすなら動かさない。海に出していたものだけ、陸に置けるようになったら陸へ戻す。
+        let chosen = match prev_label {
+            Some(l) if !l.offshore => Some(l.clone()),
+            Some(l) => search_land(&local, shape, opts, &order).or_else(|| Some(l.clone())),
+            None => search_land(&local, shape, opts, &order).or_else(|| search_offshore(&local, shape, opts)),
+        };
+        if let Some(label) = chosen {
             env.placed.extend(label.glyphs.iter().map(|g| glyph_box(g, label.px)));
             labels.push(label);
         }
@@ -1526,7 +1569,9 @@ mod tests {
                 let obstacles = obstacles_at(&world, scale);
                 let t = std::time::Instant::now();
                 let _ = compute_layout(&world, &terr, f64::from(scale), &obstacles, None, opts(compact));
-                worst = worst.max(t.elapsed().as_secs_f64() * 1e3);
+                let ms = t.elapsed().as_secs_f64() * 1e3;
+                eprintln!("{dir} {screen:?}: 配置 {ms:.1} ms");
+                worst = worst.max(ms);
             }
             eprintln!("{dir}: 領土 {t_terr:.1} ms, 配置 最悪 {worst:.1} ms");
             assert!(t_terr < 2000.0 && worst < 2000.0, "{dir}: {t_terr} ms / {worst} ms");
