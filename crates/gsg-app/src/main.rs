@@ -1378,6 +1378,12 @@ impl GsgApp {
         };
         // 海峡の接続線はプレイヤーにも常に見せる (地図の上・ほかのオーバーレイとユニットの下)。
         hud::draw_strait_links(painter, &view, &self.world);
+        // M5c: 国名ラベル (国家モードだけ。海峡線の上・要所のマーカーやユニットの下の背景層。操作は受けない)。
+        if self.map_mode == MapMode::Country {
+            let compact = theme::is_compact(painter.ctx().content_rect().size());
+            let labels = ui::country_labels::build_label_placements(&view, &self.world, compact);
+            ui::country_labels::draw_country_labels(painter, &labels);
+        }
         // 隣接線は開発用の表示 (プレイヤーモードでは出さない)。
         if self.show_adjacency_overlay && self.ui_mode.is_developer() {
             hud::draw_adjacency_overlay(painter, &view, &self.world, self.selected);

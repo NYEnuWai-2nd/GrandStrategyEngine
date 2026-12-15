@@ -91,6 +91,10 @@ pub const MAP_BG: Color32 = Color32::from_rgb(0x9A, 0xB2, 0xC6);
 /// 線・経路の暗色ハロー。
 pub const HALO: Color32 = Color32::from_rgba_premultiplied(10, 20, 40, 170);
 /// マーカー上の白い縁取り・文字。
+/// M5c: 地図の国名ラベルの文字 (`TEXT_PRIMARY` を α 82%)。
+pub const MAP_LABEL_INK: Color32 = Color32::from_rgba_unmultiplied_const(0x11, 0x11, 0x11, 210);
+/// M5c: 地図の国名ラベルのハロー (`SURFACE_BG` を α 68%)。
+pub const MAP_LABEL_HALO: Color32 = Color32::from_rgba_unmultiplied_const(0xFF, 0xFF, 0xFF, 174);
 pub const MARKER_OUTLINE: Color32 = Color32::WHITE;
 /// 範囲選択 (箱選択) の矩形の塗りと 1 px の枠線。
 pub const BOX_SELECT: Color32 = ACCENT;
@@ -251,6 +255,10 @@ pub fn large() -> FontId {
 }
 pub fn display() -> FontId {
     FontId::new(TEXT_DISPLAY, FontFamily::Proportional)
+}
+/// M5c: 地図の国名ラベルの可変サイズのフォント (このファイルだけが `FontId` を作る)。
+pub fn map_label_font(px: f32) -> FontId {
+    FontId::new(px, FontFamily::Proportional)
 }
 pub fn mono() -> FontId {
     FontId::new(TEXT_BODY, FontFamily::Monospace)

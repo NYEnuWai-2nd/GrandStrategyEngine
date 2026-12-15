@@ -159,62 +159,104 @@ pub fn compute(world: &World) -> DisplayAnchors {
 
 /// 連結成分の画素 (相対座標) の中で、縁から遠く重心に近い画素 (相対座標) を返す。`pixels` は空でない。
 fn pole(pixels: &[(i32, i32)]) -> (i32, i32) {
-    let (mut min_x, mut max_x, mut min_y, mut max_y) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+    let field = DistanceField::new(pixels);
+    pick_core(pixels, &field, CORE_PERCENT * 10)
+}
+
+/// 連結成分 (相対座標の画素集合) の 3-4 チャムファー距離変換 (整数だけ。隣の画素 = 3、斜め = 4)。
+/// 成分の外は 0。M5c の国名ラベルも同じ変換を使う。
+pub(super) struct DistanceField {
+    min_x: i32,
+    min_y: i32,
+    bw: usize,
+    bh: usize,
+    dist: Vec<u32>,
+}
+
+impl DistanceField {
+    /// `pixels` は空でない。
+    pub(super) fn new(pixels: &[(i32, i32)]) -> Self {
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+        for &(x, y) in pixels {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        // 外側に 1 画素の余白を足した局所格子。
+        let bw = (max_x - min_x + 3) as usize;
+        let bh = (max_y - min_y + 3) as usize;
+        const FAR: u32 = u32::MAX / 2;
+        let mut f = Self { min_x, min_y, bw, bh, dist: vec![0u32; bw * bh] };
+        for &(x, y) in pixels {
+            if let Some(i) = f.index(x, y) {
+                f.dist[i] = FAR;
+            }
+        }
+        let dist = &mut f.dist;
+        for y in 1..bh - 1 {
+            for x in 1..bw - 1 {
+                let i = y * bw + x;
+                if dist[i] == 0 {
+                    continue;
+                }
+                let d = (dist[i - 1] + 3)
+                    .min(dist[i - bw] + 3)
+                    .min(dist[i - bw - 1] + 4)
+                    .min(dist[i - bw + 1] + 4);
+                dist[i] = dist[i].min(d);
+            }
+        }
+        for y in (1..bh - 1).rev() {
+            for x in (1..bw - 1).rev() {
+                let i = y * bw + x;
+                if dist[i] == 0 {
+                    continue;
+                }
+                let d = (dist[i + 1] + 3)
+                    .min(dist[i + bw] + 3)
+                    .min(dist[i + bw + 1] + 4)
+                    .min(dist[i + bw - 1] + 4);
+                dist[i] = dist[i].min(d);
+            }
+        }
+        f
+    }
+
+    fn index(&self, x: i32, y: i32) -> Option<usize> {
+        let lx = x - self.min_x + 1;
+        let ly = y - self.min_y + 1;
+        (lx >= 0 && ly >= 0 && (lx as usize) < self.bw && (ly as usize) < self.bh).then(|| ly as usize * self.bw + lx as usize)
+    }
+
+    /// 縁からの距離 (隣の画素 = 3)。成分の外は 0。
+    pub(super) fn at(&self, x: i32, y: i32) -> u32 {
+        self.index(x, y).map_or(0, |i| self.dist[i])
+    }
+
+    /// 成分の中で最も深い距離。
+    pub(super) fn deepest(&self) -> u32 {
+        self.dist.iter().copied().max().unwrap_or(0)
+    }
+}
+
+/// 縁からの距離が最大の `percent` % 以上ある画素のうち、成分の重心にいちばん近いもの (相対座標)。
+/// 同じ距離なら走査順 (y, x) で先のものを取り、結果を入力の並びに依らせない。
+pub(super) fn pick_core(pixels: &[(i32, i32)], field: &DistanceField, percent: u32) -> (i32, i32) {
     let (mut sum_x, mut sum_y) = (0i64, 0i64);
     for &(x, y) in pixels {
-        min_x = min_x.min(x);
-        max_x = max_x.max(x);
-        min_y = min_y.min(y);
-        max_y = max_y.max(y);
         sum_x += i64::from(x);
         sum_y += i64::from(y);
     }
-    // 外側に 1 画素の余白を足した局所格子。
-    let bw = (max_x - min_x + 3) as usize;
-    let bh = (max_y - min_y + 3) as usize;
-    let at = |x: i32, y: i32| (y - min_y + 1) as usize * bw + (x - min_x + 1) as usize;
-    const FAR: u32 = u32::MAX / 2;
-    let mut dist = vec![0u32; bw * bh];
-    for &(x, y) in pixels {
-        dist[at(x, y)] = FAR;
-    }
-    // 3-4 チャムファー距離変換 (整数だけ。隣の画素 = 3、斜め = 4)。
-    for y in 1..bh - 1 {
-        for x in 1..bw - 1 {
-            let i = y * bw + x;
-            if dist[i] == 0 {
-                continue;
-            }
-            let d = (dist[i - 1] + 3)
-                .min(dist[i - bw] + 3)
-                .min(dist[i - bw - 1] + 4)
-                .min(dist[i - bw + 1] + 4);
-            dist[i] = dist[i].min(d);
-        }
-    }
-    for y in (1..bh - 1).rev() {
-        for x in (1..bw - 1).rev() {
-            let i = y * bw + x;
-            if dist[i] == 0 {
-                continue;
-            }
-            let d = (dist[i + 1] + 3)
-                .min(dist[i + bw] + 3)
-                .min(dist[i + bw + 1] + 4)
-                .min(dist[i + bw - 1] + 4);
-            dist[i] = dist[i].min(d);
-        }
-    }
-    let deepest = pixels.iter().map(|&(x, y)| dist[at(x, y)]).max().unwrap_or(0);
+    let deepest = field.deepest();
     let cx = sum_x as f64 / pixels.len() as f64;
     let cy = sum_y as f64 / pixels.len() as f64;
     let mut pick = (f64::INFINITY, pixels[0]);
     for &(x, y) in pixels {
-        if dist[at(x, y)] * 10 < deepest * CORE_PERCENT {
+        if u64::from(field.at(x, y)) * 100 < u64::from(deepest) * u64::from(percent) {
             continue;
         }
         let d2 = (f64::from(x) - cx).powi(2) + (f64::from(y) - cy).powi(2);
-        // 同じ距離なら走査順 (y, x) で先のものを取り、結果を入力の並びに依らせない。
         if d2 < pick.0 || (d2 == pick.0 && (y, x) < (pick.1 .1, pick.1 .0)) {
             pick = (d2, (x, y));
         }
