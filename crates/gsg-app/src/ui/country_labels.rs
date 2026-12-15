@@ -50,6 +50,10 @@ const MAX_SAGITTA: f64 = 0.12;
 const MAX_COVER: f32 = 0.45;
 /// 横書きの傾き 90° あたりの減点 (水平に近いほど良い)。
 const TILT_HANDICAP: f64 = 0.3;
+/// 陸の中心線から直交方向にずれる減点 (ずれ = 陸の幅に対する割合)。
+const PERP_HANDICAP: f64 = 0.6;
+/// 背骨に沿って中心からずれる減点 (ずれ = 背骨の長さに対する割合)。
+const SHIFT_HANDICAP: f64 = 0.2;
 /// 文字の高さの上限 (陸の幅に対する割合)。
 const HEIGHT_OF_WIDTH: f64 = 0.72;
 /// 文字列の長さの上限 (背骨の長さに対する割合)。
@@ -928,9 +932,13 @@ fn candidate_order() -> Vec<(usize, usize, f64, f64)> {
             }
         }
     }
-    let penalty = |&(k, t, s, d): &(usize, usize, f64, f64)| 0.35 * k as f64 + 0.5 * t as f64 + 1.2 * s.abs() + 1.5 * d.abs();
-    v.sort_by(|a, b| penalty(a).total_cmp(&penalty(b)));
+    v.sort_by(|a, b| cand_factor(*b).total_cmp(&cand_factor(*a)));
     v
+}
+
+/// 候補の書き方による良さの倍率: 曲げるほど・字間を広げるほど・中心からずれるほど下がる。
+fn cand_factor((k, t, shift, perp): (usize, usize, f64, f64)) -> f64 {
+    (1.0 - 0.04 * (0.35 * k as f64 + 0.5 * t as f64)) * (1.0 - PERP_HANDICAP * perp.abs()) * (1.0 - SHIFT_HANDICAP * shift.abs())
 }
 
 /// 背骨・大きさ・候補 1 つで、陸の上に字を並べる。置ける条件を満たさなければ `None`。
@@ -1053,15 +1061,15 @@ fn shape_bounds(shape: &RealmShape, cell_px: f64, opts: Options) -> Rect {
     )
 }
 
-/// 候補の良さ: 大きいほど良く、マーカーに隠れるほど・海に出るほど・陸からはみ出るほど・傾きが大きいほど悪い。
+/// 候補の良さ: 大きいほど・中心に近いほど良く、マーカーに隠れるほど・海に出るほど・陸からはみ出るほど・傾きが大きいほど悪い。
+/// マーカーは国名の上に描くので、隠れる減点は中心からのずれの減点より軽くする。
 fn quality(h: f64, st: PlaceStats, spine: &Spine, cand: (usize, usize, f64, f64)) -> f64 {
-    upper_quality(h, spine, cand) * (1.0 - st.cover).powi(2) * (1.0 - st.water) * (1.0 - 0.4 * st.outside)
+    upper_quality(h, spine, cand) * (1.0 - st.cover) * (1.0 - st.water) * (1.0 - 0.4 * st.outside)
 }
 
 /// 良さの上限 (部隊に隠れず、海にも出ないとき)。これ以下の候補は試すまでもない。
-fn upper_quality(h: f64, spine: &Spine, (k, t, shift, perp): (usize, usize, f64, f64)) -> f64 {
-    let penalty = 0.35 * k as f64 + 0.5 * t as f64 + 1.2 * shift.abs() + 1.5 * perp.abs();
-    h * (1.0 - 0.04 * penalty) * spine_family(spine)
+fn upper_quality(h: f64, spine: &Spine, cand: (usize, usize, f64, f64)) -> f64 {
+    h * cand_factor(cand) * spine_family(spine)
 }
 
 /// 書き方による良さの倍率: 傾くほど少し割り引く。
@@ -1632,6 +1640,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_label_prefers_the_middle_of_its_land_over_dodging_a_marker() {
+        let order = candidate_order();
+        assert_eq!(order[0], (0, 0, 0.0, 0.0), "まず中心にまっすぐ置く");
+        // 中心で字が平均 10% マーカーに隠れる候補は、隠れない縁 (幅の 25%・33% ずれ) の候補より良い。
+        let middle_under_marker = cand_factor((0, 0, 0.0, 0.0)) * (1.0 - 0.1);
+        for perp in [0.25, -0.25, 0.33, -0.33] {
+            assert!(middle_under_marker > cand_factor((0, 0, 0.0, perp)), "直交方向に {perp} ずれた候補に負けない");
+        }
+        // 背骨に沿う小さなずれは、直交方向の同じずれより軽い。
+        assert!(cand_factor((0, 0, 0.25, 0.0)) > cand_factor((0, 0, 0.0, 0.25)));
     }
 
     #[test]
