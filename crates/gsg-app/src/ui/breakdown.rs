@@ -228,6 +228,10 @@ fn contribution_row(world: &World, kind: ModifierKind, c: &ModifierContribution,
         ModifierSource::ProvinceTag { province, tag } => {
             Some(format!("{}（{}）", province_display(world, *province, mode), tag_label(tag)))
         }
+        // M5a Step 4: 臨時首都の修正値 (表示の作り込みは GUI 側の作業)。
+        ModifierSource::TemporaryCapital { province } => {
+            Some(format!("{}（臨時首都）", province_display(world, *province, mode)))
+        }
         ModifierSource::Active { origin } => {
             let left = match c.remaining_days {
                 Some(d) => format!("残り {d} 日"),

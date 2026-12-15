@@ -68,6 +68,18 @@
 //! どのタグが首都かは Rust に書かない (タグと重みはシナリオのデータ)。重みを書かないシナリオの判断は
 //! M5a Step 1 と同じ。`--dump-ai` では [`AiUnitsTrace::tagged`] に、重みで変えた目標を出す。
 //!
+//! M5a Step 4: プロファイルの `victory_points` (勝利点 1 あたりの段階) があれば、州の `victory_points` からも
+//! 段階を上げる。タグの重みと二重に効かないよう、`attack` / `defend` ごとに大きい方を使う
+//! (`--dump-ai` の `tagged` に `victory_points` が付く)。
+//!
+//! # 宣戦の閾値の揺らぎ (M5a Step 4)
+//! プロファイルの `war_margin_jitter` (0..=1) があると、最初に AI が判断する日の初めに、陣営ごとの揺らぎ
+//! `u ∈ [-1, 1]` (1/1000 刻み) を `RealmId` 順に乱数で 1 回だけ引き ([`World::ai_war_jitter`]。動的状態)、
+//! 宣戦の判断と平時の編成の目標で `war_margin × (1 + war_margin_jitter × u)` を使う ([`World::ai_war_margin`])。
+//! シードごとに序盤の宣戦の順が変わり、初期配置のわずかな差で全局が同じ展開に倒れるのを和らげる。
+//! 判断そのもの ([`decide_daily`]) は乱数を使わない (揺らぎは引いた値を読むだけ)。書かないシナリオは
+//! 乱数を消費せず、判断も `state_hash` も変わらない。
+//!
 //! # 目標が無効になる条件 ([`unit_needs_orders`])
 //! 止まっている (移動の取り消し・停止・`UnitMoveBlocked`・退却・到着を含む) / 行き先に入れない /
 //! 攻撃の行き先が自陣営の支配になった / 向かっていた戦闘が終わり、行き先がもう敵地でない。
@@ -89,7 +101,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use serde::{Deserialize, Serialize};
 
 use crate::adjacency::AdjacencyGraph;
-use crate::ai_profile::{AiProfile, AiTagWeight};
+use crate::ai_profile::{AiProfile, AiTagWeight, AiVpWeight};
 use crate::catalog::UnitTypeId;
 use crate::combat::required_attack_strength_with;
 use crate::command::SimCommand;
@@ -206,6 +218,13 @@ pub struct AiTagTargetTrace {
     pub tier: u64,
     /// 重みを反映した必要兵力。
     pub demand: Fixed,
+    /// M5a Step 4: 州の勝利点 (勝利点の重みがあるときだけ。0 は出さない)。
+    #[serde(skip_serializing_if = "is_zero_vp")]
+    pub victory_points: u32,
+}
+
+fn is_zero_vp(v: &u32) -> bool {
+    *v == 0
 }
 
 /// 1 日の AI の評価で共有する集計。AI のコマンドでは変わらない内容 (支配・陣営・隣接) と、
@@ -607,7 +626,32 @@ fn has_front(day: &AiDay, realm: RealmId, enemies: &[RealmId]) -> bool {
 impl Ctx<'_> {
     /// M5a Step 3: 州 `p` のタグの重みの合計 (`attack` / `defend` は和、`garrison` は最大)。重みのある
     /// タグを持たなければ `None`。
+    ///
+    /// M5a Step 4: 勝利点の重みがあれば、`attack` / `defend` をそれぞれ「タグの重みの合計」と
+    /// 「`floor(VP × 重み)`」の大きい方にする ([`crate::ai_profile`] の「勝利点の重み」)。
     fn tag_weight(&self, p: ProvinceId) -> Option<AiTagWeight> {
+        let vp_weight = self.profile.vp_weight;
+        if self.tag_weights.is_empty() && vp_weight.is_zero() {
+            return None;
+        }
+        let mut acc = self.tag_weight_sum(p);
+        if !vp_weight.is_zero() {
+            let vp = self.world.province_victory_points(p);
+            let (a, d) = (
+                AiVpWeight::steps(vp_weight.attack, vp),
+                AiVpWeight::steps(vp_weight.defend, vp),
+            );
+            if a > 0 || d > 0 {
+                let w = acc.get_or_insert_with(AiTagWeight::default);
+                w.attack = w.attack.max(a);
+                w.defend = w.defend.max(d);
+            }
+        }
+        acc
+    }
+
+    /// 州 `p` の州タグの重みの合計 ([`Ctx::tag_weight`] の M5a Step 3 の部分)。
+    fn tag_weight_sum(&self, p: ProvinceId) -> Option<AiTagWeight> {
         if self.tag_weights.is_empty() {
             return None;
         }
@@ -661,6 +705,11 @@ impl Ctx<'_> {
                 .filter(|t| self.tag_weights.binary_search_by_key(*t, |x| x.0).is_ok())
                 .map(|&t| world.tag_names[usize::from(t)].clone())
                 .collect();
+            let victory_points = if self.profile.vp_weight.is_zero() {
+                0
+            } else {
+                world.province_victory_points(p)
+            };
             trace.tagged.push(AiTagTargetTrace {
                 province: p.0,
                 tags,
@@ -668,6 +717,7 @@ impl Ctx<'_> {
                 base_tier,
                 tier,
                 demand,
+                victory_points,
             });
         }
     }
@@ -740,7 +790,7 @@ pub(crate) fn decide_with(
     if profile.declare_war && !has_front(day, realm, &enemies) {
         let condition = world.ai_condition(realm, crate::scripted::AiCondition::DeclareWar);
         war_trace = trace.is_some().then(|| AiWarTrace {
-            margin: profile.war_margin,
+            margin: world.ai_war_margin(realm, &profile),
             candidates: Vec::new(),
             declared: None,
             condition,
@@ -849,7 +899,7 @@ fn choose_war_target(
     if mine <= Fixed::ZERO {
         return None;
     }
-    let ratio = profile.war_margin;
+    let ratio = world.ai_war_margin(realm, profile);
     neighbors
         .iter()
         .copied()
@@ -988,7 +1038,7 @@ fn army_goal(ctx: &Ctx<'_>, front_len: usize, own_len: usize) -> Fixed {
             .min()
             .map_or(Fixed::ZERO, |(s, n)| {
                 required_attack_strength_with(s, side_bonus(day, world, ctx.realm, &[n]))
-                    * ctx.profile.war_margin
+                    * world.ai_war_margin(ctx.realm, ctx.profile)
             })
     } else {
         Fixed::ZERO
@@ -1352,6 +1402,7 @@ impl World {
         if realms.is_empty() {
             return;
         }
+        self.draw_ai_war_jitter();
         self.prune_ai_orders();
         let day = AiDay::new(self);
         let mut scratch = AiScratch::new(self.adjacency.num_provinces());
@@ -1370,6 +1421,40 @@ impl World {
                 battles = BattleIndex::new(self);
             }
         }
+    }
+
+    /// M5a Step 4: `ai_profiles` に `war_margin_jitter` があれば、最初の AI の判断の前に陣営ごとの揺らぎ
+    /// `u ∈ [-1, 1]` (1/1000 刻み) を `RealmId` 順に 1 回だけ引く。揺らぎを書かないシナリオは乱数を消費しない。
+    fn draw_ai_war_jitter(&mut self) {
+        if !self.ai_war_jitter.is_empty() {
+            return;
+        }
+        let jitter = self
+            .scenario
+            .ai_profiles
+            .values()
+            .any(|d| d.war_margin_jitter.is_some_and(|v| v > Fixed::ZERO));
+        if !jitter {
+            return;
+        }
+        let n = self.realms.len();
+        self.ai_war_jitter = (0..n)
+            .map(|_| Fixed::from_milli(self.rng_mut().range_inclusive(-1000, 1000)))
+            .collect();
+    }
+
+    /// M5a Step 4: `realm` の宣戦の閾値 (`war_margin × (1 + war_margin_jitter × u)`。揺らぎが無ければ `war_margin`)。
+    pub fn ai_war_margin(&self, realm: RealmId, profile: &AiProfile) -> Fixed {
+        let u = self.ai_war_jitter.get(usize::from(realm.0)).copied().unwrap_or(Fixed::ZERO);
+        if profile.war_margin_jitter == Fixed::ZERO || u == Fixed::ZERO {
+            return profile.war_margin;
+        }
+        profile.war_margin * (Fixed::ONE + profile.war_margin_jitter * u)
+    }
+
+    /// M5a Step 4: AI の宣戦の閾値の揺らぎ (`index == RealmId.0`。空 = まだ引いていない・揺らぎ無し)。
+    pub fn ai_war_jitter(&self) -> &[Fixed] {
+        &self.ai_war_jitter
     }
 
     /// 目標の記憶から、存在しない・止まっている・行き先が変わったユニットの分を消す。

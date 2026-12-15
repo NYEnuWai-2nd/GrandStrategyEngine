@@ -302,6 +302,12 @@ pub(crate) enum Builtin {
     /// M5a Step 3: `realm.free_land_count` (支配している陸地のうち戦闘の無いものの数。`spawn_units` が
     /// 部隊を置けるのは 1 以上のとき)。
     RealmFreeLandCount,
+    /// M5a Step 4: `province.victory_points` (`provinces.json` の勝利点。無ければ 0)。
+    ProvinceVictoryPoints,
+    /// M5a Step 4: `province.is_temporary_capital` (その州がどこかの陣営の臨時首都か)。
+    ProvinceIsTemporaryCapital,
+    /// M5a Step 4: `realm.has_temporary_capital` (その陣営に臨時首都があるか)。
+    RealmHasTemporaryCapital,
 }
 
 /// 組み込みのフィールドの表 (スコープ・名前・型・中身)。ここが組み込み状態の唯一の登録先。
@@ -337,6 +343,9 @@ pub(crate) const BUILTINS: &[(ScopeKind, &str, ValueType, Builtin)] = &[
     (ScopeKind::Unit, "speed", ValueType::Fixed, Builtin::UnitSpeed),
     (ScopeKind::Province, "defender_bonus", ValueType::Fixed, Builtin::ProvinceDefenderBonus),
     (ScopeKind::Realm, "free_land_count", ValueType::Fixed, Builtin::RealmFreeLandCount),
+    (ScopeKind::Province, "victory_points", ValueType::Fixed, Builtin::ProvinceVictoryPoints),
+    (ScopeKind::Province, "is_temporary_capital", ValueType::Bool, Builtin::ProvinceIsTemporaryCapital),
+    (ScopeKind::Realm, "has_temporary_capital", ValueType::Bool, Builtin::RealmHasTemporaryCapital),
 ];
 
 /// 予約済みの名前空間の先頭 (カスタム変数・式の名前に使えない)。

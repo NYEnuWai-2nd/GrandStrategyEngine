@@ -52,7 +52,12 @@
 //! v3 → v4 (M4a Step 7): eliminated_realms を追加
 //! v4 → v5 (M4b-1): variables (カスタム変数のうち既定値と違う値) を追加
 //! v5 → v6 (M5a): modifiers (陣営に動的に付いた修正値。無ければ書かない) を追加
+//! v6 → v7 (M5a Step 4): temporary_capitals (臨時首都) と ai_war_jitter (AI の宣戦の閾値の揺らぎ) を追加
+//!   (どちらも無ければ書かない)
 //! ```
+//!
+//! v6 のセーブは「臨時首都なし」として読む (v6 の時点のアセットには `rules.capital_tag` が無いので、
+//! 同じ `data_hash` なら臨時首都は常に無い)。`temporary_capitals` の 1 件は `{ "realm": 1, "province": 14 }`。
 //!
 //! v5 のセーブも読める (同じ `data_hash` なら「動的な修正値なし」として。v5 の時点のアセットには
 //! `modifiers.json` が無いので、`state_hash` も同じになる)。
@@ -84,7 +89,8 @@ use crate::world::World;
 /// v1: M4a Step 1。v2: M4a Step 3 (`realms[].stockpile` と `match_outcome`)。
 /// v3: M4a Step 4 (`ai_realms` と `ai_orders`)。v4: M4a Step 7 (`eliminated_realms`)。
 /// v5: M4b-1 (`variables`)。v6: M5a (`modifiers`。動的な修正値)。
-pub const SAVE_FORMAT_VERSION: u32 = 6;
+/// v7: M5a Step 4 (`temporary_capitals` と `ai_war_jitter`)。
+pub const SAVE_FORMAT_VERSION: u32 = 7;
 /// 読める最も古いセーブ形式 (v5 は「動的な修正値なし」として読む)。
 pub const OLDEST_SUPPORTED_SAVE_FORMAT_VERSION: u32 = 5;
 
@@ -255,6 +261,21 @@ pub struct WorldSave {
     /// M5a (v6): 動的な修正値 (`(陣営, 修正値の番号)` 昇順。無ければ書かない)。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modifiers: Vec<SavedModifier>,
+    /// M5a Step 4 (v7): 臨時首都 (陣営 ID 昇順。無ければ書かない)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub temporary_capitals: Vec<SavedTemporaryCapital>,
+    /// M5a Step 4 (v7): AI の宣戦の閾値の揺らぎ (`index == RealmId.0`。まだ引いていない・揺らぎを使わない
+    /// シナリオでは空で、書かない)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ai_war_jitter: Vec<Fixed>,
+}
+
+/// セーブの臨時首都 1 件。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedTemporaryCapital {
+    pub realm: RealmId,
+    pub province: ProvinceId,
 }
 
 /// セーブの動的な修正値 1 件 (id は修正値の id)。
@@ -498,6 +519,12 @@ impl World {
                     source: a.source.clone(),
                 })
                 .collect(),
+            temporary_capitals: self
+                .temporary_capitals
+                .iter()
+                .map(|(&realm, &province)| SavedTemporaryCapital { realm, province })
+                .collect(),
+            ai_war_jitter: self.ai_war_jitter.clone(),
         }
     }
 
@@ -869,6 +896,43 @@ impl World {
             );
         }
         self.active_modifiers = active;
+
+        // M5a Step 4 (v7): 臨時首都。v6 のセーブには無い (無しとして読む)。支配・所有から計算し直した
+        // 値と一致しなければ拒否する。
+        if save.save_format_version < 7 && !save.temporary_capitals.is_empty() {
+            return invalid("v6 以前のセーブに temporary_capitals があります");
+        }
+        let mut capitals = std::collections::BTreeMap::new();
+        for (i, tc) in save.temporary_capitals.iter().enumerate() {
+            if capitals.keys().next_back().is_some_and(|&k| k >= tc.realm) {
+                return invalid(format!(
+                    "temporary_capitals[{i}] が陣営の昇順でない (または重複している) です"
+                ));
+            }
+            capitals.insert(tc.realm, tc.province);
+        }
+        if capitals != self.compute_temporary_capitals() {
+            return invalid("temporary_capitals が支配・所有から決まる臨時首都と一致しません");
+        }
+        self.temporary_capitals = capitals;
+
+        // M5a Step 4 (v7): AI の宣戦の閾値の揺らぎ (空 = まだ引いていない)。
+        if save.save_format_version < 7 && !save.ai_war_jitter.is_empty() {
+            return invalid("v6 以前のセーブに ai_war_jitter があります");
+        }
+        if !save.ai_war_jitter.is_empty() {
+            if save.ai_war_jitter.len() != self.realms.len() {
+                return invalid(format!(
+                    "ai_war_jitter の件数 {} が Realm の数 {} と違います",
+                    save.ai_war_jitter.len(),
+                    self.realms.len()
+                ));
+            }
+            if let Some(v) = save.ai_war_jitter.iter().find(|v| v.abs() > Fixed::ONE) {
+                return invalid(format!("ai_war_jitter の {v} が -1..=1 の外です"));
+            }
+        }
+        self.ai_war_jitter = save.ai_war_jitter.clone();
         Ok(())
     }
 

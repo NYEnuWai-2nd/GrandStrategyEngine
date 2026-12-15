@@ -226,6 +226,14 @@ v0.1 と M4a Step 1〜6 の順序と分担は `docs/roadmap_proposal.md` の 2 �
 - **AI の要所評価**（M5a Step 3）: `ai_profiles.<name>.province_tags.<tag>` に `attack` / `defend`（優先度の段階を上げる数、0..=16）と `garrison`（前線・国境のその州の駐屯に求める兵力、兵力上限の倍率 0..=10）を書く。敵の支配するタグの州への目標（攻撃・攻撃戦闘への増援・空き地の占領）は `attack`、自陣営の支配するタグの州の目標（防衛戦闘・脅威への守り・駐屯）は `defend` だけ段階から引く。タグと重みはどちらもデータで、首都の意味は Rust に持たない。重みを書かないシナリオの判断と `data_hash` は変わらない。`--dump-ai` の `units.tagged` に重みで変えた目標（州・タグ・種類・段階の前後・必要兵力）を出す。
 - **式の追加**（M5a Step 3）: `realm.free_land_count`（支配している陸地のうち戦闘の無いものの数。`spawn_units` が部隊を置けるのは 1 以上のとき）。
 
+### 勝利点と臨時首都（M5a Step 4、`gsg_core::capitals`）
+- **勝利点**: `provinces.json` の州に任意の `victory_points`（0..=10000、既定 0）。静的データで、0 でない値が 1 つでもあるときだけ `data_hash` に入る。式からは `province.victory_points`。
+- **本来の首都**: `scenario.json` の `rules.capital_tag`（任意）が首都を表す州タグの名前。ロード時に各陣営が所有するそのタグの州のうち ID 最小のものが本来の首都で、占領・併合でも変わらない（`World::original_capital` / `original_capital_of`）。`capital_tag` を書かないシナリオでは仕組み全体が動かない。
+- **臨時首都**: 本来の首都を直接支配していない陣営だけが持つ。候補は所有かつ直接支配する陸地で、VP 最大（同点は州 ID 最小）。支配・所有が変わりうるイベント（`ProvinceControllerChanged` / `StateOwnerChanged` / `RealmAnnexed`）の後に全陣営を計算し直し、変わった陣営ごとに `WorldEvent::TemporaryCapitalChanged { realm, from, to }` を出す。計算し直すのは `dispatch_on_actions` の入口と各世代の後なので、イベントは支配の変化の後・その `on_actions` の前に並ぶ（`World::temporary_capital` / `temporary_capital_of` / `temporary_capitals`）。式からは `province.is_temporary_capital` と `realm.has_temporary_capital`。
+- **修正値**: `modifiers.json` の `province_tags` の予約名 `@temporary_capital` に修正値を書くと、臨時首都を持つ陣営に 1 回寄与する（内訳の出典は `ModifierSource::TemporaryCapital { province }`）。`capital_tag` が無いと誤り。`@` で始まる他の名前は予約。
+- **状態とセーブ**: 臨時首都は `capital_tag` があるときだけ `state_hash` に入る（版は 7 のまま、見出しつきの節）。`SAVE_FORMAT_VERSION` は 7 で `temporary_capitals`（読み込み時に支配・所有から計算し直した値と一致しなければ拒否）と下の `ai_war_jitter` を保存する。v6 セーブは臨時首都・揺らぎなしで読める。
+- **AI**: `ai_profiles.<name>.victory_points { attack, defend }`（VP 1 あたりの段階、0..=16）で `floor(VP × 重み)` だけ目標の段階を上げる。州タグの重みとは `attack` / `defend` ごとに大きい方を使い、二重には効かない。`war_margin_jitter`（0..=1）を書くと、最初に AI が判断する日に陣営ごとの揺らぎ `u ∈ [-1, 1]` を乱数で 1 回引き（`World::ai_war_jitter`、`state_hash` とセーブ v7 の対象）、宣戦の閾値を `war_margin × (1 + jitter × u)` にする。どちらも書かないシナリオは判断・乱数の消費・ハッシュが変わらない。
+
 ### Backlog 設計メモ（必要になったものから昇格）
 - **データ駆動マップモード・Mod Overlay・海路**: Direct Realm / Vassal 色分けや変数ヒートマップの LUT 投影、VFS による ID 単位パッチ合成と `loc/*.json` 多言語化、`adjacencies.json` の `through` を用いた海峡封鎖・海軍移動は、プロトタイプの規模拡大に伴い必要になった時点で昇格させる。
 - **コンテナ・ツリー描画・宣言的 Mod UI**:

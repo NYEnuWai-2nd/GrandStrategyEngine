@@ -9,6 +9,7 @@ M5a（首都と要所）完了後のコードに照らして着手する。着�
 - M5b は**まず割譲講和だけ**を出す。同盟・不可侵・関係値・対突出国の包囲網は、割譲講和を試遊してから判断する（本書の対象外）。
 - 講和の条件は **「白紙」か「現在の占領地をそのまま割譲」の 2 択だけ**。ポイント入札・金銭・複数条項の交渉は作らない。
 - 1 タップで提案し、受諾の見込み（〇/×）と理由 1 行が事前に分かること。
+- **首都は割譲できない**（2026-12-15 ユーザー決定）。`CedeOccupied` は占領中の首都（首都の州タグを持つ県。遷都を入れた場合は現在の首都）を対象から外し、首都は白紙講和と同じく元の所有者へ戻す。首都は戦って奪うしかない。
 
 ## 現状（`bcbed2a` 時点の調査メモ）
 - 所有はステート単位（`State.owner`）。県の所有は `World::province_owner` が所属ステートの所有者を返す。県単位では `Province.controller`（占領）だけが動的。
@@ -39,14 +40,15 @@ Step 3 講和 UI と再バランス (gsg-app / assets/prototype)
 4. **イベント**: 所有が変わった県ごとに `ProvinceOwnerChanged { province, from, to }`（新規）を出す。`on_actions` に `on_province_owner_changed` を足すかは影響調査で判断（足すなら旧所有者 → 新所有者の順、`province` を束縛）。
 5. **停戦**: `rules.truce_days`（任意、既定 0 = 停戦なし）。講和した陣営ペアは期限まで `DeclareWar` がエラー（`CommandError::Truce { until_day }`）。期限は `state_hash`・セーブに入れる。
 6. **コンソールとスクリプト**: `peace <TAG> <TAG> [cede]`、効果 `make_peace { target, terms? }`。
-7. **セーブ**: 形式 v7（v6 は同一 `data_hash` なら上書き・停戦なしで読める）。
+7. **セーブ**: 形式 v8（M5a Step 4 が v7 を使用。v7 は同一 `data_hash` なら上書き・停戦なしで読める）。
+8. **臨時首都との連携**: `ProvinceOwnerChanged` を足したら、`capitals.rs` の `refresh_temporary_capitals` の再計算のきっかけにも加える。臨時首都は自陣営が支配している県なので、`CedeOccupied` の対象にはならない。
 
 ### テスト
 - `assets/`・`fictional_continent`・`prototype` の `data_hash` と、割譲・停戦を使わない軌跡の `state_hash` が M5a と同一。
 - 「中部」の数県だけを占領して割譲講和 → その県だけ所有が移り、収入・募集可能県・LUT・支配率が正しく変わる。残りの県とステートは元のまま。
 - 全県割譲でステートの所有が移り上書きが消える。取り返して割譲し直すと上書きが消える。
-- 停戦中の宣戦はエラー、期限後は可。停戦・上書きをまたぐ継続軌跡テスト（`assert_save_load_trajectory_eq`）。v6 セーブ読込。
-- 首都の県を割譲したとき、M5a の首都陥落デバフが講和後にどうなるか（データの `on_actions` の条件 `province.owner == realm` が新所有者で評価される）をテストで固定し、報告する。
+- 停戦中の宣戦はエラー、期限後は可。停戦・上書きをまたぐ継続軌跡テスト（`assert_save_load_trajectory_eq`）。v7 セーブ読込。
+- 首都を占領したまま割譲講和すると、首都だけは元の所有者に戻り、首都陥落デバフも解除される（`on_province_controller_changed` の奪還と同じ扱い）ことをテストで固定する。
 
 ---
 

@@ -443,6 +443,18 @@ pub(crate) fn compute(world: &World) -> u64 {
         h.u64(world.modifiers.canonical.len() as u64);
         h.write(&world.modifiers.canonical);
     }
+    // M5a Step 4: 勝利点と首都のタグも、あるときだけ。
+    if world.province_vp.iter().any(|&v| v != 0) {
+        h.string("provinces.victory_points");
+        h.u64(world.province_vp.len() as u64);
+        for &v in &world.province_vp {
+            h.u32(v);
+        }
+    }
+    if let Some(tag) = &world.scenario.rules.capital_tag {
+        h.string("rules.capital_tag");
+        h.string(tag);
+    }
 
     h.0
 }
@@ -469,6 +481,10 @@ pub(crate) fn compute(world: &World) -> u64 {
 /// M5a (版は 7 のまま): `modifiers.json` があるときだけ、見出し `modifiers` に続けて動的な修正値
 /// (件数、`(陣営, 修正値の番号)` 昇順に陣営・番号・期限の日 (有無と値)・出典の文字列) を追記する。
 /// 修正値を使わないシナリオのハッシュは M4 と同じ。
+///
+/// M5a Step 4 (版は 7 のまま): `rules.capital_tag` があるときだけ、見出し `temporary_capitals` に続けて
+/// 臨時首都 (件数、陣営 ID 昇順に陣営・州) を追記する。`ai_war_jitter` を引いた後は、見出し `ai_war_jitter` に
+/// 続けて揺らぎ (件数、`RealmId` 順の raw `i64`) を追記する (`ai_profiles` に `war_margin_jitter` が無ければ書かない)。
 pub const STATE_HASH_VERSION: u32 = 7;
 
 fn opt_id(h: &mut Fnv1a, id: Option<u16>) {
@@ -640,6 +656,22 @@ pub(crate) fn compute_state(world: &World) -> u64 {
         h.string("modifiers");
         let mut buf = Vec::new();
         world.modifiers_hash_bytes(&mut buf);
+        h.u64(buf.len() as u64);
+        h.write(&buf);
+    }
+    // M5a Step 4: AI の宣戦の閾値の揺らぎ (引いた後だけ。揺らぎを使わないシナリオでは常に空)。
+    if !world.ai_war_jitter.is_empty() {
+        h.string("ai_war_jitter");
+        h.u64(world.ai_war_jitter.len() as u64);
+        for v in &world.ai_war_jitter {
+            h.i64(v.raw());
+        }
+    }
+    // M5a Step 4: 臨時首都 (`rules.capital_tag` があるときだけ)。
+    if world.capital_tag.is_some() {
+        h.string("temporary_capitals");
+        let mut buf = Vec::new();
+        world.temporary_capitals_hash_bytes(&mut buf);
         h.u64(buf.len() as u64);
         h.write(&buf);
     }

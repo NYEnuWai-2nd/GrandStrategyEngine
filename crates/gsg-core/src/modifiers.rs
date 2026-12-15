@@ -23,6 +23,8 @@
 //!   `resource` を省略したら既定の資源)。
 //! - `province_tags`: 州タグ → 静的な修正値の id の列。そのタグを持つ州 (`provinces.json` の任意 `tags`) を
 //!   **直接支配している** Realm に、州 1 つにつき 1 回ずつ寄与する。どのタグが首都かは Rust に書かない。
+//!   予約名 `@temporary_capital` ([`crate::capitals::TEMPORARY_CAPITAL_KEY`]) は「臨時首都」で、臨時首都を
+//!   持つ陣営に 1 回寄与する (M5a Step 4。`rules.capital_tag` が必要)。
 //! - `bounds`: 対象数値ごとの `min` / `max` (省略時は `min` 0・`max` なし)。
 //!
 //! # 対象数値 ([`ModifierKind`]) と基礎値
@@ -37,7 +39,7 @@
 //! # 合成式
 //! `final = clamp((base + Σadd) × max(0, 1 + Σmult), min, max)` (`Fixed`)。寄与が 1 つも無いときは
 //! `base` をそのまま返す (修正値を使わないシナリオの挙動を変えないため)。足し合わせの順は
-//! **出典の順**: 修正値の id 昇順、同じ修正値なら動的な付与 → 州 ID 昇順の静的な寄与
+//! **出典の順**: 修正値の id 昇順、同じ修正値なら動的な付与 → 臨時首都 → 州 ID 昇順の静的な寄与
 //! ([`World::modifier_breakdown`] の並びと同じ)。
 //!
 //! # 動的な修正値
@@ -221,8 +223,10 @@ pub struct Modifiers {
     pub(crate) canonical: Vec<u8>,
     /// 修正値 (id 昇順。添字が修正値の番号)。
     pub modifiers: Vec<Modifier>,
-    /// 州タグ → 修正値の番号 (書かれた順)。
+    /// 州タグ → 修正値の番号 (書かれた順。予約名 `@temporary_capital` は含めない)。
     pub province_tags: BTreeMap<String, Vec<u16>>,
+    /// M5a Step 4: 臨時首都に寄与する修正値の番号 (`province_tags` の `@temporary_capital`。昇順)。
+    pub temporary_capital: Vec<u16>,
     /// 修正値の番号ごとの静的な出典 (州 ID 昇順、同じ州ならタグ名昇順)。
     pub(crate) static_sources: Vec<Vec<(ProvinceId, String)>>,
     /// 対象数値の種類ごとの下限・上限。
@@ -238,6 +242,7 @@ impl Default for Modifiers {
             canonical: Vec::new(),
             modifiers: Vec::new(),
             province_tags: BTreeMap::new(),
+            temporary_capital: Vec::new(),
             static_sources: Vec::new(),
             bounds: [DEFAULT_BOUNDS; 6],
             by_kind: Default::default(),
@@ -369,9 +374,22 @@ pub(crate) fn compile(world: &World, file: &ModifiersFile) -> Result<Modifiers, 
     };
 
     let mut province_tags = BTreeMap::new();
+    let mut temporary_capital = Vec::new();
     for (tag, ids) in &file.province_tags {
         let at = format!("province_tags.{tag}");
-        if !world.tag_names.iter().any(|t| t == tag) {
+        let reserved = tag == crate::capitals::TEMPORARY_CAPITAL_KEY;
+        if reserved {
+            if world.scenario.rules.capital_tag.is_none() {
+                errors.push(format!(
+                    "{at}: 臨時首都の修正値には scenario.json の rules.capital_tag が必要です"
+                ));
+            }
+        } else if tag.starts_with('@') {
+            errors.push(format!(
+                "{at}: 未知の予約名です (使えるのは {})",
+                crate::capitals::TEMPORARY_CAPITAL_KEY
+            ));
+        } else if !world.tag_names.iter().any(|t| t == tag) {
             errors.push(format!(
                 "{at}: タグ `{tag}` を持つ州が provinces.json にありません"
             ));
@@ -386,7 +404,12 @@ pub(crate) fn compile(world: &World, file: &ModifiersFile) -> Result<Modifiers, 
                 None => errors.push(format!("{at}: 修正値 `{id}` は modifiers にありません")),
             }
         }
-        province_tags.insert(tag.clone(), list);
+        if reserved {
+            list.sort_unstable();
+            temporary_capital = list;
+        } else {
+            province_tags.insert(tag.clone(), list);
+        }
     }
 
     let mut bounds = [DEFAULT_BOUNDS; 6];
@@ -429,6 +452,7 @@ pub(crate) fn compile(world: &World, file: &ModifiersFile) -> Result<Modifiers, 
         canonical: serde_json::to_vec(file).unwrap_or_default(),
         modifiers,
         province_tags,
+        temporary_capital,
         static_sources,
         bounds,
         by_kind,
@@ -454,6 +478,8 @@ pub enum ModifierSource {
     Active { origin: String },
     /// 支配している州のタグ。
     ProvinceTag { province: ProvinceId, tag: String },
+    /// M5a Step 4: 臨時首都 (`province_tags` の `@temporary_capital`。`province` はいまの臨時首都)。
+    TemporaryCapital { province: ProvinceId },
 }
 
 /// 内訳の 1 行 (修正値 1 つの 1 つの出典)。
@@ -488,6 +514,7 @@ pub struct ModifierBreakdown {
 /// 寄与の出典 (借用)。
 enum SourceRef<'a> {
     Active(&'a ActiveModifier),
+    TemporaryCapital(ProvinceId),
     Province(ProvinceId, &'a str),
 }
 
@@ -560,6 +587,11 @@ impl World {
             }
             if let Some(a) = self.active_modifiers.get(&(realm, m)) {
                 f(m, SourceRef::Active(a), add, mult);
+            }
+            if !mods.temporary_capital.is_empty() && mods.temporary_capital.binary_search(&m).is_ok() {
+                if let Some(&p) = self.temporary_capitals.get(&realm) {
+                    f(m, SourceRef::TemporaryCapital(p), add, mult);
+                }
             }
             for (p, tag) in &mods.static_sources[usize::from(m)] {
                 if self
@@ -634,6 +666,9 @@ impl World {
                     },
                     a.until_day.map(|d| d.saturating_sub(today)),
                 ),
+                SourceRef::TemporaryCapital(province) => {
+                    (ModifierSource::TemporaryCapital { province }, None)
+                }
                 SourceRef::Province(province, tag) => (
                     ModifierSource::ProvinceTag {
                         province,
@@ -685,6 +720,8 @@ impl World {
             .any(|m| {
                 !mods.static_sources[usize::from(m)].is_empty()
                     || self.active_modifiers.keys().any(|&(_, a)| a == m)
+                    || (!self.temporary_capitals.is_empty()
+                        && mods.temporary_capital.binary_search(&m).is_ok())
             })
     }
 

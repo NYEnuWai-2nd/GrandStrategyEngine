@@ -426,6 +426,14 @@ pub enum WorldEvent {
         modifier: String,
         expired: bool,
     },
+    /// M5a Step 4: 臨時首都が変わった (`from` / `to` の `None` = 臨時首都なし)。本来の首都を失った陣営に
+    /// 臨時首都ができた・移った・本来の首都の奪還 (または全土の喪失) で無くなった。支配の変化の後、
+    /// その `on_actions` より前に出る ([`crate::capitals`])。
+    TemporaryCapitalChanged {
+        realm: RealmId,
+        from: Option<ProvinceId>,
+        to: Option<ProvinceId>,
+    },
     /// M4b-2: 効果・trigger の 1 つが失敗したので飛ばした (`source` は決定・イベントの id)。
     ScriptEffectFailed {
         realm: RealmId,

@@ -1349,3 +1349,177 @@ fn tag_weights_are_validated_hashed_only_when_present_and_traced() {
     let json = serde_json::to_string(plain.iter().find(|e| e.realm == "BBB").unwrap()).unwrap();
     assert!(!json.contains("tagged"), "{json}");
 }
+
+// ---- M5a Step 4: 勝利点の重み ----
+
+/// 帯状マップの P3 に VP 1、P7 に VP 10 とタグ `hq` を付け、`ai_profiles` を足したもの。
+fn strip_vp(profiles: &str) -> Result<World, LoadError> {
+    let scenario = format!(r#"{{ "rules": {{ "unit_speed": 500 }}, "ai_profiles": {{ {profiles} }} }}"#);
+    let dir = write_strip(Some(&scenario), None);
+    let provinces = r#"{"sea_rgb":[0,0,255],"provinces":[
+        {"id":1,"name":"P1","rgb":[1,1,1],"state_id":1},
+        {"id":2,"name":"P2","rgb":[2,2,2],"state_id":1},
+        {"id":3,"name":"P3","rgb":[3,3,3],"state_id":1,"victory_points":1},
+        {"id":4,"name":"P4","rgb":[4,4,4],"state_id":2},
+        {"id":5,"name":"P5","rgb":[5,5,5],"state_id":2},
+        {"id":6,"name":"P6","rgb":[6,6,6],"state_id":2},
+        {"id":7,"name":"P7","rgb":[7,7,7],"state_id":3,"tags":["hq"],"victory_points":10},
+        {"id":8,"name":"P8","rgb":[8,8,8],"state_id":4},
+        {"id":9,"name":"Sea","rgb":[9,9,9],"kind":"sea"},
+        {"id":10,"name":"Alps","rgb":[10,10,10],"kind":"impassable","state_id":2}]}"#;
+    std::fs::write(dir.join("data/provinces.json"), provinces).unwrap();
+    World::load_from_dir(dir)
+}
+
+#[test]
+fn vp_weights_raise_the_priority_of_high_vp_targets() {
+    // BBB の部隊は P5。P3 と P7 はどちらも空き地 (段階 1、距離同じ) → 重みが無ければ ID の小さい P3。
+    let setup = |profiles: &str| {
+        let mut w = strip_vp(profiles).unwrap();
+        let u = spawn(&mut w, BBB, 5);
+        war(&mut w, BBB, AAA);
+        war(&mut w, BBB, CCC);
+        (w, u)
+    };
+    let (w, u) = setup("");
+    assert_eq!(decide_daily(&w, BBB), vec![SimCommand::MoveUnit { unit: u, to: p(3) }]);
+    // VP 1 あたり 0.1 段階: P7 (VP 10) は 1 段階上がる、P3 (VP 1) は floor(0.1) = 0。
+    let (w, u) = setup(r#""default": { "victory_points": { "attack": "0.1" } }"#);
+    assert_eq!(w.ai_profile(BBB).vp_weight.attack, Fixed::from_milli(100));
+    assert_eq!(decide_daily(&w, BBB), vec![SimCommand::MoveUnit { unit: u, to: p(7) }]);
+    // 0.09 なら floor(0.9) = 0 で変わらない。`defend` だけでも攻撃の目標は変わらない。
+    for body in [
+        r#""default": { "victory_points": { "attack": "0.09" } }"#,
+        r#""default": { "victory_points": { "defend": 5 } }"#,
+    ] {
+        let (w, u) = setup(body);
+        assert_eq!(decide_daily(&w, BBB), vec![SimCommand::MoveUnit { unit: u, to: p(3) }], "{body}");
+    }
+}
+
+#[test]
+fn vp_and_tag_weights_take_the_larger_not_the_sum_and_are_traced() {
+    // 空き地の占領の段階を 4 にして、上げた段階を `--dump-ai` で見る。
+    let run = |profiles: &str| {
+        let mut w = strip_vp(profiles).unwrap();
+        spawn(&mut w, BBB, 5);
+        war(&mut w, BBB, AAA);
+        war(&mut w, BBB, CCC);
+        set_ai(&mut w, BBB, true);
+        w.set_ai_trace(true);
+        steps(&mut w, DAY);
+        let trace = w.take_ai_trace();
+        let entry = trace.into_iter().find(|e| e.realm == "BBB").unwrap();
+        entry.units.tagged.into_iter().find(|t| t.province == 7).unwrap()
+    };
+    // タグ 1 段階・VP 10 × 0.2 = 2 段階 → 大きい方の 2 (和の 3 ではない)。
+    let t = run(r#""default": { "priorities": { "capture_empty": 4 },
+        "province_tags": { "hq": { "attack": 1 } }, "victory_points": { "attack": "0.2" } }"#);
+    assert_eq!((t.kind, t.base_tier, t.tier, t.victory_points), ("capture_empty", 4, 2, 10));
+    assert_eq!(t.tags, ["hq"]);
+    // タグの方が大きければタグの値。
+    let t = run(r#""default": { "priorities": { "capture_empty": 4 },
+        "province_tags": { "hq": { "attack": 3 } }, "victory_points": { "attack": "0.1" } }"#);
+    assert_eq!(t.tier, 1);
+    // VP だけ。
+    let t = run(r#""default": { "priorities": { "capture_empty": 4 }, "victory_points": { "attack": "0.3" } }"#);
+    assert_eq!((t.tier, t.victory_points), (1, 10));
+    assert!(t.tags.is_empty());
+    let json = serde_json::to_string(&t).unwrap();
+    assert!(json.contains(r#""victory_points":10"#), "{json}");
+}
+
+#[test]
+fn vp_weights_are_validated_and_hashed_only_when_present() {
+    let plain = strip_vp(r#""default": {}"#).unwrap();
+    let weighted = strip_vp(r#""default": { "victory_points": { "attack": "0.2" } }"#).unwrap();
+    let other = strip_vp(r#""default": { "victory_points": { "attack": "0.3" } }"#).unwrap();
+    assert_ne!(plain.data_hash(), weighted.data_hash());
+    assert_ne!(weighted.data_hash(), other.data_hash());
+    assert!(plain.ai_profile(BBB).vp_weight.is_zero());
+    for body in [
+        r#""default": { "victory_points": { "attack": 17 } }"#,
+        r#""default": { "victory_points": { "defend": -1 } }"#,
+        r#""default": { "victory_points": { "atack": 1 } }"#,
+    ] {
+        assert!(strip_vp(body).is_err(), "{body}");
+    }
+    // プロファイルの JSON (`--dump-ai` の profile) に書かないときは出ない。
+    let json = serde_json::to_string(&plain.ai_profile(BBB)).unwrap();
+    assert!(!json.contains("vp_weight"), "{json}");
+    use crate::ai_profile::AiVpWeight;
+    assert_eq!(AiVpWeight::steps(Fixed::from_milli(200), 10), 2);
+    assert_eq!(AiVpWeight::steps(Fixed::from_milli(199), 10), 1);
+    assert_eq!(AiVpWeight::steps(Fixed::from_int(16), 10_000), 16);
+    assert_eq!(AiVpWeight::steps(Fixed::ZERO, 10), 0);
+}
+
+// ---- M5a Step 4: 宣戦の閾値の揺らぎ ----
+
+#[test]
+fn war_margin_jitter_is_drawn_once_per_match_from_the_seed_and_saved() {
+    let load = |profiles: &str| {
+        let scenario = format!(
+            r#"{{ "rules": {{ "unit_speed": 500, "ai_declare_war": true }}, "ai_profiles": {{ {profiles} }} }}"#
+        );
+        World::load_from_dir(write_strip(Some(&scenario), None)).unwrap()
+    };
+    let run = |w: &World, seed: u64| {
+        let mut w = w.clone();
+        w.reseed(seed);
+        set_ai(&mut w, BBB, true);
+        steps(&mut w, 2 * DAY);
+        w
+    };
+    // 書かないシナリオは引かない (乱数も消費しない)。
+    let plain = load(r#""default": {}"#);
+    let a = run(&plain, 1);
+    assert!(a.ai_war_jitter().is_empty());
+    let zero = load(r#""default": { "war_margin_jitter": 0 }"#);
+    assert_eq!(run(&zero, 1).state_hash(), a.state_hash());
+    assert_eq!(run(&zero, 1).rng().state(), a.rng().state());
+
+    let jitter = load(r#""default": { "war_margin_jitter": "0.3" }"#);
+    let b = run(&jitter, 1);
+    let u = b.ai_war_jitter().to_vec();
+    assert_eq!(u.len(), b.realms.len());
+    assert!(u.iter().all(|v| v.abs() <= Fixed::ONE), "{u:?}");
+    // 1 回だけ引く (日が進んでも変わらない)。同じシードなら同じ、違うシードなら (ほぼ) 違う。
+    let mut later = b.clone();
+    steps(&mut later, 5 * DAY);
+    assert_eq!(later.ai_war_jitter(), &u[..]);
+    assert_eq!(run(&jitter, 1).ai_war_jitter(), &u[..]);
+    assert_ne!(run(&jitter, 2).ai_war_jitter(), &u[..]);
+    // 実際の閾値 = war_margin × (1 + 0.3 × u)。
+    let profile = b.ai_profile(BBB);
+    assert_eq!(profile.war_margin_jitter, Fixed::from_milli(300));
+    let expected = profile.war_margin * (Fixed::ONE + Fixed::from_milli(300) * u[usize::from(BBB.0)]);
+    assert_eq!(b.ai_war_margin(BBB, &profile), expected);
+    assert_eq!(plain.ai_war_margin(BBB, &plain.ai_profile(BBB)), plain.ai_profile(BBB).war_margin);
+    // 書いた値は data_hash に入る。
+    assert_ne!(plain.data_hash(), jitter.data_hash());
+    // 範囲の検証。
+    let scenario = r#"{ "rules": { "unit_speed": 500 }, "ai_profiles": { "default": { "war_margin_jitter": "1.5" } } }"#;
+    assert!(World::load_from_dir(write_strip(Some(scenario), None)).is_err());
+
+    // セーブ: 引いた値をまたぐ継続軌跡、v6 には書けない、件数・範囲の検査。
+    let setup = |w: &mut World| {
+        set_ai(w, BBB, true);
+        set_ai(w, CCC, true);
+    };
+    assert_save_load_trajectory_eq(&jitter, setup, 2 * DAY, 3 * DAY);
+    let text = b.to_save().to_json_pretty();
+    assert!(text.contains("\"ai_war_jitter\""), "{text}");
+    let reject = |f: &dyn Fn(&mut serde_json::Value)| {
+        let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        f(&mut v);
+        let err = jitter.clone().apply_save(&WorldSave::from_json(&v.to_string()).unwrap()).unwrap_err();
+        assert!(matches!(err, SaveError::Invalid { .. }), "{err}");
+    };
+    reject(&|v| v["save_format_version"] = 6.into());
+    reject(&|v| v["ai_war_jitter"] = serde_json::json!(["0.5"]));
+    reject(&|v| v["ai_war_jitter"][1] = serde_json::json!("1.5"));
+    let mut ok = jitter.clone();
+    ok.apply_save(&WorldSave::from_json(&text).unwrap()).unwrap();
+    assert_eq!(ok.ai_war_jitter(), &u[..]);
+}

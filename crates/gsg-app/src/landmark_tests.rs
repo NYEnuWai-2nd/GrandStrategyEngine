@@ -119,6 +119,8 @@ fn fixture(name: &str, data: Data) -> Fx {
         let scenario_path = dir.join("data/scenario.json");
         let mut scenario = json(&scenario_path);
         scenario.as_object_mut().unwrap().remove("ai_profiles");
+        // M5a Step 4: 首都のタグ (`rules.capital_tag`) も州タグが無いと不正になる。
+        scenario["rules"].as_object_mut().unwrap().remove("capital_tag");
         write_json(&scenario_path, &scenario);
     }
     let events_path = dir.join("data/events.json");

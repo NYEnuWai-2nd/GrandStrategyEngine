@@ -477,6 +477,15 @@ impl Evaluator<'_> {
                     .filter(|p| p.kind == ProvinceKind::Land && p.controller == Some(r))
                     .count() as i64)
             }
+            Builtin::ProvinceVictoryPoints => {
+                fx(i64::from(w.province_victory_points(province(owner)?)))
+            }
+            Builtin::ProvinceIsTemporaryCapital => {
+                Value::Bool(w.temporary_capital_of(province(owner)?).is_some())
+            }
+            Builtin::RealmHasTemporaryCapital => {
+                Value::Bool(w.temporary_capital(realm(owner)?).is_some())
+            }
             Builtin::RealmFreeLandCount => {
                 let r = realm(owner)?;
                 let busy: std::collections::BTreeSet<_> = w.battles().iter().map(|b| b.province).collect();

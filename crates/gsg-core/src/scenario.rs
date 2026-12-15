@@ -33,6 +33,9 @@
 //! `ai_reserve_stockpile`) も任意で、指定されたものだけ `data_hash` に書く。AI 担当の Realm が
 //! 無ければ使われない。M4b-1 の `ai_profiles` (任意) は陣営ごとの調整値 ([`crate::ai_profile`])。
 //!
+//! M5a Step 4 の `capital_tag` (任意) は本来の首都を表す州タグの名前で、指定したときだけ臨時首都の
+//! 仕組み ([`crate::capitals`]) が動き、`data_hash` に書く。
+//!
 //! `seed` (任意。既定 `0`) は **実行パラメータ** 扱いで `data_hash` に含めない
 //! (リプレイログ側に記録する)。`World::reseed` / CLI の `--seed` で上書きできる。
 
@@ -126,6 +129,10 @@ pub struct Rules {
     pub ai_attack_ratio: Option<Fixed>,
     /// M4a Step 4: AI が編成のときに残す資源の予備 (0 以上。省略時は 0)。
     pub ai_reserve_stockpile: Option<Fixed>,
+    /// M5a Step 4: 「本来の首都」を表す州タグ (`provinces.json` の `tags`。省略時は首都・臨時首都の
+    /// 仕組みを使わない)。各陣営の本来の首都は、ロード時にその陣営が所有するこのタグの州のうち
+    /// ID の最小のもの ([`crate::capitals`])。
+    pub capital_tag: Option<String>,
 }
 
 impl Rules {
@@ -336,6 +343,15 @@ impl Rules {
         if let Some(v) = self.ai_reserve_stockpile {
             if v < Fixed::ZERO {
                 return bad("ai_reserve_stockpile", v.to_string(), "0 以上 / must be >= 0");
+            }
+        }
+        if let Some(tag) = &self.capital_tag {
+            if !crate::catalog::is_valid_id(tag) {
+                return bad(
+                    "capital_tag",
+                    tag.clone(),
+                    "英小文字で始まる州タグ / must be a province tag id",
+                );
             }
         }
         Ok(())

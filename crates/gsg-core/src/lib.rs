@@ -26,6 +26,7 @@
 pub mod adjacency;
 pub mod ai;
 pub mod ai_profile;
+pub mod capitals;
 pub mod catalog;
 pub mod clock;
 mod combat;
@@ -83,7 +84,8 @@ pub use replay::{
 pub use rng::SimRng;
 pub use save::{
     SaveError, SavedAiOrder, SavedBattle, SavedMovement, SavedProvince, SavedRealm, SavedState,
-    SavedModifier, SavedUnit, SavedValue, SavedVariable, WorldSave, OLDEST_SUPPORTED_SAVE_FORMAT_VERSION,
+    SavedModifier, SavedTemporaryCapital, SavedUnit, SavedValue, SavedVariable, WorldSave,
+    OLDEST_SUPPORTED_SAVE_FORMAT_VERSION,
     SAVE_FORMAT_VERSION,
 };
 pub use scenario::{

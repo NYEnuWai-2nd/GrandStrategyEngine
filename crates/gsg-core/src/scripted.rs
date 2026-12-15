@@ -1536,7 +1536,11 @@ impl World {
     ///   で 1 回ずつ。どちらも州を `province` (と `this`) に束縛する。どちらの立場かは
     ///   `province.controller == realm` (新支配者) で見分ける。
     /// - `RealmEliminated { realm }`: `on_realm_eliminated` をその陣営で。
+    ///
+    /// M5a Step 4: 走らせる前と各世代の後に、支配・所有の変化から臨時首都を計算し直す
+    /// ([`World::refresh_temporary_capitals`]。`TemporaryCapitalChanged` はその世代の末尾に足される)。
     pub(crate) fn dispatch_on_actions(&mut self, events: &mut Vec<WorldEvent>, start: usize) {
+        self.refresh_temporary_capitals(events, start);
         if !self.scripted.has_event_on_actions() {
             return;
         }
@@ -1584,6 +1588,7 @@ impl World {
                     _ => {}
                 }
             }
+            self.refresh_temporary_capitals(events, end);
             start = end;
         }
     }

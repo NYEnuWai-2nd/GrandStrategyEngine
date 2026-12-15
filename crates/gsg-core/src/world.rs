@@ -165,6 +165,20 @@ pub struct World {
     /// M5a: 動的に付いている修正値 (動的状態。`(陣営, 修正値の番号)` 昇順)。
     /// `modifiers.json` があるときだけ `state_hash` に書き、`WorldSave` (v6) の対象。
     pub(crate) active_modifiers: BTreeMap<(RealmId, u16), crate::modifiers::ActiveModifier>,
+    /// M5a Step 4: 州の勝利点 (`provinces.json` の `victory_points`。`index == ProvinceId.0`、既定 0)。
+    /// 1 つでも 0 でなければ `data_hash` の対象。
+    pub(crate) province_vp: Vec<u32>,
+    /// M5a Step 4: `rules.capital_tag` の `tag_names` の添字 (静的データ。`None` = 首都の仕組みを使わない)。
+    pub(crate) capital_tag: Option<u16>,
+    /// M5a Step 4: 各陣営の本来の首都 (静的データ。`index == RealmId.0`。ロード時の所有で決まり、変わらない)。
+    pub(crate) original_capitals: Vec<Option<ProvinceId>>,
+    /// M5a Step 4: 臨時首都 (動的状態。陣営 → 州、ID 昇順)。`capital_tag` があるときだけ `state_hash` に書き、
+    /// `WorldSave` (v7) の対象。
+    pub(crate) temporary_capitals: BTreeMap<RealmId, ProvinceId>,
+    /// M5a Step 4: AI の宣戦の閾値の揺らぎ `u ∈ [-1, 1]` (動的状態。`index == RealmId.0`、空 = まだ引いていない)。
+    /// `ai_profiles` に `war_margin_jitter` があるときだけ、最初の AI の判断の前に乱数で引く。空でなければ
+    /// `state_hash` に書き、`WorldSave` (v7) の対象。
+    pub(crate) ai_war_jitter: Vec<Fixed>,
     /// M5a: スクリプトの診断 (デバッグ用。`state_hash` にもセーブにも入れない)。
     pub(crate) diagnostics: crate::diagnostics::Diagnostics,
 }
@@ -239,6 +253,11 @@ impl World {
             province_tags: vec![Vec::new()],
             modifiers: Arc::new(crate::modifiers::Modifiers::default()),
             active_modifiers: BTreeMap::new(),
+            province_vp: vec![0],
+            capital_tag: None,
+            original_capitals: vec![None],
+            temporary_capitals: BTreeMap::new(),
+            ai_war_jitter: Vec::new(),
             diagnostics: crate::diagnostics::Diagnostics::default(),
             catalog: crate::catalog::Catalog::default(),
             province_terrain: vec![None],

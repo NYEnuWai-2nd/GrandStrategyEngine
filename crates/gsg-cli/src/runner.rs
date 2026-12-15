@@ -339,6 +339,7 @@ fn event_kind_name(event: &WorldEvent) -> Option<&'static str> {
         WorldEvent::ScriptEffectFailed { .. } => Some("ScriptEffectFailed"),
         WorldEvent::ModifierAdded { .. } => Some("ModifierAdded"),
         WorldEvent::ModifierRemoved { .. } => Some("ModifierRemoved"),
+        WorldEvent::TemporaryCapitalChanged { .. } => Some("TemporaryCapitalChanged"),
     }
 }
 

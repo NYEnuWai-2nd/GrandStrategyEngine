@@ -41,6 +41,21 @@
 //!
 //! 州が複数のタグを持つときは `attack` / `defend` を足し、`garrison` は大きい方を使う。
 //! `default` と Realm のプロファイルはタグごと・項目ごとに重ねる。タグの重みを書かないシナリオの判断は変わらない。
+//!
+//! # 宣戦の閾値の揺らぎ (M5a Step 4)
+//! `war_margin_jitter` (0..=1、既定 0) を書くと、対局ごとに陣営ごとの `u ∈ [-1, 1]` を乱数で 1 回引き、
+//! 宣戦の閾値を `war_margin × (1 + war_margin_jitter × u)` にする ([`crate::ai`] の「宣戦の閾値の揺らぎ」)。
+//!
+//! # 勝利点の重み (M5a Step 4)
+//! `victory_points` に勝利点 1 あたりの段階 (0..=16 の小数) を書くと、`provinces.json` の
+//! `victory_points` の高い州の目標の段階を上げる: 段階を上げる数 = `floor(州の VP × 重み)` (16 で止める)。
+//!
+//! ```json
+//! "default": { "victory_points": { "attack": "0.2", "defend": "0.1" } }
+//! ```
+//!
+//! 州タグの重みと二重に効かないように、`attack` / `defend` のそれぞれで **州タグの重みの合計と VP の重みの
+//! 大きい方** を使う (首都タグと VP 10 を持つ州が両方の分だけ上がることはない)。書かないシナリオの判断は変わらない。
 
 use std::collections::BTreeMap;
 
@@ -136,6 +151,39 @@ pub struct AiTagWeight {
     pub garrison: Fixed,
 }
 
+/// M5a Step 4: `victory_points` の生表現 (勝利点 1 あたりの段階)。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AiVpWeightDef {
+    pub attack: Option<Fixed>,
+    pub defend: Option<Fixed>,
+}
+
+/// M5a Step 4: 解決済みの勝利点の重み (勝利点 1 あたりの段階。0 = 見ない)。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct AiVpWeight {
+    pub attack: Fixed,
+    pub defend: Fixed,
+}
+
+impl AiVpWeight {
+    pub fn is_zero(&self) -> bool {
+        self.attack == Fixed::ZERO && self.defend == Fixed::ZERO
+    }
+
+    /// 勝利点 `vp` の州で段階を上げる数 (`floor(vp × 重み)`、[`MAX_AI_PRIORITY`] で止める)。
+    pub fn steps(weight: Fixed, vp: u32) -> u64 {
+        if weight <= Fixed::ZERO || vp == 0 {
+            return 0;
+        }
+        let steps = weight.mul_int(i64::from(vp)).floor_int();
+        steps.clamp(0, i64::from(MAX_AI_PRIORITY)) as u64
+    }
+}
+
+/// `victory_points.attack` / `defend` の上限 (勝利点 1 あたりの段階)。
+pub const MAX_AI_VP_WEIGHT: i64 = 16;
+
 /// `province_tags.<tag>.garrison` の上限。
 pub const MAX_AI_TAG_GARRISON: i64 = 10;
 
@@ -149,6 +197,9 @@ pub struct AiProfileDef {
     pub recruit: Option<bool>,
     /// 宣戦の閾値 = 相手の総兵力に対する必要兵力に掛ける余裕の倍率 (正。省略時は `rules.ai_war_strength_ratio`)。
     pub war_margin: Option<Fixed>,
+    /// M5a Step 4: 宣戦の閾値の揺らぎ (0..=1。省略時は 0 = 揺らがない)。対局ごとに陣営ごとの
+    /// `u ∈ [-1, 1]` を乱数で 1 回引き、`war_margin × (1 + war_margin_jitter × u)` を閾値にする。
+    pub war_margin_jitter: Option<Fixed>,
     /// 攻撃に集める兵力 = 必要兵力に掛ける余裕の倍率 (正。省略時は `rules.ai_attack_ratio`)。
     pub attack_margin: Option<Fixed>,
     /// 編成のときに残す資源 (0 以上。省略時は `rules.ai_reserve_stockpile`)。
@@ -162,6 +213,13 @@ pub struct AiProfileDef {
     /// M5a Step 3: 州タグ → 重み (書かなければ出力にも出ない)。
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub province_tags: BTreeMap<String, AiTagWeightDef>,
+    /// M5a Step 4: 勝利点の重み (書かなければ出力にも出ない)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub victory_points: Option<AiVpWeightDef>,
+}
+
+fn is_zero_fixed(v: &Fixed) -> bool {
+    *v == Fixed::ZERO
 }
 
 /// すべての Realm の土台になるプロファイルの名前。
@@ -175,6 +233,9 @@ pub struct AiProfile {
     pub declare_war: bool,
     pub recruit: bool,
     pub war_margin: Fixed,
+    /// M5a Step 4: 宣戦の閾値の揺らぎ (0 = 揺らがない)。
+    #[serde(skip_serializing_if = "is_zero_fixed")]
+    pub war_margin_jitter: Fixed,
     pub attack_margin: Fixed,
     pub reserve_stockpile: Fixed,
     pub max_strength_per_front: i64,
@@ -183,6 +244,9 @@ pub struct AiProfile {
     /// M5a Step 3: 州タグ → 重み (タグ名昇順。空なら州タグを見ない)。
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub tag_weights: BTreeMap<String, AiTagWeight>,
+    /// M5a Step 4: 勝利点の重み (0 なら勝利点を見ない)。
+    #[serde(skip_serializing_if = "AiVpWeight::is_zero")]
+    pub vp_weight: AiVpWeight,
 }
 
 impl AiProfile {
@@ -193,12 +257,14 @@ impl AiProfile {
             declare_war: rules.ai_declare_war(),
             recruit: true,
             war_margin: rules.ai_war_strength_ratio(),
+            war_margin_jitter: Fixed::ZERO,
             attack_margin: rules.ai_attack_ratio(),
             reserve_stockpile: rules.ai_reserve_stockpile(),
             max_strength_per_front: i64::from(DEFAULT_AI_MAX_STRENGTH_PER_FRONT),
             assign_rounds: DEFAULT_AI_ASSIGN_ROUNDS as usize,
             priorities: AiPriorities::default(),
             tag_weights: BTreeMap::new(),
+            vp_weight: AiVpWeight::default(),
         }
     }
 
@@ -228,6 +294,9 @@ impl AiProfile {
         }
         if let Some(v) = def.war_margin {
             p.war_margin = v;
+        }
+        if let Some(v) = def.war_margin_jitter {
+            p.war_margin_jitter = v;
         }
         if let Some(v) = def.attack_margin {
             p.attack_margin = v;
@@ -265,6 +334,14 @@ impl AiProfile {
             }
             if let Some(v) = w.garrison {
                 slot.garrison = v;
+            }
+        }
+        if let Some(vp) = &def.victory_points {
+            if let Some(v) = vp.attack {
+                p.vp_weight.attack = v;
+            }
+            if let Some(v) = vp.defend {
+                p.vp_weight.defend = v;
             }
         }
     }
@@ -307,6 +384,11 @@ pub(crate) fn validate_profiles(profiles: &BTreeMap<String, AiProfileDef>) -> Re
         if let Some(v) = def.reserve_stockpile {
             if v < Fixed::ZERO {
                 return Err(invalid(name, format!("reserve_stockpile {v} は 0 以上 / must be >= 0")));
+            }
+        }
+        if let Some(v) = def.war_margin_jitter {
+            if v < Fixed::ZERO || v > Fixed::ONE {
+                return Err(invalid(name, format!("war_margin_jitter {v} は 0..=1 / out of range")));
             }
         }
         if let Some(v) = def.max_strength_per_front {
@@ -355,6 +437,18 @@ pub(crate) fn validate_profiles(profiles: &BTreeMap<String, AiProfileDef>) -> Re
                         name,
                         format!("province_tags.{tag}.garrison {v} は 0..={MAX_AI_TAG_GARRISON} / out of range"),
                     ));
+                }
+            }
+        }
+        if let Some(vp) = &def.victory_points {
+            for (key, value) in [("attack", vp.attack), ("defend", vp.defend)] {
+                if let Some(v) = value {
+                    if v < Fixed::ZERO || v > Fixed::from_int(MAX_AI_VP_WEIGHT) {
+                        return Err(invalid(
+                            name,
+                            format!("victory_points.{key} {v} は 0..={MAX_AI_VP_WEIGHT} / out of range"),
+                        ));
+                    }
                 }
             }
         }
@@ -434,6 +528,21 @@ pub(crate) fn canonical_bytes(profiles: &BTreeMap<String, AiProfileDef>) -> Vec<
                 }
                 out.push(0xfe);
             }
+        }
+        // M5a Step 4: 書かれたときだけ足す。
+        if let Some(v) = def.war_margin_jitter {
+            put_str(&mut out, "war_margin_jitter");
+            out.extend_from_slice(&v.raw().to_le_bytes());
+        }
+        if let Some(vp) = &def.victory_points {
+            put_str(&mut out, "victory_points");
+            for (key, value) in [("attack", vp.attack), ("defend", vp.defend)] {
+                if let Some(v) = value {
+                    put_str(&mut out, key);
+                    out.extend_from_slice(&v.raw().to_le_bytes());
+                }
+            }
+            out.push(0xfd);
         }
         out.push(0xff);
     }

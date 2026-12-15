@@ -187,6 +187,9 @@ struct ProvinceDef {
     /// M5a: 州タグ (`capital` など。意味は `modifiers.json` の `province_tags` と式で決める)。
     #[serde(default)]
     tags: Vec<String>,
+    /// M5a Step 4: 勝利点 (0..=`MAX_VICTORY_POINTS`。省略時は 0)。
+    #[serde(default)]
+    victory_points: Option<u32>,
 }
 
 /// M4d: [`crate::catalog::Catalog::load`] 用 (ファイルが無ければ `None`)。
@@ -536,6 +539,18 @@ fn build_world(
                 });
             }
         }
+        let vp = def.victory_points.unwrap_or(0);
+        if vp > crate::capitals::MAX_VICTORY_POINTS {
+            return Err(LoadError::Catalog {
+                file: PROVINCES_FILE.to_string(),
+                reason: format!(
+                    "プロヴィンス {} の victory_points は 0..={} です",
+                    def.id,
+                    crate::capitals::MAX_VICTORY_POINTS
+                ),
+            });
+        }
+        world.province_vp.push(vp);
         raw_tags.push(def.tags);
         world.province_terrain.push(terrain);
         world.province_production.push(production);
@@ -771,6 +786,8 @@ pub fn load_from_dir_with_warnings(
     check_realm_stockpiles(&world)?;
     check_realm_ai_profiles(&world)?;
     crate::ai_profile::check_profile_tags(&world.scenario.ai_profiles, &world.tag_names)?;
+    // M5a Step 4: 本来の首都と臨時首都 (州タグと所有・支配の後)。
+    crate::capitals::install(&mut world)?;
     world.init_stockpiles();
     world.init_ai();
     load_units(&mut world, dir)?;

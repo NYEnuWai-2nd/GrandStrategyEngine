@@ -734,9 +734,9 @@ fn shift_drag_boxes_immediately_and_adds_to_the_selection() {
     assert_eq!(app.selection.ids(), [own[2]], "離すときに Shift / Ctrl がなければ置き換え");
     // Ctrl でも足せる。
     let ctrl = Modifiers::CTRL;
-    let span = box_around(&app, &[own[0]], 14.0);
+    let span = box_around(&app, &[own[1]], 14.0);
     drag_gesture(&ctx, &mut app, span, 100.0, 0.6, (NONE, ctrl));
-    assert_eq!(app.selection.ids(), [own[0], own[2]], "Ctrl でも足す");
+    assert_eq!(app.selection.ids(), [own[1], own[2]], "Ctrl でも足す");
 }
 
 #[test]
@@ -832,7 +832,7 @@ fn dead_units_are_dropped_from_a_multi_selection() {
     let ctx = egui::Context::default();
     let mut app = playing_as("multi_dead", "EJP");
     run_frame(&ctx, &mut app, vec![]);
-    let own = own_units(&app, "EJP");
+    let own: Vec<UnitId> = own_units(&app, "EJP").into_iter().take(3).collect();
     app.ui_mode = UiMode::Developer;
     app.selection.set_many(own.clone());
     run_frame(&ctx, &mut app, vec![]);
@@ -1890,7 +1890,7 @@ fn stacked_marker_click_shift_click_h_key_and_army_panel_selection_buttons() {
     let own = own_units(&app, "EJP");
     assert!(own.len() >= 4);
     let stack13: Vec<UnitId> = app.world.units_at(ProvinceId(13)).map(|u| u.id).collect();
-    assert_eq!(stack13.len(), 2);
+    assert!(stack13.len() >= 2, "初期配置 + spawn で東京に複数");
 
     // マーカー左クリックでその場の自陣営ユニット全員を選択
     let p13 = screen_of(&app, 13);
@@ -1910,7 +1910,7 @@ fn stacked_marker_click_shift_click_h_key_and_army_panel_selection_buttons() {
     t += 0.05;
     frame_at(&ctx, &mut app, vec![button(p10, false, Modifiers::SHIFT)], t, Modifiers::SHIFT);
     let u10 = app.world.units_at(ProvinceId(10)).next().unwrap().id;
-    assert_eq!(app.selection.ids().len(), 3);
+    assert_eq!(app.selection.ids().len(), stack13.len() + 1);
     assert!(app.selection.contains(u10));
 
     // 軍パネルに全員選択・半分選択が表示され、Action と H キーで絞り込める
@@ -2088,7 +2088,7 @@ fn land_control_below_100_percent_shows_a_plain_victory_with_the_rule_and_the_ra
     run_frame(&ctx, &mut app, vec![]);
     let text = frame_text(&ctx, &mut app, vec![]);
     assert!(text.contains("勝利") && !text.contains("完全制圧"), "{text}");
-    assert!(text.contains("国土の 90% を支配しました（"), "{text}");
+    assert!(text.contains("国土の 92% を支配しました（"), "{text}");
     assert!(text.contains("支配率勝利（1 日）"), "{text}");
 }
 
