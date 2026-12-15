@@ -1051,7 +1051,8 @@ fn search_land(env: &Env<'_>, shape: &RealmShape, opts: Options, order: &[(usize
     // 塊ごとにいちばん大きく置ける配置を求め、最大の塊のものを基本に、他の塊が 1.15 倍より大きく置けるときだけそちら。
     let mut best: Option<(PlacedLabel, f64)> = None;
     for pi in parts {
-        let Some(found) = search_part(env, shape, &shape.parts[pi], em_min, opts, order) else {
+        let floor = best.as_ref().map_or(f64::NEG_INFINITY, |b| b.1 * 1.15);
+        let Some(found) = search_part(env, shape, &shape.parts[pi], em_min, opts, order, floor) else {
             continue;
         };
         if best.as_ref().is_none_or(|b| found.1 > b.1 * 1.15) {
@@ -1081,15 +1082,24 @@ fn shape_bounds(shape: &RealmShape, cell_px: f64, opts: Options) -> Rect {
 }
 
 /// 候補の良さ: 大きいほど良く、マーカーに隠れるほど・海に出るほど・陸からはみ出るほど・縦書きや傾きが大きいほど悪い。
-fn quality(h: f64, st: PlaceStats, spine: &Spine, (k, t, shift, perp): (usize, usize, f64, f64)) -> f64 {
+fn quality(h: f64, st: PlaceStats, spine: &Spine, cand: (usize, usize, f64, f64)) -> f64 {
+    upper_quality(h, spine, cand) * (1.0 - st.cover).powi(2) * (1.0 - st.water) * (1.0 - 0.4 * st.outside)
+}
+
+/// 良さの上限 (部隊に隠れず、海にも出ないとき)。これ以下の候補は試すまでもない。
+fn upper_quality(h: f64, spine: &Spine, (k, t, shift, perp): (usize, usize, f64, f64)) -> f64 {
     let penalty = 0.35 * k as f64 + 0.5 * t as f64 + 1.2 * shift.abs() + 1.5 * perp.abs();
-    let family = if spine.vertical { 1.0 / VERTICAL_HANDICAP } else { 1.0 - TILT_HANDICAP * (spine.tilt_deg() / 90.0) };
-    h * (1.0 - st.cover).powi(2) * (1.0 - st.water) * (1.0 - 0.4 * st.outside) * (1.0 - 0.04 * penalty) * family
+    h * (1.0 - 0.04 * penalty) * spine_family(spine)
+}
+
+/// 書き方による良さの倍率: 縦書きは割り引き、横書きは傾くほど少し割り引く。
+fn spine_family(spine: &Spine) -> f64 {
+    if spine.vertical { 1.0 / VERTICAL_HANDICAP } else { 1.0 - TILT_HANDICAP * (spine.tilt_deg() / 90.0) }
 }
 
 /// 塊 1 つの陸の上で、いちばん良い配置と、その良さ。
 /// 背骨ごとに置ける最大の大きさを二分探索で求め、その大きさと 2 段下までの全候補から良さが最大のものを選ぶ。
-fn search_part(env: &Env<'_>, shape: &RealmShape, part: &Part, em_min: f64, opts: Options, order: &[(usize, usize, f64, f64)]) -> Option<(PlacedLabel, f64)> {
+fn search_part(env: &Env<'_>, shape: &RealmShape, part: &Part, em_min: f64, opts: Options, order: &[(usize, usize, f64, f64)], floor: f64) -> Option<(PlacedLabel, f64)> {
     let cell = env.cell_px;
     // 背骨ごとの大きさの上限 (陸の幅の 72%、背骨の 95%、画面の上限)。
     let caps: Vec<f64> = part
@@ -1102,14 +1112,20 @@ fn search_part(env: &Env<'_>, shape: &RealmShape, part: &Part, em_min: f64, opts
         .collect();
     // 背骨ごとに、置ける最大の大きさを二分探索で探し (小さいほど置きやすい)、その大きさと 2 段下までの全候補から選ぶ。
     let mut best: Option<(PlacedLabel, f64)> = None;
+    // `floor` 以下、またはいまの最良以下にしかならない背骨・大きさ・候補は試さない (結果は変わらない)。
+    let beaten = |bound: f64, best: &Option<(PlacedLabel, f64)>| bound <= floor || best.as_ref().is_some_and(|b| bound <= b.1 + 1e-9);
     for (spine, &cap) in part.spines.iter().zip(&caps) {
+        if beaten(cap * spine_family(spine), &best) {
+            continue;
+        }
         let feasible = |h: f64| order.iter().any(|&cand| try_place(env, shape, spine, h, cand).is_some());
         let sizes = sizes_from(cap);
         let (mut lo, mut hi) = (0usize, sizes.len());
         let mut first = None;
         while lo < hi {
             let mid = (lo + hi) / 2;
-            if feasible(sizes[mid]) {
+            // この大きさで勝てないなら、より小さくても勝てない。置けるかを確かめずに小さい側を捨てる。
+            if beaten(sizes[mid] * spine_family(spine), &best) || feasible(sizes[mid]) {
                 first = Some(mid);
                 hi = mid;
             } else {
@@ -1121,6 +1137,9 @@ fn search_part(env: &Env<'_>, shape: &RealmShape, part: &Part, em_min: f64, opts
         };
         for &h in sizes.iter().skip(first).take(3) {
             for &cand in order {
+                if beaten(upper_quality(h, spine, cand), &best) {
+                    continue;
+                }
                 if let Some((glyphs, st)) = try_place(env, shape, spine, h, cand) {
                     let q = quality(h, st, spine, cand);
                     if best.as_ref().is_none_or(|b| q > b.1 + 1e-9) {
