@@ -9,6 +9,7 @@ use gsg_core::{
     CommandError, Fixed, ProvinceId, ProvinceKind, RealmId, SimCommand, ResourceId, UnitId, UnitTypeId, WorldEvent,
 };
 
+use crate::ui::breakdown::{self, BreakdownAction, BreakdownState};
 use crate::ui::console::LogKind;
 use crate::ui::hud::{
     self, DevBar, InspectorAction, InspectorCtx, LandBar, LeftFocus, MapStripState, Notice, PlayerBar, ResourceBar,
@@ -27,6 +28,8 @@ enum Popup {
     Diplomacy,
     Decisions,
     Log,
+    /// M5a: 修正値の内訳カード。
+    Breakdown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,6 +188,7 @@ impl GsgApp {
         self.selection.clear();
         self.army_panel_open = false;
         self.diplomacy_open = false;
+        self.breakdown = None;
         self.end_screen = EndScreen::None;
         self.share_card = None;
         if let Some(side) = self.player {
@@ -353,6 +357,7 @@ impl GsgApp {
         self.army_panel_open = false;
         self.diplomacy_open = false;
         self.decisions_open = false;
+        self.breakdown = None;
         self.share_card = None;
         self.events_later.clear();
         self.phase = Phase::Playing;
@@ -397,6 +402,7 @@ impl GsgApp {
                 self.army_panel_open = false;
                 self.diplomacy_open = false;
                 self.decisions_open = false;
+                self.breakdown = None;
                 self.end_screen = EndScreen::None;
                 self.share_card = None;
                 self.player = None;
@@ -654,6 +660,27 @@ impl GsgApp {
             .collect();
     }
 
+    /// M5a: 修正値の付与・解除 (首都陥落とその奪還など) の 1 行通知。自陣営と自陣営の交戦相手の分はトースト、
+    /// ほかの陣営の分は履歴だけ (観戦中はすべてトースト)。赤 (エラー) にするのは自陣営に不利な知らせだけ。
+    fn report_modifier_event(&mut self, e: &WorldEvent) {
+        let (realm, id, added) = match e {
+            WorldEvent::ModifierAdded { realm, modifier, .. } => (*realm, modifier.as_str(), true),
+            WorldEvent::ModifierRemoved { realm, modifier, .. } => (*realm, modifier.as_str(), false),
+            _ => return,
+        };
+        if let Some(text) = event_note(&self.world, e, UiMode::Developer) {
+            self.console.push(LogKind::Info, text);
+        }
+        let Some(text) = event_note(&self.world, e, self.ui_mode) else {
+            return;
+        };
+        let mine = self.is_player_side(realm);
+        let notable = mine
+            || self.player.is_some_and(|p| self.world.at_war(self.world.top_realm(p), self.world.top_realm(realm)));
+        let harmful = breakdown::is_detrimental(&self.world, id);
+        self.push_notice(text, mine && added == harmful, !notable && self.player.is_some());
+    }
+
     pub(crate) fn report_tick_events(&mut self, events: &[WorldEvent]) {
         for e in events {
             if let WorldEvent::ProvinceControllerChanged {
@@ -680,6 +707,10 @@ impl GsgApp {
                     );
                     self.push_notice(player_text, true, false);
                 }
+                continue;
+            }
+            if matches!(e, WorldEvent::ModifierAdded { .. } | WorldEvent::ModifierRemoved { .. }) {
+                self.report_modifier_event(e);
                 continue;
             }
             let (kind, error, is_unit) = match *e {
@@ -817,6 +848,7 @@ impl GsgApp {
                 }
                 HudAction::FocusBattle => self.focus_active_battle(),
                 HudAction::FocusCapital => self.focus_player_territory(),
+                HudAction::OpenBreakdown(state) => self.toggle_breakdown(ctx, state),
             }
         }
     }
@@ -939,8 +971,22 @@ impl GsgApp {
                         self.selection.set_many(list);
                     }
                 }
+                InspectorAction::OpenBreakdown(state) => self.toggle_breakdown_state(state),
             }
         }
+    }
+
+    /// 内訳カードを開く (いま開いているものと同じなら閉じる)。圧縮レイアウトでは他のポップアップを閉じる。
+    fn toggle_breakdown(&mut self, ctx: &egui::Context, state: BreakdownState) {
+        self.toggle_breakdown_state(state);
+        if self.breakdown.is_some() {
+            self.close_other_popups_if_compact(ctx, Popup::Breakdown);
+        }
+    }
+
+    /// 軍パネル・県パネルから開く場合 (圧縮レイアウトでの他のポップアップとの排他は `show_overlays` が行う)。
+    fn toggle_breakdown_state(&mut self, state: BreakdownState) {
+        self.breakdown = if self.breakdown == Some(state) { None } else { Some(state) };
     }
 
     pub(crate) fn web_scenario(&self) -> Option<WebScenario> {
@@ -1038,6 +1084,9 @@ impl GsgApp {
         self.diplomacy_open &= keep == Popup::Diplomacy;
         self.decisions_open &= keep == Popup::Decisions;
         self.log_open &= keep == Popup::Log;
+        if keep != Popup::Breakdown {
+            self.breakdown = None;
+        }
     }
 
     /// 圧縮レイアウト中の左パネルの優先側を、直近にタップ (選択) した方へ更新する。
@@ -1073,6 +1122,7 @@ impl GsgApp {
             ToastAction::Dismiss => self.toast = None,
             ToastAction::OpenLog => {
                 self.toast = None;
+                self.breakdown = None;
                 self.log_open = true;
             }
         }
@@ -1171,6 +1221,7 @@ impl GsgApp {
         }
 
         self.track_left_focus();
+        let attack_preview = self.attack_preview_at(self.selected);
         let commandable: Vec<UnitId> =
             self.selection.ids().iter().copied().filter(|&u| self.can_command_unit(u)).collect();
         let actions = hud::inspector(
@@ -1187,6 +1238,8 @@ impl GsgApp {
                 screen,
                 compact,
                 left_focus: self.left_focus,
+                attack_preview,
+                breakdown: self.breakdown,
             },
         );
         self.apply_inspector_actions(actions);
@@ -1211,6 +1264,23 @@ impl GsgApp {
                 self.toggle_web_fullscreen(ctx);
             }
             self.apply_menu_actions(actions);
+        }
+
+        // M5a: 修正値の内訳カード (モーダルの裏には出さない)。
+        if let (Some(state), false) = (self.breakdown, self.modal_active()) {
+            if compact {
+                // 圧縮レイアウトでは、メニュー・外交・政策・履歴のどれかと同時には出さない。
+                self.menu_open = false;
+                self.diplomacy_open = false;
+                self.decisions_open = false;
+                self.log_open = false;
+            }
+            let view = breakdown::build_view(&self.world, state, self.ui_mode);
+            match breakdown::card(ctx, &view, compact) {
+                BreakdownAction::None => {}
+                BreakdownAction::Close => self.breakdown = None,
+                BreakdownAction::Select(next) => self.breakdown = Some(next),
+            }
         }
 
         if self.end_screen == EndScreen::Shown {
@@ -1428,12 +1498,15 @@ impl GsgApp {
             label: world.scenario().labels.resource.clone(),
             stockpile: ui::format_fixed1(world.stockpile(p)),
             income: format!("+{}", ui::format_fixed1(world.daily_income(p))),
-            recruit_cost: ui::hud::amounts_text(world, &world.catalog.unit_type(UnitTypeId(0)).recruit_cost),
+            // M5a: 編成費は修正値込み。
+            recruit_cost: ui::hud::amounts_text(world, &world.recruit_costs(p, UnitTypeId(0))),
+            breakdown: world.modifiers().is_present(),
             extras: (1..world.catalog.resources.len())
                 .map(|i| {
                     let r = ResourceId(i as u16);
                     ui::hud::ExtraResource {
                         id: world.catalog.resource(r).map_or_else(String::new, |x| x.id.clone()),
+                        resource: r,
                         label: world.catalog.resource(r).map_or_else(String::new, |x| x.name.clone()),
                         stockpile: ui::format_fixed1(world.stockpile_of(p, r)),
                         income: format!("+{}", ui::format_fixed1(world.daily_income_of(p, r))),
@@ -1522,6 +1595,7 @@ impl GsgApp {
             log_open: self.log_open,
             total_battles: self.world.battles().len(),
             compact: false,
+            breakdown: self.breakdown,
             dev: DevBar {
                 console_open: self.console.open,
                 show_adjacency: self.show_adjacency_overlay,

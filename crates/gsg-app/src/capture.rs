@@ -29,7 +29,7 @@ const fn shot(name: &'static str, setup: Option<usize>, size: (f32, f32)) -> Sho
 }
 
 /// UI Rev3 のレビュー用の場面。主要画面は 1920×1200、メインのプレイ画面は 1280×720 / 844×390 の変種も撮る。
-const SHOTS: [Shot; 23] = [
+const SHOTS: [Shot; 29] = [
     shot("01_nation_select", Some(0), DESKTOP),
     shot("02_play_player_mode", Some(1), DESKTOP),
     shot("02_play_player_mode_1280x720", None, LAPTOP),
@@ -55,6 +55,13 @@ const SHOTS: [Shot; 23] = [
     shot("12_end_time_limit_844x390", None, PHONE),
     shot("13_end_player_eliminated", Some(13), DESKTOP),
     shot("14_end_conquest_after_win", Some(14), DESKTOP),
+    // M5a Step 2: 要所のマーカー + 首都陥落のトースト / 収入の内訳カード / 陥落後の攻撃の内訳 (州タグと修正値のあるシナリオだけ)。
+    shot("15_landmarks_and_capital_toast", Some(15), DESKTOP),
+    shot("15_landmarks_and_capital_toast_844x390", Some(15), PHONE),
+    shot("16_breakdown_income", Some(16), DESKTOP),
+    shot("16_breakdown_income_844x390", Some(16), PHONE),
+    shot("17_breakdown_attack_after_fall", Some(17), DESKTOP),
+    shot("17_breakdown_attack_after_fall_844x390", Some(17), PHONE),
 ];
 
 /// 日本の試作シナリオ以外 (EJP・CJP が無い。例: 架空の大陸) で撮る場面。
@@ -216,7 +223,51 @@ impl Capture {
 /// その場面を撮らないか (前の場面を飛ばしたときの大きさ違いも飛ばす)。
 fn skip_shot(shot: &Shot, app: &GsgApp) -> bool {
     let needs_events = shot.name.starts_with("10_");
-    needs_events && !app.world.scripted().is_present()
+    let needs_landmarks = ["15_", "16_", "17_"].iter().any(|p| shot.name.starts_with(p));
+    (needs_events && !app.world.scripted().is_present()) || (needs_landmarks && !has_landmarks(app))
+}
+
+/// 絵のある州タグ (首都・大都市) と、それに対応する修正値があるシナリオか。
+fn has_landmarks(app: &GsgApp) -> bool {
+    app.world.modifiers().is_present() && app.world.tag_names().iter().any(|t| crate::ui::landmarks::tag_icon(t).is_some())
+}
+
+/// プレイヤー陣営が支配する首都 (州タグ `capital`)。
+fn own_capital(app: &GsgApp) -> Option<ProvinceId> {
+    app.world
+        .provinces
+        .iter()
+        .find(|p| {
+            p.id.0 != 0
+                && app.world.province_has_tag(p.id, "capital")
+                && p.controller.is_some_and(|c| app.is_player_side(c))
+        })
+        .map(|p| p.id)
+}
+
+/// 新しい対局で、プレイヤーの首都を選んで見せる (要所の行・マーカーが見える状態)。
+fn landmark_scene(app: &mut GsgApp) -> Result<ProvinceId, String> {
+    fresh_match(app)?;
+    let capital = own_capital(app).ok_or_else(|| "プレイヤーの首都 (州タグ capital) がありません".to_string())?;
+    app.selected = capital;
+    app.selection.clear();
+    app.army_panel_open = false;
+    if let Some(&uv) = app.world.adjacency().centroids.get(usize::from(capital.0)) {
+        app.camera.center_on(uv);
+        app.camera.zoom = app.camera.zoom.max(2.0);
+    }
+    Ok(capital)
+}
+
+/// 首都を敵 (CJP) に奪わせ、データ駆動の `on_actions` が出す通知 (トースト) までを起こす。
+fn stage_capital_fall(app: &mut GsgApp, capital: ProvinceId) -> Result<(), String> {
+    let cjp = app.find_top_realm("CJP").ok_or_else(|| "CJP がありません".to_string())?;
+    let events = app
+        .apply_sim(SimCommand::SetController { province: capital, realm: cjp })
+        .map_err(|e| format!("SetController failed: {e}"))?
+        .events;
+    app.report_tick_events(&events);
+    Ok(())
 }
 
 fn exec_ok(app: &mut GsgApp, line: &str) -> Result<(), String> {
@@ -461,6 +512,31 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
             if app.end_screen != crate::session::EndScreen::Conquest {
                 return Err("場面 14_end_conquest_after_win で完全制圧の祝いが出ませんでした".to_string());
             }
+        }
+        // 15. 要所のマーカー (★ 首都 / 大都市) + 首都陥落のトースト。
+        15 => {
+            let capital = landmark_scene(app)?;
+            stage_capital_fall(app, capital)?;
+        }
+        // 16. 収入の内訳カード (首都・大都市の加算)。
+        16 => {
+            landmark_scene(app)?;
+            let ejp = app.player.ok_or_else(|| "プレイヤー陣営が未設定です".to_string())?;
+            app.breakdown = Some(crate::ui::breakdown::BreakdownState::new(crate::ui::breakdown::BreakdownTarget::income(
+                ejp,
+                gsg_core::ResourceId::MAIN,
+            )));
+        }
+        // 17. 首都陥落の後の攻撃の内訳 (期限つきの修正値の「残り N 日」)。
+        17 => {
+            let capital = landmark_scene(app)?;
+            stage_capital_fall(app, capital)?;
+            let ejp = app.player.ok_or_else(|| "プレイヤー陣営が未設定です".to_string())?;
+            app.toast_pending = None;
+            app.breakdown = Some(crate::ui::breakdown::BreakdownState::new(crate::ui::breakdown::BreakdownTarget::of(
+                ejp,
+                gsg_core::ModifierKind::UnitAttack,
+            )));
         }
         // 架空の大陸などの開発者モード (内部 ID と隣接線)。
         10 => {

@@ -342,6 +342,14 @@ fn event_note(world: &World, e: &gsg_core::WorldEvent, mode: UiMode) -> Option<S
             let state = if enabled { "AI が担当するようになりました" } else { "AI の担当から外れました" };
             format!("{}は{state}", realm(r))
         }
+        // M5a: 修正値の付与・解除 (首都陥落とその奪還など)。
+        WorldEvent::ModifierAdded { realm: r, ref modifier, until_day } => {
+            let days = until_day.map(|d| d.saturating_sub(world.clock().day_index()));
+            modifier_note(world, if days.is_some() { "added" } else { "added_forever" }, &realm(r), modifier, days, mode)
+        }
+        WorldEvent::ModifierRemoved { realm: r, ref modifier, expired } => {
+            modifier_note(world, if expired { "expired" } else { "removed" }, &realm(r), modifier, None, mode)
+        }
         // AI の不具合の目印 (コアの英日併記のエラー文を含む) なので開発者モードだけ。
         WorldEvent::AiCommandFailed { realm: r, ref reason } => match mode {
             UiMode::Developer => format!("{}の AI のコマンドが拒否されました: {reason}", realm(r)),
@@ -349,6 +357,30 @@ fn event_note(world: &World, e: &gsg_core::WorldEvent, mode: UiMode) -> Option<S
         },
         _ => return None,
     })
+}
+
+/// 修正値の付与・解除の 1 行通知。`kind` は `added` / `added_forever` / `removed` / `expired`。
+/// シナリオの文言の表に `modifier.<id>.<kind>` があればそれを使う (`{realm}` `{name}` `{days}` を置き換える)。
+/// 無ければ共通の文言で、修正値の表示名 (`modifier.<id>`) を「」で挟む。
+fn modifier_note(world: &World, kind: &str, realm: &str, id: &str, days: Option<u64>, mode: UiMode) -> String {
+    let name = ui::breakdown::modifier_name(world, id);
+    let d = days.map(|d| d.to_string()).unwrap_or_default();
+    let args = [("realm", realm), ("name", name.as_str()), ("days", d.as_str())];
+    let custom = ui::loc::tf(&format!("modifier.{id}.{kind}"), "", &args);
+    let text = if !custom.is_empty() {
+        custom
+    } else {
+        match kind {
+            "added" => format!("{realm}に「{name}」が発生しました（{d}日間）"),
+            "added_forever" => format!("{realm}に「{name}」が発生しました"),
+            "expired" => format!("{realm}の「{name}」が期限切れで終わりました"),
+            _ => format!("{realm}の「{name}」が解除されました"),
+        }
+    };
+    match mode {
+        UiMode::Developer => format!("{text} [{id}]"),
+        UiMode::Player => text,
+    }
 }
 
 /// プレイヤーモードの移動命令エラー通知 (内部 ID や英文を含むコアのメッセージは使わない)。
@@ -470,6 +502,8 @@ struct GsgApp {
     quit_requested: bool,
     /// 終局・敗北時の「結果を共有」モーダル状態。
     share_card: Option<share::ShareCardState>,
+    /// M5a: 開いている修正値の内訳カード (表示状態。セーブには入れない)。
+    breakdown: Option<ui::breakdown::BreakdownState>,
 }
 
 /// 起動時の引数から決まる設定。
@@ -625,6 +659,7 @@ impl GsgApp {
             auto_pause: true,
             quit_requested: false,
             share_card: None,
+            breakdown: None,
         };
         app.nation_choice = app.top_realms().first().copied();
         if let Some(tag) = startup.player_tag {
@@ -1006,7 +1041,7 @@ impl GsgApp {
         if f9 {
             self.quick_load();
         }
-        // Esc: 固定ポップオーバー → 確認 → メニュー → 外交 → 履歴 → 移動先の選択 → 範囲選択 → ユニット選択 → 部隊パネル → プロヴィンス選択。
+        // Esc: 固定ポップオーバー → 確認 → 内訳カード → メニュー → 外交 → 履歴 → 移動先の選択 → 範囲選択 → ユニット選択 → 部隊パネル → プロヴィンス選択。
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             if ui::widgets::pinned_tip(ctx).is_some() {
                 ui::widgets::close_pinned(ctx);
@@ -1014,6 +1049,8 @@ impl GsgApp {
                 self.confirm = None;
             } else if self.share_card.is_some() {
                 self.share_card = None;
+            } else if self.breakdown.is_some() {
+                self.breakdown = None;
             } else if self.menu_open {
                 self.menu_open = false;
             } else if self.diplomacy_open {
@@ -1082,6 +1119,7 @@ impl GsgApp {
         }
         let mut own_strength = Fixed::ZERO;
         let mut attacker_side: Option<RealmId> = None;
+        let mut attacker_owner: Option<RealmId> = None;
         let mut own_ids = Vec::new();
         for &id in self.selection.ids() {
             if !self.can_command_unit(id) {
@@ -1091,6 +1129,7 @@ impl GsgApp {
                 own_strength += u.strength;
                 own_ids.push(id);
                 attacker_side.get_or_insert_with(|| self.world.top_realm(u.owner));
+                attacker_owner.get_or_insert(u.owner);
             }
         }
         let attacker = attacker_side?;
@@ -1099,10 +1138,12 @@ impl GsgApp {
         }
         let mut enemy_strength = Fixed::ZERO;
         let mut enemy_ids = Vec::new();
+        let mut defender_owner = None;
         for u in self.world.units_at(prov) {
             if self.world.at_war(attacker, u.owner) {
                 enemy_strength += u.strength;
                 enemy_ids.push(u.id);
+                defender_owner.get_or_insert(u.owner);
             }
         }
         if enemy_strength <= Fixed::ZERO {
@@ -1117,6 +1158,8 @@ impl GsgApp {
             required: gsg_core::required_attack_strength_with(enemy_strength, bonus),
             outlook: gsg_core::attack_outlook_with(own_strength, enemy_strength, bonus),
             defender_bonus: bonus,
+            attacker: attacker_owner.unwrap_or(attacker),
+            defender: defender_owner,
         })
     }
 
@@ -1322,6 +1365,9 @@ impl GsgApp {
         if let Some(result) = self.active_path.as_ref().and_then(|a| a.result.as_ref()) {
             hud::draw_path_overlay(painter, &view, &self.world, result);
         }
+        // M5a: 要所 (首都・大都市) のマーカー。ユニットのカウンターの下に重ねる。
+        let atlas = ui::icons::atlas(painter.ctx());
+        ui::landmarks::draw_landmark_markers(painter, &atlas, &self.world, &ui::landmarks::build_landmark_markers(&view, &self.world));
         // ユニット: 残り経路 → マーカーの順 (マーカーを経路の上に)。
         ui::units::draw_unit_paths(painter, &view, &self.world, self.selection.ids());
         // 戦闘: 攻撃矢印 → 戦場の輪 → ユニットマーカー → 剣のバッジ (輪はマーカーの背面、バッジは前面)。
@@ -1645,6 +1691,7 @@ pub(crate) mod tests {
             auto_pause: true,
             quit_requested: false,
             share_card: None,
+            breakdown: None,
         }
     }
 

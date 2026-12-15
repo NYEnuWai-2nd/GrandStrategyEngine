@@ -1474,6 +1474,7 @@ dependencies = [
  "gsg-core",
  "image",
  "js-sys",
+ "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

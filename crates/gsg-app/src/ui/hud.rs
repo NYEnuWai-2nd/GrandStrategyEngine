@@ -15,8 +15,10 @@ use gsg_core::{
     Battle, EdgeKind, Fixed, Labels, MapMode, PathResult, ProvinceId, ProvinceKind, RealmId, ResourceId, UnitId, UnitTypeId, World,
 };
 
+use super::breakdown::{BreakdownState, BreakdownTarget};
 use super::gfx;
 use super::icons::{self, Icon as Picto, PictogramAtlas};
+use super::landmarks;
 use super::theme::{
     self, EDGE_CANAL as CANAL_COLOR, EDGE_LAND as LAND_COLOR, EDGE_STRAIT as STRAIT_COLOR, HALO, MARKER_OUTLINE,
     PATH_GOAL as GOAL_COLOR, PATH_LINE as PATH_COLOR, PATH_START as START_COLOR,
@@ -48,6 +50,8 @@ pub enum HudAction {
     ToggleLog,
     FocusBattle,
     FocusCapital,
+    /// M5a: 修正値の内訳カードを開く (開いているものと同じなら閉じる)。
+    OpenBreakdown(BreakdownState),
 }
 
 // ---------------------------------------------------------------------------
@@ -62,6 +66,8 @@ pub struct ResourceBar {
     /// `+14.0` (日次収支の数値)。
     pub income: String,
     pub recruit_cost: String,
+    /// M5a: 修正値のあるシナリオか (あれば収入のセルをタップして内訳カードを開ける)。
+    pub breakdown: bool,
     /// M4d: 既定以外の資源 (名前・備蓄・`+日収`)。資源が 1 つなら空。
     pub extras: Vec<ExtraResource>,
 }
@@ -69,6 +75,7 @@ pub struct ResourceBar {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExtraResource {
     pub id: String,
+    pub resource: ResourceId,
     pub label: String,
     pub stockpile: String,
     pub income: String,
@@ -130,6 +137,8 @@ pub struct TopBarState {
     pub total_battles: usize,
     /// 圧縮レイアウト (`w < 960 || h < 540`)。
     pub compact: bool,
+    /// M5a: 開いている修正値の内訳カード (収入のセルの押下表示に使う)。
+    pub breakdown: Option<BreakdownState>,
 }
 
 pub struct MapStripState {
@@ -509,36 +518,48 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 if let Some(p) = &state.player {
                     if let Some(res) = &p.resource {
-                        let tip = HoiTooltip::new(&res.label)
+                        let mut tip = HoiTooltip::new(&res.label)
                             .icon(Picto::Supply, theme::POSITIVE)
                             .summary(format!("現在 {}（{}/日）", res.stockpile, res.income), theme::POSITIVE)
                             .line("支配中の陸地プロヴィンスから毎日収入を得ます")
                             .note(format!("部隊編成 1 部隊あたり {} を消費します", res.recruit_cost));
-                        status_cell(
-                            ui,
-                            &atlas,
-                            "tl_supply",
-                            StatusCell::new(TouchKind::Reference, tip)
-                                .glyph(Glyph::Picto(Picto::Supply), theme::POSITIVE)
-                                .seg(Seg::new(&res.stockpile, body.clone(), theme::TEXT_PRIMARY))
-                                .seg(Seg::new(&res.income, small_mono.clone(), theme::POSITIVE)),
-                        );
+                        let income = BreakdownState::new(BreakdownTarget::income(p.realm, ResourceId::MAIN));
+                        let kind = if res.breakdown {
+                            tip = tip.hint("タップで収入・編成費などの内訳を開く");
+                            TouchKind::Action
+                        } else {
+                            TouchKind::Reference
+                        };
+                        let mut cell = StatusCell::new(kind, tip)
+                            .glyph(Glyph::Picto(Picto::Supply), theme::POSITIVE)
+                            .seg(Seg::new(&res.stockpile, body.clone(), theme::TEXT_PRIMARY))
+                            .seg(Seg::new(&res.income, small_mono.clone(), theme::POSITIVE));
+                        cell.active = res.breakdown && state.breakdown.is_some_and(|b| b.target == income.target);
+                        if status_cell(ui, &atlas, "tl_supply", cell) {
+                            actions.push(HudAction::OpenBreakdown(income));
+                        }
                         for (i, ex) in res.extras.iter().enumerate() {
                             let picto = extra_resource_picto(&ex.id);
-                            let tip = HoiTooltip::new(&ex.label)
+                            let mut tip = HoiTooltip::new(&ex.label)
                                 .icon(picto, theme::TEXT_SECONDARY)
                                 .summary(format!("現在 {}（{}/日）", ex.stockpile, ex.income), theme::POSITIVE)
                                 .line("部隊の種類によっては編成と補充にこの資源も使います");
-                            status_cell(
-                                ui,
-                                &atlas,
-                                &format!("tl_res_{i}"),
-                                StatusCell::new(TouchKind::Reference, tip)
-                                    .glyph(Glyph::Picto(picto), theme::TEXT_SECONDARY)
-                                    .seg(Seg::new(&ex.label, small_mono.clone(), theme::TEXT_SECONDARY))
-                                    .seg(Seg::new(&ex.stockpile, body.clone(), theme::TEXT_PRIMARY))
-                                    .seg(Seg::new(&ex.income, small_mono.clone(), theme::POSITIVE)),
-                            );
+                            let ex_income = BreakdownState::new(BreakdownTarget::income(p.realm, ex.resource));
+                            let kind = if res.breakdown {
+                                tip = tip.hint("タップで収入の内訳を開く");
+                                TouchKind::Action
+                            } else {
+                                TouchKind::Reference
+                            };
+                            let mut cell = StatusCell::new(kind, tip)
+                                .glyph(Glyph::Picto(picto), theme::TEXT_SECONDARY)
+                                .seg(Seg::new(&ex.label, small_mono.clone(), theme::TEXT_SECONDARY))
+                                .seg(Seg::new(&ex.stockpile, body.clone(), theme::TEXT_PRIMARY))
+                                .seg(Seg::new(&ex.income, small_mono.clone(), theme::POSITIVE));
+                            cell.active = res.breakdown && state.breakdown.is_some_and(|b| b.target == ex_income.target);
+                            if status_cell(ui, &atlas, &format!("tl_res_{i}"), cell) {
+                                actions.push(HudAction::OpenBreakdown(ex_income));
+                            }
                         }
                     }
                     // 勝利進捗セル (勝利条件があれば `29.7%/70%` + 残日数、なければ県数のフォールバック)
@@ -1311,9 +1332,13 @@ pub struct AttackPreview {
     pub required: Fixed,
     pub outlook: gsg_core::AttackOutlook,
     pub defender_bonus: Fixed,
+    /// M5a: 攻め側の陣営 (選択中の部隊の持ち主) と、守り側の陣営 (その県にいる敵の持ち主)。内訳カードの対象。
+    pub attacker: RealmId,
+    pub defender: Option<RealmId>,
 }
 
-fn paint_attack_preview(ui: &mut egui::Ui, preview: AttackPreview) {
+/// 攻撃見通しの表示 (見立て・色・防御補正の %)。
+fn attack_preview_parts(preview: AttackPreview) -> (&'static str, Color32, i64) {
     use gsg_core::AttackOutlook;
     let pct = ((preview.defender_bonus.raw() - Fixed::ONE.raw()) * 100 / Fixed::SCALE).max(0);
     let (verdict, color) = match preview.outlook {
@@ -1321,6 +1346,11 @@ fn paint_attack_preview(ui: &mut egui::Ui, preview: AttackPreview) {
         AttackOutlook::Close => ("拮抗", theme::TEXT_PRIMARY),
         AttackOutlook::Unfavorable => ("不利", theme::DANGER),
     };
+    (verdict, color, pct)
+}
+
+fn paint_attack_preview(ui: &mut egui::Ui, preview: AttackPreview) {
+    let (verdict, color, pct) = attack_preview_parts(preview);
     ui.separator();
     ui.label(RichText::new(format!("攻撃見通し: {verdict}")).strong().color(color));
     ui.label(
@@ -1610,7 +1640,8 @@ pub fn province_action(world: &World, player: Option<RealmId>, prov: ProvinceId)
             return ProvinceAction::None;
         }
         let first = UnitTypeId(0);
-        let cost = world.catalog.unit_type(first).recruit_cost.first().copied().unwrap_or(Fixed::ZERO);
+        // M5a: 編成費は修正値込み (基礎値は内訳カードで見る)。
+        let cost = world.recruit_costs(holder, first).first().copied().unwrap_or(Fixed::ZERO);
         let blocked = world.check_recruit_of(holder, prov, first).err().and_then(|e| recruit_blocked_text(world, e));
         let options = if world.catalog.unit_types.len() >= 2 {
             (0..world.catalog.unit_types.len())
@@ -1621,7 +1652,7 @@ pub fn province_action(world: &World, player: Option<RealmId>, prov: ProvinceId)
                         unit_type: t,
                         id: ut.id.clone(),
                         name: ut.name.clone(),
-                        cost_text: amounts_text(world, &ut.recruit_cost),
+                        cost_text: amounts_text(world, &world.recruit_costs(holder, t)),
                         blocked: world.check_recruit_of(holder, prov, t).err().and_then(|e| recruit_blocked_text(world, e)),
                     }
                 })
@@ -1664,6 +1695,10 @@ pub struct InspectorCtx<'a> {
     pub screen: Vec2,
     pub compact: bool,
     pub left_focus: LeftFocus,
+    /// M5a: 選択中の部隊で `selected` の県を攻めたときの見通し (軍パネルに出す。タップで内訳)。
+    pub attack_preview: Option<AttackPreview>,
+    /// M5a: 開いている内訳カード (県パネルの行の押下表示に使う)。
+    pub breakdown: Option<BreakdownState>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1682,6 +1717,8 @@ pub enum InspectorAction {
     SelectHalf,
     ToggleUnit(UnitId),
     SelectProvinceUnits(ProvinceId),
+    /// M5a: 修正値の内訳カードを開く (開いているものと同じなら閉じる)。
+    OpenBreakdown(BreakdownState),
 }
 
 /// 軍パネルに出す内容 (一覧のユニットと見出し)。
@@ -1812,6 +1849,9 @@ fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, provin
     if active_battle.is_some() {
         overhead += theme::COMBAT_STRIP_H + theme::SPACE_XS;
     }
+    if c.attack_preview.is_some() {
+        overhead += theme::INFO_ROW_H + theme::SPACE_XS;
+    }
     if has_buttons {
         overhead += theme::ACTION_H + theme::SPACE_XS;
         if c.move_pick {
@@ -1823,7 +1863,12 @@ fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, provin
         // 圧縮時: 最大 3 行、かつパネル全体が `COMPACT_PANEL_MAX_H` (312) に収まる行数。
         theme::COMPACT_LIST_ROWS.min(rows_in(theme::COMPACT_PANEL_MAX_H - overhead - theme::SPACE_XS))
     } else {
-        let reserve = if province_below { PROVINCE_RESERVE_H + theme::SPACE_XS } else { 0.0 };
+        // 県パネルの最大高 (要所の行が付くときはその 1 行ぶん)。
+        let reserve = if province_below {
+            PROVINCE_RESERVE_H + theme::SPACE_XS + if landmarks::notable_tags(world, c.selected).is_empty() { 0.0 } else { theme::INFO_ROW_H }
+        } else {
+            0.0
+        };
         rows_in(c.screen.y - theme::LEFT_TOP - reserve - overhead - theme::SPACE_XS)
     };
     let shown_rows = list_units.len().min(max_rows).max(1);
@@ -1977,7 +2022,12 @@ fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, provin
 
             // 戦闘ストリップ (選択ユニットが交戦中のときのみ)
             if let Some(b) = active_battle {
-                paint_combat_strip(ui, &atlas, world, b, c.mode);
+                paint_combat_strip(ui, &atlas, world, b, c.mode, &mut actions);
+            }
+
+            // 攻撃見通し (M5a: ホバーが無くても読める。タップで攻め側・守り側の修正値の内訳)
+            if let Some(pv) = c.attack_preview {
+                outlook_row(ui, world, pv, &mut actions);
             }
 
             // 下段のコマンドボタン (高さ 36)
@@ -2061,7 +2111,50 @@ fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, provin
     actions
 }
 
-fn paint_combat_strip(ui: &mut egui::Ui, atlas: &PictogramAtlas, world: &World, battle: &Battle, mode: UiMode) {
+/// 軍パネルの攻撃見通し 1 行 (`攻撃見通し … 必要 55.0 / 自軍 100.0 有利`)。修正値のあるシナリオではタップで内訳カード。
+fn outlook_row(ui: &mut egui::Ui, world: &World, pv: AttackPreview, actions: &mut Vec<InspectorAction>) {
+    let (verdict, color, pct) = attack_preview_parts(pv);
+    let detail = format!("必要 {} / 自軍 {}", format_fixed1(pv.required), format_fixed1(pv.own_strength));
+    let mut tip = HoiTooltip::new("攻撃見通し")
+        .summary(verdict, color)
+        .line(format!("自軍選択 {} / 必要兵力 {}", format_fixed1(pv.own_strength), format_fixed1(pv.required)))
+        .line(format!("敵兵力 {} / 防御 +{pct}%", format_fixed1(pv.enemy_strength)))
+        .note("必要兵力は乱数の振れ幅を 0 とみなした、攻め勝つのに要る兵力です");
+    let kind = if world.modifiers().is_present() {
+        tip = tip.hint("タップで攻撃・防御の修正値の内訳を開く");
+        TouchKind::Action
+    } else {
+        TouchKind::Reference
+    };
+    egui::Frame::NONE.inner_margin(egui::Margin { left: 4, right: 4, top: 0, bottom: 4 }).show(ui, |ui| {
+        let rect = widgets::snap_rect(widgets::full_width_rect(ui, theme::INFO_ROW_H));
+        let t = widgets::touch(ui, rect, "army_outlook", tip, kind);
+        widgets::paint_cell(ui.painter(), rect, widgets::cell_look(false, false, t.hovered || t.pressed));
+        let painter = ui.painter();
+        let label_w = widgets::paint_text_left(painter, rect, rect.left() + theme::SPACE_SM, "攻撃見通し", &theme::body(), theme::TEXT_SECONDARY);
+        let mono = theme::mono();
+        let verdict_w = widgets::text_width(painter, verdict, &mono);
+        widgets::paint_text_right(painter, rect, rect.right() - theme::SPACE_SM, verdict, &mono, color);
+        let (x0, x1) = (rect.left() + 2.0 * theme::SPACE_SM + label_w, rect.right() - 2.0 * theme::SPACE_SM - verdict_w);
+        if x1 - x0 > theme::MIN_TOUCH {
+            let g = widgets::layout_truncated(painter, &detail, &theme::small(), theme::TEXT_SECONDARY, x1 - x0);
+            let pos = Pos2::new(x1 - g.size().x, rect.center().y - g.size().y * 0.5);
+            painter.galley(widgets::snap_pos(pos), g, theme::TEXT_SECONDARY);
+        }
+        if t.fired {
+            actions.push(InspectorAction::OpenBreakdown(super::breakdown::outlook_state(world, pv.attacker, pv.defender)));
+        }
+    });
+}
+
+fn paint_combat_strip(
+    ui: &mut egui::Ui,
+    atlas: &PictogramAtlas,
+    world: &World,
+    battle: &Battle,
+    mode: UiMode,
+    actions: &mut Vec<InspectorAction>,
+) {
     let atk = battles::total_strength(world, &battle.attackers);
     let def = battles::total_strength(world, &battle.defenders);
     let elapsed = battles::format_elapsed_short(world, world.clock().tick.saturating_sub(battle.start_tick));
@@ -2110,16 +2203,24 @@ fn paint_combat_strip(ui: &mut egui::Ui, atlas: &PictogramAtlas, world: &World, 
         let z_atk = Rect::from_min_max(rect.min, Pos2::new(x1, rect.bottom()));
         let z_mid = Rect::from_min_max(Pos2::new(x1, rect.top()), Pos2::new(x2, rect.bottom()));
         let z_def = Rect::from_min_max(Pos2::new(x2, rect.top()), rect.max);
-        widgets::touch(
-            ui,
-            z_atk,
-            "cstrip_atk",
-            HoiTooltip::new("攻撃側総戦力")
-                .icon(Picto::Swords, theme::ACCENT)
-                .summary(format!("{}（{} 部隊）", format_fixed1(atk), battle.attackers.len()), theme::ACCENT)
-                .line("この戦場に突入している攻撃側部隊の合計兵力です"),
-            TouchKind::Reference,
-        );
+        // M5a: 修正値のあるシナリオでは、攻撃側・防御側の欄をタップして攻防の内訳カードを開ける。
+        let owner_of = |ids: &[UnitId]| ids.first().and_then(|&id| world.unit(id)).map(|u| u.owner);
+        let (atk_realm, def_realm) = (owner_of(&battle.attackers), owner_of(&battle.defenders));
+        let breakdown_kind = |realm: Option<RealmId>| if world.modifiers().is_present() && realm.is_some() { TouchKind::Action } else { TouchKind::Reference };
+        let mut atk_tip = HoiTooltip::new("攻撃側総戦力")
+            .icon(Picto::Swords, theme::ACCENT)
+            .summary(format!("{}（{} 部隊）", format_fixed1(atk), battle.attackers.len()), theme::ACCENT)
+            .line("この戦場に突入している攻撃側部隊の合計兵力です");
+        let atk_kind = breakdown_kind(atk_realm);
+        if atk_kind == TouchKind::Action {
+            atk_tip = atk_tip.hint("タップで攻撃・防御の修正値の内訳を開く");
+        }
+        if widgets::touch(ui, z_atk, "cstrip_atk", atk_tip, atk_kind).fired {
+            if let Some(r) = atk_realm {
+                let state = BreakdownState::new(BreakdownTarget::of(r, gsg_core::ModifierKind::UnitAttack)).with_peer(def_realm);
+                actions.push(InspectorAction::OpenBreakdown(state));
+            }
+        }
         widgets::touch(
             ui,
             z_mid,
@@ -2131,16 +2232,20 @@ fn paint_combat_strip(ui: &mut egui::Ui, atlas: &PictogramAtlas, world: &World, 
                 .note("青い範囲が攻撃側、赤い範囲が防御側の戦力比を表します"),
             TouchKind::Reference,
         );
-        widgets::touch(
-            ui,
-            z_def,
-            "cstrip_def",
-            HoiTooltip::new("防御側総戦力")
-                .icon(Picto::Shield, theme::DANGER)
-                .summary(format!("{}（{} 部隊）", format_fixed1(def), battle.defenders.len()), theme::DANGER)
-                .line(format!("この{pl}を守っている防御側部隊の合計兵力です（地形防御補正が適用されます）", pl = world.scenario().labels.province)),
-            TouchKind::Reference,
-        );
+        let mut def_tip = HoiTooltip::new("防御側総戦力")
+            .icon(Picto::Shield, theme::DANGER)
+            .summary(format!("{}（{} 部隊）", format_fixed1(def), battle.defenders.len()), theme::DANGER)
+            .line(format!("この{pl}を守っている防御側部隊の合計兵力です（地形防御補正が適用されます）", pl = world.scenario().labels.province));
+        let def_kind = breakdown_kind(def_realm);
+        if def_kind == TouchKind::Action {
+            def_tip = def_tip.hint("タップで攻撃・防御の修正値の内訳を開く");
+        }
+        if widgets::touch(ui, z_def, "cstrip_def", def_tip, def_kind).fired {
+            if let Some(r) = def_realm {
+                let state = BreakdownState::new(BreakdownTarget::of(r, gsg_core::ModifierKind::UnitDefense)).with_peer(atk_realm);
+                actions.push(InspectorAction::OpenBreakdown(state));
+            }
+        }
     });
 }
 
@@ -2206,6 +2311,45 @@ pub fn terrain_text(world: &World, prov: ProvinceId, kind: ProvinceKind) -> Stri
     } else {
         province_kind_label(kind).to_string()
     }
+}
+
+/// 県パネルの要所の行 (`要所 [★] 首都・大都市`)。`tappable` なら枠付きでタップできる (内訳カードを開く)。タップされたら `true`。
+fn landmark_row(ui: &mut egui::Ui, atlas: &PictogramAtlas, tags: &[String], tappable: bool, active: bool) -> bool {
+    let rect = widgets::snap_rect(widgets::full_width_rect(ui, theme::INFO_ROW_H));
+    let names = tags.iter().map(|t| landmarks::tag_label(t)).collect::<Vec<_>>().join("・");
+    let mut tip = HoiTooltip::new("要所")
+        .summary(names.clone(), theme::TEXT_PRIMARY)
+        .line("この場所が持つ特別な役割です。支配している陣営の数値に修正値が加わります");
+    let kind = if tappable {
+        tip = tip.hint("タップで効果の内訳を開く");
+        TouchKind::Action
+    } else {
+        TouchKind::Reference
+    };
+    let t = widgets::touch(ui, rect, "prov_landmark", tip, kind);
+    let painter = ui.painter();
+    let (fg, label_fg) = if tappable {
+        let look = widgets::cell_look(active, false, t.hovered || t.pressed);
+        widgets::paint_cell(painter, rect, look);
+        (look.fg, if active { look.fg } else { theme::TEXT_SECONDARY })
+    } else {
+        let y = rect.bottom() - 0.5;
+        painter.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], theme::DIVIDER_STROKE);
+        (theme::TEXT_PRIMARY, theme::TEXT_SECONDARY)
+    };
+    let mut x = rect.left() + theme::SPACE_SM;
+    x += widgets::paint_text_left(painter, rect, x, "要所", &theme::body(), label_fg) + theme::SPACE_XS;
+    for tag in tags {
+        if let Some(icon) = landmarks::tag_icon(tag) {
+            let ic = Rect::from_center_size(Pos2::new(x + widgets::GLYPH_PX * 0.5, rect.center().y), Vec2::splat(widgets::GLYPH_PX));
+            icons::paint_icon(painter, atlas, icon, ic, fg);
+            x += widgets::GLYPH_PX + theme::SPACE_XS;
+        }
+    }
+    let g = widgets::layout_truncated(painter, &names, &theme::body(), fg, (rect.right() - theme::SPACE_SM - x - theme::SPACE_XS).max(20.0));
+    let pos = Pos2::new(rect.right() - theme::SPACE_SM - g.size().x, rect.center().y - g.size().y * 0.5);
+    painter.galley(widgets::snap_pos(pos), g, fg);
+    t.fired && tappable
 }
 
 // `label … value` の 32 px 行。`boxed` ならタップできる行として枠を付ける。タップされたら `true`。
@@ -2275,6 +2419,8 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                 let owner = world.province_owner(p.id);
                 let holder = p.controller.unwrap_or(owner);
                 let p_act = province_action(world, c.player, p.id);
+                // M5a: 要所 (首都・大都市などの州タグ)。圧縮レイアウトでは行が増えるぶん地形の写真を省く。
+                let tags = if p.kind == ProvinceKind::Land { landmarks::notable_tags(world, p.id) } else { Vec::new() };
 
                 // 1. 所有国行 (32): 国旗 + 国名 (占領時は（占領）)、交戦中のみ右端に赤バッジ
                 if !p.kind.is_water() && (p.kind == ProvinceKind::Land || holder.0 != 0) {
@@ -2333,26 +2479,46 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                     }
                 }
 
+                // 1b. 要所 (M5a): タグの名前とピクトグラム。支配者がいればタップで効果の内訳を開く。
+                if !tags.is_empty() {
+                    let state = (holder.0 != 0)
+                        .then(|| landmarks::landmark_target(world, p.id, holder))
+                        .flatten()
+                        .map(BreakdownState::new);
+                    let active = state.is_some_and(|s| c.breakdown.is_some_and(|b| b.target == s.target));
+                    if landmark_row(ui, &atlas, &tags, state.is_some(), active) {
+                        if let Some(s) = state {
+                            actions.push(InspectorAction::OpenBreakdown(s));
+                        }
+                    }
+                }
+
                 // 2. 県情報 3 行 (日収・地形・駐留)
                 if p.kind == ProvinceKind::Land && holder.0 != 0 {
                     if let Some(income) = province_income_text(world, p.id) {
-                        info_row(
-                            ui,
-                            "prov_income",
-                            "日収",
-                            &income,
-                            theme::POSITIVE,
-                            TouchKind::Reference,
-                            false,
-                            false,
-                            HoiTooltip::new(format!("この{pl}の日次収入", pl = world.scenario().labels.province))
-                                .icon(Picto::Supply, theme::POSITIVE)
-                                .summary(income.clone(), theme::POSITIVE)
-                                .line(format!("この{pl} 1 つが生み出す 1 日あたりの資源収入です", pl = world.scenario().labels.province)),
-                        );
+                        // M5a: 収入に効く修正値があるシナリオでは、タップで支配国の収入の内訳カード。
+                        let income_state = world
+                            .modifiers()
+                            .affects(gsg_core::ModifierKind::ResourceIncome)
+                            .then(|| BreakdownState::new(BreakdownTarget::income(holder, ResourceId::MAIN)));
+                        let mut income_tip = HoiTooltip::new(format!("この{pl}の日次収入", pl = world.scenario().labels.province))
+                            .icon(Picto::Supply, theme::POSITIVE)
+                            .summary(income.clone(), theme::POSITIVE)
+                            .line(format!("この{pl} 1 つが生み出す 1 日あたりの資源収入です", pl = world.scenario().labels.province));
+                        let kind = if income_state.is_some() {
+                            income_tip = income_tip.hint("タップで支配国の収入の内訳を開く");
+                            TouchKind::Action
+                        } else {
+                            TouchKind::Reference
+                        };
+                        if info_row(ui, "prov_income", "日収", &income, theme::POSITIVE, kind, income_state.is_some(), false, income_tip) {
+                            if let Some(s) = income_state {
+                                actions.push(InspectorAction::OpenBreakdown(s));
+                            }
+                        }
                     }
                 }
-                if let Some(t) = world.province_terrain(p.id) {
+                if let Some(t) = world.province_terrain(p.id).filter(|_| !(c.compact && !tags.is_empty())) {
                     if let Some(tex) = gfx.terrain(&t.id) {
                         let h = if c.compact { 68.0 } else { 88.0 };
                         let row = widgets::full_width_rect(ui, h + 4.0);

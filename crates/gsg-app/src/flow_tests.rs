@@ -1442,10 +1442,22 @@ fn tapping_a_reference_cell_pins_its_detail_popover_and_tapping_again_closes_it(
     t += 0.05;
     frame_at(&ctx, &mut app, vec![], t, NONE);
     let r1 = ctx.memory(|m| m.area_rect(hud::tl_row1_id())).expect("row1");
-    let supply = Pos2::new(r1.left() + 20.0, r1.center().y);
-    t = press_hold_release(&ctx, &mut app, supply, t + 1.0, 0.1);
+    // 物資セルは (修飾子データがあれば) 内訳カードを開く Action なので、
+    // 純粋な参照セル (勝利進捗/支配数) を左から順に探してタップする。
+    let mut supply = Pos2::new(r1.left() + 20.0, r1.center().y);
+    let mut found = false;
+    while supply.x < r1.right() - 4.0 {
+        t = press_hold_release(&ctx, &mut app, supply, t + 1.0, 0.1);
+        app.breakdown = None;
+        if crate::ui::widgets::pinned_tip(&ctx).is_some() {
+            found = true;
+            break;
+        }
+        supply.x += 24.0;
+    }
+    assert!(found, "参照セルが見つかる");
     let pinned = crate::ui::widgets::pinned_tip(&ctx).expect("参照セルのタップで詳細が開く");
-    assert!(pinned.tip.title.contains("物資"), "{:?}", pinned.tip.title);
+    assert!(!pinned.tip.title.contains("物資"), "{:?}", pinned.tip.title);
     t = press_hold_release(&ctx, &mut app, supply, t + 1.0, 0.1);
     assert!(crate::ui::widgets::pinned_tip(&ctx).is_none(), "もう一度タップすると閉じる");
     // 枠の外を押すと閉じる。
@@ -2155,3 +2167,6 @@ fn conquest_by_the_winning_ai_after_the_player_lost_is_only_a_toast() {
     assert_eq!(app.end_screen, EndScreen::ConquestDismissed, "負けた側には祝いの画面を出さない");
     assert!(app.last_notice().is_some_and(|n| n.text.contains("完全制圧")));
 }
+
+#[path = "landmark_tests.rs"]
+mod landmark_tests;

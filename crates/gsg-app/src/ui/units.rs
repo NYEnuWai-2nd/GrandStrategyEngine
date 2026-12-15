@@ -92,7 +92,7 @@ pub fn build_unit_markers(view: &OverlayView<'_>, world: &World, selected: &[Uni
 }
 
 /// マーカー基準半径から求めるカウンターの拡大率 (`0.85..=1.35`)。
-fn counter_scale(radius: f32) -> f32 {
+pub(super) fn counter_scale(radius: f32) -> f32 {
     (radius / 8.0).clamp(theme::COUNTER_SCALE_MIN, theme::COUNTER_SCALE_MAX)
 }
 

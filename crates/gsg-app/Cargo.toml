@@ -24,3 +24,7 @@ js-sys = "0.3.107"
 web-sys = { version = "0.3.107", features = ["Window", "Document", "Element", "HtmlCanvasElement", "Location", "Response", "Storage", "console"] }
 # std::time::Instant は wasm32-unknown-unknown で panic するため。
 web-time = "1.1.0"
+
+[dev-dependencies]
+# 修正値・州タグつきの試験用シナリオを一時フォルダに組むため (テストだけ)。
+serde_json = "1"

@@ -1,4 +1,4 @@
-//! 組み込みピクトグラム (16 種の 64×64 `.a8` アルファマスク) の読み込みと描画。
+//! 組み込みピクトグラム (18 種の 64×64 `.a8` アルファマスク) の読み込みと描画。
 //!
 //! 外部画像デコーダを増やさず `include_bytes!` で 4,096 bytes の生アルファマスクを埋め込み、
 //! 初回使用時に白 RGB + α テクスチャとして 1 回だけ `egui::Context` にアップロードする。
@@ -11,7 +11,7 @@ pub const ICON_DIM: usize = 64;
 /// 1 ファイルあたりの生バイト数 (`64 × 64`)。
 pub const ICON_BYTES: usize = ICON_DIM * ICON_DIM;
 
-/// UI で使う 16 種類のピクトグラム。
+/// UI で使う 18 種類のピクトグラム。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
     Supply,
@@ -30,10 +30,14 @@ pub enum Icon {
     Cavalry,
     Artillery,
     Iron,
+    /// 地図の首都マーカー (州タグ `capital`)。
+    Star,
+    /// 地図の大都市マーカー (州タグ `metropolis`)。
+    City,
 }
 
 impl Icon {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 18] = [
         Self::Supply,
         Self::Flag,
         Self::Crown,
@@ -50,6 +54,8 @@ impl Icon {
         Self::Cavalry,
         Self::Artillery,
         Self::Iron,
+        Self::Star,
+        Self::City,
     ];
 
     const fn index(self) -> usize {
@@ -70,6 +76,8 @@ impl Icon {
             Self::Cavalry => 13,
             Self::Artillery => 14,
             Self::Iron => 15,
+            Self::Star => 16,
+            Self::City => 17,
         }
     }
 
@@ -91,6 +99,8 @@ impl Icon {
             Self::Cavalry => "cavalry",
             Self::Artillery => "artillery",
             Self::Iron => "iron",
+            Self::Star => "star",
+            Self::City => "city",
         }
     }
 
@@ -112,18 +122,20 @@ impl Icon {
             Self::Cavalry => include_bytes!("../../assets/icons/cavalry.a8"),
             Self::Artillery => include_bytes!("../../assets/icons/artillery.a8"),
             Self::Iron => include_bytes!("../../assets/icons/iron.a8"),
+            Self::Star => include_bytes!("../../assets/icons/star.a8"),
+            Self::City => include_bytes!("../../assets/icons/city.a8"),
         }
     }
 }
 
-/// 16 種のピクトグラムの GPU テクスチャハンドル一式 (`Arc` 共有のため軽量 `Clone`)。
+/// 18 種のピクトグラムの GPU テクスチャハンドル一式 (`Arc` 共有のため軽量 `Clone`)。
 #[derive(Clone)]
 pub struct PictogramAtlas {
-    textures: [TextureHandle; 16],
+    textures: [TextureHandle; 18],
 }
 
 impl PictogramAtlas {
-    /// 全 16 枚の 64×64 `.a8` マスクを白 RGB + α テクスチャとしてアップロードする。
+    /// 全 18 枚の 64×64 `.a8` マスクを白 RGB + α テクスチャとしてアップロードする。
     pub fn load(ctx: &egui::Context) -> Self {
         let textures = Icon::ALL.map(|icon| {
             let pixels: Vec<Color32> = icon

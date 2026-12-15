@@ -29,6 +29,7 @@ ICONS_DIR = REPO_ROOT / "crates" / "gsg-app" / "assets" / "icons"
 ALL_ICONS = [
     "artillery",
     "cavalry",
+    "city",
     "compass",
     "crown",
     "flag",
@@ -41,6 +42,7 @@ ALL_ICONS = [
     "map_ter",
     "policy",
     "shield",
+    "star",
     "supply",
     "swords",
 ]
@@ -283,11 +285,40 @@ def draw_supply() -> Image.Image:
     return img
 
 
+def draw_star() -> Image.Image:
+    """Regular five-point star (capital marker): sharp points, chunky inner ratio for 16 px legibility."""
+    img, draw = _new_canvas()
+    cx, cy = 32.0, 35.0
+    r_out = 31.0
+    r_in = r_out * 0.5
+    pts = []
+    for i in range(10):
+        ang = -math.pi / 2.0 + i * math.pi / 5.0
+        r = r_out if i % 2 == 0 else r_in
+        pts.append((cx + r * math.cos(ang), cy + r * math.sin(ang)))
+    draw.polygon(_pts(pts), fill=255)
+    return img
+
+
+def draw_city() -> Image.Image:
+    """Three flat-roofed towers of different heights with 4px window slots (metropolis marker)."""
+    img, draw = _new_canvas()
+    base = 58.0
+    for x0, x1, top in ((4.0, 20.0, 26.0), (24.0, 40.0, 6.0), (44.0, 60.0, 18.0)):
+        draw.rectangle([_s(x0), _s(top), _s(x1), _s(base)], fill=255)
+    # 8x4 px window slots knocked out of each tower (min feature / gap = 4 px)
+    for x0, y0 in ((8.0, 34.0), (28.0, 14.0), (28.0, 26.0), (28.0, 38.0), (48.0, 26.0)):
+        draw.rectangle([_s(x0), _s(y0), _s(x0 + 8.0), _s(y0 + 4.0)], fill=0)
+    return img
+
+
 GENERATORS: dict[str, Callable[[], Image.Image]] = {
     "artillery": draw_artillery,
     "cavalry": draw_cavalry,
+    "city": draw_city,
     "iron": draw_iron,
     "policy": draw_policy,
+    "star": draw_star,
     "supply": draw_supply,
 }
 
@@ -313,7 +344,7 @@ def generate_icons(icons_dir: Path, names: list[str] | None = None) -> None:
 
 
 def render_preview(icons_dir: Path, preview_path: Path) -> None:
-    """Render all 16 icons at 64px and 16px (plus 3x zoomed 16px) dark-on-white."""
+    """Render all icons at 64px and 16px (plus 3x zoomed 16px) dark-on-white."""
     cell_w = 80
     pad_x = 16
     w = pad_x * 2 + cell_w * len(ALL_ICONS)
