@@ -9,6 +9,7 @@ use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, StrokeKind, V
 use gsg_core::{Fixed, MatchEndReason, MatchOutcome, RealmId, World};
 
 use super::gfx;
+use super::icons;
 use super::theme;
 use super::widgets::{self, ButtonStyle};
 use super::{format_fixed1, format_percent1, realm_color, UiMode, UiScale};
@@ -814,7 +815,7 @@ pub fn decisions_popup(ctx: &egui::Context, world: &World, player: Option<RealmI
             return;
         };
         let data = world.scripted();
-        let gfx = gfx::current(ctx);
+        let atlas = icons::atlas(ctx);
         egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(0.0, theme::SPACE_XS);
             let pending: Vec<_> = world.pending_events().iter().filter(|p| p.realm == player).copied().collect();
@@ -843,16 +844,13 @@ pub fn decisions_popup(ctx: &egui::Context, world: &World, player: Option<RealmI
                 let check = world.decision_check(player, k);
                 let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::NATION_ROW_H));
                 widgets::paint_bw_cell(ui.painter(), row, theme::BORDER, 1.0);
-                let label_x = if let Some(tex) = gfx.icon("decision_policy") {
-                    let ic_r = Rect::from_center_size(
-                        Pos2::new(row.left() + theme::SPACE_SM + 10.0, row.center().y),
-                        Vec2::splat(20.0),
-                    );
-                    gfx::paint_contain(ui.painter(), tex, ic_r);
-                    row.left() + theme::SPACE_SM + 24.0
-                } else {
-                    row.left() + theme::SPACE_MD
-                };
+                // 操作 UI のアイコンは単色ピクトグラムのみ (20 px の行にカラー PNG は置かない)。
+                let ic_r = Rect::from_center_size(
+                    Pos2::new(row.left() + theme::SPACE_SM + widgets::GLYPH_PX * 0.5, row.center().y),
+                    Vec2::splat(widgets::GLYPH_PX),
+                );
+                icons::paint_icon(ui.painter(), &atlas, icons::Icon::Policy, ic_r, theme::TEXT_PRIMARY);
+                let label_x = ic_r.right() + theme::SPACE_SM;
                 widgets::paint_text_left(ui.painter(), row, label_x, &d.name, &theme::body(), theme::TEXT_PRIMARY);
                 let bw = 20.0 * theme::U;
                 let b = Rect::from_min_max(Pos2::new(row.right() - bw - theme::SPACE_XS, row.top() + 4.0), Pos2::new(row.right() - theme::SPACE_XS, row.bottom() - 4.0));

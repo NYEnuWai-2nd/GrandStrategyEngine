@@ -196,6 +196,24 @@ pub fn toast_id() -> egui::Id {
     egui::Id::unique("gsg_toast")
 }
 
+/// 追加資源 (`res.extras`) のピクトグラム。操作 UI のアイコンは単色ピクトグラムのみで、
+/// シナリオの色付き PNG (`gfx/icons/res_*.png`) では置き換えない。主資源 (物資) は常に [`Picto::Supply`]。
+fn extra_resource_picto(res_id: &str) -> Picto {
+    match res_id {
+        "iron" => Picto::Iron,
+        _ => Picto::Supply,
+    }
+}
+
+/// 兵科 ID に対応するピクトグラム (編成ボタンなど。`gfx/icons/unit_*.png` では置き換えない)。
+fn unit_type_picto(ut_id: &str) -> Picto {
+    match ut_id {
+        "cavalry" => Picto::Cavalry,
+        "artillery" => Picto::Artillery,
+        _ => Picto::Helmet,
+    }
+}
+
 /// 恒常 HUD の Area ID 一覧 (重なり検査用。トースト・ポップアップ・モーダルは含まない)。
 #[cfg(test)]
 pub fn persistent_area_ids() -> [(&'static str, egui::Id); 8] {
@@ -491,9 +509,6 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 if let Some(p) = &state.player {
                     if let Some(res) = &p.resource {
-                        let res_glyph = gfx
-                            .icon(&format!("res_{}", res.id))
-                            .map_or(Glyph::Picto(Picto::Supply), |t| Glyph::Tex(t.id()));
                         let tip = HoiTooltip::new(&res.label)
                             .icon(Picto::Supply, theme::POSITIVE)
                             .summary(format!("現在 {}（{}/日）", res.stockpile, res.income), theme::POSITIVE)
@@ -504,15 +519,12 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                             &atlas,
                             "tl_supply",
                             StatusCell::new(TouchKind::Reference, tip)
-                                .glyph(res_glyph, theme::POSITIVE)
+                                .glyph(Glyph::Picto(Picto::Supply), theme::POSITIVE)
                                 .seg(Seg::new(&res.stockpile, body.clone(), theme::TEXT_PRIMARY))
                                 .seg(Seg::new(&res.income, small_mono.clone(), theme::POSITIVE)),
                         );
                         for (i, ex) in res.extras.iter().enumerate() {
-                            let picto = if ex.id == "iron" { Picto::Iron } else { Picto::Supply };
-                            let ex_glyph = gfx
-                                .icon(&format!("res_{}", ex.id))
-                                .map_or(Glyph::Picto(picto), |t| Glyph::Tex(t.id()));
+                            let picto = extra_resource_picto(&ex.id);
                             let tip = HoiTooltip::new(&ex.label)
                                 .icon(picto, theme::TEXT_SECONDARY)
                                 .summary(format!("現在 {}（{}/日）", ex.stockpile, ex.income), theme::POSITIVE)
@@ -522,7 +534,7 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                                 &atlas,
                                 &format!("tl_res_{i}"),
                                 StatusCell::new(TouchKind::Reference, tip)
-                                    .glyph(ex_glyph, theme::TEXT_SECONDARY)
+                                    .glyph(Glyph::Picto(picto), theme::TEXT_SECONDARY)
                                     .seg(Seg::new(&ex.label, small_mono.clone(), theme::TEXT_SECONDARY))
                                     .seg(Seg::new(&ex.stockpile, body.clone(), theme::TEXT_PRIMARY))
                                     .seg(Seg::new(&ex.income, small_mono.clone(), theme::POSITIVE)),
@@ -2133,14 +2145,11 @@ fn paint_combat_strip(ui: &mut egui::Ui, atlas: &PictogramAtlas, world: &World, 
 }
 
 /// 編成ボタン 1 行 (アイコン + ラベル + 右端に費用)。押されたら `true`。
-#[allow(clippy::too_many_arguments)]
 fn recruit_button(
     ui: &mut egui::Ui,
     atlas: &PictogramAtlas,
     salt: impl std::hash::Hash + std::fmt::Debug,
-    unit_tex: Option<&egui::TextureHandle>,
-    fallback_picto: Picto,
-    res_tex: Option<&egui::TextureHandle>,
+    picto: Picto,
     label: &str,
     cost_txt: &str,
     tip: HoiTooltip,
@@ -2150,13 +2159,9 @@ fn recruit_button(
     let look = widgets::cell_look(false, false, t.hovered || t.pressed);
     let painter = ui.painter();
     widgets::paint_cell(painter, rect, look);
-    let ic_sz = if unit_tex.is_some() { 20.0 } else { 16.0 };
+    let ic_sz = widgets::GLYPH_PX;
     let ic = Rect::from_center_size(Pos2::new(rect.left() + theme::SPACE_SM + ic_sz * 0.5, rect.center().y), Vec2::splat(ic_sz));
-    if let Some(tex) = unit_tex {
-        gfx::paint_contain(painter, tex, ic);
-    } else {
-        icons::paint_icon(painter, atlas, fallback_picto, ic, look.fg);
-    }
+    icons::paint_icon(painter, atlas, picto, ic, look.fg);
     widgets::paint_text_left(painter, rect, ic.right() + theme::SPACE_SM, label, &theme::body(), look.fg);
     let cost_w = widgets::text_width(painter, cost_txt, &theme::mono());
     widgets::paint_text_right(painter, rect, rect.right() - theme::SPACE_SM, cost_txt, &theme::mono(), look.fg);
@@ -2164,11 +2169,7 @@ fn recruit_button(
         Pos2::new(rect.right() - theme::SPACE_SM - cost_w - theme::SPACE_XS - 8.0, rect.center().y),
         Vec2::splat(16.0),
     );
-    if let Some(tex) = res_tex {
-        gfx::paint_contain(painter, tex, sup);
-    } else {
-        icons::paint_icon(painter, atlas, Picto::Supply, sup, theme::POSITIVE);
-    }
+    icons::paint_icon(painter, atlas, Picto::Supply, sup, theme::POSITIVE);
     t.fired
 }
 
@@ -2429,20 +2430,10 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                 }
 
                 // 3. 行動枠 (36): 部隊編成 / 不可理由 / 宣戦布告
-                let res_main_id = world.catalog.resource(ResourceId(0)).map_or("main", |r| r.id.as_str());
-                let res_tex = gfx.icon(&format!("res_{res_main_id}"));
-                let unit_icon_for = |ut_id: &str| -> (Option<&egui::TextureHandle>, Picto) {
-                    let picto = match ut_id {
-                        "cavalry" => Picto::Cavalry,
-                        "artillery" => Picto::Artillery,
-                        _ => Picto::Helmet,
-                    };
-                    (gfx.icon(&format!("unit_{ut_id}")), picto)
-                };
                 match p_act {
                     ProvinceAction::Recruit { owner, options, .. } if !options.is_empty() => {
                         for (i, opt) in options.iter().enumerate() {
-                            let (unit_tex, picto) = unit_icon_for(&opt.id);
+                            let picto = unit_type_picto(&opt.id);
                             match &opt.blocked {
                                 None => {
                                     let tip = HoiTooltip::new(format!("{}を編成", opt.name))
@@ -2455,7 +2446,7 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                                         ))
                                         .hint("タップで即座に編成");
                                     let label = format!("{} 編成", opt.name);
-                                    if recruit_button(ui, &atlas, ("prov_recruit", i), unit_tex, picto, res_tex, &label, &opt.cost_text, tip) {
+                                    if recruit_button(ui, &atlas, ("prov_recruit", i), picto, &label, &opt.cost_text, tip) {
                                         actions.push(InspectorAction::Recruit { owner, province: p.id, unit_type: Some(opt.unit_type) });
                                     }
                                 }
@@ -2467,7 +2458,7 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                     }
                     ProvinceAction::Recruit { owner, cost, blocked: None, .. } => {
                         let cost_txt = format_fixed1(cost);
-                        let (unit_tex, picto) = unit_icon_for(&world.catalog.unit_type(UnitTypeId(0)).id);
+                        let picto = unit_type_picto(&world.catalog.unit_type(UnitTypeId(0)).id);
                         let tip = HoiTooltip::new("部隊編成")
                             .icon(picto, theme::TEXT_PRIMARY)
                             .summary(format!("コスト: {} {cost_txt}", world.scenario().labels.resource), theme::POSITIVE)
@@ -2477,7 +2468,7 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                                 &[("province", &world.scenario().labels.province)],
                             ))
                             .hint("タップで即座に編成");
-                        if recruit_button(ui, &atlas, "prov_recruit", unit_tex, picto, res_tex, "部隊編成", &cost_txt, tip) {
+                        if recruit_button(ui, &atlas, "prov_recruit", picto, "部隊編成", &cost_txt, tip) {
                             actions.push(InspectorAction::Recruit { owner, province: p.id, unit_type: None });
                         }
                     }
@@ -2643,4 +2634,44 @@ pub fn draw_path_overlay(painter: &egui::Painter, view: &OverlayView<'_>, world:
         }
     }
     segs.len()
+}
+
+#[cfg(test)]
+mod icon_policy_tests {
+    use super::*;
+    use std::path::Path;
+
+    /// 同梱シナリオ (どちらも `gfx/icons/` にカラー PNG を持つ) を読み込んでも、
+    /// 小さな HUD のアイコンはすべて単色ピクトグラムに解決される。
+    #[test]
+    fn hud_icons_resolve_to_pictograms_even_when_scenario_ships_png_icons() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for dir in ["assets/prototype", "assets/examples/fictional_continent"] {
+            let ctx = egui::Context::default();
+            gfx::sync_root(&ctx, Some(&root.join(dir)), 0);
+            let g = gfx::current(&ctx);
+            // 前提: シナリオ側には確かに PNG アイコンがある。
+            for name in ["res_main", "unit_infantry"] {
+                assert!(g.icon(name).is_some(), "{dir}: {name} should exist");
+                // 16 px 級の HUD 面では返さない。
+                assert!(g.content_icon(name, widgets::GLYPH_PX).is_none(), "{dir}: {name} must not be used at 16 px");
+            }
+            // 追加資源・兵科はどれもピクトグラムへ解決される (主資源の物資は常に Supply 固定)。
+            assert_eq!(extra_resource_picto("main"), Picto::Supply);
+            assert_eq!(extra_resource_picto("iron"), Picto::Iron);
+            assert_eq!(unit_type_picto("infantry"), Picto::Helmet);
+            assert_eq!(unit_type_picto("cavalry"), Picto::Cavalry);
+            assert_eq!(unit_type_picto("artillery"), Picto::Artillery);
+        }
+    }
+
+    /// ロード済みの `unit_*` / `res_*` アイコン名がどれも、PNG ではなくピクトグラムへ写る。
+    #[test]
+    fn every_scenario_unit_and_resource_icon_name_maps_to_a_pictogram() {
+        for id in ["infantry", "cavalry", "artillery", "unknown_custom"] {
+            let _: Picto = unit_type_picto(id);
+        }
+        assert_eq!(unit_type_picto("unknown_custom"), Picto::Helmet);
+        assert_eq!(extra_resource_picto("unknown_custom"), Picto::Supply);
+    }
 }

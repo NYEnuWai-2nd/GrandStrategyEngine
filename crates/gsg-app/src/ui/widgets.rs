@@ -534,12 +534,12 @@ pub fn paint_cell(painter: &egui::Painter, rect: Rect, look: CellLook) {
     painter.rect_stroke(rect, CornerRadius::ZERO, look.stroke, StrokeKind::Inside);
 }
 
-/// アイコンの描画元 (ピクトグラム or 幾何シンボル or シナリオ固有テクスチャ)。
+/// アイコンの描画元 (ピクトグラム or 幾何シンボル)。操作 UI のアイコンは単色ピクトグラムのみで、
+/// シナリオのカラー画像 (`gfx`) は国旗・イベント・地形などの内容表示にだけ使う。
 #[derive(Clone, Copy)]
 pub enum Glyph {
     Picto(icons::Icon),
     Geo(fn(&egui::Painter, Rect, Color32)),
-    Tex(egui::TextureId),
 }
 
 pub const GLYPH_PX: f32 = 16.0;
@@ -548,14 +548,6 @@ pub fn paint_glyph(painter: &egui::Painter, atlas: &PictogramAtlas, glyph: Glyph
     match glyph {
         Glyph::Picto(i) => icons::paint_icon(painter, atlas, i, rect, color),
         Glyph::Geo(f) => f(painter, rect, color),
-        Glyph::Tex(id) => {
-            painter.image(
-                id,
-                rect,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
-        }
     }
 }
 

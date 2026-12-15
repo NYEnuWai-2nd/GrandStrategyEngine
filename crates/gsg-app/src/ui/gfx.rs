@@ -14,6 +14,9 @@ use eframe::egui::{
 
 use super::{theme, widgets};
 
+/// シナリオのカラーアイコンを描いてよい最小の描画サイズ (px)。これ未満は単色ピクトグラムのみ。
+pub const MIN_CONTENT_ICON_PX: f32 = 32.0;
+
 const FULL_UV: Rect = Rect {
     min: Pos2::new(0.0, 0.0),
     max: Pos2::new(1.0, 1.0),
@@ -50,6 +53,17 @@ impl ScenarioGfx {
 
     pub fn icon(&self, name: &str) -> Option<&TextureHandle> {
         lookup(&self.0.icons, name)
+    }
+
+    /// 大きな内容表示 (政策カード・編成カードの挿絵など) 用にシナリオの色付きアイコンを返す。
+    /// 描画サイズが [`MIN_CONTENT_ICON_PX`] 未満の場所 (トップバー・ボタン・行・ツールチップ) では
+    /// 常に `None` を返し、呼び出し側は単色ピクトグラムを使う。
+    #[allow(dead_code)] // 現状 32 px 以上の挿絵面が無いため未使用。モッダー向けに残す。
+    pub fn content_icon(&self, name: &str, drawn_px: f32) -> Option<&TextureHandle> {
+        if drawn_px < MIN_CONTENT_ICON_PX {
+            return None;
+        }
+        self.icon(name)
     }
 
     #[cfg(test)]
@@ -265,6 +279,10 @@ mod tests {
         assert!(proto.icon("unit_infantry").is_some());
         assert!(proto.icon("res_main").is_some());
         assert!(proto.icon("decision_policy").is_some());
+        // 32 px 未満ではカラーアイコンを返さない (小さな UI はピクトグラムのみ)。
+        assert!(proto.content_icon("res_main", 16.0).is_none());
+        assert!(proto.content_icon("res_main", 31.9).is_none());
+        assert!(proto.content_icon("res_main", 32.0).is_some());
 
         let fc_dir = repo_root().join("assets/examples/fictional_continent");
         sync_root(&ctx, Some(&fc_dir), 0);
