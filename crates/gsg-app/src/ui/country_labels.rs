@@ -1,20 +1,22 @@
-//! M5c: 地図上の国名ラベル (HoI4 の地図の研究に基づく 2 版)。
+//! M5c: 地図上の国名ラベル (HoI4 の地図の研究に基づく 3 版)。
 //!
-//! 1 行ルール: 「国名は自国の陸地の背骨に沿って置く。入りきらないときだけ、すぐ外の海に置く」。
+//! 1 行ルール: 「国名は自国の陸の主な塊 (海峡でつながる島も含む) に沿って大きく置く。部隊は国名の上に重ねて描く」。
 //!
-//! - 基準は実効支配 (`top_realm(controller)`、無主なら所有国)。1 陣営 1 ラベル。大きい順に 3 つまでの陸の塊を候補にし、
-//!   ふつうは最大の塊に置く (DANIA がグリーンランドに出るのと同じ)。
+//! - 基準は実効支配 (`top_realm(controller)`、無主なら所有国)。1 陣営 1 ラベル。陸の塊のうち、隣接 (陸・海峡・運河)
+//!   でつながり、端と端でつなぐと主軸が 1.25 倍以上長くなるものは 1 つの塊にまとめる (北海道と本州。四国はまとめない)。
+//!   大きい順に 3 つまでを候補にし、ふつうは最大の塊に置く (DANIA がグリーンランドに出るのと同じ)。
 //! - **背骨**: 塊の主軸 (2 次モーメント) を横切る帯ごとに陸の幅と中点を測り、幅の 2 乗で重みを付けた 2 次曲線で
-//!   なぞる。曲がりは弦の 12% (サジッタ) まで。細長くない塊 (主軸の長さ比 1.25 未満) は水平。
-//! - **向き**: 横書きは背骨の接線に沿って 1 字ずつ回す (±60° まで)。軸が垂直から 35° 以内なら、
-//!   漢字・かなの国名は縦書き (上から下) でも試す。
+//!   なぞる。曲がりは弦の 12% (サジッタ) まで。海峡の短い切れ目は背骨の途中としてつなぐ。
+//! - **向き**: 横書きは背骨の接線に沿って 1 字ずつ回す (±70° まで)。漢字・かなの国名は縦書き (上から下) も試す
+//!   (軸が垂直から 35° 以内なら主軸に沿って、そうでなければ真下へ)。良さが 1.25 倍を超えて勝つときだけ縦書き。
 //! - **大きさと字間**: 文字の高さは陸の幅の 72% まで、長さは背骨の 95% まで。字間を広げて背骨の 8 割を埋める
-//!   (HoI4 の広い字間)。上限 (通常 48 px、圧縮 28 px) から 0.9 倍ずつ下げ、最初に置けた大きさを使う。
-//! - **置ける条件**: どの字も中心が自国の陸、四隅 (字の 42%) の 3 つ以上が自国の陸で、他国の陸にかからない。
-//!   部隊のカウンターと要所のマーカー (いまある位置) と、先に置いた国名に重ならない。
-//! - **海に出す**: どの大きさでも陸に置けなければ、最大の塊の重心と岸の点から近い順に、水平に 16〜12 px で
-//!   「すぐ外の海」に置く。どの字も、いちばん近い陸が自国になる海 (か自国の陸) の上で、他国の陸にはかけない。
-//!   障害物と他の国名は同じく避ける。自国の海に場所が無ければ、いちばん近い陸は問わずに置く。
+//!   (HoI4 の広い字間)。置ける最大の大きさを探し、その大きさと 2 段下までの全候補から「良さ」が最大のものを選ぶ。
+//!   良さ = 大きさ × (1 − マーカーに隠れる割合)² × 海に出た字・陸の外の隅・中心からのずれ・傾きの減点。
+//! - **置ける条件**: 字の中心は自国の陸 (半分以上の字) か、いちばん近い陸が自国の海。他国の陸には字も四隅
+//!   (字の 42%) もかけない。先に置いた国名には重ならない (回した箱で判定)。部隊のカウンターと要所のマーカーは
+//!   国名の上に描くので、字 1 つの 55% までは重なってよい。小さな国から先に置く。
+//! - **入りきらないとき**: 最小の大きさ (12 px) でも背骨より長い国名だけ、両端が自国の海へはみ出してよい。
+//!   それでも置けない国名は出さない (海の上には置かない)。近づくと陸に出る。
 //! - **安定**: 配置は地図上の座標で持ち、パンしても動かない。拡大率は 1.12 倍刻みの段で計算し直す。部隊が動いて
 //!   障害物が変わっても、前の配置が置ける条件を満たし続けるかぎり動かさない。
 //!
@@ -41,11 +43,17 @@ const SECOND_PART_RATIO: f64 = 0.25;
 /// 主軸の長さ比 (固有値比の平方根) がこれ未満なら水平に書く。
 const STRAIGHT_ELONGATION: f64 = 1.25;
 /// 横書きで許す傾き (度)。
-const MAX_HORIZONTAL_DEG: f64 = 60.0;
+const MAX_HORIZONTAL_DEG: f64 = 70.0;
 /// 縦書きを試すのは、主軸が垂直からこの角度以内のとき (度)。
 const VERTICAL_WITHIN_DEG: f64 = 35.0;
 /// 背骨の曲がりの上限 (サジッタ / 弦)。
 const MAX_SAGITTA: f64 = 0.12;
+/// 字 1 つがマーカー (部隊・要所) に隠れてよい割合の上限。マーカーは国名の上に描く。
+const MAX_COVER: f32 = 0.55;
+/// 縦書きは、横書きより良さがこの倍率を超えるときだけ選ぶ。
+const VERTICAL_HANDICAP: f64 = 1.25;
+/// 横書きの傾き 90° あたりの減点 (水平に近いほど良い)。
+const TILT_HANDICAP: f64 = 0.3;
 /// 文字の高さの上限 (陸の幅に対する割合)。
 const HEIGHT_OF_WIDTH: f64 = 0.72;
 /// 文字列の長さの上限 (背骨の長さに対する割合)。
@@ -56,10 +64,6 @@ const FILL_OF_SPAN: f64 = 0.8;
 const CORNER: f64 = 0.42;
 /// 大きさを下げる刻み。
 const SIZE_STEP: f64 = 0.9;
-/// 海に出すときの最大の文字の大きさ (px)。
-const OFFSHORE_MAX_PX: f64 = 16.0;
-/// 海に出すとき、岸から離す距離の段 (字の大きさ倍)。
-const OFFSHORE_STEPS: [f64; 7] = [0.0, 0.5, 1.0, 1.6, 2.4, 3.4, 4.6];
 /// 字の箱の周りに空けるすき間 (px。ハローの分)。
 const GLYPH_PAD: f32 = 3.0;
 /// 障害物の箱の周りに空けるすき間 (px)。
@@ -140,7 +144,9 @@ struct Grid {
     gh: usize,
     step: usize,
     cells: Vec<u16>,
-    /// セルごとの、いちばん近い陸の支配陣営 (陸のセルはその陣営。海を 4 近傍で広げる。海に出す国名の「自国の海」)。
+    /// セルの中心にある県 (`id_grid` の値)。
+    pids: Vec<u16>,
+    /// セルごとの、いちばん近い陸の支配陣営 (陸のセルはその陣営。海を 4 近傍で広げる。陸からはみ出す字の「自国の海」)。
     near: Vec<u16>,
     wrap_x: bool,
     wrap_y: bool,
@@ -155,15 +161,17 @@ impl Grid {
         let step = (w.max(h) / GRID_MAX).max(1);
         let (gw, gh) = (w.div_ceil(step), h.div_ceil(step));
         let mut cells = vec![0u16; gw * gh];
+        let mut pids = vec![0u16; gw * gh];
         for cy in 0..gh {
             let py = (cy * step + step / 2).min(h - 1);
             for cx in 0..gw {
                 let px = (cx * step + step / 2).min(w - 1);
                 let pid = world.id_grid[py * w + px];
                 cells[cy * gw + cx] = table.get(usize::from(pid)).map_or(0, |r| r.0);
+                pids[cy * gw + cx] = pid;
             }
         }
-        let mut grid = Self { gw, gh, step, near: Vec::new(), cells, wrap_x: world.wrap_x, wrap_y: world.wrap_y };
+        let mut grid = Self { gw, gh, step, near: Vec::new(), cells, pids, wrap_x: world.wrap_x, wrap_y: world.wrap_y };
         grid.near = grid.spread_near();
         Some(grid)
     }
@@ -246,6 +254,11 @@ struct Spine {
 const CURVE_FACTORS: [f64; 3] = [1.0, 0.5, 0.0];
 
 impl Spine {
+    /// 横書きの背骨の、水平からの傾き (度)。
+    fn tilt_deg(&self) -> f64 {
+        self.e.1.abs().atan2(self.e.0.abs()).to_degrees()
+    }
+
     fn v(&self, u: f64, kf: f64) -> f64 {
         self.a + self.b * u + kf * self.c * u * u
     }
@@ -316,7 +329,7 @@ impl Spine {
 struct Part {
     area: usize,
     spines: Vec<Spine>,
-    /// 海に出すときの起点 (セル座標): 重心と岸のセルの間引き。重心に近い順。
+    /// 国名が出うる範囲を見積もる点 (セル座標): 重心と岸のセルの間引き。重心に近い順。
     samples: Vec<(f64, f64)>,
 }
 
@@ -384,8 +397,96 @@ fn realm_parts(grid: &Grid) -> BTreeMap<u16, Vec<Vec<(i32, i32)>>> {
     for parts in out.values_mut() {
         // 大きい順 (同じ大きさなら走査順のまま)。
         parts.sort_by_key(|p| std::cmp::Reverse(p.len()));
-        parts.truncate(MAX_PARTS);
     }
+    out
+}
+
+/// 塊の主軸方向の長さ (セル)。
+/// セル座標の並び。
+type Cells = Vec<(i32, i32)>;
+
+fn axis_length(pixels: &[(i32, i32)]) -> f64 {
+    let n = pixels.len() as f64;
+    let (mx, my) = pixels.iter().fold((0.0, 0.0), |(sx, sy), &(x, y)| (sx + f64::from(x), sy + f64::from(y)));
+    let (mx, my) = (mx / n, my / n);
+    let (mut cxx, mut cyy, mut cxy) = (0.0, 0.0, 0.0);
+    for &(x, y) in pixels {
+        let (dx, dy) = (f64::from(x) - mx, f64::from(y) - my);
+        cxx += dx * dx;
+        cyy += dy * dy;
+        cxy += dx * dy;
+    }
+    let theta = 0.5 * (2.0 * cxy).atan2(cxx - cyy);
+    let e = (theta.cos(), theta.sin());
+    let (lo, hi) = pixels.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &(x, y)| {
+        let u = (f64::from(x) - mx) * e.0 + (f64::from(y) - my) * e.1;
+        (lo.min(u), hi.max(u))
+    });
+    hi - lo + 1.0
+}
+
+/// 海峡などの接続でつながる同じ陣営の塊を、縦に連なるとき (つなぐと主軸方向に 25% 以上伸びるとき) だけ 1 つにまとめる。
+/// HoI4 で NORWAY がユトランドとスカンジナビアを 1 本でまたぐのと同じ。並んで横にあるだけの島 (四国など) はまとめない。
+/// 戻り値は大きい順に `MAX_PARTS` 個まで。
+fn merge_linked(world: &World, grid: &Grid, parts: Vec<Vec<(i32, i32)>>) -> Vec<Vec<(i32, i32)>> {
+    if parts.len() < 2 {
+        return parts;
+    }
+    let largest = parts[0].len() as f64;
+    let rel = |p: &[(i32, i32)]| -> std::collections::BTreeSet<u16> {
+        p.iter()
+            .map(|&(x, y)| {
+                let (cx, cy) = (x.rem_euclid(grid.gw as i32) as usize, y.rem_euclid(grid.gh as i32) as usize);
+                grid.pids[cy * grid.gw + cx]
+            })
+            .collect()
+    };
+    let provinces: Vec<std::collections::BTreeSet<u16>> = parts.iter().map(|p| rel(p)).collect();
+    let linked = |a: usize, b: usize| {
+        provinces[a].iter().any(|&pa| world.adjacency().neighbors(gsg_core::ProvinceId(pa)).iter().any(|e| provinces[b].contains(&e.to.0)))
+    };
+    // (まとめた塊の番号, まとめた画素)。
+    let mut groups: Vec<(Vec<usize>, Cells)> = Vec::new();
+    let mut used = vec![false; parts.len()];
+    for i in 0..parts.len() {
+        if used[i] {
+            continue;
+        }
+        used[i] = true;
+        let mut members = vec![i];
+        let mut pixels = parts[i].clone();
+        // 大きい順に、いまのまとまりとつながり、縦に連なる塊を足す。
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for j in 0..parts.len() {
+                if used[j] || (parts[j].len() as f64) < 0.08 * largest || !members.iter().any(|&m| linked(m, j)) {
+                    continue;
+                }
+                let mut merged = pixels.clone();
+                // 周期のある地図では、近い側の写しでつなぐ。
+                let (ax, ay) = pixels[0];
+                let shift = |(x, y): (i32, i32)| -> (i32, i32) {
+                    let w = grid.gw as i32;
+                    let h = grid.gh as i32;
+                    let dx = if grid.wrap_x { ((x - ax + w / 2).rem_euclid(w)) - w / 2 + ax - x } else { 0 };
+                    let dy = if grid.wrap_y { ((y - ay + h / 2).rem_euclid(h)) - h / 2 + ay - y } else { 0 };
+                    (x + dx, y + dy)
+                };
+                merged.extend(parts[j].iter().map(|&p| shift(p)));
+                if axis_length(&merged) >= 1.25 * axis_length(&pixels) {
+                    pixels = merged;
+                    members.push(j);
+                    used[j] = true;
+                    grew = true;
+                }
+            }
+        }
+        groups.push((members, pixels));
+    }
+    let mut out: Vec<Vec<(i32, i32)>> = groups.into_iter().map(|g| g.1).collect();
+    out.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    out.truncate(MAX_PARTS);
     out
 }
 
@@ -455,11 +556,27 @@ fn spine_along(pixels: &[(i32, i32)], (mx, my): (f64, f64), e: (f64, f64), verti
     if max_width <= 0.0 {
         return None;
     }
-    // 使える区間: 幅が最大の 30% 以上の帯がいちばん長く続くところ。
+    // 使える区間: 幅が最大の 30% 以上の帯がいちばん長く続くところ。海峡などで細い帯や陸の無い帯が少しだけ
+    // はさまるところ (帯の数の 1/5 まで) はつないで数える (海峡をまたぐ国名)。
+    let mut oks: Vec<bool> = bins.iter().map(|b| b.is_some_and(|b| b.2 >= 0.3 * max_width)).collect();
+    let bridge = (nb / 5).max(2);
+    let mut last_ok: Option<usize> = None;
+    for i in 0..nb {
+        if oks[i] {
+            if let Some(l) = last_ok {
+                if i - l > 1 && i - l - 1 <= bridge {
+                    for slot in oks.iter_mut().take(i).skip(l + 1) {
+                        *slot = true;
+                    }
+                }
+            }
+            last_ok = Some(i);
+        }
+    }
     let (mut best, mut cur): ((usize, usize), Option<usize>) = ((0, 0), None);
     let mut found = false;
-    for (i, b) in bins.iter().enumerate() {
-        let ok = b.is_some_and(|b| b.2 >= 0.3 * max_width);
+    for (i, _) in bins.iter().enumerate() {
+        let ok = oks[i];
         match (ok, cur) {
             (true, None) => cur = Some(i),
             (false, Some(s)) => {
@@ -563,6 +680,11 @@ fn part_spines(pixels: &[(i32, i32)], vertical_ok: bool) -> Vec<Spine> {
             out.extend(spine_along(pixels, (mx, my), e, false));
         }
     }
+    // 縦書きできる国名には、丸い塊や横長の塊でも真下へ流す縦書きを候補に足す (狭い画面で横に入りきらない国のため)。
+    // 横書きを優先するので、縦書きが大きく勝つときだけ選ばれる。
+    if vertical_ok && !out.iter().any(|s| s.vertical) {
+        out.extend(spine_along(pixels, (mx, my), (0.0, 1.0), true));
+    }
     out.extend(spine_along(pixels, (mx, my), (1.0, 0.0), false));
     out
 }
@@ -590,6 +712,7 @@ fn build_territory(world: &World, table: &[RealmId]) -> Option<Territory> {
     let grid = Grid::build(world, table)?;
     let mut shapes = Vec::new();
     for (r, pixel_parts) in realm_parts(&grid) {
+        let pixel_parts = merge_linked(world, &grid, pixel_parts);
         let realm = RealmId(r);
         let Some(name) = world.realm(realm).map(|x| x.name.clone()).filter(|n| !n.is_empty()) else {
             continue;
@@ -635,8 +758,6 @@ pub struct PlacedLabel {
     /// 文字の大きさ (配置の段の px)。
     pub px: f32,
     pub vertical: bool,
-    /// 陸に収まらず、すぐ外の海に置いた。
-    pub offshore: bool,
     /// 文字列の中心 (配置の段の px)。
     pub anchor: [f32; 2],
     pub glyphs: Vec<PlacedGlyph>,
@@ -656,17 +777,6 @@ struct Options {
     max_px: f64,
 }
 
-/// 置ける条件の段階。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Tier {
-    /// 陸の上。
-    Land,
-    /// すぐ外の海 (自国の海)。
-    Offshore,
-    /// 自国の海に場所が無いときの、すぐ外の海 (いちばん近い陸は問わない)。
-    OffshoreLoose,
-}
-
 struct Env<'a> {
     grid: &'a Grid,
     /// 1 セルが何 px か。
@@ -674,7 +784,7 @@ struct Env<'a> {
     /// 地図の大きさ (px)。
     map_px: (f64, f64),
     obstacles: &'a [Rect],
-    placed: Vec<Rect>,
+    placed: Vec<Obb>,
 }
 
 impl Env<'_> {
@@ -686,20 +796,39 @@ impl Env<'_> {
         self.grid.near_cell(x / self.cell_px - 0.5, y / self.cell_px - 0.5)
     }
 
-    /// 周期のある軸では、地図 1 周分ずらした箱も調べる。
-    fn hits(&self, r: Rect) -> bool {
-        let shifts_x: &[f64] = if self.grid.wrap_x { &[0.0, -1.0, 1.0] } else { &[0.0] };
-        let shifts_y: &[f64] = if self.grid.wrap_y { &[0.0, -1.0, 1.0] } else { &[0.0] };
-        let r = self.normalize(r);
-        for &kx in shifts_x {
-            for &ky in shifts_y {
-                let t = r.translate(egui::vec2((kx * self.map_px.0) as f32, (ky * self.map_px.1) as f32));
-                if self.obstacles.iter().chain(self.placed.iter()).any(|o| o.intersects(t)) {
-                    return true;
+    /// 先に置いた国名 (避ける) に、字の回した箱が重なるか。
+    fn hits_placed(&self, g: &PlacedGlyph, h: f32) -> bool {
+        let o = Obb::of(g, h);
+        let r = o.aabb();
+        self.shifted(r).any(|t| {
+            let moved = Obb { c: o.c + (t.center() - r.center()), ..o };
+            self.placed.iter().any(|p| p.aabb().intersects(t) && p.overlaps(&moved))
+        })
+    }
+
+    /// 字 (すき間を含まない箱) が部隊のカウンターと要所のマーカー (影を含み、すき間を含まない) に隠れる割合
+    /// (0〜1。重なりの面積の和を箱の面積で割る)。
+    fn cover(&self, r: Rect) -> f32 {
+        let area = r.area().max(1e-3);
+        let mut sum = 0.0;
+        for t in self.shifted(r) {
+            for o in self.obstacles {
+                let i = o.shrink(OBSTACLE_PAD).intersect(t);
+                if i.is_positive() {
+                    sum += i.area();
                 }
             }
         }
-        false
+        (sum / area).min(1.0)
+    }
+
+    /// 周期のある軸では、地図 1 周分ずらした写しも返す。
+    fn shifted(&self, r: Rect) -> impl Iterator<Item = Rect> + '_ {
+        let shifts_x: &[f64] = if self.grid.wrap_x { &[0.0, -1.0, 1.0] } else { &[0.0] };
+        let shifts_y: &[f64] = if self.grid.wrap_y { &[0.0, -1.0, 1.0] } else { &[0.0] };
+        let r = self.normalize(r);
+        let (mx, my) = self.map_px;
+        shifts_x.iter().flat_map(move |&kx| shifts_y.iter().map(move |&ky| r.translate(egui::vec2((kx * mx) as f32, (ky * my) as f32))))
     }
 
     /// 周期のある軸で、箱の中心を地図の範囲へ戻す。
@@ -714,6 +843,41 @@ impl Env<'_> {
     }
 }
 
+/// 字の回した箱 (+ すき間)。国名どうしの重なりを調べる。
+#[derive(Clone, Copy, Debug)]
+struct Obb {
+    c: Pos2,
+    hx: f32,
+    hy: f32,
+    angle: f32,
+}
+
+impl Obb {
+    fn of(g: &PlacedGlyph, h: f32) -> Self {
+        Obb { c: Pos2::new(g.pos[0], g.pos[1]), hx: 0.5 * g.w + GLYPH_PAD, hy: 0.5 * h + GLYPH_PAD, angle: g.angle }
+    }
+
+    fn axes(&self) -> [egui::Vec2; 2] {
+        let (s, c) = self.angle.sin_cos();
+        [egui::vec2(c, s), egui::vec2(-s, c)]
+    }
+
+    fn aabb(&self) -> Rect {
+        let (s, c) = self.angle.sin_cos();
+        let ex = self.hx * c.abs() + self.hy * s.abs();
+        let ey = self.hx * s.abs() + self.hy * c.abs();
+        Rect::from_center_size(self.c, egui::vec2(2.0 * ex, 2.0 * ey))
+    }
+
+    /// 分離軸で調べる。
+    fn overlaps(&self, o: &Obb) -> bool {
+        let d = o.c - self.c;
+        let (a, b) = (self.axes(), o.axes());
+        let radius = |ob: &Obb, ax: [egui::Vec2; 2], n: egui::Vec2| ob.hx * ax[0].dot(n).abs() + ob.hy * ax[1].dot(n).abs();
+        a.iter().chain(b.iter()).all(|&n| d.dot(n).abs() < radius(self, a, n) + radius(o, b, n))
+    }
+}
+
 /// 字の箱 (回した字の軸平行の外接箱 + すき間)。
 fn glyph_box(g: &PlacedGlyph, h: f32) -> Rect {
     let (s, c) = g.angle.sin_cos();
@@ -722,33 +886,52 @@ fn glyph_box(g: &PlacedGlyph, h: f32) -> Rect {
     Rect::from_center_size(Pos2::new(g.pos[0], g.pos[1]), egui::vec2(2.0 * hx, 2.0 * hy))
 }
 
-/// 字 1 つが置ける条件を満たすか。
-fn glyph_fits(env: &Env<'_>, realm: u16, g: &PlacedGlyph, h: f32, tier: Tier) -> bool {
+/// 陸に置く字 1 つの見立て。
+#[derive(Clone, Copy, Debug, Default)]
+struct GlyphEval {
+    /// 字の中心が自国の陸の上か (そうでなければ自国の海)。
+    land: bool,
+    /// 字の箱が部隊・要所のマーカーに隠れる割合。
+    cover: f32,
+    /// 字の四隅のうち、自国の陸にないものの数。
+    corners_out: u8,
+}
+
+/// 陸に置く字 1 つを調べる。他国の陸にかかる字、先に置いた国名に重なる字、マーカーに半分より多く隠れる字は `None`。
+fn glyph_eval(env: &Env<'_>, realm: u16, g: &PlacedGlyph, h: f32) -> Option<GlyphEval> {
     let (x, y) = (f64::from(g.pos[0]), f64::from(g.pos[1]));
     let center = env.holder(x, y);
     let foreign = |r: u16| r != 0 && r != realm;
-    match tier {
-        Tier::Land if center != realm => return false,
-        // 海に出す字は「自国の海」(いちばん近い陸が自国) に置く。
-        Tier::Offshore if foreign(center) || !env.inside_map(x, y) || env.near(x, y) != realm => return false,
-        Tier::OffshoreLoose if foreign(center) || !env.inside_map(x, y) => return false,
-        _ => {}
+    let land = center == realm;
+    // 陸にない字は「自国の海」(いちばん近い陸が自国) に置く。
+    if !land && (foreign(center) || !env.inside_map(x, y) || env.near(x, y) != realm) {
+        return None;
     }
     let (s, c) = (f64::from(g.angle).sin(), f64::from(g.angle).cos());
     let (hw, hh) = (CORNER * f64::from(g.w), CORNER * f64::from(h));
-    let mut own = 0;
+    let mut corners_out = 0u8;
     for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
         let (dx, dy) = (sx * hw, sy * hh);
         let r = env.holder(x + dx * c - dy * s, y + dx * s + dy * c);
         if foreign(r) {
-            return false;
+            return None;
         }
-        own += usize::from(r == realm);
+        corners_out += u8::from(r != realm);
     }
-    if tier == Tier::Land && own < 3 {
-        return false;
+    if env.hits_placed(g, h) {
+        return None;
     }
-    !env.hits(glyph_box(g, h))
+    let b = glyph_box(g, h).shrink(GLYPH_PAD);
+    let cover = env.cover(b);
+    if cover > MAX_COVER {
+        return None;
+    }
+    Some(GlyphEval { land, cover, corners_out })
+}
+
+/// 陸に置く国名の、陸の上にあるべき字の数 (2 字までは全部、それより長ければ半分以上)。
+fn land_needed(n: usize) -> usize {
+    if n <= 2 { n } else { n.div_ceil(2) }
 }
 
 /// 陸の上の候補の並び (曲がり・字間・中心のずれ・直交方向のずれの段)。罰点の小さい順。
@@ -771,7 +954,7 @@ fn candidate_order() -> Vec<(usize, usize, f64, f64)> {
 }
 
 /// 背骨・大きさ・候補 1 つで、陸の上に字を並べる。置ける条件を満たさなければ `None`。
-fn try_place(env: &Env<'_>, shape: &RealmShape, spine: &Spine, h: f64, (k, t, shift, perp): (usize, usize, f64, f64)) -> Option<Vec<PlacedGlyph>> {
+fn try_place(env: &Env<'_>, shape: &RealmShape, spine: &Spine, h: f64, (k, t, shift, perp): (usize, usize, f64, f64)) -> Option<(Vec<PlacedGlyph>, PlaceStats)> {
     let cell = env.cell_px;
     let n = shape.chars.len();
     let adv: Vec<f64> = if spine.vertical { vec![h; n] } else { shape.advances.iter().map(|a| a * h).collect() };
@@ -787,7 +970,8 @@ fn try_place(env: &Env<'_>, shape: &RealmShape, spine: &Spine, h: f64, (k, t, sh
     let gap = track * h;
     let total = glyphs_len + gap * n.saturating_sub(1) as f64;
     let free = span_arc - total;
-    if free < -0.05 * total {
+    // 背骨より長い国名は置かない。ただし最小の大きさでも入りきらない小さな国だけは、両端が自国の海へはみ出してよい。
+    if free < -0.05 * total && h > f64::from(MIN_PX) + 1e-6 {
         return None;
     }
     let mid = 0.5 * (spine.s_at(k, spine.u0) + spine.s_at(k, spine.u1)) * cell + shift * free.max(0.0);
@@ -798,6 +982,7 @@ fn try_place(env: &Env<'_>, shape: &RealmShape, spine: &Spine, h: f64, (k, t, sh
     let mut s = mid - 0.5 * total;
     let mut glyphs = Vec::with_capacity(n);
     let h32 = h as f32;
+    let (mut water, mut cover, mut corners_out) = (0usize, 0.0f64, 0usize);
     for (i, &ch) in shape.chars.iter().enumerate() {
         let sc = s + 0.5 * adv[i];
         s += adv[i] + gap;
@@ -814,12 +999,28 @@ fn try_place(env: &Env<'_>, shape: &RealmShape, spine: &Spine, h: f64, (k, t, sh
             angle: angle as f32,
             w: adv[i] as f32,
         };
-        if !glyph_fits(env, shape.realm.0, &g, h32, Tier::Land) {
-            return None;
+        let e = glyph_eval(env, shape.realm.0, &g, h32)?;
+        if !e.land {
+            water += 1;
+            if water > n - land_needed(n) {
+                return None;
+            }
         }
+        cover += f64::from(e.cover);
+        corners_out += usize::from(e.corners_out);
         glyphs.push(g);
     }
-    Some(glyphs)
+    let nf = n.max(1) as f64;
+    let stats = PlaceStats { cover: cover / nf, water: water as f64 / nf, outside: corners_out as f64 / (4.0 * nf) };
+    Some((glyphs, stats))
+}
+
+/// 候補 1 つの、隠れ方・海に出た字・陸の外の隅の割合。
+#[derive(Clone, Copy, Debug)]
+struct PlaceStats {
+    cover: f64,
+    water: f64,
+    outside: f64,
 }
 
 /// 大きさの候補 (`start` から 0.9 倍ずつ、最後は必ず最小の大きさ)。
@@ -843,19 +1044,19 @@ fn search_land(env: &Env<'_>, shape: &RealmShape, opts: Options, order: &[(usize
     let parts = (0..shape.parts.len()).filter(|&i| i == 0 || shape.parts[i].area as f64 >= SECOND_PART_RATIO * main_area);
     let em_min = em_width(&shape.name);
     // 塊ごとにいちばん大きく置ける配置を求め、最大の塊のものを基本に、他の塊が 1.15 倍より大きく置けるときだけそちら。
-    let mut best: Option<PlacedLabel> = None;
+    let mut best: Option<(PlacedLabel, f64)> = None;
     for pi in parts {
         let Some(found) = search_part(env, shape, &shape.parts[pi], em_min, opts, order) else {
             continue;
         };
-        if best.as_ref().is_none_or(|b| found.px > b.px * 1.15) {
+        if best.as_ref().is_none_or(|b| found.1 > b.1 * 1.15) {
             best = Some(found);
         }
     }
-    best
+    best.map(|b| b.0)
 }
 
-/// 陣営の国名が出うる範囲 (px): 塊の岸の点の外接箱を、陸の上の最大の文字と、海に出すときの距離と長さだけ広げる。
+/// 陣営の国名が出うる範囲 (px): 塊の岸の点の外接箱を、陸の上の最大の文字と、海へはみ出す国名の長さだけ広げる。
 fn shape_bounds(shape: &RealmShape, cell_px: f64, opts: Options) -> Rect {
     let pts = shape.parts.iter().flat_map(|p| p.samples.iter());
     let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -865,17 +1066,25 @@ fn shape_bounds(shape: &RealmShape, cell_px: f64, opts: Options) -> Rect {
         x1 = x1.max(x);
         y1 = y1.max(y);
     }
-    let reach = OFFSHORE_STEPS[OFFSHORE_STEPS.len() - 1] * OFFSHORE_MAX_PX;
-    let length = shape.chars.len() as f64 * OFFSHORE_MAX_PX * (1.0 + f64::from(TRACKING));
-    let m = 2.0 * opts.max_px + reach + length;
+    // 最小の大きさで両端が海へはみ出す国名の長さまで広げる。
+    let length = shape.chars.len() as f64 * f64::from(MIN_PX) * (1.0 + f64::from(TRACKING));
+    let m = 2.0 * opts.max_px + length;
     Rect::from_min_max(
         Pos2::new(((x0 + 0.5) * cell_px - m) as f32, ((y0 + 0.5) * cell_px - m) as f32),
         Pos2::new(((x1 + 0.5) * cell_px + m) as f32, ((y1 + 0.5) * cell_px + m) as f32),
     )
 }
 
-/// 塊 1 つの陸の上で、いちばん大きく置ける配置。
-fn search_part(env: &Env<'_>, shape: &RealmShape, part: &Part, em_min: f64, opts: Options, order: &[(usize, usize, f64, f64)]) -> Option<PlacedLabel> {
+/// 候補の良さ: 大きいほど良く、マーカーに隠れるほど・海に出るほど・陸からはみ出るほど・縦書きや傾きが大きいほど悪い。
+fn quality(h: f64, st: PlaceStats, spine: &Spine, (k, t, shift, perp): (usize, usize, f64, f64)) -> f64 {
+    let penalty = 0.35 * k as f64 + 0.5 * t as f64 + 1.2 * shift.abs() + 1.5 * perp.abs();
+    let family = if spine.vertical { 1.0 / VERTICAL_HANDICAP } else { 1.0 - TILT_HANDICAP * (spine.tilt_deg() / 90.0) };
+    h * (1.0 - st.cover).powi(2) * (1.0 - 0.6 * st.water) * (1.0 - 0.1 * st.outside) * (1.0 - 0.04 * penalty) * family
+}
+
+/// 塊 1 つの陸の上で、いちばん良い配置と、その良さ。
+/// 置ける最大の大きさを二分探索で求め、その大きさと 2 段下までの全候補から良さが最大のものを選ぶ。
+fn search_part(env: &Env<'_>, shape: &RealmShape, part: &Part, em_min: f64, opts: Options, order: &[(usize, usize, f64, f64)]) -> Option<(PlacedLabel, f64)> {
     let cell = env.cell_px;
     // 背骨ごとの大きさの上限 (陸の幅の 72%、背骨の 95%、画面の上限)。
     let caps: Vec<f64> = part
@@ -883,100 +1092,53 @@ fn search_part(env: &Env<'_>, shape: &RealmShape, part: &Part, em_min: f64, opts
         .iter()
         .map(|s| {
             let len_em = if s.vertical { shape.chars.len() as f64 * (1.0 + f64::from(TRACKING)) - f64::from(TRACKING) } else { em_min };
-            (HEIGHT_OF_WIDTH * s.max_width * cell).min(LENGTH_OF_SPAN * (s.u1 - s.u0) * cell / len_em).min(opts.max_px)
+            (HEIGHT_OF_WIDTH * s.max_width * cell).min(LENGTH_OF_SPAN * (s.u1 - s.u0) * cell / len_em).min(opts.max_px).max(f64::from(MIN_PX))
         })
         .collect();
     let start = caps.iter().copied().fold(0.0, f64::max);
-    let place_at = |h: f64| -> Option<PlacedLabel> {
+    let feasible = |h: f64| -> bool {
+        part.spines.iter().zip(&caps).any(|(spine, &cap)| h <= cap + 1e-6 && order.iter().any(|&cand| try_place(env, shape, spine, h, cand).is_some()))
+    };
+    // 小さいほど置きやすいので、置ける最大の大きさを二分探索で探す (大きさの候補は大きい順)。
+    let sizes = sizes_from(start);
+    let (mut lo, mut hi) = (0usize, sizes.len());
+    let mut first = None;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if feasible(sizes[mid]) {
+            first = Some(mid);
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let first = first?;
+    let mut best: Option<(PlacedLabel, f64)> = None;
+    for &h in sizes.iter().skip(first).take(3) {
         for (spine, &cap) in part.spines.iter().zip(&caps) {
             if h > cap + 1e-6 {
                 continue;
             }
             for &cand in order {
-                if let Some(glyphs) = try_place(env, shape, spine, h, cand) {
-                    return Some(finish(shape, spine, h, Tier::Land, glyphs));
-                }
-            }
-        }
-        None
-    };
-    // 小さいほど置きやすいので、置ける最大の大きさを二分探索で探す (大きさの候補は大きい順)。
-    let sizes = sizes_from(start);
-    let (mut lo, mut hi) = (0usize, sizes.len());
-    let mut found = None;
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        match place_at(sizes[mid]) {
-            Some(label) => {
-                found = Some(label);
-                hi = mid;
-            }
-            None => lo = mid + 1,
-        }
-    }
-    found
-}
-
-/// 陸に収まらない国名を、最大の塊のすぐ外 (海か自国の陸。他国の陸にはかけない) に水平に置く。
-/// 塊の重心と岸の点から近い順に、8 方向へ少しずつ離して試す。
-fn search_offshore(env: &Env<'_>, shape: &RealmShape, opts: Options) -> Option<PlacedLabel> {
-    let cell = env.cell_px;
-    let part = &shape.parts[0];
-    let n = shape.chars.len();
-    let q = std::f64::consts::FRAC_1_SQRT_2;
-    let dirs = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (q, q), (-q, q), (q, -q), (-q, -q)];
-    for tier in [Tier::Offshore, Tier::OffshoreLoose] {
-        for h in sizes_from(OFFSHORE_MAX_PX.min(opts.max_px)) {
-            let adv: Vec<f64> = shape.advances.iter().map(|a| a * h).collect();
-            let gap = f64::from(TRACKING) * h;
-            let total = adv.iter().sum::<f64>() + gap * n.saturating_sub(1) as f64;
-            for r in OFFSHORE_STEPS {
-                for &(ax, ay) in &part.samples {
-                    let (ax, ay) = ((ax + 0.5) * cell, (ay + 0.5) * cell);
-                    for &(dx, dy) in &dirs {
-                        let reach = if r == 0.0 { 0.0 } else { r * h + 0.5 * (f64::abs(dx) * total + f64::abs(dy) * h) };
-                        let (cx, cy) = (ax + dx * reach, ay + dy * reach);
-                        let mut x = cx - 0.5 * total;
-                        let mut glyphs = Vec::with_capacity(n);
-                        for (i, &ch) in shape.chars.iter().enumerate() {
-                            let g = PlacedGlyph { ch, pos: [(x + 0.5 * adv[i]) as f32, cy as f32], angle: 0.0, w: adv[i] as f32 };
-                            x += adv[i] + gap;
-                            if !glyph_fits(env, shape.realm.0, &g, h as f32, tier) {
-                                break;
-                            }
-                            glyphs.push(g);
-                        }
-                        if glyphs.len() == n {
-                            let label = PlacedLabel {
-                                realm: shape.realm,
-                                name: shape.name.clone(),
-                                px: h as f32,
-                                vertical: false,
-                                offshore: true,
-                                anchor: [cx as f32, cy as f32],
-                                glyphs,
-                            };
-                            return Some(label);
-                        }
-                        if r == 0.0 {
-                            break;
-                        }
+                if let Some((glyphs, st)) = try_place(env, shape, spine, h, cand) {
+                    let q = quality(h, st, spine, cand);
+                    if best.as_ref().is_none_or(|b| q > b.1 + 1e-9) {
+                        best = Some((finish(shape, spine, h, glyphs), q));
                     }
                 }
             }
         }
     }
-    None
+    best
 }
 
-fn finish(shape: &RealmShape, spine: &Spine, h: f64, tier: Tier, glyphs: Vec<PlacedGlyph>) -> PlacedLabel {
+fn finish(shape: &RealmShape, spine: &Spine, h: f64, glyphs: Vec<PlacedGlyph>) -> PlacedLabel {
     let (first, last) = (glyphs[0].pos, glyphs[glyphs.len() - 1].pos);
     PlacedLabel {
         realm: shape.realm,
         name: shape.name.clone(),
         px: h as f32,
         vertical: spine.vertical,
-        offshore: tier == Tier::Offshore,
         anchor: [0.5 * (first[0] + last[0]), 0.5 * (first[1] + last[1])],
         glyphs,
     }
@@ -984,8 +1146,14 @@ fn finish(shape: &RealmShape, spine: &Spine, h: f64, tier: Tier, glyphs: Vec<Pla
 
 /// 前の配置が、いまの障害物と先に置いた国名に対しても置ける条件を満たすか。
 fn still_fits(env: &Env<'_>, l: &PlacedLabel) -> bool {
-    let tier = if l.offshore { Tier::OffshoreLoose } else { Tier::Land };
-    l.glyphs.iter().all(|g| glyph_fits(env, l.realm.0, g, l.px, tier))
+    let mut land = 0;
+    for g in &l.glyphs {
+        match glyph_eval(env, l.realm.0, g, l.px) {
+            Some(e) => land += usize::from(e.land),
+            None => return false,
+        }
+    }
+    land >= land_needed(l.glyphs.len())
 }
 
 /// ある段の配置を求める。`prev` は同じ領土・同じ段の前の配置 (障害物だけ変わったときに動かさないため)。
@@ -1001,27 +1169,26 @@ fn compute_layout(world: &World, territory: &Territory, scale: f64, obstacles: &
     };
     let order = candidate_order();
     let mut labels = Vec::new();
-    for shape in &territory.shapes {
+    // 小さな国から置く (置ける場所が少ないので)。大きな国は残りの場所でも大きく置ける。
+    let mut shapes: Vec<&RealmShape> = territory.shapes.iter().collect();
+    shapes.sort_by_key(|s| (s.parts.iter().map(|p| p.area).sum::<usize>(), s.realm));
+    for shape in shapes {
         // この陣営の近くの障害物と国名だけを見る (周期のある地図では全部)。
         let near = shape_bounds(shape, cell_px, opts);
-        let keep = |r: &&Rect| grid.wrap_x || grid.wrap_y || near.intersects(**r);
-        let local_obstacles: Vec<Rect> = obstacles.iter().filter(keep).copied().collect();
+        let keep = |r: &Rect| grid.wrap_x || grid.wrap_y || near.intersects(*r);
+        let local_obstacles: Vec<Rect> = obstacles.iter().filter(|r| keep(r)).copied().collect();
         let local = Env {
             grid,
             cell_px,
             map_px: env.map_px,
             obstacles: &local_obstacles,
-            placed: env.placed.iter().filter(keep).copied().collect(),
+            placed: env.placed.iter().filter(|o| keep(&o.aabb())).copied().collect(),
         };
         let prev_label = prev.and_then(|p| p.labels.iter().find(|l| l.realm == shape.realm && l.name == shape.name)).filter(|l| still_fits(&local, l));
-        // 前の配置が置ける条件を満たすなら動かさない。海に出していたものだけ、陸に置けるようになったら陸へ戻す。
-        let chosen = match prev_label {
-            Some(l) if !l.offshore => Some(l.clone()),
-            Some(l) => search_land(&local, shape, opts, &order).or_else(|| Some(l.clone())),
-            None => search_land(&local, shape, opts, &order).or_else(|| search_offshore(&local, shape, opts)),
-        };
+        // 前の配置が置ける条件を満たすなら動かさない。陸に置けない国名は出さない (近づくと出る)。
+        let chosen = prev_label.cloned().or_else(|| search_land(&local, shape, opts, &order));
         if let Some(label) = chosen {
-            env.placed.extend(label.glyphs.iter().map(|g| glyph_box(g, label.px)));
+            env.placed.extend(label.glyphs.iter().map(|g| Obb::of(g, label.px)));
             labels.push(label);
         }
     }
@@ -1206,7 +1373,6 @@ pub struct LabelPlacement {
     pub glyphs: Vec<GlyphPlacement>,
     pub px: f32,
     pub opacity: f32,
-    pub offshore: bool,
 }
 
 /// 画面の 1 ポイントに地図の何テクセルが映るかの逆数 (= 1 テクセルが何 px か)。
@@ -1260,7 +1426,7 @@ pub fn build_label_placements(view: &OverlayView<'_>, world: &World, compact: bo
                         angle: g.angle,
                     })
                     .collect();
-                out.push(LabelPlacement { realm: l.realm, name: l.name.clone(), glyphs, px, opacity, offshore: l.offshore });
+                out.push(LabelPlacement { realm: l.realm, name: l.name.clone(), glyphs, px, opacity });
             }
         }
     }
@@ -1370,27 +1536,26 @@ mod tests {
 
     /// 置いた国名の検査: 部隊・要所・他の国名と重ならない、陸の上の字は自国の陸、海の字は他国の陸にない。
     fn check(world: &World, layout: &Layout, obstacles: &[Rect], what: &str) {
-        let mut boxes: Vec<(RealmId, Rect)> = Vec::new();
+        let mut placed: Vec<(RealmId, Obb)> = Vec::new();
         for l in &layout.labels {
             assert!(l.px >= MIN_PX - 1e-3, "{what} {}: {} px", l.name, l.px);
             assert_eq!(l.glyphs.len(), l.name.chars().count(), "{what} {}: 1 字ずつ", l.name);
+            let mut on_land = 0;
             for g in &l.glyphs {
-                // すき間を除いた字の箱。
+                // 字 (すき間を除いた箱) がマーカーに隠れるのは半分ほどまで。
                 let b = glyph_box(g, l.px).shrink(GLYPH_PAD);
-                for o in obstacles {
-                    assert!(!o.shrink(OBSTACLE_PAD).intersects(b), "{what} {}: 「{}」が部隊・要所 {o:?} と重なる", l.name, g.ch);
-                }
-                for (r, other) in &boxes {
-                    assert!(*r == l.realm || !other.intersects(b), "{what} {}: 他の国名と重なる", l.name);
+                let hidden: f32 = obstacles.iter().map(|o| o.shrink(OBSTACLE_PAD).intersect(b)).filter(|i| i.is_positive()).map(|i| i.area()).sum();
+                assert!(hidden / b.area() <= MAX_COVER + 1e-3, "{what} {}: 「{}」がマーカーに {:.0}% 隠れる", l.name, g.ch, 100.0 * hidden / b.area());
+                let o = Obb::of(g, l.px);
+                for (r, other) in &placed {
+                    assert!(*r == l.realm || !other.overlaps(&o), "{what} {}: 「{}」が他の国名と重なる", l.name, g.ch);
                 }
                 let holder = holder_px(world, layout, g.pos);
-                if l.offshore {
-                    assert!(holder.0 == 0 || holder == l.realm, "{what} {}: 海の国名が他国の陸に", l.name);
-                } else {
-                    assert_eq!(holder, l.realm, "{what} {}: 「{}」が自国の陸の上", l.name, g.ch);
-                }
-                boxes.push((l.realm, b));
+                assert!(holder.0 == 0 || holder == l.realm, "{what} {}: 「{}」が他国の陸の上", l.name, g.ch);
+                on_land += usize::from(holder == l.realm);
+                placed.push((l.realm, o));
             }
+            assert!(on_land >= land_needed(l.glyphs.len()), "{what} {}: 陸の上の字が {on_land}", l.name);
         }
     }
 
@@ -1409,9 +1574,7 @@ mod tests {
             assert_eq!(realms.len(), layout.labels.len(), "{dir}: 1 陣営 1 ラベル");
             assert!(!layout.labels.is_empty(), "{dir}: ラベルがある");
             if dir == "assets/prototype" {
-                for l in &layout.labels {
-                    assert!(!l.offshore, "{dir} {}: 大きい画面では陸の上", l.name);
-                }
+                assert_eq!(layout.labels.len(), realms_with_land(&world).len(), "{dir}: 4 国とも陸の上に出る");
             }
         }
     }
@@ -1439,7 +1602,7 @@ mod tests {
     }
 
     #[test]
-    fn labels_avoid_units_landmarks_and_each_other_on_every_screen_at_start_and_after_occupation() {
+    fn labels_sit_on_own_land_under_markers_and_apart_on_every_screen_at_start_and_after_occupation() {
         for (state, world) in [("初期", load("assets/prototype")), ("占領後", occupied_prototype())] {
             let realms = realms_with_land(&world);
             for (screen, compact) in SCREENS {
@@ -1449,12 +1612,18 @@ mod tests {
                     assert!(!obstacles.is_empty(), "{what}: 部隊と要所がある");
                     check(&world, &layout, &obstacles, &what);
                     let placed: Vec<RealmId> = layout.labels.iter().map(|l| l.realm).collect();
-                    for r in &realms {
-                        assert!(placed.contains(r), "{what}: {:?} の国名がある ({:?})", world.realm(*r).map(|x| &x.name), layout.labels.iter().map(|l| &l.name).collect::<Vec<_>>());
+                    // 全体表示では、陸に入りきらない小さな国の国名は出さない (近づくと出る)。広い画面の初期配置と、
+                    // 2 倍に近づいたときは全部出る。
+                    if zoom >= 2.0 || (state == "初期" && !compact) {
+                        for r in &realms {
+                            assert!(placed.contains(r), "{what}: {:?} の国名がある ({:?})", world.realm(*r).map(|x| &x.name), layout.labels.iter().map(|l| &l.name).collect::<Vec<_>>());
+                        }
+                    } else {
+                        assert!(!placed.is_empty(), "{what}: 1 つは出る");
                     }
                     eprintln!(
                         "{what}: {}",
-                        layout.labels.iter().map(|l| format!("{} {:.0}px{}{}", l.name, l.px, if l.vertical { " 縦" } else { "" }, if l.offshore { " 海" } else { "" })).collect::<Vec<_>>().join(", ")
+                        layout.labels.iter().map(|l| format!("{} {:.0}px{}{}", l.name, l.px, if l.vertical { " 縦" } else { "" }, "")).collect::<Vec<_>>().join(", ")
                     );
                 }
             }
@@ -1495,7 +1664,7 @@ mod tests {
         let second = compute_layout(&world, &terr, f64::from(scale), &obstacles, Some(&first), opts(false));
         assert_eq!(first, second);
         let g = first.labels[0].glyphs[0];
-        obstacles.push(Rect::from_center_size(Pos2::new(g.pos[0], g.pos[1]), egui::vec2(6.0, 6.0)));
+        obstacles.push(glyph_box(&g, first.labels[0].px).expand(OBSTACLE_PAD));
         let third = compute_layout(&world, &terr, f64::from(scale), &obstacles, Some(&first), opts(false));
         assert_ne!(first.labels[0], third.labels[0], "字に障害物がかかった国名は動く");
         check(&world, &third, &obstacles, "障害物を足した後");
@@ -1517,22 +1686,24 @@ mod tests {
 
     #[test]
     fn spine_rules_horizontal_tilted_vertical_and_round() {
-        // 横長: 主軸に沿う横書き (水平) と水平の横書き。縦書きはない。
+        // 横長: 主軸に沿う横書き (水平) と水平の横書き。縦書きは真下へ流す 1 本だけ (横書きを優先して選ぶ)。
         let wide = part_spines(&rect_pixels(40, 8), true);
-        assert!(wide.iter().all(|s| !s.vertical));
-        assert!(wide.iter().all(|s| s.e.1.abs() < 1e-9));
+        assert!(wide.iter().filter(|s| s.vertical).count() == 1);
+        assert!(wide.iter().all(|s| s.e.1.abs() < 1e-9 || s.e == (0.0, 1.0)));
+        assert!(part_spines(&rect_pixels(40, 8), false).iter().all(|s| !s.vertical));
         // 縦長: 全角なら縦書きを最初に試す。ASCII の名前は縦書きなし。
         let tall = part_spines(&rect_pixels(8, 40), true);
         assert!(tall[0].vertical && tall[0].e.1 > 0.99, "上から下へ");
         assert!(part_spines(&rect_pixels(8, 40), false).iter().all(|s| !s.vertical));
-        // 丸い塊は水平だけ。
+        // 丸い塊は水平と、真下へ流す縦書き。
         let round = part_spines(&rect_pixels(20, 20), true);
-        assert_eq!(round.len(), 1);
-        assert!(!round[0].vertical && round[0].e == (1.0, 0.0));
-        // 斜め 45° の帯: 横書きは ±60° 以内なので主軸に沿う。縦書きは垂直から 45° 離れるので試さない。
+        assert_eq!(round.len(), 2);
+        assert!(round.iter().any(|s| !s.vertical && s.e == (1.0, 0.0)));
+        assert!(round.iter().any(|s| s.vertical && s.e == (0.0, 1.0)));
+        // 斜め 45° の帯: 横書きは ±70° 以内なので主軸に沿う。縦書きは主軸に沿わせず、真下へ流す 1 本だけ。
         let diag: Vec<(i32, i32)> = (0..40).flat_map(|t| (0..6).map(move |k| (t + k, t - k))).collect();
         let sp = part_spines(&diag, true);
-        assert!(sp.iter().all(|s| !s.vertical));
+        assert!(sp.iter().all(|s| !s.vertical || s.e == (0.0, 1.0)));
         let a = sp[0].e.1.atan2(sp[0].e.0).to_degrees();
         assert!((a - 45.0).abs() < 5.0, "主軸 {a}°");
         // 曲がりはサジッタ 12% まで。

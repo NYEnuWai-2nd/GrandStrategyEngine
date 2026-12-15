@@ -213,6 +213,10 @@ pub const COUNTER_W_MULTI: f32 = 12.0 * U;
 pub const COUNTER_H: f32 = 6.0 * U;
 pub const COUNTER_SCALE_MIN: f32 = 0.85;
 pub const COUNTER_SCALE_MAX: f32 = 1.35;
+/// 遠景 (カウンターがこれ以上縮まない段より引いたとき) の小さな記号: 陣営色の兵科記号だけ。複数は右に数字の枠。
+pub const CHIP_W: f32 = 5.0 * U;
+pub const CHIP_W_MULTI: f32 = 8.0 * U;
+pub const CHIP_H: f32 = 3.0 * U;
 pub const HIT_MIN: f32 = 9.0 * U;
 pub const BATTLE_TAG_W: f32 = 13.0 * U;
 pub const BATTLE_TAG_H: f32 = 6.0 * U;
@@ -527,6 +531,9 @@ mod tests {
             ("COUNTER_W", COUNTER_W),
             ("COUNTER_W_MULTI", COUNTER_W_MULTI),
             ("COUNTER_H", COUNTER_H),
+            ("CHIP_W", CHIP_W),
+            ("CHIP_W_MULTI", CHIP_W_MULTI),
+            ("CHIP_H", CHIP_H),
             ("HIT_MIN", HIT_MIN),
             ("BATTLE_TAG_W", BATTLE_TAG_W),
             ("BATTLE_TAG_H", BATTLE_TAG_H),

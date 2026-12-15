@@ -374,7 +374,7 @@ impl ShareSummary {
 
 impl MapSnapshot {
     /// 地図の国名ラベル (`ui::country_labels`) を、このスナップショットの切り抜き範囲に置く。地図の上と同じ規則
-    /// (背骨に沿う・字間・縦書き・入らなければすぐ外の海) で配置する。
+    /// (自国の陸の主な塊に沿う・字間・縦書き・陸に入りきらない国名は出さない) で配置する。
     /// 中心が切り抜きの外に出るものは落とす。
     pub fn labels_for(&self, world: &World) -> Vec<ShareMapLabel> {
         let (mw, mh) = (world.map_width as f32, world.map_height as f32);
@@ -849,11 +849,12 @@ mod tests {
         let world = gsg_core::load_from_dir(&root).expect("prototype を読み込めること");
         let card = ShareCardState::new(&world, None, None, Some(&root));
         let labels = &card.summary.map_labels;
-        assert_eq!(labels.len(), 4, "4 陣営すべての国名: {labels:?}");
+        // 陸に入りきらない国名は出さない (共有モーダルの大きさで配置するので、小さな陣営は省かれることがある)。
+        assert!(labels.len() >= 2 && labels.iter().any(|l| l.name == "東日本連邦"), "大きな陣営の国名は出る: {labels:?}");
         for l in labels {
             assert!((0.0..=1.0).contains(&l.u) && (0.0..=1.0).contains(&l.v), "{l:?}");
             assert!(l.uv_height > 0.0 && l.uv_height < 0.5, "{l:?}");
-            // 切り抜きの座標から元の地図の画素へ戻すと、どの字もその陣営の県の上か、すぐ外の海 (陸に収まらない国名)。
+            // 切り抜きの座標から元の地図の画素へ戻すと、どの字もその陣営の県の上か、自国の岸のすぐ外の海 (他国の陸には載らない)。
             assert_eq!(l.glyphs.len(), l.name.chars().count(), "{l:?}");
             let [x0, y0, x1, y1] = card.map.crop.map(|v| v as f32);
             for g in &l.glyphs {
@@ -870,7 +871,7 @@ mod tests {
         }
         let json: serde_json::Value = serde_json::from_str(&card.summary.to_card_json()).expect("正しい JSON");
         let arr = json["map_labels"].as_array().expect("map_labels の配列");
-        assert_eq!(arr.len(), 4);
+        assert_eq!(arr.len(), labels.len());
         assert!(arr.iter().all(|l| l["name"].is_string() && l["u"].is_f64() && l["h"].is_f64()));
         assert!(arr.iter().all(|l| l["g"].as_array().is_some_and(|g| !g.is_empty() && g.iter().all(|c| c["c"].is_string() && c["a"].is_f64()))));
     }

@@ -1737,10 +1737,16 @@ fn counters_and_battle_tags_follow_the_rev3_sizes_and_never_overlap() {
     let unit_markers = units::build_unit_markers(&view, &app.world, app.selection.ids());
     for m in &unit_markers {
         let c = units::counter_rect(m);
-        let want_w = if m.units.len() >= 2 { theme::COUNTER_W_MULTI } else { theme::COUNTER_W };
-        let scale = (c.height() / theme::COUNTER_H).clamp(theme::COUNTER_SCALE_MIN, theme::COUNTER_SCALE_MAX);
-        assert!((c.width() - want_w * scale).abs() <= 1.5, "カウンター幅 {c:?} (count {})", m.units.len());
-        assert!((theme::COUNTER_SCALE_MIN - 0.01..=theme::COUNTER_SCALE_MAX + 0.01).contains(&scale), "スケール {scale}");
+        if units::is_chip(m.radius) {
+            // 遠景の小さな記号 (単独 20×12、複数 32×12)。
+            let want_w = if m.units.len() >= 2 { theme::CHIP_W_MULTI } else { theme::CHIP_W };
+            assert!((c.width() - want_w).abs() <= 0.5 && (c.height() - theme::CHIP_H).abs() <= 0.5, "遠景の記号 {c:?} (count {})", m.units.len());
+        } else {
+            let want_w = if m.units.len() >= 2 { theme::COUNTER_W_MULTI } else { theme::COUNTER_W };
+            let scale = (c.height() / theme::COUNTER_H).clamp(theme::COUNTER_SCALE_MIN, theme::COUNTER_SCALE_MAX);
+            assert!((c.width() - want_w * scale).abs() <= 1.5, "カウンター幅 {c:?} (count {})", m.units.len());
+            assert!((theme::COUNTER_SCALE_MIN - 0.01..=theme::COUNTER_SCALE_MAX + 0.01).contains(&scale), "スケール {scale}");
+        }
         let hit = units::hit_marker(&unit_markers, c.center());
         assert!(hit.is_some(), "カウンター中央がタップで当たる");
     }

@@ -246,7 +246,8 @@ fn markers_are_drawn_only_for_provinces_whose_tags_have_a_pictogram() {
     assert_eq!(shown, want, "首都 2 つと大都市だけにマーカーが出る (絵のない「港」と無タグの県には出ない)");
     assert!(!shown.contains(&port.0));
     for m in &markers {
-        assert!(m.side >= 20.0 && m.side <= 24.0, "既定の拡大率で 20〜24px: {}", m.side);
+        // 既定の拡大率 (1280×800 の全体表示) は遠景なので、部隊の小さな記号に合わせた 16px。近づくと 20〜24px。
+        assert!(m.side >= 16.0 && m.side <= 24.0 && (m.side / 4.0).fract() == 0.0, "既定の拡大率で 16〜24px: {}", m.side);
         assert!(app_map(&fx.app).contains(m.center), "マーカーは地図の矩形の内側: {m:?}");
         assert_eq!(m.icons.len(), 1);
     }

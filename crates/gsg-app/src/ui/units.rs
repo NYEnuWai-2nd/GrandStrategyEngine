@@ -3,7 +3,9 @@
 //! - マップ上のユニットカード (単独 `36×24 px` / 複数 `48×24 px` 基準、ズーム倍率 `0.85..=1.35`): シャープ影 `2×2` +
 //!   純白カード (`#FFFFFF`) + 黒枠 (`1.5 px`, 選択中は `2.4 px`) + 左端に実測の兵力バー 1 本 (`4 px`) +
 //!   中央に陣営色 NATO 歩兵記号 (`X`)。師団数は 2 師団以上のときだけ右に出す (単独に `1` は描かない)。
-//! - タップ当たり判定は中心基準で最小 `36×36 px`。
+//! - 遠景 (基準半径が `5.6` 未満、1 テクセルが約 0.5 px より小さく映るとき) は、カードの代わりに陣営色の兵科記号だけの小さな記号
+//!   (単独 `20×12 px` / 複数 `32×12 px`、複数は右に師団数) を描く。国名ラベルを隠さないため。兵力バーは近づくと見える。
+//! - タップ当たり判定は中心基準で最小 `36×36 px` (遠景の小さな記号も同じ)。
 //! - 移動経路は `#111111` 外枠 + `#FFFFFF` 芯の高コントラスト二重線 (選択中は実線、非選択は破線)。
 //! - 画面外カリング・`wrap_x`/`wrap_y` 周期コピーは維持。
 
@@ -101,8 +103,21 @@ pub(super) fn counter_scale(radius: f32) -> f32 {
     (radius / 8.0).clamp(theme::COUNTER_SCALE_MIN, theme::COUNTER_SCALE_MAX)
 }
 
+/// これより基準半径が小さい (1 テクセルが約 0.5 px より小さく映る) と、遠景の小さな記号で描く。
+/// 広い画面で地図全体を収めた初期表示はカードのまま、中くらい・狭い画面の全体表示では小さな記号になる。
+pub const CHIP_BELOW_RADIUS: f32 = 5.6;
+
+/// 遠景の小さな記号で描く段か。
+pub fn is_chip(radius: f32) -> bool {
+    radius < CHIP_BELOW_RADIUS
+}
+
 /// カウンターの拡大縮小後サイズ `(幅, 高さ)`。単独 `36×24`、複数 (2 師団以上) は右に数字枠を足して `48×24`。
+/// 遠景では小さな記号の `20×12` / `32×12`。
 pub fn symbol_size(radius: f32, multi: bool) -> (f32, f32) {
+    if is_chip(radius) {
+        return (if multi { theme::CHIP_W_MULTI } else { theme::CHIP_W }, theme::CHIP_H);
+    }
     let s = counter_scale(radius);
     let w = if multi { theme::COUNTER_W_MULTI } else { theme::COUNTER_W };
     ((w * s).round(), (theme::COUNTER_H * s).round())
@@ -146,6 +161,10 @@ pub fn draw_unit_markers(painter: &egui::Painter, world: &World, markers: &[Unit
         let s = counter_scale(m.radius);
         let card = counter_rect(m);
         let multi = m.units.len() > 1;
+        if is_chip(m.radius) {
+            paint_chip(painter, world, m, card);
+            continue;
+        }
 
         // 1. シャープ影 (2×2 px オフセット、ぼかし無し)
         let shadow = card.translate(egui::vec2(2.0, 2.0));
@@ -179,6 +198,20 @@ pub fn draw_unit_markers(painter: &egui::Painter, world: &World, markers: &[Unit
         }
     }
     markers.len()
+}
+
+/// 遠景の小さな記号: 影 + 陣営色の兵科記号 (選択中は太枠)。複数のときは右に白地の師団数。
+fn paint_chip(painter: &egui::Painter, world: &World, m: &UnitMarker, card: Rect) {
+    painter.rect_filled(card.translate(egui::vec2(2.0, 2.0)), CornerRadius::ZERO, COUNTER_SHADOW);
+    let nato = Rect::from_min_size(card.min, egui::vec2(theme::CHIP_W.min(card.width()), card.height()));
+    paint_unit_symbol(painter, nato, realm_color(world, m.owner));
+    if m.units.len() > 1 {
+        let count = Rect::from_min_max(Pos2::new(nato.right(), card.top()), card.max);
+        painter.rect_filled(count, CornerRadius::ZERO, theme::SURFACE_BG);
+        widgets::paint_text_center(painter, count, &m.units.len().to_string(), &theme::mono_small(), theme::TEXT_PRIMARY);
+    }
+    let border_w = if m.selected { 2.4 } else { 1.5 };
+    painter.rect_stroke(card, CornerRadius::ZERO, Stroke::new(border_w, theme::BORDER), StrokeKind::Inside);
 }
 
 /// 白黒二重線 (`BORDER` 外枠 + `SURFACE_BG` 芯) の 1 線分。`dash` が `Some((線, 空白))` なら破線。

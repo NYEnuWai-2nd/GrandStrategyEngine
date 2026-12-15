@@ -35,6 +35,8 @@ pub const TEMPORARY_CAPITAL_ICON: Icon = Icon::StarHollow;
 const BASE_SIDE: f32 = 18.0;
 /// マーカーの最小の 1 辺。
 const MIN_SIDE: f32 = 20.0;
+/// 遠景 (部隊を小さな記号で描く段) のマーカーの 1 辺。
+const CHIP_SIDE: f32 = 4.0 * theme::U;
 /// 同じ県のマーカーどうし・カウンターとの間隔。
 const GAP: f32 = theme::U;
 /// 下端の陣営色の帯の高さ。
@@ -166,6 +168,10 @@ pub struct LandmarkMarker {
 /// マーカー 1 つの 1 辺 (カウンターと同じ拡大率で `4 px` 刻み、最小 `20 px`)。
 pub fn marker_side(radius: f32) -> f32 {
     let s = units::counter_scale(radius);
+    if units::is_chip(radius) {
+        // 遠景では部隊の小さな記号と同じ高さ。
+        return CHIP_SIDE;
+    }
     (((BASE_SIDE * s) / theme::U).round() * theme::U).max(MIN_SIDE)
 }
 
@@ -348,9 +354,14 @@ mod tests {
 
     #[test]
     fn marker_side_is_on_the_four_px_grid_and_at_least_twenty() {
-        for r in [3.5_f32, 5.0, 8.0, 11.0] {
+        for r in [5.6_f32, 8.0, 11.0] {
             let s = marker_side(r);
             assert!(s >= MIN_SIDE && (s / theme::U).fract() == 0.0, "r={r} side={s}");
+        }
+        // 遠景 (部隊を小さな記号で描く段) では部隊の記号に合わせて小さく描く。
+        for r in [3.5_f32, 5.0, 5.5] {
+            assert!(units::is_chip(r));
+            assert_eq!(marker_side(r), CHIP_SIDE, "r={r}");
         }
         assert_eq!(marker_side(8.0), 20.0, "既定の拡大率で 20 px");
     }
