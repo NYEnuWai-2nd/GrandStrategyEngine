@@ -1,5 +1,6 @@
 //! egui UI: 日本語フォント登録、HUD、内部コンソール、共通の詳細表示ヘルパ。
 
+pub mod anchors;
 pub mod battles;
 pub mod breakdown;
 pub mod console;

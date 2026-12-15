@@ -120,13 +120,14 @@ pub fn build_landmark_markers(view: &OverlayView<'_>, world: &World) -> Vec<Land
     let side = marker_side(radius);
     let clip = view.rect.expand(side * 2.0);
     let occupied_by_units: BTreeSet<ProvinceId> = world.units().iter().map(|u| u.location).collect();
+    let anchors = super::anchors::display_anchors(world);
     let mut out = Vec::new();
     for p in world.provinces.iter().filter(|p| p.id.0 != 0) {
         let found = province_landmarks(world, p.id);
         if found.is_empty() {
             continue;
         }
-        let Some(uv) = world.adjacency().centroids.get(usize::from(p.id.0)).copied() else {
+        let Some(uv) = anchors.get(p.id) else {
             continue;
         };
         // ユニットのいる県ではカウンターの真下へずらす (いなければ県の中心)。
@@ -152,7 +153,32 @@ pub fn build_landmark_markers(view: &OverlayView<'_>, world: &World) -> Vec<Land
             });
         }
     }
+    separate_overlapping(&mut out);
     out
+}
+
+/// マーカー群の外接矩形。
+fn group_rect(m: &LandmarkMarker) -> Rect {
+    marker_rects(m).into_iter().reduce(|a, b| a.union(b)).unwrap_or(Rect::NOTHING)
+}
+
+/// 隣り合う小さな県 (東京と神奈川など) のマーカーが重なったら、後の方 (県 ID 順) を左右へずらす。
+/// 決定論的 (並び順だけで決まる)。数回で収まらなければそのまま描く。
+fn separate_overlapping(markers: &mut [LandmarkMarker]) {
+    for i in 1..markers.len() {
+        for _ in 0..4 {
+            let r = group_rect(&markers[i]);
+            let Some(other) = markers[..i].iter().map(group_rect).find(|o| o.expand(GAP * 0.5).intersects(r)) else {
+                break;
+            };
+            let dx = if r.center().x >= other.center().x {
+                other.right() + GAP - r.left()
+            } else {
+                other.left() - GAP - r.right()
+            };
+            markers[i].center.x += dx;
+        }
+    }
 }
 
 /// 要所のマーカーを描く。描いたマーカー (ピクトグラム) の数を返す。
@@ -186,6 +212,23 @@ pub fn draw_landmark_markers(painter: &Painter, atlas: &PictogramAtlas, world: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_markers_are_pushed_apart_sideways() {
+        let mk = |id: u16, x: f32| LandmarkMarker {
+            province: ProvinceId(id),
+            center: Pos2::new(x, 100.0),
+            side: 20.0,
+            icons: vec![Icon::Star],
+            controller: RealmId(0),
+            occupied: false,
+        };
+        let mut ms = vec![mk(13, 100.0), mk(14, 96.0), mk(15, 300.0)];
+        separate_overlapping(&mut ms);
+        assert!(!group_rect(&ms[0]).intersects(group_rect(&ms[1])));
+        assert!(ms[1].center.x < ms[0].center.x, "左にあった方は左へ");
+        assert_eq!(ms[2].center.x, 300.0, "離れているものは動かない");
+    }
 
     #[test]
     fn only_listed_tags_have_a_marker_icon() {

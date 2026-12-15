@@ -2714,7 +2714,7 @@ impl OverlayView<'_> {
 }
 
 fn centroid(world: &World, id: ProvinceId) -> Option<[f32; 2]> {
-    world.adjacency().centroids.get(usize::from(id.0)).copied()
+    super::anchors::anchor_uv(world, id)
 }
 
 fn styled_segment(painter: &egui::Painter, p0: Pos2, p1: Pos2, color: Color32, width: f32, dashed: bool) {

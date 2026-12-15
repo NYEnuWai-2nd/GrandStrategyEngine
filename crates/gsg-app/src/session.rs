@@ -147,7 +147,7 @@ impl GsgApp {
 
     /// プレイヤー陣営の全陸プロヴィンスを画面に収めるようカメラを寄せる。
     pub(crate) fn focus_realm_camera(&mut self, realm: RealmId) {
-        let centroids = &self.world.adjacency().centroids;
+        let anchors = crate::ui::anchors::display_anchors(&self.world);
         let mut min_u = f32::INFINITY;
         let mut max_u = f32::NEG_INFINITY;
         let mut min_v = f32::INFINITY;
@@ -162,7 +162,7 @@ impl GsgApp {
             if !held {
                 continue;
             }
-            if let Some(&uv) = centroids.get(usize::from(p.id.0)) {
+            if let Some(uv) = anchors.get(p.id) {
                 if uv[0].is_finite() && uv[1].is_finite() {
                     min_u = min_u.min(uv[0]);
                     max_u = max_u.max(uv[0]);
@@ -880,7 +880,7 @@ impl GsgApp {
             .map_or(0, |i| (i + 1) % list.len());
         let b = list[next_idx];
         self.selected = b.province;
-        if let Some(&uv) = self.world.adjacency().centroids.get(usize::from(b.province.0)) {
+        if let Some(uv) = crate::ui::anchors::anchor_uv(&self.world, b.province) {
             self.camera.center_on(uv);
         }
         if let Some(u) = b
@@ -914,7 +914,7 @@ impl GsgApp {
             });
         if let Some(pid) = target {
             self.selected = pid;
-            if let Some(&uv) = self.world.adjacency().centroids.get(usize::from(pid.0)) {
+            if let Some(uv) = crate::ui::anchors::anchor_uv(&self.world, pid) {
                 self.camera.center_on(uv);
             }
         }

@@ -2397,7 +2397,7 @@ pub(crate) mod tests {
     // ---- ユニット (M3b Step 3) ----
 
     fn uv_of(app: &GsgApp, id: u16) -> [f32; 2] {
-        app.world.adjacency().centroids[usize::from(id)]
+        crate::ui::anchors::anchor_uv(&app.world, ProvinceId(id)).expect("県の ID が範囲内")
     }
 
     pub(crate) fn screen_of(app: &GsgApp, id: u16) -> egui::Pos2 {

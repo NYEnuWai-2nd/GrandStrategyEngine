@@ -43,7 +43,7 @@ pub fn marker_radius(view: &OverlayView<'_>) -> f32 {
 }
 
 fn centroid(world: &World, id: ProvinceId) -> Option<[f32; 2]> {
-    world.adjacency().centroids.get(usize::from(id.0)).copied()
+    super::anchors::anchor_uv(world, id)
 }
 
 /// 画面内に見えるユニットマーカーを作る (描画とクリック判定で共用)。

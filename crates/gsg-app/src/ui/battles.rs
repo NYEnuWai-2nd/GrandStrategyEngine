@@ -120,7 +120,7 @@ pub fn format_elapsed(world: &World, ticks: u64) -> String {
 }
 
 fn centroid(world: &World, id: ProvinceId) -> Option<[f32; 2]> {
-    world.adjacency().centroids.get(usize::from(id.0)).copied()
+    super::anchors::anchor_uv(world, id)
 }
 
 /// 戦闘の呼び名。開発者モードは `戦闘 #ID`、プレイヤーモードは `戦闘`。

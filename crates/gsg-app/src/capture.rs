@@ -252,7 +252,7 @@ fn landmark_scene(app: &mut GsgApp) -> Result<ProvinceId, String> {
     app.selected = capital;
     app.selection.clear();
     app.army_panel_open = false;
-    if let Some(&uv) = app.world.adjacency().centroids.get(usize::from(capital.0)) {
+    if let Some(uv) = crate::ui::anchors::anchor_uv(&app.world, capital) {
         app.camera.center_on(uv);
         app.camera.zoom = app.camera.zoom.max(2.0);
     }
@@ -380,7 +380,7 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
             exec_ok(app, "tick 6")?;
             if let Some(b) = app.world.battles().first().cloned() {
                 app.selected = b.province;
-                if let Some(&uv) = app.world.adjacency().centroids.get(usize::from(b.province.0)) {
+                if let Some(uv) = crate::ui::anchors::anchor_uv(&app.world, b.province) {
                     app.camera.center_on(uv);
                     app.camera.zoom = 2.6;
                 }
