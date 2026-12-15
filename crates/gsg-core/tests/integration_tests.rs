@@ -267,6 +267,12 @@ fn annex_transfers_states_and_provinces() {
         states_transferred: 3,
         provinces_transferred: 16,
     }];
+    // 併合は移したプロヴィンスの支配の変化も ID 昇順で出す (`RealmAnnexed` の直後)。
+    expected.extend((24u16..=39).map(|id| WorldEvent::ProvinceControllerChanged {
+        province: ProvinceId(id),
+        old_controller: wjp,
+        new_controller: ejp,
+    }));
     expected.extend(wjp_units.iter().map(|&unit| WorldEvent::UnitDisbanded { unit }));
     assert_eq!(result.events, expected);
     assert!(world.units().iter().all(|u| u.owner != wjp), "WJP のユニットは解散済み");

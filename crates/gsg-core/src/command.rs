@@ -440,6 +440,10 @@ impl World {
             st.owner = by;
             states_transferred += 1;
         }
+        // 支配が実際に移るプロヴィンスには `ProvinceControllerChanged` を出す (併合でも
+        // `on_province_controller_changed` を走らせるため。`SetOwner` / `occupy` と同じ形)。
+        // `provinces` は `ProvinceId` 昇順なので、イベントも ID 昇順になる。
+        let mut province_events = Vec::new();
         let mut provinces_transferred = 0;
         for prov in self
             .provinces
@@ -448,6 +452,11 @@ impl World {
         {
             prov.controller = Some(by);
             provinces_transferred += 1;
+            province_events.push(WorldEvent::ProvinceControllerChanged {
+                province: prov.id,
+                old_controller: target,
+                new_controller: by,
+            });
         }
         // 被併合国の直属傀儡 (併合した側自身を含む) と被併合国自身の宗主関係を解く。
         // 引き継ぎ (`parent = Some(by)`) は 3 段階層で循環を生むため、独立に倒す。
@@ -484,6 +493,10 @@ impl World {
         self.prune_battles(&mut norm_events);
         self.expel_stranded_units(&mut norm_events);
 
+        // イベント順は決定的: 戦争の終了 (`WarEnded` など) → `RealmAnnexed` → 引き継いだ
+        // プロヴィンスの `ProvinceControllerChanged` (`ProvinceId` 昇順) → 宗主の解除 →
+        // ユニットの解散 → 占領の正規化。`on_actions` はこの順に走るので、`RealmAnnexed` を
+        // 見るフックが先、支配の変化を見るフックが後になる。
         let mut events = war_events;
         events.push(WorldEvent::RealmAnnexed {
             target,
@@ -491,6 +504,7 @@ impl World {
             states_transferred,
             provinces_transferred,
         });
+        events.extend(province_events);
         events.extend(parent_events);
         events.extend(disband_events);
         events.extend(norm_events);
@@ -622,12 +636,25 @@ mod tests {
         assert_eq!(w.provinces[3].controller, Some(RealmId(3)));
         assert_eq!(
             r.events,
-            vec![WorldEvent::RealmAnnexed {
-                target: RealmId(2),
-                by: RealmId(3),
-                states_transferred: 1,
-                provinces_transferred: 2
-            }]
+            vec![
+                WorldEvent::RealmAnnexed {
+                    target: RealmId(2),
+                    by: RealmId(3),
+                    states_transferred: 1,
+                    provinces_transferred: 2
+                },
+                // `RealmAnnexed` の直後に、引き継いだプロヴィンスの支配の変化が ID 昇順で続く。
+                WorldEvent::ProvinceControllerChanged {
+                    province: ProvinceId(1),
+                    old_controller: RealmId(2),
+                    new_controller: RealmId(3)
+                },
+                WorldEvent::ProvinceControllerChanged {
+                    province: ProvinceId(3),
+                    old_controller: RealmId(2),
+                    new_controller: RealmId(3)
+                },
+            ]
         );
         assert!(matches!(
             w.apply_command(
@@ -647,6 +674,48 @@ mod tests {
             ),
             Err(CommandError::ReservedRealm)
         ));
+    }
+
+    #[test]
+    fn annex_emits_one_controller_changed_event_per_province_in_id_order() {
+        let mut w = sample_world();
+        // BBB(2) が AAA の P1 / P2 を占領し、自分の P3 も押さえている。
+        // BBB を CCC(3) が併合すると、3 つとも CCC の支配になる。
+        w.provinces[1].controller = Some(RealmId(2));
+        w.provinces[2].controller = Some(RealmId(2));
+        // 併合後の占領 (CCC が AAA の P1 / P2 を占領) が正規化で戻らないよう、AAA と CCC は戦争中にする。
+        w.apply_command(SimCommand::DeclareWar {
+            a: RealmId(1),
+            b: RealmId(3),
+        })
+        .unwrap();
+
+        let r = w
+            .apply_command(SimCommand::Annex {
+                target: RealmId(2),
+                by: RealmId(3),
+            })
+            .unwrap();
+        let changed = |province: u16| WorldEvent::ProvinceControllerChanged {
+            province: ProvinceId(province),
+            old_controller: RealmId(2),
+            new_controller: RealmId(3),
+        };
+        assert_eq!(
+            r.events,
+            vec![
+                WorldEvent::RealmAnnexed {
+                    target: RealmId(2),
+                    by: RealmId(3),
+                    states_transferred: 1,
+                    provinces_transferred: 3
+                },
+                changed(1),
+                changed(2),
+                changed(3),
+            ],
+            "RealmAnnexed の直後に、移したプロヴィンス 1 つにつき 1 件を ID 昇順で"
+        );
     }
 
     fn set_parent(w: &mut World, realm: u16, parent: Option<u16>) -> Result<CommandResult, CommandError> {

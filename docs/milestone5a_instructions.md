@@ -66,6 +66,7 @@ GUI 表示、AI の評価変更、既存の地形・部隊データの移行、`
 - 直した: 攻撃倍率が 0 になった側の必要兵力が地形補正のまま「優位」と出ていた（補正を最大にして「届かない」に）。AI の休息判定が修正値込みの補充速度を使うようにした。
 - `on_realm_eliminated` は、その脱落で勝敗が決まった場合は発火しない（`on_actions` は決着後に走らない仕様のため）。
 - `Annex` コマンドの支配移転は `ProvinceControllerChanged` を出さないので `on_province_controller_changed` が走らない。M5b の割譲講和は支配変更イベントを出す経路で作ること。
+  - 直した: `Annex` も移したプロヴィンス 1 つにつき `ProvinceControllerChanged` を `ProvinceId` 昇順で出し、`on_province_controller_changed` が走る（`RealmAnnexed` の直後）。
 - `bounds` はその数値に寄与がある陣営にだけ効く（寄与なしは基礎値そのまま。修正値を使わないシナリオの値を変えないため）。
 - 式の `unit.attack` / `unit.defense` / `unit.speed` は部隊種別の基礎値（修正値なし）。修正値込みの値が式で要るようになったら別名で足す。
 

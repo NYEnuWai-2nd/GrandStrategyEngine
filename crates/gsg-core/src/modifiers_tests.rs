@@ -289,6 +289,62 @@ fn capital_fall_applies_a_timed_debuff_and_recapture_removes_it() {
 }
 
 #[test]
+fn annexing_a_realm_runs_on_province_controller_changed_hooks() {
+    // 併合で支配が移ったプロヴィンスでも `on_province_controller_changed` が走る。
+    // 新しい支配者 (= 併合した側) が所有・支配するようになった州に印を付けるフック。
+    let events = r#"{ "on_actions": { "on_province_controller_changed": [
+        { "effect": "if",
+          "limit": "province.owner == realm and province.controller == realm",
+          "then": [ { "effect": "add_modifier", "id": "drill", "days": 30 } ] }
+    ] } }"#;
+    let mut w = load(Some(MODIFIERS), Some(events));
+    let until_day = Some(w.clock().day_index() + 30);
+
+    // BBB(2) の州 2 (P4, P5, P6) を AAA(1) が併合する。
+    let r = w
+        .apply_command(SimCommand::Annex { target: BBB, by: AAA })
+        .unwrap();
+    let added = WorldEvent::ModifierAdded {
+        realm: AAA,
+        modifier: "drill".into(),
+        until_day,
+    };
+    assert_eq!(
+        r.events,
+        vec![
+            WorldEvent::RealmAnnexed {
+                target: BBB,
+                by: AAA,
+                states_transferred: 1,
+                provinces_transferred: 3,
+            },
+            WorldEvent::ProvinceControllerChanged {
+                province: p(4),
+                old_controller: BBB,
+                new_controller: AAA,
+            },
+            WorldEvent::ProvinceControllerChanged {
+                province: p(5),
+                old_controller: BBB,
+                new_controller: AAA,
+            },
+            WorldEvent::ProvinceControllerChanged {
+                province: p(6),
+                old_controller: BBB,
+                new_controller: AAA,
+            },
+            // フックは 1 プロヴィンスにつき 1 回 (新しい支配者として) 走る。
+            added.clone(),
+            added.clone(),
+            added,
+        ]
+    );
+    assert!(w.has_active_modifier(AAA, "drill"));
+    assert!(!w.has_active_modifier(BBB, "drill"), "併合された側には付かない");
+    assert_eq!(w.realm_active_modifiers(AAA)[0].1.source, "on_province_controller_changed");
+}
+
+#[test]
 fn timed_modifier_expires_at_the_day_boundary_and_survives_save_load() {
     let w = capital_world();
     let setup = |w: &mut World| {
