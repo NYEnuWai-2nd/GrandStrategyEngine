@@ -202,6 +202,11 @@ pub struct GameReport {
     pub wars: Vec<WarReport>,
     pub battles: u64,
     pub recruited: u64,
+    /// 支配者が変わった回数 (`ProvinceControllerChanged`。前線の動きの目安)。
+    pub captures: u64,
+    /// プロヴィンス ID ごとの支配者が変わった回数 (変わらなかった土地は出さない)。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub captures_by_province: BTreeMap<u16, u64>,
     pub ai_command_failed: u64,
     /// M4c-2: 効果の失敗の回数。
     #[serde(skip_serializing_if = "is_zero")]
@@ -449,6 +454,7 @@ fn run_game(
     sample_provinces(&world, &mut trackers);
     let mut wars = Vec::new();
     let (mut battles, mut recruited, mut failed) = (0u64, 0u64, 0u64);
+    let mut captures_by_province: BTreeMap<u16, u64> = BTreeMap::new();
     let mut script_errors = 0u64;
     let mut events_fired: BTreeMap<String, u64> = BTreeMap::new();
     let mut decisions_taken: BTreeMap<String, u64> = BTreeMap::new();
@@ -470,6 +476,9 @@ fn run_game(
                 }),
                 WorldEvent::BattleStarted { .. } => battles += 1,
                 WorldEvent::UnitRecruited { .. } => recruited += 1,
+                WorldEvent::ProvinceControllerChanged { province, .. } => {
+                    *captures_by_province.entry(province.0).or_insert(0) += 1;
+                }
                 WorldEvent::AiCommandFailed { .. } => failed += 1,
                 WorldEvent::ScriptEffectFailed { .. } => script_errors += 1,
                 WorldEvent::EventFired { event, .. } => {
@@ -546,6 +555,8 @@ fn run_game(
         wars,
         battles,
         recruited,
+        captures: captures_by_province.values().sum(),
+        captures_by_province,
         ai_command_failed: failed,
         script_errors,
         events_fired,

@@ -50,6 +50,17 @@ fn unit_of(app: &GsgApp, tag: &str) -> UnitId {
     app.world.units().iter().find(|u| u.owner == r).map(|u| u.id).expect("ユニットがある")
 }
 
+/// 開始時の物資で編成できる最初の陣営と、それ以外の陣営 2 つ (国タグ)。試作シナリオは大きな陣営ほど
+/// 物資が少ない (Step 6 のバランス調整) ので、編成の画面のテストはデータから陣営を選ぶ。
+fn recruiter_and_others(app: &GsgApp) -> (String, String, String) {
+    let cost = app.world.scenario().rules.recruit_cost();
+    let tops = app.top_realms();
+    let me = *tops.iter().find(|r| app.world.stockpile(**r) >= cost).expect("開始時に編成できる陣営がある");
+    let others: Vec<RealmId> = tops.iter().copied().filter(|r| *r != me).collect();
+    let tag = |r: RealmId| app.world.realm(r).unwrap().tag.clone();
+    (tag(me), tag(others[0]), tag(others[1]))
+}
+
 /// 国選択を済ませて対局中 (一時停止) にする。
 fn playing_as(name: &str, tag: &str) -> GsgApp {
     let mut app = proto_app(name);
@@ -198,40 +209,42 @@ fn move_pick_sends_a_move_command_on_the_next_map_click_and_esc_cancels_it() {
 
 #[test]
 fn province_action_appears_only_in_the_right_context() {
-    let app = playing_as("context", "EJP");
-    let ejp = realm(&app, "EJP");
-    let (own, foe, other) = (land_of(&app, "EJP"), land_of(&app, "CJP"), land_of(&app, "WJP"));
+    let (me, foe_tag, other_tag) = recruiter_and_others(&proto_app("context_pick"));
+    let app = playing_as("context", &me);
+    let mine = realm(&app, &me);
+    let (own, foe, other) = (land_of(&app, &me), land_of(&app, &foe_tag), land_of(&app, &other_tag));
     let w = &app.world;
-    match hud::province_action(w, Some(ejp), own) {
+    match hud::province_action(w, Some(mine), own) {
         ProvinceAction::Recruit { owner, cost, blocked, .. } => {
-            assert_eq!(owner, ejp);
+            assert_eq!(owner, mine);
             assert_eq!(cost, w.scenario().rules.recruit_cost());
             assert!(blocked.is_none());
         }
         other => panic!("自領には編成: {other:?}"),
     }
-    assert!(matches!(hud::province_action(w, Some(ejp), foe), ProvinceAction::DeclareWar { target } if target == realm(&app, "CJP")));
-    assert!(matches!(hud::province_action(w, Some(ejp), other), ProvinceAction::DeclareWar { .. }));
+    assert!(matches!(hud::province_action(w, Some(mine), foe), ProvinceAction::DeclareWar { target } if target == realm(&app, &foe_tag)));
+    assert!(matches!(hud::province_action(w, Some(mine), other), ProvinceAction::DeclareWar { .. }));
     // 操作する陣営が無い (観戦・国選択前) ときは何も出さない。
     assert_eq!(hud::province_action(w, None, own), ProvinceAction::None);
     // 海・無効な県は対象外。
-    assert_eq!(hud::province_action(w, Some(ejp), ProvinceId(0)), ProvinceAction::None);
+    assert_eq!(hud::province_action(w, Some(mine), ProvinceId(0)), ProvinceAction::None);
     if let Some(sea) = w.provinces.iter().find(|p| p.id.0 != 0 && p.kind != ProvinceKind::Land) {
-        assert_eq!(hud::province_action(w, Some(ejp), sea.id), ProvinceAction::None);
+        assert_eq!(hud::province_action(w, Some(mine), sea.id), ProvinceAction::None);
     }
     // 交戦中なら宣戦ではなく「交戦中」。
-    let mut at_war = playing_as("context_war", "EJP");
-    at_war.world.apply_command(SimCommand::DeclareWar { a: ejp, b: realm(&at_war, "CJP") }).unwrap();
-    let foe = land_of(&at_war, "CJP");
-    assert!(matches!(hud::province_action(&at_war.world, Some(ejp), foe), ProvinceAction::AtWar { with } if with == realm(&at_war, "CJP")));
+    let mut at_war = playing_as("context_war", &me);
+    at_war.world.apply_command(SimCommand::DeclareWar { a: mine, b: realm(&at_war, &foe_tag) }).unwrap();
+    let foe = land_of(&at_war, &foe_tag);
+    assert!(matches!(hud::province_action(&at_war.world, Some(mine), foe), ProvinceAction::AtWar { with } if with == realm(&at_war, &foe_tag)));
 }
 
 #[test]
 fn recruit_button_is_shown_on_own_land_and_issues_recruit_unit() {
     let ctx = egui::Context::default();
-    let mut app = playing_as("recruit", "EJP");
-    let ejp = realm(&app, "EJP");
-    let province = land_of(&app, "EJP");
+    let (me, _, _) = recruiter_and_others(&proto_app("recruit_pick"));
+    let mut app = playing_as("recruit", &me);
+    let mine = realm(&app, &me);
+    let province = land_of(&app, &me);
     app.selected = province;
     run_frame(&ctx, &mut app, vec![]);
     let text = frame_text(&ctx, &mut app, vec![]);
@@ -239,10 +252,15 @@ fn recruit_button_is_shown_on_own_land_and_issues_recruit_unit() {
     assert!(!text.contains("宣戦布告"), "{text}");
 
     let units_before = app.world.units().len();
-    let stock_before = app.world.stockpile(ejp);
-    app.apply_inspector_actions(vec![InspectorAction::Recruit { owner: ejp, province, unit_type: None }]);
+    let stock_before = app.world.stockpile(mine);
+    app.apply_inspector_actions(vec![InspectorAction::Recruit { owner: mine, province, unit_type: None }]);
     assert_eq!(app.world.units().len(), units_before + 1);
-    assert_eq!(stock_before - app.world.stockpile(ejp), app.world.scenario().rules.recruit_cost());
+    let cost = app.world.scenario().rules.recruit_cost();
+    assert_eq!(stock_before - app.world.stockpile(mine), cost);
+    // 物資が尽きるまで編成する。
+    while app.world.stockpile(mine) >= cost {
+        app.apply_inspector_actions(vec![InspectorAction::Recruit { owner: mine, province, unit_type: None }]);
+    }
 
     // 物資が足りなくなったらボタンは消え、理由が 1 行出る (無効ボタンは出さない)。
     run_frame(&ctx, &mut app, vec![]);
@@ -251,7 +269,7 @@ fn recruit_button_is_shown_on_own_land_and_issues_recruit_unit() {
     assert!(text.contains("物資が足りません"), "理由が出る:\n{text}");
     // それでも命令が来たら (古い画面からの操作など) エンジンが拒否し、通知する。
     let hash = app.world.state_hash();
-    app.apply_inspector_actions(vec![InspectorAction::Recruit { owner: ejp, province, unit_type: None }]);
+    app.apply_inspector_actions(vec![InspectorAction::Recruit { owner: mine, province, unit_type: None }]);
     assert_eq!(app.world.state_hash(), hash);
     assert!(app.last_notice().is_some_and(|n| n.error));
 }

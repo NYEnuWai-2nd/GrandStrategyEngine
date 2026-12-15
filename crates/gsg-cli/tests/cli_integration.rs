@@ -806,7 +806,11 @@ fn eval_option_reports_values_and_errors_at_the_end() {
     assert!(b["end"].get("evals").is_none());
     let evals = v["end"]["evals"].as_array().unwrap();
     assert_eq!(evals.len(), 3);
-    assert_eq!(evals[0]["value"], "1200");
+    // AI を有効にしていないので編成も戦闘も無く、総兵力は units.json の初期配置の合計。
+    let units: Value =
+        serde_json::from_str(&fs::read_to_string(prototype_dir().join("data/units.json")).unwrap()).unwrap();
+    let initial: u64 = units.as_array().unwrap().iter().map(|u| u["strength"].as_u64().unwrap()).sum();
+    assert_eq!(evals[0]["value"], initial.to_string());
     assert!(evals[1]["value"].as_str().unwrap().parse::<u32>().unwrap() > 0);
     assert!(evals[2]["error"].as_str().unwrap().contains("division by zero"));
 }
@@ -885,6 +889,10 @@ fn observe_long_run_parallel_timeline_and_checks() {
     assert_eq!(timeline[0]["day"], 0);
     assert_eq!(timeline.last().unwrap()["day"], g["end_day"]);
     assert_eq!(timeline[0]["lands"].as_object().unwrap().len(), g["realms"].as_array().unwrap().len());
+    // 支配者が変わった回数は県ごとの内訳の合計 (前線が動いた目安。tools/balance_sweep.py が使う)。
+    let by_province: u64 = g["captures_by_province"].as_object().unwrap().values().map(|v| v.as_u64().unwrap()).sum();
+    assert!(by_province > 0);
+    assert_eq!(g["captures"].as_u64(), Some(by_province));
 
     // どの陣営も 100‰ を超えて勝つので、勝率の基準は外れる。
     let fail = run_cli(&["observe", "--assets", a, "--seeds", "0..5", "--max-win-share", "100", "--json"]);

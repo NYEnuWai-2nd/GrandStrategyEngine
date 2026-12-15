@@ -2857,9 +2857,15 @@ mod terrain_text_tests {
         let world = gsg_core::load_from_dir(&dir).unwrap();
         let by_name = |name: &str| world.provinces.iter().find(|p| p.name == name).unwrap().id;
         let row = |name: &str| terrain_text(&world, by_name(name), ProvinceKind::Land);
-        assert_eq!(row("東京都"), "平地（防御 +50%）");
-        assert_eq!(row("長野県"), "山地（防御 +90%）");
-        assert_eq!(row("佐渡島"), "島（防御 +70%）");
+        // 防御補正の % は terrains.json の値から求める (バランス調整で値が変わってもテストを直さない)。
+        let percent = |name: &str| {
+            let bonus = world.province_terrain(by_name(name)).unwrap().defender_bonus;
+            (bonus.raw() - Fixed::ONE.raw()) * 100 / Fixed::ONE.raw()
+        };
+        assert_eq!(row("東京都"), format!("平地（防御 +{}%）", percent("東京都")));
+        assert_eq!(row("長野県"), format!("山地（防御 +{}%）", percent("長野県")));
+        assert_eq!(row("佐渡島"), format!("島（防御 +{}%）", percent("佐渡島")));
+        assert!(percent("佐渡島") > percent("東京都") && percent("長野県") > percent("東京都"));
         let cost = |a: &str, b: &str| {
             let to = by_name(b);
             world.adjacency().neighbors(by_name(a)).iter().find(|e| e.to == to).unwrap().cost
