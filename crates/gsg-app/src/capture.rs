@@ -416,6 +416,9 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
         // 1. 国選択モーダル
         0 => {
             app.saves_dir = dir.join("saves");
+            // 初回操作ガイドは自動では出さない (台本の 25 番以降で明示的に開く)。
+            // 台本の実行中は `capture` を取り出しているので、`begin_match` の判定だけでは止まらない。
+            app.guide.seen = true;
         }
         // 2. 通常のプレイ (自領選択なし・クリーンな HUD)
         1 => {
