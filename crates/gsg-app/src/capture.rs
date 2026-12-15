@@ -29,7 +29,7 @@ const fn shot(name: &'static str, setup: Option<usize>, size: (f32, f32)) -> Sho
 }
 
 /// UI Rev3 のレビュー用の場面。主要画面は 1920×1200、メインのプレイ画面は 1280×720 / 844×390 の変種も撮る。
-const SHOTS: [Shot; 48] = [
+const SHOTS: [Shot; 52] = [
     shot("01_nation_select", Some(0), DESKTOP),
     shot("02_play_player_mode", Some(1), DESKTOP),
     shot("02_play_player_mode_1280x720", None, LAPTOP),
@@ -85,6 +85,11 @@ const SHOTS: [Shot; 48] = [
     shot("26_guide_card2_844x390", Some(26), PHONE),
     shot("27_guide_card3_844x390", Some(27), PHONE),
     shot("28_menu_guide_row", Some(28), DESKTOP),
+    // 国名ラベルの見直し: 開戦前の初期配置 (占領なし) を 3 つの画面の大きさで。844×390 は 2 倍に拡大した場面も撮る。
+    shot("29_country_labels_start", Some(29), DESKTOP),
+    shot("29_country_labels_start_1280x720", None, LAPTOP),
+    shot("29_country_labels_start_844x390", None, PHONE),
+    shot("30_country_labels_start_844x390_zoom2", Some(30), PHONE),
 ];
 
 /// 日本の試作シナリオ以外 (EJP・CJP が無い。例: 架空の大陸) で撮る場面。
@@ -726,6 +731,23 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
             app.guide.page = None;
             app.menu_open = true;
             app.refresh_saves();
+        }
+        // 29. 国名ラベル (初期配置): メニューとガイドを閉じ、国家モードで全体表示にする。
+        29 => {
+            app.menu_open = false;
+            app.guide.page = None;
+            app.set_map_mode(gsg_core::MapMode::Country);
+            app.camera.reset();
+            app.selected = ProvinceId(0);
+            app.selection.clear();
+            app.toast = None;
+            app.toast_pending = None;
+        }
+        // 30. 同じ初期配置を 2 倍に拡大 (本州の中央を中心に)。
+        30 => {
+            app.camera.reset();
+            app.camera.zoom = 2.0;
+            app.camera.center_on([0.5, 0.5]);
         }
         // 架空の大陸などの開発者モード (内部 ID と隣接線)。
         10 => {
