@@ -110,6 +110,17 @@ pub const GAUGE_HIGH: Color32 = ORG_BAR_COLOR;
 pub const EDGE_LAND: Color32 = Color32::from_rgb(22, 168, 64);
 pub const EDGE_STRAIT: Color32 = Color32::from_rgb(0, 200, 235);
 pub const EDGE_CANAL: Color32 = Color32::from_rgb(240, 160, 20);
+/// 海峡の接続線 (プレイヤーにも常に出す。陸路で渡れる海を示す)。紺の角ドット + 細い明色の縁で、
+/// ユニットの経路 (白黒の破線の二重線)・戦闘の矢印 (赤) と見分ける。赤の破線に切り替えるなら
+/// `STRAIT_LINE = DANGER`・`STRAIT_DASH = 3.0 * U` にする (形はすべてこのトークンで決まる)。
+pub const STRAIT_LINE: Color32 = Color32::from_rgb(0x14, 0x24, 0x4A);
+/// 海峡の点の縁 (1 px)。
+pub const STRAIT_LINE_OUTLINE: Color32 = Color32::from_rgb(0xF4, 0xF6, 0xFA);
+/// 点 (破線なら 1 本) の線方向の長さ・太さ・間隔。
+pub const STRAIT_DASH: f32 = U;
+pub const STRAIT_WIDTH: f32 = U;
+pub const STRAIT_GAP: f32 = U;
+pub const STRAIT_OUTLINE_WIDTH: f32 = 1.0;
 /// 経路の折れ線と始点・終点 (コンソールの `path`)。
 pub const PATH_LINE: Color32 = Color32::from_rgb(255, 196, 25);
 pub const PATH_START: Color32 = Color32::from_rgb(30, 180, 70);

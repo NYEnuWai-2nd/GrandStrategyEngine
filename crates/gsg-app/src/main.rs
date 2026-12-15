@@ -1323,6 +1323,8 @@ impl GsgApp {
             rect,
             map_size,
         };
+        // 海峡の接続線はプレイヤーにも常に見せる (地図の上・ほかのオーバーレイとユニットの下)。
+        hud::draw_strait_links(painter, &view, &self.world);
         // 隣接線は開発用の表示 (プレイヤーモードでは出さない)。
         if self.show_adjacency_overlay && self.ui_mode.is_developer() {
             hud::draw_adjacency_overlay(painter, &view, &self.world, self.selected);
@@ -2189,6 +2191,27 @@ pub(crate) mod tests {
             assert_eq!(hud::draw_adjacency_overlay(ui.painter(), &view, &app.world, ProvinceId(0)), 0);
         });
         out.textures_delta.clear();
+    }
+
+    /// 海峡の接続線は、海峡のあるマップでは点を描き、海峡の無いマップでは何も描かない。
+    #[test]
+    fn strait_links_draw_dots_only_where_straits_exist() {
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 30.0), egui::vec2(1280.0, 770.0));
+        let dots = |app: &GsgApp| {
+            let mut n = 0;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let view = OverlayView { camera: &app.camera, rect, map_size: app.map_size() };
+                n = hud::draw_strait_links(&ui.painter().with_clip_rect(rect), &view, &app.world);
+            });
+            out.textures_delta.clear();
+            n
+        };
+        let japan = japan_app();
+        let straits = japan.world.adjacency().edges.iter().filter(|e| e.kind == gsg_core::EdgeKind::Strait).count() / 2;
+        assert!(straits >= 6);
+        assert!(dots(&japan) >= straits, "海峡 1 本につき 1 つ以上の点");
+        assert_eq!(dots(&make_test_app()), 0);
     }
 
     #[test]

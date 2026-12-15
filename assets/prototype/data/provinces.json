@@ -13,7 +13,8 @@
         64,
         64
       ],
-      "state_id": 1
+      "state_id": 1,
+      "terrain": "plains"
     },
     {
       "id": 2,
@@ -23,7 +24,8 @@
         230,
         140
       ],
-      "state_id": 2
+      "state_id": 2,
+      "terrain": "plains"
     },
     {
       "id": 3,
@@ -33,7 +35,8 @@
         32,
         230
       ],
-      "state_id": 2
+      "state_id": 2,
+      "terrain": "mountains"
     },
     {
       "id": 4,
@@ -43,7 +46,8 @@
         176,
         54
       ],
-      "state_id": 2
+      "state_id": 2,
+      "terrain": "plains"
     },
     {
       "id": 5,
@@ -53,7 +57,8 @@
         176,
         194
       ],
-      "state_id": 2
+      "state_id": 2,
+      "terrain": "plains"
     },
     {
       "id": 6,
@@ -63,7 +68,8 @@
         27,
         117
       ],
-      "state_id": 2
+      "state_id": 2,
+      "terrain": "mountains"
     },
     {
       "id": 7,
@@ -73,7 +79,8 @@
         247,
         69
       ],
-      "state_id": 2
+      "state_id": 2,
+      "terrain": "plains"
     },
     {
       "id": 8,
@@ -83,7 +90,8 @@
         111,
         247
       ],
-      "state_id": 3
+      "state_id": 3,
+      "terrain": "plains"
     },
     {
       "id": 9,
@@ -93,7 +101,8 @@
         106,
         35
       ],
-      "state_id": 3
+      "state_id": 3,
+      "terrain": "plains"
     },
     {
       "id": 10,
@@ -103,7 +112,8 @@
         230,
         168
       ],
-      "state_id": 3
+      "state_id": 3,
+      "terrain": "mountains"
     },
     {
       "id": 11,
@@ -113,7 +123,8 @@
         103,
         230
       ],
-      "state_id": 3
+      "state_id": 3,
+      "terrain": "plains"
     },
     {
       "id": 12,
@@ -123,7 +134,8 @@
         230,
         32
       ],
-      "state_id": 3
+      "state_id": 3,
+      "terrain": "plains"
     },
     {
       "id": 13,
@@ -133,7 +145,8 @@
         124,
         194
       ],
-      "state_id": 3
+      "state_id": 3,
+      "terrain": "plains"
     },
     {
       "id": 14,
@@ -143,7 +156,8 @@
         87,
         109
       ],
-      "state_id": 3
+      "state_id": 3,
+      "terrain": "plains"
     },
     {
       "id": 15,
@@ -153,7 +167,8 @@
         194,
         41
       ],
-      "state_id": 4
+      "state_id": 4,
+      "terrain": "plains"
     },
     {
       "id": 16,
@@ -163,7 +178,8 @@
         69,
         247
       ],
-      "state_id": 4
+      "state_id": 4,
+      "terrain": "plains"
     },
     {
       "id": 17,
@@ -173,7 +189,8 @@
         202,
         111
       ],
-      "state_id": 4
+      "state_id": 4,
+      "terrain": "plains"
     },
     {
       "id": 18,
@@ -183,7 +200,8 @@
         247,
         239
       ],
-      "state_id": 4
+      "state_id": 4,
+      "terrain": "plains"
     },
     {
       "id": 19,
@@ -193,7 +211,8 @@
         64,
         188
       ],
-      "state_id": 4
+      "state_id": 4,
+      "terrain": "mountains"
     },
     {
       "id": 20,
@@ -203,7 +222,8 @@
         230,
         103
       ],
-      "state_id": 4
+      "state_id": 4,
+      "terrain": "mountains"
     },
     {
       "id": 21,
@@ -213,7 +233,8 @@
         65,
         230
       ],
-      "state_id": 4
+      "state_id": 4,
+      "terrain": "mountains"
     },
     {
       "id": 22,
@@ -223,7 +244,8 @@
         72,
         54
       ],
-      "state_id": 4
+      "state_id": 4,
+      "terrain": "plains"
     },
     {
       "id": 23,
@@ -233,7 +255,8 @@
         194,
         132
       ],
-      "state_id": 4
+      "state_id": 4,
+      "terrain": "plains"
     },
     {
       "id": 24,
@@ -243,7 +266,8 @@
         27,
         194
       ],
-      "state_id": 5
+      "state_id": 5,
+      "terrain": "plains"
     },
     {
       "id": 25,
@@ -253,7 +277,8 @@
         247,
         69
       ],
-      "state_id": 5
+      "state_id": 5,
+      "terrain": "plains"
     },
     {
       "id": 26,
@@ -263,7 +288,8 @@
         207,
         247
       ],
-      "state_id": 5
+      "state_id": 5,
+      "terrain": "plains"
     },
     {
       "id": 27,
@@ -273,7 +299,8 @@
         35,
         123
       ],
-      "state_id": 5
+      "state_id": 5,
+      "terrain": "plains"
     },
     {
       "id": 28,
@@ -283,7 +310,8 @@
         230,
         64
       ],
-      "state_id": 5
+      "state_id": 5,
+      "terrain": "plains"
     },
     {
       "id": 29,
@@ -293,7 +321,8 @@
         103,
         230
       ],
-      "state_id": 5
+      "state_id": 5,
+      "terrain": "mountains"
     },
     {
       "id": 30,
@@ -303,7 +332,8 @@
         123,
         32
       ],
-      "state_id": 5
+      "state_id": 5,
+      "terrain": "mountains"
     },
     {
       "id": 31,
@@ -313,7 +343,8 @@
         194,
         159
       ],
-      "state_id": 6
+      "state_id": 6,
+      "terrain": "plains"
     },
     {
       "id": 32,
@@ -323,7 +354,8 @@
         87,
         189
       ],
-      "state_id": 6
+      "state_id": 6,
+      "terrain": "mountains"
     },
     {
       "id": 33,
@@ -333,7 +365,8 @@
         194,
         27
       ],
-      "state_id": 6
+      "state_id": 6,
+      "terrain": "plains"
     },
     {
       "id": 34,
@@ -343,7 +376,8 @@
         135,
         247
       ],
-      "state_id": 6
+      "state_id": 6,
+      "terrain": "plains"
     },
     {
       "id": 35,
@@ -353,7 +387,8 @@
         111,
         122
       ],
-      "state_id": 6
+      "state_id": 6,
+      "terrain": "plains"
     },
     {
       "id": 36,
@@ -363,7 +398,8 @@
         247,
         80
       ],
-      "state_id": 7
+      "state_id": 7,
+      "terrain": "plains"
     },
     {
       "id": 37,
@@ -373,7 +409,8 @@
         64,
         230
       ],
-      "state_id": 7
+      "state_id": 7,
+      "terrain": "plains"
     },
     {
       "id": 38,
@@ -383,7 +420,8 @@
         204,
         103
       ],
-      "state_id": 7
+      "state_id": 7,
+      "terrain": "plains"
     },
     {
       "id": 39,
@@ -393,7 +431,8 @@
         212,
         230
       ],
-      "state_id": 7
+      "state_id": 7,
+      "terrain": "mountains"
     },
     {
       "id": 40,
@@ -403,7 +442,8 @@
         54,
         141
       ],
-      "state_id": 8
+      "state_id": 8,
+      "terrain": "plains"
     },
     {
       "id": 41,
@@ -413,7 +453,8 @@
         194,
         87
       ],
-      "state_id": 8
+      "state_id": 8,
+      "terrain": "plains"
     },
     {
       "id": 42,
@@ -423,7 +464,8 @@
         33,
         194
       ],
-      "state_id": 8
+      "state_id": 8,
+      "terrain": "plains"
     },
     {
       "id": 43,
@@ -433,7 +475,8 @@
         115,
         69
       ],
-      "state_id": 8
+      "state_id": 8,
+      "terrain": "plains"
     },
     {
       "id": 44,
@@ -443,7 +486,8 @@
         247,
         186
       ],
-      "state_id": 8
+      "state_id": 8,
+      "terrain": "mountains"
     },
     {
       "id": 45,
@@ -453,7 +497,8 @@
         35,
         247
       ],
-      "state_id": 8
+      "state_id": 8,
+      "terrain": "mountains"
     },
     {
       "id": 46,
@@ -463,7 +508,8 @@
         230,
         64
       ],
-      "state_id": 8
+      "state_id": 8,
+      "terrain": "plains"
     },
     {
       "id": 47,
@@ -473,7 +519,52 @@
         176,
         230
       ],
-      "state_id": 8
+      "state_id": 8,
+      "terrain": "island"
+    },
+    {
+      "id": 48,
+      "name": "佐渡島",
+      "rgb": [
+        40,
+        150,
+        96
+      ],
+      "state_id": 4,
+      "terrain": "island"
+    },
+    {
+      "id": 49,
+      "name": "対馬",
+      "rgb": [
+        78,
+        86,
+        214
+      ],
+      "state_id": 8,
+      "terrain": "island"
+    },
+    {
+      "id": 50,
+      "name": "淡路島",
+      "rgb": [
+        132,
+        206,
+        92
+      ],
+      "state_id": 5,
+      "terrain": "island"
+    },
+    {
+      "id": 51,
+      "name": "奄美大島",
+      "rgb": [
+        150,
+        206,
+        244
+      ],
+      "state_id": 8,
+      "terrain": "island"
     }
   ]
 }

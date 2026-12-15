@@ -1860,3 +1860,42 @@ fn prototype_events_and_decisions_are_used_and_deterministic() {
         assert_eq!(first.state_hash(), loaded.state_hash());
     }
 }
+
+/// 試作シナリオ: どの陸プロヴィンスからも、ほかのすべての陸プロヴィンスへ陸路 (海峡を含む) で
+/// 行ける (島を分けても行けない県が無い = 膠着しない)。分けた島は「島」の地形で、海峡だけでつながる。
+#[test]
+fn prototype_every_land_province_reaches_every_other() {
+    let w = World::load_from_dir(prototype_dir()).unwrap();
+    let graph = w.adjacency();
+    let land: Vec<ProvinceId> = w
+        .provinces
+        .iter()
+        .skip(1)
+        .filter(|p| p.kind == ProvinceKind::Land)
+        .map(|p| p.id)
+        .collect();
+    assert!(land.len() >= 51, "47 都道府県 + 分けた島: {}", land.len());
+    for &start in &land {
+        let mut seen = vec![false; w.provinces.len()];
+        seen[usize::from(start.0)] = true;
+        let mut stack = vec![start];
+        while let Some(p) = stack.pop() {
+            for e in graph.neighbors(p) {
+                let i = usize::from(e.to.0);
+                if !seen[i] && w.provinces[i].kind == ProvinceKind::Land {
+                    seen[i] = true;
+                    stack.push(e.to);
+                }
+            }
+        }
+        let missing: Vec<u16> = land.iter().filter(|p| !seen[usize::from(p.0)]).map(|p| p.0).collect();
+        assert!(missing.is_empty(), "{} から行けない県: {missing:?}", start.0);
+    }
+    for name in ["佐渡島", "対馬", "淡路島", "奄美大島"] {
+        let p = w.provinces.iter().find(|p| p.name == name).unwrap_or_else(|| panic!("{name} が無い"));
+        assert_eq!(w.province_terrain(p.id).map(|t| t.id.as_str()), Some("island"), "{name}");
+        let edges = graph.neighbors(p.id);
+        assert!(!edges.is_empty(), "{name} に海峡が無い");
+        assert!(edges.iter().all(|e| e.kind == EdgeKind::Strait), "{name} は海峡だけでつながる");
+    }
+}

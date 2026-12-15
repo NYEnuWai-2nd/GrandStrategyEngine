@@ -2608,6 +2608,155 @@ pub fn draw_adjacency_overlay(
     drawn
 }
 
+/// 線分 `p0`–`p1` が `min_len` より短ければ、中点を保ったまま `min_len` に伸ばす (向きが決まらないときは横向き)。
+fn extend_to_min_length(p0: Pos2, p1: Pos2, min_len: f32) -> (Pos2, Pos2) {
+    let len = p0.distance(p1);
+    if len >= min_len {
+        return (p0, p1);
+    }
+    let mid = p0 + (p1 - p0) / 2.0;
+    let dir = if len > 1e-3 { (p1 - p0) / len } else { egui::vec2(1.0, 0.0) };
+    (mid - dir * (min_len / 2.0), mid + dir * (min_len / 2.0))
+}
+
+/// 海峡ごとの「両岸でいちばん近い海岸の画素」の組 (UV)。地図が変わったときだけ計算し直して `egui` の一時データに置く。
+/// 海峡 (県の組) → 両岸の海岸点 (UV)。
+type CoastMap = std::collections::BTreeMap<(ProvinceId, ProvinceId), ([f32; 2], [f32; 2])>;
+type SharedCoasts = std::sync::Arc<CoastMap>;
+
+#[derive(Clone)]
+struct StraitCoasts {
+    key: u64,
+    links: SharedCoasts,
+}
+
+fn strait_coast_points(
+    ctx: &egui::Context,
+    world: &World,
+) -> SharedCoasts {
+    let id = egui::Id::unique("gsg_strait_coasts");
+    let key = world.asset_data_hash();
+    if let Some(c) = ctx.data(|d| d.get_temp::<StraitCoasts>(id)).filter(|c| c.key == key) {
+        return c.links;
+    }
+    let links = std::sync::Arc::new(compute_strait_coasts(world));
+    ctx.data_mut(|d| d.insert_temp(id, StraitCoasts { key, links: links.clone() }));
+    links
+}
+
+/// 海峡でつながる 2 県について、互いにいちばん近い海岸の画素 (隣が別の県か海の画素) を総当たりで探す。
+/// 海岸画素が多いときは間引いて計算量を抑える (線の端が数画素ずれるだけ)。
+fn compute_strait_coasts(world: &World) -> CoastMap {
+    use std::collections::{BTreeMap, BTreeSet};
+    let graph = world.adjacency();
+    let (w, h) = (world.map_width as usize, world.map_height as usize);
+    let mut pairs = Vec::new();
+    for from in 1..graph.centroids.len() {
+        let from = ProvinceId(from as u16);
+        for e in graph.neighbors(from).iter().filter(|e| e.kind == EdgeKind::Strait && e.to > from) {
+            pairs.push((from, e.to));
+        }
+    }
+    let mut out = BTreeMap::new();
+    if pairs.is_empty() || w == 0 || h == 0 || world.id_grid.len() != w * h {
+        return out;
+    }
+    let wanted: BTreeSet<u16> = pairs.iter().flat_map(|&(a, b)| [a.0, b.0]).collect();
+    let mut coast: BTreeMap<u16, Vec<(i32, i32)>> = BTreeMap::new();
+    let grid = &world.id_grid;
+    for y in 0..h {
+        for x in 0..w {
+            let id = grid[y * w + x];
+            if !wanted.contains(&id) {
+                continue;
+            }
+            let edge = x == 0
+                || y == 0
+                || x + 1 == w
+                || y + 1 == h
+                || grid[y * w + x - 1] != id
+                || grid[y * w + x + 1] != id
+                || grid[(y - 1) * w + x] != id
+                || grid[(y + 1) * w + x] != id;
+            if edge {
+                coast.entry(id).or_default().push((x as i32, y as i32));
+            }
+        }
+    }
+    const MAX_PAIRS: usize = 2_000_000;
+    for (a, b) in pairs {
+        let (Some(pa), Some(pb)) = (coast.get(&a.0), coast.get(&b.0)) else {
+            continue;
+        };
+        let step = ((pa.len() * pb.len()) as f64 / MAX_PAIRS as f64).sqrt().ceil().max(1.0) as usize;
+        let mut best = (i64::MAX, pa[0], pb[0]);
+        for &p in pa.iter().step_by(step) {
+            for &q in pb.iter().step_by(step) {
+                let (dx, dy) = (i64::from(p.0 - q.0), i64::from(p.1 - q.1));
+                let d = dx * dx + dy * dy;
+                if d < best.0 {
+                    best = (d, p, q);
+                }
+            }
+        }
+        let uv = |p: (i32, i32)| [(p.0 as f32 + 0.5) / w as f32, (p.1 as f32 + 0.5) / h as f32];
+        out.insert((a, b), (uv(best.1), uv(best.2)));
+    }
+    out
+}
+
+/// 点の並びは線分の端から決めるので、パン・ズームしても点が這わない。描いた点の数を返す。
+/// 海峡の接続 (`adjacencies.json` の `strait`) を、すべてのモードで両岸のいちばん近い海岸どうしを結ぶ角ドット線で描く。
+pub fn draw_strait_links(painter: &egui::Painter, view: &OverlayView<'_>, world: &World) -> usize {
+    let graph = world.adjacency();
+    let clip = view.clip_rect();
+    let period = theme::STRAIT_DASH + theme::STRAIT_GAP;
+    let coasts = strait_coast_points(painter.ctx(), world);
+    let mut outlines = Vec::new();
+    let mut fills = Vec::new();
+    for from in 1..graph.centroids.len() {
+        let from = ProvinceId(from as u16);
+        for e in graph.neighbors(from).iter().filter(|e| e.kind == EdgeKind::Strait && e.to > from) {
+            // 県の中心ではなく、両岸でいちばん近い海岸どうしを結ぶ (海峡を渡る短い線にする)。
+            let Some(&(a, b)) = coasts.get(&(from, e.to)) else {
+                continue;
+            };
+            for (p0, p1) in view.camera.project_uv_segment(a, b, view.rect, view.map_size) {
+                // 関門・明石のように両岸がほぼ接している海峡でも見えるよう、中点から最低 3 周期ぶんへ伸ばす。
+                let (p0, p1) = extend_to_min_length(p0, p1, 3.0 * period);
+                let len = p0.distance(p1);
+                let Some((q0, q1)) = crate::camera::clip_segment_to_rect(p0, p1, clip).filter(|_| len > period) else {
+                    continue;
+                };
+                let dir = (p1 - p0) / len;
+                let normal = egui::vec2(-dir.y, dir.x);
+                // 端に半周期ずつ余白を取り、線分の中央に揃えた点だけを、見えている区間について描く。
+                let count = ((len - theme::STRAIT_GAP) / period).floor().max(0.0) as i64;
+                let margin = (len - count as f32 * period + theme::STRAIT_GAP) / 2.0;
+                let (t0, t1) = (q0.distance(p0), q1.distance(p0));
+                let first = (((t0.min(t1) - margin) / period).floor() as i64).max(0);
+                let last = (((t0.max(t1) - margin) / period).ceil() as i64).min(count);
+                for i in first..last {
+                    let center = p0 + dir * (margin + i as f32 * period + theme::STRAIT_DASH / 2.0);
+                    let quad = |half_len: f32, half_w: f32| {
+                        let (l, w) = (dir * half_len, normal * half_w);
+                        vec![center - l - w, center + l - w, center + l + w, center - l + w]
+                    };
+                    let o = theme::STRAIT_OUTLINE_WIDTH;
+                    let (hl, hw) = (theme::STRAIT_DASH / 2.0, theme::STRAIT_WIDTH / 2.0);
+                    outlines.push(Shape::convex_polygon(quad(hl + o, hw + o), theme::STRAIT_LINE_OUTLINE, Stroke::NONE));
+                    fills.push(Shape::convex_polygon(quad(hl, hw), theme::STRAIT_LINE, Stroke::NONE));
+                }
+            }
+        }
+    }
+    let drawn = fills.len();
+    // 縁をすべて先に描き、点の塗りが隣の縁に隠れないようにする。
+    painter.extend(outlines);
+    painter.extend(fills);
+    drawn
+}
+
 pub fn draw_path_overlay(painter: &egui::Painter, view: &OverlayView<'_>, world: &World, path: &PathResult) -> usize {
     let uvs: Vec<[f32; 2]> = path.provinces.iter().filter_map(|&p| centroid(world, p)).collect();
     if uvs.len() != path.provinces.len() || uvs.is_empty() {
@@ -2641,6 +2790,26 @@ mod icon_policy_tests {
     use super::*;
     use std::path::Path;
 
+    /// 海峡の線は県の中心ではなく両岸の海岸を結ぶ: 端点はそれぞれの県の画素上にあり、
+    /// 重心どうしより短い (青函の線が北海道の内陸を横切らない)。
+    #[test]
+    fn strait_links_join_nearest_coasts_not_centroids() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/prototype");
+        let world = gsg_core::load_from_dir(&root).expect("assets/prototype を読み込めること");
+        let coasts = compute_strait_coasts(&world);
+        assert!(coasts.len() >= 6, "海峡は 6 本以上: {}", coasts.len());
+        let dist = |a: [f32; 2], b: [f32; 2]| {
+            let (dx, dy) = ((a[0] - b[0]) * world.map_width as f32, (a[1] - b[1]) * world.map_height as f32);
+            (dx * dx + dy * dy).sqrt()
+        };
+        for (&(a, b), &(pa, pb)) in coasts.iter() {
+            assert_eq!(world.pick_province_uv(pa[0], pa[1]), a, "{a:?} 側の端点は {a:?} の画素上");
+            assert_eq!(world.pick_province_uv(pb[0], pb[1]), b, "{b:?} 側の端点は {b:?} の画素上");
+            let (ca, cb) = (centroid(&world, a).unwrap(), centroid(&world, b).unwrap());
+            assert!(dist(pa, pb) < dist(ca, cb), "{a:?}-{b:?}: 海岸どうしの距離が重心どうしより短い");
+        }
+    }
+
     /// 同梱シナリオ (どちらも `gfx/icons/` にカラー PNG を持つ) を読み込んでも、
     /// 小さな HUD のアイコンはすべて単色ピクトグラムに解決される。
     #[test]
@@ -2673,5 +2842,30 @@ mod icon_policy_tests {
         }
         assert_eq!(unit_type_picto("unknown_custom"), Picto::Helmet);
         assert_eq!(extra_resource_picto("unknown_custom"), Picto::Supply);
+    }
+}
+
+#[cfg(test)]
+mod terrain_text_tests {
+    use super::*;
+    use std::path::Path;
+
+    /// 試作シナリオの県ビューの地形行は 平地 / 山地 / 島 と防御補正を出し、山地へ入る辺は重い (ETA が延びる)。
+    #[test]
+    fn prototype_terrain_row_and_mountain_move_cost() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/prototype");
+        let world = gsg_core::load_from_dir(&dir).unwrap();
+        let by_name = |name: &str| world.provinces.iter().find(|p| p.name == name).unwrap().id;
+        let row = |name: &str| terrain_text(&world, by_name(name), ProvinceKind::Land);
+        assert_eq!(row("東京都"), "平地（防御 +50%）");
+        assert_eq!(row("長野県"), "山地（防御 +90%）");
+        assert_eq!(row("佐渡島"), "島（防御 +70%）");
+        let cost = |a: &str, b: &str| {
+            let to = by_name(b);
+            world.adjacency().neighbors(by_name(a)).iter().find(|e| e.to == to).unwrap().cost
+        };
+        // 静岡 (平地) ↔ 長野 (山地): 長野へ入る向きは move_cost 1.5 倍。
+        let (up, down) = (cost("静岡県", "長野県"), cost("長野県", "静岡県"));
+        assert!(up * 2 >= down * 3 - 3 && up * 2 <= down * 3 + 3, "{up} vs {down}");
     }
 }

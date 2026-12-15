@@ -13,7 +13,7 @@
 
 - **設計思想**: コアのシミュレーションではランタイム浮動小数点を排した固定小数点（`Fixed`）・決定論順序（`BTreeMap`・ID 昇順）・乱数シードと状態ハッシュ検証（`data_hash` / `state_hash`）を徹底し、ネイティブ／CLI／MCP／WebAssembly で同じ手順から同じ結果を再現できます。
 - **データ層** (`assets/prototype/` / `assets/examples/fictional_continent/` / `assets/`): シナリオ・暦・マップ・部隊種類・資源・イベント・決定などの JSON と画像。
-  - `assets/prototype/`: 47 プロヴィンス・8 ステート・4 陣営（東日本連邦・中日本同盟・西日本連合・九州連合）の試遊用プロトタイプ。
+  - `assets/prototype/`: 51 プロヴィンス（47 都道府県＋佐渡島・対馬・淡路島・奄美大島）・8 ステート・4 陣営（東日本連邦・中日本同盟・西日本連合・九州連合）・地形 3 種（平地・山地・島）の試遊用プロトタイプ。
   - `assets/examples/fictional_continent/`: 複数兵科・複数資源・地形・画像アセット・地域語表を含めたデータ駆動の第 2 シナリオ（架空の大陸）。
   - `assets/`: 3 陣営の M3 回帰テスト用ベースライン。
 - **シミュレーションコア** (`crates/gsg-core`): UI・GPU・通信に依存しない純 Rust の世界モデル（依存は `serde` / `serde_json` / `image`(png のみ) / `thiserror` のみ）。コマンド・時間・経路探索・決定論ハッシュ・式評価／イベント・NPC AI・VFS を持ちます。
