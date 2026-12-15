@@ -29,7 +29,7 @@ const fn shot(name: &'static str, setup: Option<usize>, size: (f32, f32)) -> Sho
 }
 
 /// UI Rev3 のレビュー用の場面。主要画面は 1920×1200、メインのプレイ画面は 1280×720 / 844×390 の変種も撮る。
-const SHOTS: [Shot; 43] = [
+const SHOTS: [Shot; 48] = [
     shot("01_nation_select", Some(0), DESKTOP),
     shot("02_play_player_mode", Some(1), DESKTOP),
     shot("02_play_player_mode_1280x720", None, LAPTOP),
@@ -79,6 +79,12 @@ const SHOTS: [Shot; 43] = [
     shot("23_country_labels_844x390", None, PHONE),
     shot("24_share_card_labels", Some(24), DESKTOP),
     shot("24_share_card_labels_844x390", None, PHONE),
+    // M5c Step 2: 初回操作ガイド (1 枚目は PC 表記、2・3 枚目はタッチ表記で 844×390)。
+    shot("25_guide_card1", Some(25), DESKTOP),
+    shot("25_guide_card1_844x390", None, PHONE),
+    shot("26_guide_card2_844x390", Some(26), PHONE),
+    shot("27_guide_card3_844x390", Some(27), PHONE),
+    shot("28_menu_guide_row", Some(28), DESKTOP),
 ];
 
 /// 日本の試作シナリオ以外 (EJP・CJP が無い。例: 架空の大陸) で撮る場面。
@@ -690,6 +696,33 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
             app.end_screen = crate::session::EndScreen::Dismissed;
             app.camera.reset();
             app.open_share_card(outcome);
+        }
+        // 25. 初回操作ガイド: シナリオを読み直して EJP で始め、1 枚目を開く
+        //     (キャプチャ中は自動では出さないので明示的に開く)。
+        25 => {
+            app.share_card = None;
+            app.restart();
+            let ejp = app
+                .find_top_realm("EJP")
+                .or_else(|| app.top_realms().first().copied())
+                .ok_or_else(|| "対局を開始できる陣営がありません".to_string())?;
+            app.begin_match(Some(ejp));
+            app.toast = None;
+            app.toast_pending = None;
+            app.guide.input = crate::ui::guide::InputKind::Pointer;
+            app.open_guide();
+        }
+        // 26・27. 2 枚目・3 枚目 (タッチ表記)。
+        26 | 27 => {
+            app.guide.input = crate::ui::guide::InputKind::Touch;
+            app.guide.page = Some(step - 25);
+        }
+        // 28. メニューの「操作ガイド」行 (メニューを開くとガイドは閉じる)。
+        28 => {
+            app.guide.input = crate::ui::guide::InputKind::Pointer;
+            app.guide.page = None;
+            app.menu_open = true;
+            app.refresh_saves();
         }
         // 架空の大陸などの開発者モード (内部 ID と隣接線)。
         10 => {

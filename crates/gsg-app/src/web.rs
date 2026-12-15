@@ -291,6 +291,23 @@ async fn load_manifest() -> Result<usize, String> {
     Ok(total)
 }
 
+/// 入力がタッチ中心の端末か (`pointer: coarse`)。初回操作ガイドの文言の初期値に使う。
+pub fn is_touch_device() -> bool {
+    js_is_touch_device()
+}
+
+/// GUI 設定 (`gsg:prefs:<key>`) を読む。
+pub fn pref_get(key: &str) -> Option<String> {
+    local_storage()?.get_item(&format!("{STORAGE_PREFIX}prefs:{key}")).ok().flatten()
+}
+
+/// GUI 設定 (`gsg:prefs:<key>`) を書く (失敗は無視する)。
+pub fn pref_set(key: &str, value: &str) {
+    if let Some(storage) = local_storage() {
+        let _ = storage.set_item(&format!("{STORAGE_PREFIX}prefs:{key}"), value);
+    }
+}
+
 fn local_storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
 }

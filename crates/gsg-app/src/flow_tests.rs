@@ -1488,8 +1488,8 @@ fn menu_quit_goes_through_a_confirm_dialog_then_closes_the_window() {
     }
     let menu = ctx.memory(|m| m.area_rect(egui::Id::unique("gsg_menu"))).expect("menu");
     assert!((menu.width() - crate::ui::theme::MENU_W).abs() <= 2.0, "メニュー幅 280: {menu:?}");
-    // プレイヤーモードでは「ゲームを終了」が最後の行。
-    let quit = Pos2::new(menu.center().x, menu.bottom() - 2.0 - 18.0);
+    // プレイヤーモードでは「ゲームを終了」が最後から 2 番目の行 (M5c で最後に「操作ガイド」が付いた)。
+    let quit = Pos2::new(menu.center().x, menu.bottom() - 2.0 - crate::ui::theme::MENU_ROW_H - 18.0);
     run_frame_sized(&ctx, &mut app, size, vec![egui::Event::PointerMoved(quit), button(quit, true, NONE)], t);
     t += 0.05;
     run_frame_sized(&ctx, &mut app, size, vec![button(quit, false, NONE)], t);
@@ -2616,3 +2616,203 @@ fn ceded_provinces_paint_in_the_new_owner_colour_and_stripe_in_the_region_mode()
 
 #[path = "landmark_tests.rs"]
 mod landmark_tests;
+
+// ---------------------------------------------------------------------------
+// M5c Step 2: 初回操作ガイド (3 枚のカード)
+// ---------------------------------------------------------------------------
+
+fn guide_visible(ctx: &egui::Context) -> bool {
+    layer_visible(ctx, egui::Order::Foreground, crate::ui::guide::area_id())
+}
+
+/// 起動時 (`GsgApp::new`) と同じく、セーブフォルダの GUI 設定から既読を読み直す。
+fn relaunch_guide_flag(app: &mut GsgApp) {
+    app.guide = crate::ui::guide::GuideState { seen: crate::prefs::guide_seen(&app.saves_dir), ..Default::default() };
+}
+
+#[test]
+fn guide_opens_once_after_choosing_a_realm_and_skip_is_remembered() {
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = proto_app("guide_first");
+    let _cleanup = TestTempDir(app.saves_dir.clone());
+    relaunch_guide_flag(&mut app);
+    assert!(!app.guide.seen, "初回は未読");
+    let mut t = 1.0;
+
+    // 観戦では出さない。
+    app.begin_match(None);
+    settle(&ctx, &mut app, size, &mut t);
+    assert_eq!(app.guide.page, None);
+    assert!(!guide_visible(&ctx), "観戦ではガイドを出さない");
+
+    // 陣営を選んで始めると 1 枚目が出る。モーダルではなく、時間も止まったまま (別ロックなし)。
+    app.restart();
+    app.begin_match(Some(realm(&app, "EJP")));
+    let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
+    assert_eq!(app.guide.page, Some(0));
+    assert!(guide_visible(&ctx));
+    for needle in ["部隊を動かす", "1/3", "自軍の部隊を選び、隣の県へ進軍します。", "左クリックで選択", "右上の ▶ で時間を進めます。", "スキップ", "次へ"] {
+        assert!(screen.contains(needle), "1 枚目に `{needle}`:\n{screen}");
+    }
+    assert!(!screen.contains("戻る"), "1 枚目に [戻る] はない");
+    assert!(!app.modal_active(), "ガイドは操作をロックしない");
+    assert!(app.toast_pending.is_none() && app.toast.is_none(), "ガイドと開始のトーストを重ねない");
+    assert!(app.notices.iter().any(|n| n.text.contains("対局を開始")), "開始の通知は履歴に残る");
+    assert!(app.tick_driver.paused);
+
+    // [次へ] → 2 枚目、[戻る] → 1 枚目。
+    tap_text(&ctx, &mut app, size, "次へ", 0, &mut t);
+    let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
+    assert_eq!(app.guide.page, Some(1));
+    for needle in ["首都・大都市と編成", "2/3", "「部隊編成」", "戻る"] {
+        assert!(screen.contains(needle), "2 枚目に `{needle}`:\n{screen}");
+    }
+    tap_text(&ctx, &mut app, size, "戻る", 0, &mut t);
+    assert_eq!(app.guide.page, Some(0));
+
+    // [スキップ] で閉じて既読を残す。
+    assert!(!crate::prefs::guide_seen(&app.saves_dir));
+    tap_text(&ctx, &mut app, size, "スキップ", 0, &mut t);
+    assert_eq!(app.guide.page, None);
+    assert!(app.guide.seen && crate::prefs::guide_seen(&app.saves_dir), "スキップで既読を保存する");
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(!guide_visible(&ctx));
+
+    // 2 回目の起動では自動で出ない (やり直しても出ない)。
+    relaunch_guide_flag(&mut app);
+    assert!(app.guide.seen);
+    app.restart();
+    app.begin_match(Some(realm(&app, "EJP")));
+    settle(&ctx, &mut app, size, &mut t);
+    assert_eq!(app.guide.page, None, "既読なら 2 回目は出ない");
+    assert!(!guide_visible(&ctx));
+}
+
+#[test]
+fn guide_fits_the_phone_layout_closes_every_way_and_reopens_from_the_menu() {
+    use crate::ui::guide;
+    let size = egui::vec2(844.0, 390.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = proto_app("guide_phone");
+    let _cleanup = TestTempDir(app.saves_dir.clone());
+    relaunch_guide_flag(&mut app);
+    app.begin_match(Some(realm(&app, "EJP")));
+    let mut t = 1.0;
+    let screen_rect = Rect::from_min_size(Pos2::ZERO, size);
+
+    // 3 枚とも 844×390 に収まり、恒常 HUD と重ならない。高さは 4 px 刻み。
+    for page in 0..guide::PAGES {
+        app.guide.page = Some(page);
+        let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
+        assert!(screen.contains(guide::CARDS[page].title), "{screen}");
+        let rect = guide::last_card_rect(&ctx).expect("ガイドの矩形");
+        assert!(screen_rect.contains_rect(rect), "{page}: 画面内に収まる {rect:?}");
+        assert!((rect.width() - guide::card_width(true)).abs() < 0.5, "{rect:?}");
+        assert!(rect.height() >= 188.0 && rect.height() <= 216.0, "{page}: 高さ (仕様 188〜216 px) {rect:?}");
+        assert!((rect.height() / 4.0).fract().abs() < 1e-3, "{page}: 4 px 刻み {rect:?}");
+        for (name, r) in persistent_rects(&ctx) {
+            assert!(!overlaps(rect, r), "ガイド {rect:?} が {name} {r:?} に重なっている");
+        }
+    }
+
+    // 最後の [始める] で閉じて既読。
+    tap_text(&ctx, &mut app, size, "始める", 0, &mut t);
+    assert_eq!(app.guide.page, None);
+    assert!(crate::prefs::guide_seen(&app.saves_dir));
+
+    // メニューの「操作ガイド」で 1 枚目を開き直す (メニューは閉じる)。844×390 ではメニューを
+    // スクロールした先にあるので、行があることだけ確かめ、タップは広い画面で行う。
+    app.apply_hud_actions(&ctx, vec![hud::HudAction::ToggleMenu]);
+    let rows = settle(&ctx, &mut app, size, &mut t);
+    assert!(rows.iter().any(|(s, _)| s == "操作ガイド"), "メニューに「操作ガイド」:\n{}", all_text(&rows));
+    let wide = egui::vec2(1280.0, 800.0);
+    tap_text(&ctx, &mut app, wide, "操作ガイド", 0, &mut t);
+    assert!(!app.menu_open);
+    assert_eq!(app.guide.page, Some(0));
+    assert!(guide_visible(&ctx));
+
+    // ☰ を開くとガイドは閉じる (重ねない)。
+    app.apply_hud_actions(&ctx, vec![hud::HudAction::ToggleMenu]);
+    assert!(app.menu_open && app.guide.page.is_none());
+    app.apply_hud_actions(&ctx, vec![hud::HudAction::ToggleMenu]);
+
+    // Esc で閉じる。
+    app.open_guide();
+    settle(&ctx, &mut app, size, &mut t);
+    t += 0.05;
+    text_rects(&ctx, &mut app, size, vec![key(egui::Key::Escape)], t);
+    assert_eq!(app.guide.page, None, "Esc で閉じる");
+
+    // [×] で閉じる (見出し帯の右端)。
+    app.open_guide();
+    settle(&ctx, &mut app, size, &mut t);
+    let rect = guide::last_card_rect(&ctx).unwrap();
+    let close = Pos2::new(rect.right() - 2.0 - 16.0, rect.top() + 2.0 + 16.0);
+    tap(&ctx, &mut app, size, close, &mut t);
+    assert_eq!(app.guide.page, None, "× で閉じる");
+}
+
+#[test]
+fn guide_switches_between_pointer_and_touch_wording() {
+    use crate::ui::guide::InputKind;
+    let size = egui::vec2(844.0, 390.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("guide_touch", "EJP");
+    let _cleanup = TestTempDir(app.saves_dir.clone());
+    app.open_guide();
+    let mut t = 1.0;
+    let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
+    assert_eq!(app.guide.input, InputKind::Pointer);
+    assert!(screen.contains("左クリックで選択") && screen.contains("Shift+ドラッグで範囲選択"), "{screen}");
+
+    // タッチを受けるとタッチ表記 (タッチ由来のポインタ移動では PC 表記に戻らない)。
+    let pos = Pos2::new(420.0, 330.0);
+    let touch = |phase| egui::Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(1),
+        phase,
+        pos,
+        force: None,
+    };
+    t += 0.05;
+    text_rects(&ctx, &mut app, size, vec![touch(egui::TouchPhase::Start), egui::Event::PointerMoved(pos)], t);
+    t += 0.05;
+    text_rects(&ctx, &mut app, size, vec![egui::Event::PointerMoved(pos), touch(egui::TouchPhase::End)], t);
+    t += 0.05;
+    text_rects(&ctx, &mut app, size, vec![egui::Event::PointerMoved(pos)], t);
+    assert_eq!(app.guide.input, InputKind::Touch);
+    let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
+    assert!(screen.contains("タップで選択") && screen.contains("長押しドラッグで範囲選択"), "{screen}");
+    app.guide.page = Some(2);
+    let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
+    assert!(screen.contains("左上の「外交」をタップ → 講和を提案"), "{screen}");
+
+    // マウスだけの操作が続くと PC 表記へ戻る。
+    t += 2.0;
+    text_rects(&ctx, &mut app, size, vec![egui::Event::PointerMoved(Pos2::new(400.0, 300.0))], t);
+    assert_eq!(app.guide.input, InputKind::Pointer);
+    let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
+    assert!(screen.contains("左上の「外交」をクリック → 講和を提案"), "{screen}");
+}
+
+#[test]
+fn guide_focus_targets_exist_on_the_hud() {
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("guide_focus", "EJP");
+    let _cleanup = TestTempDir(app.saves_dir.clone());
+    app.open_guide();
+    let mut t = 1.0;
+    settle(&ctx, &mut app, size, &mut t);
+    for salt in ["tl_supply", "tl_units", "tl_dip"] {
+        assert!(hud::hud_cell_rect(&ctx, salt).is_some(), "枠を重ねる HUD セル `{salt}` がこのフレームにある");
+    }
+    assert!(hud::hud_cell_rect(&ctx, "no_such_cell").is_none());
+    // 自国の首都がある (2 枚目の ★ の枠)。
+    assert!(app.world.original_capital(realm(&app, "EJP")).is_some());
+}

@@ -323,12 +323,27 @@ fn cell_content_width(painter: &egui::Painter, c: &StatusCell) -> f32 {
 }
 
 /// 行クラスタ内のセルを配置して描く。タップ (`Action`) されたら `true`。
+fn cell_rect_id(salt: &str) -> egui::Id {
+    egui::Id::unique(("gsg_hud_cell_rect", salt))
+}
+
+/// 直近 (このフレームか直前のフレーム) に描いた左上 HUD のセル (`tl_supply`・`tl_units`・`tl_dip` など) の矩形。
+/// しばらく描いていなければ `None` (M5c の操作ガイドが枠を重ねる位置に使う)。
+pub fn hud_cell_rect(ctx: &egui::Context, salt: &str) -> Option<Rect> {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<(u64, Rect)>(cell_rect_id(salt)))
+        .filter(|(f, _)| f + 1 >= frame)
+        .map(|(_, r)| r)
+}
+
 fn status_cell(ui: &mut egui::Ui, atlas: &PictogramAtlas, salt: &str, c: StatusCell) -> bool {
     let w = c
         .fixed_w
         .unwrap_or_else(|| widgets::ceil4(cell_content_width(ui.painter(), &c)).max(theme::MIN_TOUCH));
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, theme::MIN_TOUCH), Sense::hover());
     let r = widgets::snap_rect(rect);
+    let frame = ui.ctx().cumulative_frame_nr();
+    ui.ctx().data_mut(|d| d.insert_temp(cell_rect_id(salt), (frame, r)));
     let t = widgets::touch(ui, r, salt, c.tip.clone(), c.kind);
     let look = widgets::cell_look(c.active, c.danger, t.hovered || t.pressed);
     let painter = ui.painter();

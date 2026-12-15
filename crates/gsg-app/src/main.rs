@@ -7,6 +7,7 @@ mod app_command;
 mod box_select;
 mod camera;
 mod capture;
+mod prefs;
 mod render;
 mod saves;
 mod session;
@@ -524,6 +525,8 @@ struct GsgApp {
     share_card: Option<share::ShareCardState>,
     /// M5a: 開いている修正値の内訳カード (表示状態。セーブには入れない)。
     breakdown: Option<ui::breakdown::BreakdownState>,
+    /// M5c: 初回操作ガイド (表示状態と既読。既読は `prefs` に残し、セーブには入れない)。
+    guide: ui::guide::GuideState,
 }
 
 /// 起動時の引数から決まる設定。
@@ -631,6 +634,12 @@ impl GsgApp {
 
         // 陣営が 1 つも読めなかった (データ不備) ときは国選択を出さず、開発者モードの空の地図で起動する。
         let has_realms = world.realms.iter().any(|r| r.id.0 != 0 && r.parent.is_none());
+        let guide_seen = prefs::guide_seen(&startup.saves_dir);
+        #[cfg(target_arch = "wasm32")]
+        let initial_input =
+            if crate::web::is_touch_device() { ui::guide::InputKind::Touch } else { ui::guide::InputKind::Pointer };
+        #[cfg(not(target_arch = "wasm32"))]
+        let initial_input = ui::guide::InputKind::Pointer;
         let mut app = Self {
             world,
             assets_dir,
@@ -680,6 +689,7 @@ impl GsgApp {
             quit_requested: false,
             share_card: None,
             breakdown: None,
+            guide: ui::guide::GuideState { seen: guide_seen, input: initial_input, ..Default::default() },
         };
         app.nation_choice = app.top_realms().first().copied();
         if let Some(tag) = startup.player_tag {
@@ -1061,7 +1071,7 @@ impl GsgApp {
         if f9 {
             self.quick_load();
         }
-        // Esc: 固定ポップオーバー → 確認 → 内訳カード → メニュー → 外交 → 履歴 → 移動先の選択 → 範囲選択 → ユニット選択 → 部隊パネル → プロヴィンス選択。
+        // Esc: 固定ポップオーバー → 確認 → 内訳カード → 操作ガイド → メニュー → 外交 → 履歴 → 移動先の選択 → 範囲選択 → ユニット選択 → 部隊パネル → プロヴィンス選択。
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             if ui::widgets::pinned_tip(ctx).is_some() {
                 ui::widgets::close_pinned(ctx);
@@ -1071,6 +1081,8 @@ impl GsgApp {
                 self.share_card = None;
             } else if self.breakdown.is_some() {
                 self.breakdown = None;
+            } else if self.guide.page.is_some() {
+                self.close_guide();
             } else if self.menu_open {
                 self.menu_open = false;
             } else if self.diplomacy_open {
@@ -1401,6 +1413,8 @@ impl GsgApp {
         ui::battles::draw_battle_rings(painter, battle_markers);
         ui::units::draw_unit_markers(painter, &self.world, markers);
         ui::battles::draw_battle_badges(painter, &ui::icons::atlas(painter.ctx()), battle_markers);
+        // M5c: 操作ガイドが説明している地図マーカー・HUD セルの枠 (最前面の地図要素の上)。
+        self.paint_guide_focus(painter, &view, markers);
     }
 
     /// 1 フレーム分の UI・入力・時間進行 (GPU 同期以外)。テストからも直接呼ぶ。
@@ -1445,6 +1459,9 @@ impl GsgApp {
         if self.ui_mode.is_developer() {
             self.console.handle_toggle_keys(&ctx);
         }
+
+        // M5c: 操作ガイドの言い方 (タッチを受けたらタッチ表記、マウスだけなら PC 表記)。
+        self.guide.observe_input(&ctx);
 
         // 2. HUD 5 クラスタ・モーダル・コンソールを先に登録 (ヒットテスト優先・CentralPanel は全画面)。
         let outcome = self.console.show(&ctx, &mut self.world, self.selected);
@@ -1718,6 +1735,8 @@ pub(crate) mod tests {
             quit_requested: false,
             share_card: None,
             breakdown: None,
+            // 既存のテストの邪魔をしないよう既読で始める (ガイドのテストは明示的に未読へ戻す)。
+            guide: ui::guide::GuideState { seen: true, ..Default::default() },
         }
     }
 

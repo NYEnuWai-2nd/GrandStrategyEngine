@@ -479,6 +479,8 @@ pub enum MenuAction {
     PlayAs(RealmId),
     SwitchScenario(WebScenario),
     ToggleFullscreen,
+    /// M5c: 「操作ガイド」(メニューを閉じて初回操作ガイドの 1 枚目を開く)。
+    OpenGuide,
 }
 
 pub struct MenuCtx<'a> {
@@ -624,6 +626,9 @@ pub fn menu(ctx: &egui::Context, c: &MenuCtx<'_>) -> Vec<MenuAction> {
                 }
                 if c.web_scenario.is_none() && menu_row(ui, "quit", "ゲームを終了", "", true, false) {
                     actions.push(MenuAction::Quit);
+                }
+                if menu_row(ui, "guide", "操作ガイド", "", true, false) {
+                    actions.push(MenuAction::OpenGuide);
                 }
                 if let Some(current) = c.web_scenario {
                     menu_section(ui, "シナリオ");

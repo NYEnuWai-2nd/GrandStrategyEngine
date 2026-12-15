@@ -12,6 +12,7 @@ use gsg_core::{
 
 use crate::ui::breakdown::{self, BreakdownAction, BreakdownState};
 use crate::ui::console::LogKind;
+use crate::ui::guide::GuideAction;
 use crate::ui::hud::{
     self, DevBar, InspectorAction, InspectorCtx, LandBar, LeftFocus, MapStripState, Notice, PlayerBar, ResourceBar,
     ToastAction, ToastView,
@@ -192,6 +193,11 @@ impl GsgApp {
         self.breakdown = None;
         self.end_screen = EndScreen::None;
         self.share_card = None;
+        // M5c: 初回だけ操作ガイドを出す (観戦・画面キャプチャでは出さない)。
+        self.guide.page = None;
+        if self.player.is_some() && !self.guide.seen && self.capture.is_none() {
+            self.open_guide();
+        }
         if let Some(side) = self.player {
             self.focus_realm_camera(side);
         } else {
@@ -201,7 +207,9 @@ impl GsgApp {
             Some(r) => format!("{}で対局を開始しました", r.name),
             None => "観戦を開始しました (全陣営を AI が担当します)".to_string(),
         };
-        self.notify(text, false);
+        // 操作ガイドを出したときは、開始の通知を履歴にだけ残す (844×390 ではトーストがカードの見出しに重なるため)。
+        let minor = self.guide.page.is_some();
+        self.push_notice(text, false, minor);
     }
 
     fn infer_player(&mut self) {
@@ -293,6 +301,72 @@ impl GsgApp {
             || matches!(self.end_screen, EndScreen::Shown | EndScreen::PlayerDefeated | EndScreen::Conquest)
             || self.share_card.is_some()
             || self.confirm.is_some()
+    }
+
+    // ---- 初回操作ガイド (M5c) ----
+
+    /// 操作ガイドの 1 枚目を開く (メニューは閉じる)。
+    pub(crate) fn open_guide(&mut self) {
+        self.menu_open = false;
+        self.guide.page = Some(0);
+    }
+
+    /// 操作ガイドを閉じて既読にする (`[スキップ]`・`[×]`・`[始める]`・`Esc`)。
+    pub(crate) fn close_guide(&mut self) {
+        self.guide.page = None;
+        if !self.guide.seen {
+            self.guide.seen = true;
+            crate::prefs::mark_guide_seen(&self.saves_dir);
+        }
+    }
+
+    /// 操作ガイドが説明している対象に枠を重ねる。カード 1: 自軍の先頭の部隊 (画面外なら左上 [部隊])、
+    /// カード 2: 左上 [物資] と自国の首都 ★、カード 3: 左上 [外交]。
+    pub(crate) fn paint_guide_focus(
+        &self,
+        painter: &egui::Painter,
+        view: &ui::hud::OverlayView<'_>,
+        markers: &[ui::units::UnitMarker],
+    ) {
+        let Some(page) = self.guide.page else { return };
+        let (Some(player), false) = (self.player, self.modal_active() || self.menu_open) else { return };
+        let ctx = painter.ctx();
+        let hud = |salt: &str| ui::hud::hud_cell_rect(ctx, salt);
+        let mut hud_targets = Vec::new();
+        match page {
+            0 => {
+                let first = self
+                    .world
+                    .units()
+                    .iter()
+                    .filter(|u| self.world.top_realm(u.owner) == player)
+                    .map(|u| u.id)
+                    .min();
+                let counter = first.and_then(|id| markers.iter().find(|m| m.units.contains(&id)));
+                match counter.map(ui::units::counter_rect).filter(|r| view.rect.contains_rect(*r)) {
+                    Some(r) => ui::guide::paint_focus_frame(painter, r),
+                    None => hud_targets.extend(hud("tl_units")),
+                }
+            }
+            1 => {
+                hud_targets.extend(hud("tl_supply"));
+                let capital = self.world.temporary_capital(player).or_else(|| self.world.original_capital(player));
+                if let Some(cap) = capital {
+                    for m in ui::landmarks::build_landmark_markers(view, &self.world).iter().filter(|m| m.province == cap) {
+                        let rects = ui::landmarks::marker_rects(m);
+                        for (r, icon) in rects.into_iter().zip(&m.icons) {
+                            if matches!(icon, ui::icons::Icon::Star | ui::icons::Icon::StarHollow) {
+                                ui::guide::paint_focus_frame(painter, r);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => hud_targets.extend(hud("tl_dip")),
+        }
+        if !hud_targets.is_empty() {
+            ui::guide::paint_hud_focus(ctx, &hud_targets);
+        }
     }
 
     // ---- セーブ / ロード ----
@@ -406,6 +480,7 @@ impl GsgApp {
                 self.breakdown = None;
                 self.end_screen = EndScreen::None;
                 self.share_card = None;
+                self.guide.page = None;
                 self.player = None;
                 self.replay = None;
                 self.replay_previous = None;
@@ -986,6 +1061,8 @@ impl GsgApp {
                 HudAction::ToggleMenu => {
                     self.menu_open = !self.menu_open;
                     if self.menu_open {
+                        // メニューと操作ガイドは重ねない (ガイドはメニューの「操作ガイド」から開き直せる)。
+                        self.guide.page = None;
                         self.refresh_saves();
                         self.close_other_popups_if_compact(ctx, Popup::Menu);
                     }
@@ -1240,6 +1317,10 @@ impl GsgApp {
                     self.run_app_command(AppCommand::ToggleDevMode, false);
                 }
                 MenuAction::Close => self.menu_open = false,
+                MenuAction::OpenGuide => {
+                    self.menu_open = false;
+                    self.open_guide();
+                }
                 MenuAction::Spectate => self.begin_match(None),
                 MenuAction::PlayAs(realm) => self.begin_match(Some(realm)),
                 MenuAction::SwitchScenario(target) => self.switch_web_scenario(target),
@@ -1395,7 +1476,7 @@ impl GsgApp {
         // M5b: AI からの講和の提案カード (非モーダル)。モーダル・出来事の窓・外交/履歴の窓の間は出さない
         // (compact では重なる。提案は状態から作るので、窓を閉じればまた出る)。
         if let (Some(player), false) =
-            (self.player, self.modal_active() || event_shown || self.diplomacy_open || self.log_open)
+            (self.player, self.modal_active() || event_shown || self.diplomacy_open || self.log_open || self.guide.page.is_some())
         {
             let actions = ui::peace::proposal_card(ctx, &self.world, player, self.ui_mode);
             self.apply_inspector_actions(actions);
@@ -1454,6 +1535,16 @@ impl GsgApp {
                 self.toggle_web_fullscreen(ctx);
             }
             self.apply_menu_actions(actions);
+        }
+
+        // M5c: 初回操作ガイド (非モーダル。モーダル・メニューの間は出さない)。
+        if let (Some(page), false) = (self.guide.page, self.modal_active() || self.menu_open) {
+            match ui::guide::card(ctx, page, self.guide.input) {
+                Some(GuideAction::Next) => self.guide.page = Some((page + 1).min(ui::guide::PAGES - 1)),
+                Some(GuideAction::Back) => self.guide.page = Some(page.saturating_sub(1)),
+                Some(GuideAction::Close) => self.close_guide(),
+                None => {}
+            }
         }
 
         // M5a: 修正値の内訳カード (モーダルの裏には出さない)。
