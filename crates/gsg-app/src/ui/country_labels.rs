@@ -1348,6 +1348,15 @@ pub fn ink_spread(px: f32) -> f32 {
     (px * 0.02).clamp(0.5, 1.0)
 }
 
+/// 字の明るさ = 国の色の明るさの割合。HoI4 の国名は黒ではなく、下の地図の色を暗くした色で書かれる。
+pub const INK_SHADE: f32 = 0.4;
+
+/// 国名の字の色 = 国の色の RGB を [`INK_SHADE`] 倍した不透明の色 (案: cp12)。
+pub fn tinted_ink(fill: Color32) -> Color32 {
+    let k = |c: u8| (c as f32 * INK_SHADE).round() as u8;
+    Color32::from_rgb(k(fill.r()), k(fill.g()), k(fill.b()))
+}
+
 /// ハローの半径 = 太らせた字の外側に `clamp(px * 0.05 + 0.75, 1.5, 3)` px の白い縁 (cp11 で cp10 より太く)。
 pub fn halo_radius(px: f32) -> f32 {
     ink_spread(px) + (px * 0.05 + 0.75).clamp(1.5, 3.0)
@@ -1369,6 +1378,8 @@ pub struct LabelPlacement {
     pub glyphs: Vec<GlyphPlacement>,
     pub px: f32,
     pub opacity: f32,
+    /// 字の色 ([`tinted_ink`] で国の色を暗くした色)。
+    pub ink: Color32,
 }
 
 /// 画面の 1 ポイントに地図の何テクセルが映るかの逆数 (= 1 テクセルが何 px か)。
@@ -1407,6 +1418,7 @@ pub fn build_label_placements(view: &OverlayView<'_>, world: &World, compact: bo
             .fold(0.0, f32::max)
             * f
             + px;
+        let ink = tinted_ink(super::realm_color(world, l.realm));
         for kx in ks(view.camera.wrap_x) {
             for ky in ks(view.camera.wrap_y) {
                 let b = base + egui::vec2(kx as f32 / uvpp[0], ky as f32 / uvpp[1]);
@@ -1422,7 +1434,7 @@ pub fn build_label_placements(view: &OverlayView<'_>, world: &World, compact: bo
                         angle: g.angle,
                     })
                     .collect();
-                out.push(LabelPlacement { realm: l.realm, name: l.name.clone(), glyphs, px, opacity });
+                out.push(LabelPlacement { realm: l.realm, name: l.name.clone(), glyphs, px, opacity, ink });
             }
         }
     }
@@ -1430,7 +1442,17 @@ pub fn build_label_placements(view: &OverlayView<'_>, world: &World, compact: bo
 }
 
 /// `galley` を中心 `center` で `angle` 回して、白いハロー → 太らせた暗いインクの順に描く。`size` は見た目の大きさ。
-fn paint_with_halo(painter: &Painter, galley: Arc<egui::Galley>, size: egui::Vec2, center: Pos2, angle: f32, px: f32, opacity: f32) {
+#[allow(clippy::too_many_arguments)]
+fn paint_with_halo(
+    painter: &Painter,
+    galley: Arc<egui::Galley>,
+    size: egui::Vec2,
+    center: Pos2,
+    angle: f32,
+    px: f32,
+    opacity: f32,
+    ink: Color32,
+) {
     // 半径 r の円周上に n 個ずらす位置。縁が 2 px を超えると 8 方向では角が欠けて見えるので 16 方向にする。
     let ring = |r: f32| {
         let n = if r > 2.0 { 16 } else { 8 };
@@ -1452,9 +1474,9 @@ fn paint_with_halo(painter: &Painter, galley: Arc<egui::Galley>, size: egui::Vec
         painter.add(shape(top_left + egui::vec2(dx, dy), theme::MAP_LABEL_HALO));
     }
     for (dx, dy) in ring(ink_spread(px)) {
-        painter.add(shape(top_left + egui::vec2(dx, dy), theme::MAP_LABEL_INK));
+        painter.add(shape(top_left + egui::vec2(dx, dy), ink));
     }
-    painter.add(shape(top_left, theme::MAP_LABEL_INK));
+    painter.add(shape(top_left, ink));
 }
 
 /// 字間つきの 1 行の国名の `Galley`。
@@ -1478,21 +1500,21 @@ pub fn paint_label(painter: &Painter, name: &str, center: Pos2, angle: f32, px: 
     let galley = label_galley(painter, name, px);
     // 字間は最後の字の後ろにも付くので、その分だけ見た目の中心を補う。
     let size = galley.rect.size() - egui::vec2(px * TRACKING, 0.0);
-    paint_with_halo(painter, galley, size, center, angle, px, opacity);
+    paint_with_halo(painter, galley, size, center, angle, px, opacity, theme::MAP_LABEL_INK);
 }
 
 /// 字を 1 つ描く (中心回転、白いハロー → 暗いインク)。
-pub fn paint_glyph(painter: &Painter, ch: char, center: Pos2, angle: f32, px: f32, opacity: f32) {
-    let galley = painter.layout_no_wrap(ch.to_string(), theme::map_label_font(px), theme::MAP_LABEL_INK);
+pub fn paint_glyph(painter: &Painter, ch: char, center: Pos2, angle: f32, px: f32, opacity: f32, ink: Color32) {
+    let galley = painter.layout_no_wrap(ch.to_string(), theme::map_label_font(px), ink);
     let size = galley.rect.size();
-    paint_with_halo(painter, galley, size, center, angle, px, opacity);
+    paint_with_halo(painter, galley, size, center, angle, px, opacity, ink);
 }
 
 /// 国名ラベルを描く。描いた数を返す。
 pub fn draw_country_labels(painter: &Painter, placements: &[LabelPlacement]) -> usize {
     for p in placements {
         for g in &p.glyphs {
-            paint_glyph(painter, g.ch, g.center, g.angle, p.px, p.opacity);
+            paint_glyph(painter, g.ch, g.center, g.angle, p.px, p.opacity, p.ink);
         }
     }
     placements.len()
@@ -1762,6 +1784,8 @@ mod tests {
         assert_eq!(clamp_px(80.0, MAX_PX_COMPACT), Some(28.0));
         assert_eq!(ink_spread(12.0), 0.5);
         assert_eq!(ink_spread(48.0), 0.96);
+        assert_eq!(tinted_ink(Color32::from_rgb(200, 100, 50)), Color32::from_rgb(80, 40, 20), "字は国の色の 4 割の明るさ");
+        assert_eq!(tinted_ink(Color32::WHITE), Color32::from_rgb(102, 102, 102));
         let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
         assert!(near(halo_radius(12.0), 2.0), "白い縁は太らせた字の外に 1.5 px");
         assert!(near(halo_radius(28.0), 2.71));

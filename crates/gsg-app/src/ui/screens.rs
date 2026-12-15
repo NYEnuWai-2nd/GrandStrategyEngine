@@ -953,7 +953,7 @@ fn paint_share_map(
                 let spread = (px / nominal.max(1.0)).max(1.0);
                 for g in &l.glyphs {
                     let c = center + (at(g.u, g.v) - center) * spread;
-                    super::country_labels::paint_glyph(&painter, g.ch, c, g.angle_rad, px, 1.0);
+                    super::country_labels::paint_glyph(&painter, g.ch, c, g.angle_rad, px, 1.0, theme::MAP_LABEL_INK);
                 }
             }
         }
