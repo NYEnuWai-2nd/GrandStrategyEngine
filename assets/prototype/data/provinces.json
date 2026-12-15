@@ -7,7 +7,7 @@
   "provinces": [
     {
       "id": 1,
-      "name": "北海道",
+      "name": "道央",
       "rgb": [
         230,
         64,
@@ -565,6 +565,28 @@
       ],
       "state_id": 8,
       "terrain": "island"
+    },
+    {
+      "id": 52,
+      "name": "道南",
+      "rgb": [
+        200,
+        72,
+        110
+      ],
+      "state_id": 1,
+      "terrain": "mountains"
+    },
+    {
+      "id": 53,
+      "name": "道東",
+      "rgb": [
+        236,
+        128,
+        72
+      ],
+      "state_id": 1,
+      "terrain": "plains"
     }
   ]
 }

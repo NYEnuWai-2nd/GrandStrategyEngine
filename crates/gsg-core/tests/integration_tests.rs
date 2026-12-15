@@ -1874,7 +1874,7 @@ fn prototype_every_land_province_reaches_every_other() {
         .filter(|p| p.kind == ProvinceKind::Land)
         .map(|p| p.id)
         .collect();
-    assert!(land.len() >= 51, "47 都道府県 + 分けた島: {}", land.len());
+    assert!(land.len() >= 53, "47 都道府県 + 分けた島 + 北海道の分割: {}", land.len());
     for &start in &land {
         let mut seen = vec![false; w.provinces.len()];
         seen[usize::from(start.0)] = true;
@@ -1898,4 +1898,28 @@ fn prototype_every_land_province_reaches_every_other() {
         assert!(!edges.is_empty(), "{name} に海峡が無い");
         assert!(edges.iter().all(|e| e.kind == EdgeKind::Strait), "{name} は海峡だけでつながる");
     }
+}
+
+/// 試作シナリオ: 北海道は 道南 (渡島半島)・道央・道東 の 3 県に分かれ、どれも 北海道 地方に属する。
+/// 道央 は両方と陸で接し、道南 と 道東 は接しない。青函海峡は 道南–青森県 で、道央 は本州と直接つながらない。
+#[test]
+fn prototype_hokkaido_is_split_into_three_provinces() {
+    let w = World::load_from_dir(prototype_dir()).unwrap();
+    let graph = w.adjacency();
+    let by_name = |name: &str| w.provinces.iter().find(|p| p.name == name).unwrap_or_else(|| panic!("{name} が無い")).id;
+    let (doo, donan, doto, aomori) = (by_name("道央"), by_name("道南"), by_name("道東"), by_name("青森県"));
+    assert_eq!(doo, ProvinceId(1), "道央 は旧 北海道 の id を引き継ぐ");
+    assert!(w.provinces.iter().all(|p| p.name != "北海道"));
+    let edge = |a: ProvinceId, b: ProvinceId| graph.neighbors(a).iter().find(|e| e.to == b).map(|e| e.kind);
+    assert_eq!(edge(doo, donan), Some(EdgeKind::Land));
+    assert_eq!(edge(doo, doto), Some(EdgeKind::Land));
+    assert_eq!(edge(donan, doto), None);
+    assert_eq!(edge(donan, aomori), Some(EdgeKind::Strait));
+    assert_eq!(edge(doo, aomori), None);
+    let state = w.provinces[usize::from(doo.0)].state_id;
+    for p in [donan, doto] {
+        assert_eq!(w.provinces[usize::from(p.0)].state_id, state, "同じ 北海道 地方");
+    }
+    assert_eq!(w.province_terrain(donan).map(|t| t.id.as_str()), Some("mountains"));
+    assert_eq!(w.province_terrain(doto).map(|t| t.id.as_str()), Some("plains"));
 }
