@@ -10,6 +10,7 @@
 //!   `once`・`cooldown_days`・`timeout_days`・`options` (選択肢。それぞれ `effects` と `ai_weight`)。
 //!   `trigger` を書かないイベントは効果の `fire_event` からだけ起きる。
 //! - `scripted_effects`: 名前を付けた効果の列 (`{"effect":"call","name":...}` で呼ぶ。循環はロード時にエラー)。
+//! - `on_actions` (M5a): 決まった出来事のたびに走る効果の列 (下の「`on_actions`」)。
 //! - `ai_conditions`: AI の条件つきの判断。`default` か AI 方針の名前ごとに、宣戦 (`declare_war`) と
 //!   編成 (`recruit`) を許す条件 (bool の式) を書く。偽の日は AI はその行動をしない。
 //!
@@ -24,10 +25,26 @@
 //!   うち ID の最も小さいところに部隊を置く。無ければ支配しているだけのところ、それも無ければ失敗。
 //! - `declare_war` / `make_peace` {`target`}: realm の式の相手と宣戦・講和する (検証は `SimCommand` と同じ)。
 //! - `fire_event` {`event`}: イベントを起こす (trigger・once・cooldown は見ない)。
+//! - `add_modifier` {`id`, `days` (省略時は無期限)} / `remove_modifier` {`id`} (M5a): 陣営に
+//!   `modifiers.json` の修正値を付ける・外す ([`crate::modifiers`])。付け直すと期限を更新する。
 //! - `if` {`limit`, `then`, `else`}・`call` {`name`}。
 //!
 //! 効果の 1 つが失敗しても (式の評価の失敗・範囲外・コマンドの検証で拒否)、それだけを飛ばして
-//! [`WorldEvent::ScriptEffectFailed`] を出し、残りの効果は続ける (決定論的)。
+//! [`WorldEvent::ScriptEffectFailed`] を出し、残りの効果は続ける (決定論的)。失敗と `on_actions` の
+//! 発火は診断 ([`crate::diagnostics`]) にも残る。
+//!
+//! # `on_actions` (M5a)
+//! 各項目は効果の列で、`realm` (と `this`) は次の陣営に束縛される。決着後は走らない。
+//! - `on_startup`: ロード時に、脱落していない最上位陣営ごとに ID 昇順 (`data_hash` の計算の後)。
+//! - `on_monthly`: 毎月 1 日の日次処理 (AI の後、イベントの前) に、同じ順で陣営ごと。
+//! - `on_war_declared`: 宣戦の両者に、正規化した順 (ID の小さい方 → 大きい方)。
+//! - `on_province_controller_changed`: 旧支配者 → 新支配者の順 (無主と同じ陣営は飛ばす)。`province` と
+//!   `this` に州を束縛する。旧・新は `province.controller == realm` で見分けられる。
+//! - `on_realm_eliminated`: 脱落した陣営。
+//!
+//! 発火は tick の処理の後・日次処理の後・コマンドの適用の後に、出たイベントの順に幅優先で行う
+//! (AI のコマンドは日次処理の後にまとめて)。効果が出したイベントによる連鎖は
+//! `MAX_ON_ACTION_DEPTH` (8) 世代までで、超えた分は効果の失敗として残す。
 //!
 //! # 日次の順序 (`run_daily` の最後、AI の後。決着後は何もしない)
 //! 1. 発火: 脱落していない最上位陣営を ID 昇順、イベントを宣言順に見て、保留中でなく、once・cooldown を
@@ -68,6 +85,8 @@ pub const MAX_OPTIONS: usize = 16;
 pub const MAX_SPAWN_COUNT: u32 = 64;
 /// 保留中のイベントの数の上限 (超えたら新しい発火を捨てる)。
 pub const MAX_PENDING: usize = 1024;
+/// M5a: `on_actions` が出したイベントに続けて `on_actions` を走らせる世代の上限。
+pub const MAX_ON_ACTION_DEPTH: usize = 8;
 
 // ---- ファイルの形 ----
 
@@ -84,6 +103,77 @@ pub struct EventsFile {
     /// `default` か AI 方針の名前 → 条件。
     #[serde(default)]
     pub ai_conditions: BTreeMap<String, AiConditionsDef>,
+    /// M5a: 決まった出来事で走る効果の列 (無ければ書かないので、既存の `data_hash` は変わらない)。
+    #[serde(default, skip_serializing_if = "OnActionsDef::is_empty")]
+    pub on_actions: OnActionsDef,
+}
+
+/// M5a: `events.json` の `on_actions` 節 (それぞれ効果の列。スコープはモジュール説明を参照)。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OnActionsDef {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_startup: Vec<EffectDef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_monthly: Vec<EffectDef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_war_declared: Vec<EffectDef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_province_controller_changed: Vec<EffectDef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_realm_eliminated: Vec<EffectDef>,
+}
+
+impl OnActionsDef {
+    pub fn is_empty(&self) -> bool {
+        OnAction::ALL.iter().all(|&a| self.get(a).is_empty())
+    }
+
+    pub fn get(&self, action: OnAction) -> &[EffectDef] {
+        match action {
+            OnAction::Startup => &self.on_startup,
+            OnAction::Monthly => &self.on_monthly,
+            OnAction::WarDeclared => &self.on_war_declared,
+            OnAction::ProvinceControllerChanged => &self.on_province_controller_changed,
+            OnAction::RealmEliminated => &self.on_realm_eliminated,
+        }
+    }
+}
+
+/// M5a: `on_actions` の種類。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OnAction {
+    Startup,
+    Monthly,
+    WarDeclared,
+    ProvinceControllerChanged,
+    RealmEliminated,
+}
+
+impl OnAction {
+    pub const ALL: [OnAction; 5] = [
+        OnAction::Startup,
+        OnAction::Monthly,
+        OnAction::WarDeclared,
+        OnAction::ProvinceControllerChanged,
+        OnAction::RealmEliminated,
+    ];
+
+    /// JSON での名前 (`on_startup` など)。
+    pub const fn name(self) -> &'static str {
+        match self {
+            OnAction::Startup => "on_startup",
+            OnAction::Monthly => "on_monthly",
+            OnAction::WarDeclared => "on_war_declared",
+            OnAction::ProvinceControllerChanged => "on_province_controller_changed",
+            OnAction::RealmEliminated => "on_realm_eliminated",
+        }
+    }
+
+    /// 州 (`province`・`this`) も束縛するか。
+    pub const fn binds_province(self) -> bool {
+        matches!(self, OnAction::ProvinceControllerChanged)
+    }
 }
 
 /// 費用 (数なら既定の資源、表なら資源の id ごと)。
@@ -214,6 +304,16 @@ pub enum EffectDef {
     Call {
         name: String,
     },
+    /// M5a: 修正値を陣営 (`realm`) に付ける (`days` を省略すると無期限)。
+    AddModifier {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        days: Option<u32>,
+    },
+    /// M5a: 修正値を陣営 (`realm`) から外す (付いていなければ何もしない)。
+    RemoveModifier {
+        id: String,
+    },
 }
 
 // ---- 検証済みの形 ----
@@ -252,6 +352,13 @@ pub(crate) enum Effect {
     },
     Call {
         effect: u16,
+    },
+    AddModifier {
+        modifier: u16,
+        days: Option<u32>,
+    },
+    RemoveModifier {
+        modifier: u16,
     },
 }
 
@@ -317,11 +424,25 @@ pub struct Scripted {
     pub decisions: Vec<Decision>,
     pub events: Vec<ScriptedEvent>,
     pub(crate) ai_conditions: BTreeMap<String, AiConditions>,
+    /// M5a: `on_actions` (添字は [`OnAction`] の順)。
+    pub(crate) on_actions: [Vec<Effect>; 5],
 }
 
 impl Scripted {
     pub fn is_present(&self) -> bool {
         self.present
+    }
+
+    /// M5a: `on_actions` の効果の列があるか。
+    pub fn has_on_action(&self, action: OnAction) -> bool {
+        !self.on_actions[action as usize].is_empty()
+    }
+
+    /// 戦争・支配・脱落の出来事で走る `on_actions` が 1 つでもあるか (無ければイベント列を見ない)。
+    fn has_event_on_actions(&self) -> bool {
+        self.has_on_action(OnAction::WarDeclared)
+            || self.has_on_action(OnAction::ProvinceControllerChanged)
+            || self.has_on_action(OnAction::RealmEliminated)
     }
 
     pub fn decision_index(&self, id: &str) -> Option<usize> {
@@ -370,6 +491,8 @@ pub struct AiChoiceCandidate {
 
 struct Ctx<'a> {
     world: &'a World,
+    /// M5a: 州も束縛して式を型付けするか (`on_province_controller_changed`)。
+    province: bool,
     profiles: BTreeSet<String>,
     effect_names: BTreeMap<String, u16>,
     event_ids: BTreeMap<String, u16>,
@@ -384,7 +507,19 @@ impl Ctx<'_> {
             script: &world.script,
             tag: &tag,
         };
-        match c.compile_for_scope(src, ScopeKind::Realm) {
+        let compiled = if self.province {
+            c.compile_with(
+                src,
+                Bindings {
+                    realm: Some(RealmId(0)),
+                    province: Some(crate::types::ProvinceId(0)),
+                    ..Bindings::default()
+                },
+            )
+        } else {
+            c.compile_for_scope(src, ScopeKind::Realm)
+        };
+        match compiled {
             Ok(e) if e.ty() == want => Some(e),
             Ok(e) => {
                 self.errors.push(format!(
@@ -559,7 +694,37 @@ impl Ctx<'_> {
                     None
                 }
             },
+            EffectDef::AddModifier { id, days } => {
+                let modifier = self.modifier(at, id)?;
+                if let Some(d) = days {
+                    if *d == 0 || *d > crate::modifiers::MAX_MODIFIER_DAYS {
+                        self.errors.push(format!(
+                            "{at}: days は 1 以上 {} 以下です ({d})",
+                            crate::modifiers::MAX_MODIFIER_DAYS
+                        ));
+                        return None;
+                    }
+                }
+                Some(Effect::AddModifier {
+                    modifier,
+                    days: *days,
+                })
+            }
+            EffectDef::RemoveModifier { id } => {
+                let modifier = self.modifier(at, id)?;
+                Some(Effect::RemoveModifier { modifier })
+            }
         }
+    }
+
+    fn modifier(&mut self, at: &str, id: &str) -> Option<u16> {
+        let found = self.world.modifiers.index(id);
+        if found.is_none() {
+            self.errors.push(format!(
+                "{at}: 修正値 `{id}` は modifiers.json にありません"
+            ));
+        }
+        found
     }
 }
 
@@ -651,6 +816,7 @@ pub(crate) fn compile(world: &World, file: &EventsFile) -> Result<Scripted, Vec<
     profiles.insert("default".to_string());
     let mut ctx = Ctx {
         world,
+        province: false,
         profiles,
         effect_names: file
             .scripted_effects
@@ -811,6 +977,16 @@ pub(crate) fn compile(world: &World, file: &EventsFile) -> Result<Scripted, Vec<
             },
         );
     }
+    let mut on_actions: [Vec<Effect>; 5] = Default::default();
+    for action in OnAction::ALL {
+        ctx.province = action.binds_province();
+        on_actions[action as usize] = ctx.effects(
+            &format!("on_actions.{}", action.name()),
+            file.on_actions.get(action),
+            0,
+        );
+        ctx.province = false;
+    }
     if !ctx.errors.is_empty() {
         return Err(ctx.errors);
     }
@@ -822,6 +998,7 @@ pub(crate) fn compile(world: &World, file: &EventsFile) -> Result<Scripted, Vec<
         decisions,
         events,
         ai_conditions,
+        on_actions,
     })
 }
 
@@ -856,7 +1033,11 @@ impl World {
     }
 
     fn eval_bool(&self, realm: RealmId, expr: &Expr) -> Result<bool, String> {
-        match crate::script::evaluate(self, expr, Bindings::realm(realm)) {
+        self.eval_bool_in(Bindings::realm(realm), expr)
+    }
+
+    fn eval_bool_in(&self, scope: Bindings, expr: &Expr) -> Result<bool, String> {
+        match crate::script::evaluate(self, expr, scope) {
             Ok(Value::Bool(b)) => Ok(b),
             Ok(v) => Err(format!("bool 以外の値 {}", self.format_value(v))),
             Err(e) => Err(e.to_string()),
@@ -864,7 +1045,11 @@ impl World {
     }
 
     fn eval_fixed(&self, realm: RealmId, expr: &Expr) -> Result<Fixed, String> {
-        match crate::script::evaluate(self, expr, Bindings::realm(realm)) {
+        self.eval_fixed_in(Bindings::realm(realm), expr)
+    }
+
+    fn eval_fixed_in(&self, scope: Bindings, expr: &Expr) -> Result<Fixed, String> {
+        match crate::script::evaluate(self, expr, scope) {
             Ok(Value::Fixed(v)) => Ok(v),
             Ok(v) => Err(format!("fixed 以外の値 {}", self.format_value(v))),
             Err(e) => Err(e.to_string()),
@@ -1061,13 +1246,33 @@ impl World {
         );
     }
 
+    /// 効果・trigger の失敗: `ScriptEffectFailed` を出し、診断にも残す (M5a)。
+    fn effect_failed(
+        &mut self,
+        realm: RealmId,
+        source: String,
+        reason: String,
+        events: &mut Vec<WorldEvent>,
+    ) {
+        self.record_diagnostic(
+            crate::diagnostics::DiagnosticKind::EffectFailed,
+            realm,
+            None,
+            &source,
+            Some(&reason),
+        );
+        events.push(WorldEvent::ScriptEffectFailed {
+            realm,
+            source,
+            reason,
+        });
+    }
+
     fn fire_event(&mut self, realm: RealmId, event: u16, events: &mut Vec<WorldEvent>) {
         if self.pending_events.len() >= MAX_PENDING {
-            events.push(WorldEvent::ScriptEffectFailed {
-                realm,
-                source: format!("event {}", self.scripted.events[usize::from(event)].id),
-                reason: format!("保留中のイベントが上限 ({MAX_PENDING}) に達したので捨てました"),
-            });
+            let source = format!("event {}", self.scripted.events[usize::from(event)].id);
+            let reason = format!("保留中のイベントが上限 ({MAX_PENDING}) に達したので捨てました");
+            self.effect_failed(realm, source, reason, events);
             return;
         }
         let id = self.next_pending_event;
@@ -1095,28 +1300,38 @@ impl World {
         depth: u32,
         events: &mut Vec<WorldEvent>,
     ) {
+        self.run_effects_in(Bindings::realm(realm), effects, source, depth, events);
+    }
+
+    /// 効果の列を `scope` (`realm` は必ず束縛。`on_province_controller_changed` は `province` も) で実行する。
+    fn run_effects_in(
+        &mut self,
+        scope: Bindings,
+        effects: &[Effect],
+        source: &str,
+        depth: u32,
+        events: &mut Vec<WorldEvent>,
+    ) {
+        let realm = scope.realm.unwrap_or(RealmId(0));
         for e in effects {
-            if let Err(reason) = self.run_effect(realm, e, source, depth, events) {
-                events.push(WorldEvent::ScriptEffectFailed {
-                    realm,
-                    source: source.to_string(),
-                    reason,
-                });
+            if let Err(reason) = self.run_effect(scope, e, source, depth, events) {
+                self.effect_failed(realm, source.to_string(), reason, events);
             }
         }
     }
 
     fn run_effect(
         &mut self,
-        realm: RealmId,
+        scope: Bindings,
         effect: &Effect,
         source: &str,
         depth: u32,
         events: &mut Vec<WorldEvent>,
     ) -> Result<(), String> {
+        let realm = scope.realm.unwrap_or(RealmId(0));
         match effect {
             Effect::AddResource { resource, amount } => {
-                let amount = self.eval_fixed(realm, amount)?;
+                let amount = self.eval_fixed_in(scope, amount)?;
                 let have = self.stockpile_of(realm, *resource);
                 let mut next = (have + amount).max(Fixed::ZERO);
                 if let Some(max) = self.catalog.resource(*resource).and_then(|r| r.max) {
@@ -1126,8 +1341,7 @@ impl World {
                 Ok(())
             }
             Effect::SetVariable { var, global, value } => {
-                let v = crate::script::evaluate(self, value, Bindings::realm(realm))
-                    .map_err(|e| e.to_string())?;
+                let v = crate::script::evaluate(self, value, scope).map_err(|e| e.to_string())?;
                 let decl = &self.script.variables()[*var as usize];
                 crate::script::check_range(decl, v)?;
                 let key = if *global {
@@ -1143,7 +1357,7 @@ impl World {
                 Ok(())
             }
             Effect::ReinforceUnits { amount } => {
-                let amount = self.eval_fixed(realm, amount)?;
+                let amount = self.eval_fixed_in(scope, amount)?;
                 if amount <= Fixed::ZERO {
                     return Ok(());
                 }
@@ -1194,13 +1408,13 @@ impl World {
                 Ok(())
             }
             Effect::DeclareWar { target } => {
-                let t = self.eval_realm(realm, target)?;
+                let t = self.eval_realm(scope, target)?;
                 let (_, ev) = self.cmd_declare_war(realm, t).map_err(|e| e.to_string())?;
                 events.extend(ev);
                 Ok(())
             }
             Effect::MakePeace { target } => {
-                let t = self.eval_realm(realm, target)?;
+                let t = self.eval_realm(scope, target)?;
                 let (_, ev) = self.cmd_make_peace(realm, t).map_err(|e| e.to_string())?;
                 events.extend(ev);
                 Ok(())
@@ -1214,7 +1428,7 @@ impl World {
                 then,
                 otherwise,
             } => {
-                let branch = if self.eval_bool(realm, limit)? {
+                let branch = if self.eval_bool_in(scope, limit)? {
                     then
                 } else {
                     otherwise
@@ -1222,7 +1436,7 @@ impl World {
                 if depth >= MAX_EFFECT_DEPTH {
                     return Err("効果の入れ子が深すぎます".into());
                 }
-                self.run_effects(realm, branch, source, depth + 1, events);
+                self.run_effects_in(scope, branch, source, depth + 1, events);
                 Ok(())
             }
             Effect::Call { effect } => {
@@ -1232,14 +1446,150 @@ impl World {
                 let data = Arc::clone(&self.scripted);
                 let (name, body) = &data.effects[usize::from(*effect)];
                 let source = format!("{source} > {name}");
-                self.run_effects(realm, body, &source, depth + 1, events);
+                self.run_effects_in(scope, body, &source, depth + 1, events);
+                Ok(())
+            }
+            Effect::AddModifier { modifier, days } => {
+                self.add_modifier(realm, *modifier, *days, source, events)
+            }
+            Effect::RemoveModifier { modifier } => {
+                self.remove_modifier(realm, *modifier, events);
                 Ok(())
             }
         }
     }
 
-    fn eval_realm(&self, realm: RealmId, expr: &Expr) -> Result<RealmId, String> {
-        match crate::script::evaluate(self, expr, Bindings::realm(realm)) {
+    // ---- M5a: on_actions ----
+
+    /// `on_actions` の効果の列を `realm` (と州) について実行する (決着後は何もしない)。
+    fn run_on_action(
+        &mut self,
+        action: OnAction,
+        realm: RealmId,
+        province: Option<crate::types::ProvinceId>,
+        events: &mut Vec<WorldEvent>,
+    ) {
+        if realm.0 == 0 || self.match_outcome.is_some() {
+            return;
+        }
+        let data = Arc::clone(&self.scripted);
+        let effects = &data.on_actions[action as usize];
+        if effects.is_empty() {
+            return;
+        }
+        self.record_diagnostic(
+            crate::diagnostics::DiagnosticKind::OnAction,
+            realm,
+            province,
+            action.name(),
+            None,
+        );
+        let scope = Bindings {
+            realm: Some(realm),
+            province,
+            ..Bindings::default()
+        };
+        self.run_effects_in(scope, effects, action.name(), 0, events);
+    }
+
+    /// `on_startup` / `on_monthly` の対象: 脱落していない最上位陣営 (ID 昇順)。
+    fn on_action_realms(&self) -> Vec<RealmId> {
+        self.realms
+            .iter()
+            .filter(|r| r.id.0 != 0 && r.parent.is_none() && !self.eliminated_realms.contains(&r.id))
+            .map(|r| r.id)
+            .collect()
+    }
+
+    /// ロードの最後: `on_startup` を陣営ごとに実行する (出たイベントにも `on_actions` を走らせる。
+    /// イベント列は捨てるが、失敗は診断に残る)。
+    pub(crate) fn run_startup_on_actions(&mut self) {
+        if !self.scripted.has_on_action(OnAction::Startup) {
+            return;
+        }
+        let mut events = Vec::new();
+        for realm in self.on_action_realms() {
+            self.run_on_action(OnAction::Startup, realm, None, &mut events);
+        }
+        self.dispatch_on_actions(&mut events, 0);
+    }
+
+    /// 日次処理: 月初 (暦の日が 1) なら `on_monthly` を陣営ごとに実行する。
+    pub(crate) fn run_monthly_on_actions(&mut self, events: &mut Vec<WorldEvent>) {
+        if !self.scripted.has_on_action(OnAction::Monthly) {
+            return;
+        }
+        let (_, _, day) = self.clock.ymd_at_day(self.clock.day_index());
+        if day != 1 {
+            return;
+        }
+        for realm in self.on_action_realms() {
+            self.run_on_action(OnAction::Monthly, realm, None, events);
+        }
+    }
+
+    /// `events[start..]` の戦争・支配・脱落の出来事に `on_actions` を走らせる。効果が出したイベントにも
+    /// 世代ごとに走らせ、[`MAX_ON_ACTION_DEPTH`] 世代を超えたら打ち切って診断に残す。
+    ///
+    /// - `WarDeclared { a, b }`: `on_war_declared` を `a` → `b` (最上位陣営、ID 昇順) で 1 回ずつ。
+    /// - `ProvinceControllerChanged`: `on_province_controller_changed` を旧支配者 → 新支配者 (無所属は除く)
+    ///   で 1 回ずつ。どちらも州を `province` (と `this`) に束縛する。どちらの立場かは
+    ///   `province.controller == realm` (新支配者) で見分ける。
+    /// - `RealmEliminated { realm }`: `on_realm_eliminated` をその陣営で。
+    pub(crate) fn dispatch_on_actions(&mut self, events: &mut Vec<WorldEvent>, start: usize) {
+        if !self.scripted.has_event_on_actions() {
+            return;
+        }
+        let mut start = start;
+        for depth in 0..=MAX_ON_ACTION_DEPTH {
+            let end = events.len();
+            if start >= end {
+                return;
+            }
+            if depth == MAX_ON_ACTION_DEPTH {
+                let realm = (start..end)
+                    .find_map(|i| match &events[i] {
+                        WorldEvent::ModifierAdded { realm, .. } => Some(*realm),
+                        _ => None,
+                    })
+                    .unwrap_or(RealmId(0));
+                self.effect_failed(
+                    realm,
+                    "on_actions".to_string(),
+                    format!("on_actions の連鎖が {MAX_ON_ACTION_DEPTH} 段を超えたので打ち切りました"),
+                    events,
+                );
+                return;
+            }
+            for i in start..end {
+                match events[i] {
+                    WorldEvent::WarDeclared { a, b } => {
+                        self.run_on_action(OnAction::WarDeclared, a, None, events);
+                        self.run_on_action(OnAction::WarDeclared, b, None, events);
+                    }
+                    WorldEvent::ProvinceControllerChanged {
+                        province,
+                        old_controller,
+                        new_controller,
+                    } => {
+                        let action = OnAction::ProvinceControllerChanged;
+                        self.run_on_action(action, old_controller, Some(province), events);
+                        if new_controller != old_controller {
+                            self.run_on_action(action, new_controller, Some(province), events);
+                        }
+                    }
+                    WorldEvent::RealmEliminated { realm } => {
+                        self.run_on_action(OnAction::RealmEliminated, realm, None, events);
+                    }
+                    _ => {}
+                }
+            }
+            start = end;
+        }
+    }
+
+    fn eval_realm(&self, scope: Bindings, expr: &Expr) -> Result<RealmId, String> {
+        match crate::script::evaluate(self, expr, scope) {
             Ok(Value::Realm(r)) if r.0 != 0 => Ok(r),
             Ok(Value::Realm(_)) => Err("相手が none です".into()),
             Ok(v) => Err(format!("realm 以外の値 {}", self.format_value(v))),
@@ -1283,11 +1633,7 @@ impl World {
                     Ok(true) => {}
                     Ok(false) => continue,
                     Err(reason) => {
-                        events.push(WorldEvent::ScriptEffectFailed {
-                            realm,
-                            source: format!("event {} trigger", ev.id),
-                            reason,
-                        });
+                        self.effect_failed(realm, format!("event {} trigger", ev.id), reason, events);
                         continue;
                     }
                 }

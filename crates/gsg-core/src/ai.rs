@@ -300,7 +300,7 @@ impl AiDay {
 /// ([`crate::catalog::effective_bonus`])。種類が 1 つなら `rules.defender_bonus` そのもの。
 fn side_bonus(day: &AiDay, world: &World, attacker: RealmId, defenders: &[RealmId]) -> Fixed {
     let base = world.scenario.rules.defender_bonus();
-    if world.catalog.uniform_types() {
+    if world.combat_uniform() {
         return base;
     }
     let mine: Vec<UnitId> = day.side_units(world, attacker).map(|u| u.id).collect();
@@ -313,7 +313,7 @@ fn side_bonus(day: &AiDay, world: &World, attacker: RealmId, defenders: &[RealmI
         world.mean_multiplier(&theirs, true),
         world.mean_multiplier(&mine, false),
     )
-    .unwrap_or(base)
+    .unwrap_or(Fixed::MAX)
 }
 
 /// M4d: 編成する部隊の種類を選ぶ。
@@ -340,10 +340,9 @@ fn choose_recruit_type(world: &World, realm: RealmId, profile: &AiProfile) -> Op
         lhs.cmp(&rhs).then(a.cmp(&b))
     });
     for i in order {
-        let t = &types[i];
         let mut main_short = false;
         let mut extra_short = false;
-        for (ri, &c) in t.recruit_cost.iter().enumerate() {
+        for (ri, &c) in world.recruit_costs(realm, UnitTypeId(i as u16)).iter().enumerate() {
             let need = if ri == 0 { c + profile.reserve_stockpile } else { c };
             if world.stockpile_of(realm, crate::catalog::ResourceId(ri as u16)) < need {
                 if ri == 0 {
@@ -671,7 +670,7 @@ pub(crate) fn decide_with(
         enemies,
         battles,
         profile: &profile,
-        own_units: if world.catalog.uniform_types() {
+        own_units: if world.combat_uniform() {
             Vec::new()
         } else {
             day.side_units(world, realm).map(|u| u.id).collect()
@@ -681,7 +680,7 @@ pub(crate) fn decide_with(
     let recruit_type = choose_recruit_type(world, realm, &profile);
     let mut recruit_trace = trace.is_some().then(|| AiRecruitTrace {
         stockpile: world.stockpile(realm),
-        threshold: world.catalog.unit_type(recruit_type.unwrap_or_default()).recruit_cost[0]
+        threshold: world.recruit_costs(realm, recruit_type.unwrap_or_default())[0]
             + profile.reserve_stockpile,
         goal: None,
         site: None,
@@ -917,8 +916,7 @@ fn plan_units(
 ) {
     let (day, world, side) = (ctx.day, ctx.world, ctx.realm);
     // 再判断するユニットと、それ以外の自陣営のユニットが押さえている (向かっている) 兵力。
-    let rules = &world.scenario.rules;
-    let resting = rules.recovery_per_day() > Fixed::ZERO;
+    let resting = world.reinforce_rate(side) > Fixed::ZERO;
     let rest_below = |u: &Unit| {
         if resting {
             world.catalog.unit_type(u.unit_type).max_strength.div_int(2)
@@ -1028,7 +1026,7 @@ fn assign_targets(
     let bonus_at: BTreeMap<ProvinceId, Fixed> = attack_candidates
         .iter()
         .map(|&a| {
-            let defenders: Vec<UnitId> = if world.catalog.uniform_types() {
+            let defenders: Vec<UnitId> = if world.combat_uniform() {
                 Vec::new()
             } else {
                 world
@@ -1297,7 +1295,7 @@ impl World {
             }),
             _ => None,
         };
-        match self.apply_command(cmd) {
+        match self.apply_command_without_on_actions(cmd) {
             Ok(result) => {
                 events.extend(result.events);
                 if let Some((unit, order)) = order {

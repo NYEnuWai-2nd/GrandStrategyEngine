@@ -20,6 +20,8 @@
 //! - [`ai_profile`]: 陣営ごとの AI の調整値 (M4b-1。`scenario.json` の `ai_profiles`)
 //! - [`loc`]: 文言の表 `loc/ja.json` (M4d。表示専用でハッシュに入らない)
 //! - [`catalog`][]: 部隊の種類・地形・資源の定義 (M4d。`unit_types.json` / `terrains.json` / `resources.json`)
+//! - [`modifiers`][]: 修正値レイヤー・州タグ・内訳 (M5a。`data/modifiers.json`)
+//! - [`diagnostics`][]: スクリプトの構造化診断 (M5a。I/O は CLI・MCP 側)
 
 pub mod adjacency;
 pub mod ai;
@@ -30,10 +32,12 @@ mod combat;
 pub mod command;
 pub mod console_parser;
 mod data_hash;
+pub mod diagnostics;
 mod economy;
 pub mod fixed;
 pub mod loc;
 pub mod loader;
+pub mod modifiers;
 pub mod pathfind;
 pub mod replay;
 pub mod rng;
@@ -66,6 +70,11 @@ pub use console_parser::{
 pub use fixed::{Fixed, FixedError};
 pub use loader::{load_from_dir, load_from_dir_with_warnings, SCENARIO_FILE};
 pub use data_hash::STATE_HASH_VERSION;
+pub use diagnostics::{DiagnosticKind, ScriptDiagnostic};
+pub use modifiers::{
+    compose as compose_modifier, ActiveModifier, Modifier, ModifierBreakdown, ModifierContribution,
+    ModifierKind, ModifierSource, ModifierTarget, Modifiers, MODIFIERS_FILE,
+};
 pub use pathfind::{PathResult, Pathfinder};
 pub use replay::{
     format_hash, parse_hash, ReplayEntry, ReplayError, ReplayLog, ReplayOutcome, ReplayRecorder,
@@ -74,7 +83,8 @@ pub use replay::{
 pub use rng::SimRng;
 pub use save::{
     SaveError, SavedAiOrder, SavedBattle, SavedMovement, SavedProvince, SavedRealm, SavedState,
-    SavedUnit, SavedValue, SavedVariable, WorldSave, SAVE_FORMAT_VERSION,
+    SavedModifier, SavedUnit, SavedValue, SavedVariable, WorldSave, OLDEST_SUPPORTED_SAVE_FORMAT_VERSION,
+    SAVE_FORMAT_VERSION,
 };
 pub use scenario::{
     Labels, Rules, Scenario, DEFAULT_AI_ATTACK_RATIO, DEFAULT_AI_WAR_STRENGTH_RATIO,
@@ -83,8 +93,8 @@ pub use scenario::{
     DEFAULT_RETREAT_THRESHOLD, DEFAULT_UNIT_MAX_STRENGTH, DEFAULT_UNIT_SPEED,
 };
 pub use scripted::{
-    AiChoiceCandidate, AiChoiceTrace, Decision, EventsFile, PendingEvent, Scripted, ScriptedEvent,
-    EVENTS_FILE,
+    AiChoiceCandidate, AiChoiceTrace, Decision, EventsFile, OnAction, OnActionsDef, PendingEvent,
+    Scripted, ScriptedEvent, EVENTS_FILE,
 };
 pub use types::{
     format_rgb_hex, Battle, BattleId, BattleSide, CommandError, LoadError, MapMode, MatchEndReason,

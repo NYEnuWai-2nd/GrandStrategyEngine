@@ -427,6 +427,22 @@ pub(crate) fn compute(world: &World) -> u64 {
             }
         }
     }
+    // M5a: 州タグと `modifiers.json` も、あるときだけ書く (使わないアセットのハッシュを変えない)。
+    if world.province_tags.iter().any(|t| !t.is_empty()) {
+        h.string("provinces.tags");
+        h.u64(world.province_tags.len() as u64);
+        for tags in &world.province_tags {
+            h.u64(tags.len() as u64);
+            for &t in tags {
+                h.string(&world.tag_names[usize::from(t)]);
+            }
+        }
+    }
+    if world.modifiers.present {
+        h.string("modifiers");
+        h.u64(world.modifiers.canonical.len() as u64);
+        h.write(&world.modifiers.canonical);
+    }
 
     h.0
 }
@@ -449,6 +465,10 @@ pub(crate) fn compute(world: &World) -> u64 {
 /// M4d (版は 7 のまま): 部隊の種類が 2 つ以上あるときだけ `unit_types` (件数、ID 昇順に id・種類の添字)、
 /// 資源が 2 種類以上あるときだけ `resources` (Realm ごとに既定以外の資源の raw `i64`) を、それぞれ
 /// 見出しの文字列つきで追記する。どちらも無いシナリオのハッシュは M4b-1 と同じ。
+///
+/// M5a (版は 7 のまま): `modifiers.json` があるときだけ、見出し `modifiers` に続けて動的な修正値
+/// (件数、`(陣営, 修正値の番号)` 昇順に陣営・番号・期限の日 (有無と値)・出典の文字列) を追記する。
+/// 修正値を使わないシナリオのハッシュは M4 と同じ。
 pub const STATE_HASH_VERSION: u32 = 7;
 
 fn opt_id(h: &mut Fnv1a, id: Option<u16>) {
@@ -612,6 +632,14 @@ pub(crate) fn compute_state(world: &World) -> u64 {
         h.string("scripted");
         let mut buf = Vec::new();
         world.scripted_hash_bytes(&mut buf);
+        h.u64(buf.len() as u64);
+        h.write(&buf);
+    }
+    // M5a: 動的な修正値 (`modifiers.json` があるときだけ)。
+    if world.modifiers.present {
+        h.string("modifiers");
+        let mut buf = Vec::new();
+        world.modifiers_hash_bytes(&mut buf);
         h.u64(buf.len() as u64);
         h.write(&buf);
     }

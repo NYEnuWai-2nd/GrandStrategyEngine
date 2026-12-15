@@ -413,6 +413,19 @@ pub enum WorldEvent {
         realm: RealmId,
         decision: String,
     },
+    /// M5a: 修正値が陣営に付いた (`until_day` はこの日の日次処理で外れる。`None` = 無期限)。
+    /// 同じ修正値が既に付いていたときは期限と出典を上書きして、このイベントを出す。
+    ModifierAdded {
+        realm: RealmId,
+        modifier: String,
+        until_day: Option<u64>,
+    },
+    /// M5a: 修正値が陣営から外れた (`expired` = 期限切れ。`false` は `remove_modifier`)。
+    ModifierRemoved {
+        realm: RealmId,
+        modifier: String,
+        expired: bool,
+    },
     /// M4b-2: 効果・trigger の 1 つが失敗したので飛ばした (`source` は決定・イベントの id)。
     ScriptEffectFailed {
         realm: RealmId,

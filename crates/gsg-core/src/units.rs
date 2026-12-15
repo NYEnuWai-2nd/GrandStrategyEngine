@@ -53,7 +53,7 @@ impl World {
     pub fn unit_eta_ticks(&self, id: UnitId) -> Option<u64> {
         let unit = self.unit(id)?;
         let mv = unit.movement.as_ref()?;
-        let speed = self.catalog.unit_type(unit.unit_type).speed.raw();
+        let speed = self.unit_speed_value(unit).raw();
         if speed <= 0 {
             return None;
         }
@@ -95,7 +95,7 @@ impl World {
             if !self.battles.is_empty() && self.attacking_battle(id).is_some() {
                 continue;
             }
-            let speed = self.catalog.unit_type(self.units[i].unit_type).speed;
+            let speed = self.unit_speed_value(&self.units[i]);
             let unit = &mut self.units[i];
             let Some(mv) = unit.movement.as_mut() else {
                 continue;

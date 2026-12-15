@@ -62,6 +62,8 @@ pub struct RunArgs {
     pub player: Option<String>,
     /// `--dump-ai <file>` (M4b-1): AI の日ごとの判断を JSON Lines で書き出す。
     pub dump_ai: Option<PathBuf>,
+    /// `--diagnostics <file>` (M5a): スクリプトの診断 (`on_actions` の発火・効果の失敗) を JSON Lines で書き出す。
+    pub diagnostics: Option<PathBuf>,
     /// `--eval "[@TAG:] <式>"` (M4b-1): 終了時に式を評価して `end.evals` に出す (複数可)。
     pub evals: Vec<String>,
 }
@@ -93,6 +95,8 @@ pub struct ObserveArgs {
     pub max_win_share: Option<u64>,
     pub max_undecided: Option<u64>,
     pub max_errors: Option<u64>,
+    /// M5a: `--diagnostics <file>`。各局のスクリプトの診断を `seed` 付きの JSON Lines で書き出す。
+    pub diagnostics: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,12 +114,14 @@ pub fn usage_text(target: HelpTarget) -> &'static str {
              \x20             [--checksum-every <K>] [--replay-out <file>] [--strict] [--json]\n\
              \x20             [--dump-units] [--dump-battles] [--dump-realms]\n\
              \x20             [--load <file>] [--save-out <file>]\n\
-             \x20             [--ai-all | --player <TAG>] [--dump-ai <file>] [--eval <式>]...\n\
+             \x20             [--ai-all | --player <TAG>] [--dump-ai <file>] [--diagnostics <file>]\n\
+             \x20             [--eval <式>]...\n\
              \x20 gsg-cli replay [--assets <dir>] --replay <file> [--json]\n\
              \x20 gsg-cli validate [--assets <dir>] [--json]\n\
              \x20 gsg-cli observe [--assets <dir>] --seeds <a>..<b> [--days <n> | --years <n>]\n\
              \x20                [--jobs <n>] [--timeline <日>] [--max-win-share <‰>]\n\
-             \x20                [--max-undecided <‰>] [--max-errors <n>] [--json] [--timing]"
+             \x20                [--max-undecided <‰>] [--max-errors <n>] [--diagnostics <file>]\n\
+             \x20                [--json] [--timing]"
         }
         HelpTarget::Run => {
             "使い方 / Usage:\n\
@@ -124,7 +130,8 @@ pub fn usage_text(target: HelpTarget) -> &'static str {
              \x20             [--checksum-every <K>] [--replay-out <file>] [--strict] [--json]\n\
              \x20             [--dump-units] [--dump-battles] [--dump-realms]\n\
              \x20             [--load <file>] [--save-out <file>]\n\
-             \x20             [--ai-all | --player <TAG>] [--dump-ai <file>] [--eval <式>]...\n\n\
+             \x20             [--ai-all | --player <TAG>] [--dump-ai <file>] [--diagnostics <file>]\n\
+             \x20             [--eval <式>]...\n\n\
              オプション:\n\
              \x20 --assets <dir>        アセットディレクトリ (既定: assets/ 自動探索)\n\
              \x20 --seed <u64>          PRNG シードを上書き (既定: scenario.json の seed)\n\
@@ -143,6 +150,7 @@ pub fn usage_text(target: HelpTarget) -> &'static str {
              \x20 --ai-all              開始 tick に全 Realm を AI 担当にする (SetRealmAi として記録)\n\
              \x20 --player <TAG>        開始 tick に TAG の陣営以外の Realm を AI 担当にする\n\
              \x20 --dump-ai <file>      AI の日ごとの判断 (宣戦の比較・編成・部隊運用) を JSON Lines で保存\n\
+             \x20 --diagnostics <file> スクリプトの診断 (on_actions の発火・効果の失敗) を JSON Lines で保存\n\
              \x20 --eval <式>           終了時に式を評価して出力 (`[@TAG:] <式>`。複数可。M4b-1 の変数と式)"
         }
         HelpTarget::Replay => {
@@ -157,7 +165,8 @@ pub fn usage_text(target: HelpTarget) -> &'static str {
             "使い方 / Usage:\n\
              \x20 gsg-cli observe [--assets <dir>] --seeds <a>..<b> [--days <n> | --years <n>]\n\
              \x20                [--jobs <n>] [--timeline <日>] [--max-win-share <‰>]\n\
-             \x20                [--max-undecided <‰>] [--max-errors <n>] [--json] [--timing]\n\n\
+             \x20                [--max-undecided <‰>] [--max-errors <n>] [--diagnostics <file>]\n\
+             \x20                [--json] [--timing]\n\n\
              複数シードで全陣営を AI 担当にして対局させ、勝者・終局理由・決着日数・陣営ごとの生存と\n\
              最大支配数・戦争の一覧を集計する (M4c-1)。各局は決着した日で止める。\n\
              M4c-2 で長期の観測 (`--years 100`)・並列実行・勢力の推移・バランスの基準を足した。\n\n\
@@ -171,6 +180,8 @@ pub fn usage_text(target: HelpTarget) -> &'static str {
              \x20 --max-win-share <‰>  1 陣営の勝ちの割合の上限 (千分率。超えたら終了コード 4)\n\
              \x20 --max-undecided <‰>  時間切れ・未決着の局の割合の上限 (千分率)\n\
              \x20 --max-errors <n>     効果の失敗と AI のコマンドの失敗の合計の上限\n\
+             \x20 --diagnostics <file> 各局のスクリプトの診断 (on_actions の発火・効果の失敗) を\n\
+             \x20                      seed 付きの JSON Lines で保存\n\
              \x20 --json            JSON 形式で出力 (同じシード群ならバイト単位で一致)\n\
              \x20 --timing          実行時間と ms/year を出す (決定論の対象外)"
         }
@@ -246,6 +257,7 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
     let mut ai_all = false;
     let mut player: Option<String> = None;
     let mut dump_ai: Option<PathBuf> = None;
+    let mut diagnostics: Option<PathBuf> = None;
     let mut evals: Vec<String> = Vec::new();
 
     let mut it = args.iter();
@@ -307,6 +319,11 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
                 return Err("オプション `--dump-ai` に空のパスは指定できません".to_string());
             }
             dump_ai = Some(PathBuf::from(val));
+        } else if let Some(val) = take_flag_value(s, "--diagnostics", &mut it)? {
+            if val.is_empty() {
+                return Err("オプション `--diagnostics` に空のパスは指定できません".to_string());
+            }
+            diagnostics = Some(PathBuf::from(val));
         } else if let Some(val) = take_flag_value(s, "--player", &mut it)? {
             if val.trim().is_empty() {
                 return Err("オプション `--player` に空のタグは指定できません".to_string());
@@ -344,6 +361,7 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
         ai_all,
         player,
         dump_ai,
+        diagnostics,
         evals,
     }))
 }
@@ -417,6 +435,7 @@ fn parse_observe_args(args: &[String]) -> Result<CliCommand, String> {
     let mut jobs = 1usize;
     let mut timeline: Option<u64> = None;
     let (mut max_win_share, mut max_undecided, mut max_errors) = (None, None, None);
+    let mut diagnostics: Option<PathBuf> = None;
 
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -447,6 +466,11 @@ fn parse_observe_args(args: &[String]) -> Result<CliCommand, String> {
             max_undecided = Some(parse_permille("--max-undecided", val)?);
         } else if let Some(val) = take_flag_value(s, "--max-errors", &mut it)? {
             max_errors = Some(parse_u64_opt("--max-errors", val)?);
+        } else if let Some(val) = take_flag_value(s, "--diagnostics", &mut it)? {
+            if val.is_empty() {
+                return Err("オプション `--diagnostics` に空のパスは指定できません".to_string());
+            }
+            diagnostics = Some(PathBuf::from(val));
         } else if s == "--json" {
             json = true;
         } else if s == "--timing" {
@@ -488,6 +512,7 @@ fn parse_observe_args(args: &[String]) -> Result<CliCommand, String> {
         max_win_share,
         max_undecided,
         max_errors,
+        diagnostics,
     }))
 }
 
@@ -704,6 +729,7 @@ mod tests {
                 ai_all: false,
                 player: None,
                 dump_ai: None,
+                diagnostics: None,
                 evals: Vec::new(),
             })
         );
@@ -935,6 +961,7 @@ mod observe_args_tests {
                 max_win_share: None,
                 max_undecided: None,
                 max_errors: None,
+                diagnostics: None,
             })
         );
         let c = parse_cli(&s(&[

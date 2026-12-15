@@ -226,9 +226,37 @@ impl World {
         out
     }
 
-    /// 収入 = `base_daily_income + province_daily_income × 支配数 + 支配している土地の production`
-    /// (陸地を 1 つも支配していなければ 0)。
+    /// M5a: 修正値 (`resource_income`) を合成する前の 1 日の収入 (内訳の基礎値)。
+    pub fn base_daily_income_of(&self, realm: RealmId, resource: ResourceId) -> Fixed {
+        if !self.resources_enabled() || realm.0 == 0 {
+            return Fixed::ZERO;
+        }
+        let count = self
+            .controlled_land_counts()
+            .get(usize::from(realm.0))
+            .copied()
+            .unwrap_or(0);
+        self.raw_income_for(realm, resource, count)
+    }
+
+    /// 収入 = `base_daily_income + province_daily_income × 支配数 + 支配している土地の production` に
+    /// M5a の `resource_income` を合成した値 (陸地を 1 つも支配していなければ 0)。
     fn income_for(&self, realm: RealmId, resource: ResourceId, count: u32) -> Fixed {
+        if count == 0 {
+            return Fixed::ZERO;
+        }
+        let raw = self.raw_income_for(realm, resource, count);
+        self.modified_value(
+            realm,
+            crate::modifiers::ModifierTarget::with_resource(
+                crate::modifiers::ModifierKind::ResourceIncome,
+                resource,
+            ),
+            raw,
+        )
+    }
+
+    fn raw_income_for(&self, realm: RealmId, resource: ResourceId, count: u32) -> Fixed {
         if count == 0 {
             return Fixed::ZERO;
         }
@@ -288,7 +316,7 @@ impl World {
         if self.battle_at(province).is_some() {
             return Err(CommandError::BattleInProgress(province));
         }
-        self.check_costs(owner, &self.catalog.unit_type(unit_type).recruit_cost)
+        self.check_costs(owner, &self.recruit_costs(owner, unit_type))
     }
 
     // ---- ロード ----
@@ -346,13 +374,16 @@ impl World {
 
     // ---- 日次処理 ----
 
-    /// 1 日ぶんの日次処理: 収入 → 補充 → 脱落 → 勝敗判定 → NPC AI (モジュール説明と [`crate::ai`] を参照)。
+    /// 1 日ぶんの日次処理: 修正値の期限切れ (M5a) → 収入 → 補充 → 脱落 → 勝敗判定 → NPC AI →
+    /// `on_monthly` (M5a、月初だけ) → イベント・ディシジョン (モジュール説明と [`crate::ai`] を参照)。
     pub(crate) fn run_daily(&mut self, events: &mut Vec<WorldEvent>) {
+        self.expire_modifiers(events);
         self.collect_income();
         self.recover_units(1);
         self.update_eliminations(events);
         self.check_victory(events);
         self.run_ai(events);
+        self.run_monthly_on_actions(events);
         self.run_scripted(events);
     }
 
@@ -369,7 +400,14 @@ impl World {
                     .province_production
                     .iter()
                     .any(|v| v.iter().any(|&(id, _)| id == resource));
-            if r.base_daily_income <= Fixed::ZERO && r.province_daily_income <= Fixed::ZERO && !produced {
+            let modified = self
+                .modifiers
+                .affects(crate::modifiers::ModifierKind::ResourceIncome);
+            if r.base_daily_income <= Fixed::ZERO
+                && r.province_daily_income <= Fixed::ZERO
+                && !produced
+                && !modified
+            {
                 continue;
             }
             let max = r.max;
@@ -481,7 +519,7 @@ impl World {
     ) -> Result<(String, Vec<WorldEvent>), CommandError> {
         let ty = self.resolve_unit_type(unit_type)?;
         self.check_recruit_of(owner, province, ty)?;
-        let costs = self.catalog.unit_type(ty).recruit_cost.clone();
+        let costs = self.recruit_costs(owner, ty);
         let cost = costs[0];
         let strength = self.catalog.unit_type(ty).recruit_initial_strength;
         let unit = self.push_unit_of(owner, province, Some(strength), ty)?;

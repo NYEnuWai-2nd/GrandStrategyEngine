@@ -294,3 +294,116 @@ fn load_error_exits_1_and_is_reported() {
         String::from_utf8_lossy(&human.stderr)
     );
 }
+
+// ---- M5a: 修正値・州タグ・on_actions の検証 ----
+
+/// 合成フィクスチャの Mainland (P2) に州タグ `capital` を付け、`data/modifiers.json` と
+/// `data/events.json` を足したもの。
+fn modifier_fixture(modifiers: &str, events: Option<&str>) -> TempDir {
+    let mut fixture = Fixture::one_of_each_warning();
+    fixture.provinces = r#"{"sea_rgb":[0,0,255],"provinces":[
+        {"id":1,"name":"Isolated","rgb":[1,1,1],"state_id":1},
+        {"id":2,"name":"Mainland","rgb":[2,2,2],"state_id":2,"tags":["capital"]},
+        {"id":3,"name":"Mainland2","rgb":[3,3,3],"state_id":2},
+        {"id":4,"name":"SeaTile","rgb":[4,4,4],"kind":"sea"},
+        {"id":5,"name":"Alps","rgb":[5,5,5],"kind":"impassable"},
+        {"id":6,"name":"OffMap","rgb":[6,6,6],"state_id":1}]}"#;
+    let dir = fixture.write();
+    fs::write(dir.path.join("data/modifiers.json"), modifiers).unwrap();
+    if let Some(e) = events {
+        fs::write(dir.path.join("data/events.json"), e).unwrap();
+    }
+    dir
+}
+
+const GOOD_MODIFIERS: &str = r#"{
+  "modifiers": [ { "id": "capital", "effects": [ { "target": "resource_income", "add": 3 } ] },
+                 { "id": "rally", "effects": [ { "target": "unit_attack", "mult": 0.1 } ] } ],
+  "province_tags": { "capital": ["capital"] } }"#;
+
+fn validate_errors(assets: &Path) -> String {
+    let (code, json) = validate_json(assets);
+    assert_eq!(code, Some(1), "{json}");
+    assert_eq!(json["ok"], false);
+    json["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e.as_str().unwrap().to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn validate_accepts_modifiers_tags_and_on_actions() {
+    let ev = r#"{ "on_actions": { "on_startup": [ { "effect": "add_modifier", "id": "rally", "days": 30 } ] } }"#;
+    let dir = modifier_fixture(GOOD_MODIFIERS, Some(ev));
+    let (code, json) = validate_json(&dir.path);
+    assert_eq!(code, Some(0), "{json}");
+    assert_eq!(json["ok"], true);
+}
+
+#[test]
+fn validate_reports_unknown_modifier_target() {
+    let bad = r#"{ "modifiers": [ { "id": "x", "effects": [ { "target": "unit_morale", "add": 1 } ] } ] }"#;
+    let e = validate_errors(&modifier_fixture(bad, None).path);
+    assert!(e.contains("modifiers.json") && e.contains("unit_morale"), "{e}");
+}
+
+#[test]
+fn validate_reports_unknown_modifier_ids() {
+    // province_tags から未知の修正値を参照。
+    let bad = r#"{ "modifiers": [], "province_tags": { "capital": ["nope"] } }"#;
+    let e = validate_errors(&modifier_fixture(bad, None).path);
+    assert!(e.contains("`nope`"), "{e}");
+    // events.json の add_modifier / remove_modifier から未知の修正値を参照。
+    let ev = r#"{ "on_actions": { "on_monthly": [ { "effect": "remove_modifier", "id": "ghost" } ] } }"#;
+    let e = validate_errors(&modifier_fixture(GOOD_MODIFIERS, Some(ev)).path);
+    assert!(e.contains("on_actions.on_monthly[0]") && e.contains("`ghost`"), "{e}");
+}
+
+#[test]
+fn validate_reports_unknown_tag_references() {
+    // province_tags のタグを持つ州が無い。
+    let bad = r#"{ "modifiers": [ { "id": "fort", "effects": [ { "target": "unit_defense", "mult": 0.2 } ] } ],
+        "province_tags": { "fortress": ["fort"] } }"#;
+    let e = validate_errors(&modifier_fixture(bad, None).path);
+    assert!(e.contains("`fortress`"), "{e}");
+    // 式から未知のタグを参照。
+    let ev = r#"{ "on_actions": { "on_province_controller_changed": [
+        { "effect": "if", "limit": "province.tag.fortress", "then": [] } ] } }"#;
+    let e = validate_errors(&modifier_fixture(GOOD_MODIFIERS, Some(ev)).path);
+    assert!(e.contains("tag.fortress"), "{e}");
+}
+
+#[test]
+fn run_writes_script_diagnostics_as_json_lines() {
+    let ev = r#"{ "on_actions": {
+        "on_startup": [ { "effect": "add_modifier", "id": "rally", "days": 1 },
+                        { "effect": "add_resource", "amount": "1 / 0" } ] } }"#;
+    let dir = modifier_fixture(GOOD_MODIFIERS, Some(ev));
+    fs::write(dir.path.join("data/scenario.json"), r#"{ "rules": { "initial_stockpile": 10 } }"#).unwrap();
+    let out_file = dir.path.join("diag.jsonl");
+    let out = run_cli(&[
+        "run",
+        "--assets",
+        dir.path.to_str().unwrap(),
+        "--ticks",
+        "48",
+        "--json",
+        "--diagnostics",
+        out_file.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    // BBB は土地を持たず脱落扱いなので、on_startup は AAA だけで走る。
+    assert_eq!(report["diagnostics"]["on_action:on_startup"], 1, "{report}");
+    assert_eq!(report["diagnostics"]["effect_failed:on_startup"], 1, "{report}");
+    assert_eq!(report["events"]["ModifierRemoved"], 1, "1 日で切れる: {report}");
+    let text = fs::read_to_string(&out_file).unwrap();
+    let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert_eq!(lines[0]["realm"], "AAA");
+    assert_eq!(lines[0]["tick"], 0);
+    assert!(lines.iter().any(|l| l["kind"] == "on_action" && l["source"] == "on_startup"));
+}

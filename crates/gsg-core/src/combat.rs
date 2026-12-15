@@ -170,15 +170,24 @@ impl World {
             .and_then(|t| self.catalog.terrain(t))
     }
 
+    /// 部隊の攻撃か防御の倍率 (種類の値に所有者の修正値 `unit_attack` / `unit_defense` を合成。M5a)。
+    fn unit_combat_value(&self, u: &crate::types::Unit, defense: bool) -> Fixed {
+        if defense {
+            self.unit_defense_value(u)
+        } else {
+            self.unit_attack_value(u)
+        }
+    }
+
     /// M4d: ユニットの集まりの兵力加重の平均倍率 (`attack` か `defense`。空・兵力 0 なら 1)。
+    /// M5a: 所有者の修正値 `unit_attack` / `unit_defense` を合成した値で平均する。
     pub fn mean_multiplier(&self, units: &[UnitId], defense: bool) -> Fixed {
         let mut total = Fixed::ZERO;
         let mut weighted = Fixed::ZERO;
         for &id in units {
             let Some(u) = self.unit(id) else { continue };
-            let t = self.catalog.unit_type(u.unit_type);
             total += u.strength;
-            weighted += u.strength * if defense { t.defense } else { t.attack };
+            weighted += u.strength * self.unit_combat_value(u, defense);
         }
         if total <= Fixed::ZERO {
             return Fixed::ONE;
@@ -190,7 +199,7 @@ impl World {
     /// ([`crate::catalog::effective_bonus`]。[`required_attack_strength_with`] に渡す)。
     pub fn attack_bonus(&self, province: ProvinceId, attackers: &[UnitId], defenders: &[UnitId]) -> Fixed {
         let terrain = self.province_defender_bonus(province);
-        if self.catalog.uniform_types() {
+        if self.combat_uniform() {
             return terrain;
         }
         crate::catalog::effective_bonus(
@@ -198,17 +207,14 @@ impl World {
             self.mean_multiplier(defenders, true),
             self.mean_multiplier(attackers, false),
         )
-        .unwrap_or(terrain)
+        .unwrap_or(Fixed::MAX)
     }
 
-    /// 兵力 × 倍率の合計 (`attack` か `defense`)。
+    /// 兵力 × 倍率の合計 (`attack` か `defense`。M5a の修正値を合成した倍率)。
     fn power_of(&self, list: &[UnitId], defense: bool) -> Fixed {
         list.iter()
             .filter_map(|&id| self.unit(id))
-            .map(|u| {
-                let t = self.catalog.unit_type(u.unit_type);
-                u.strength * if defense { t.defense } else { t.attack }
-            })
+            .map(|u| u.strength * self.unit_combat_value(u, defense))
             .sum()
     }
 
@@ -592,6 +598,7 @@ impl World {
 
     /// (4) 兵力の回復 (補充): 戦闘に参加しておらず、自陣営が支配するプロヴィンスにいるユニットの兵力を
     /// `recovery_per_day × days` だけ回復する (上限 `unit_max_strength`)。イベントは出さない。
+    /// M5a: 1 日の回復量は所有者の `reinforce_rate` を合成した値 ([`World::reinforce_rate`])。
     ///
     /// M4a: `rules.reinforce_cost_per_strength > 0` なら、回復量 × コストを **所有国** (直接の owner) の
     /// 資源から払う。足りないときは `UnitId` 昇順の先着順に払える分だけ回復させる: 払いきれなかった
@@ -599,10 +606,13 @@ impl World {
     /// 費用は `回復量 × コスト` (`Fixed` の乗算、0 方向切り捨て)。
     pub(crate) fn recover_units(&mut self, days: u64) {
         let rules = &self.scenario.rules;
-        let amount = rules
-            .recovery_per_day()
-            .mul_int(i64::try_from(days).unwrap_or(i64::MAX));
-        if amount <= Fixed::ZERO {
+        let days_i = i64::try_from(days).unwrap_or(i64::MAX);
+        let amount = rules.recovery_per_day().mul_int(days_i);
+        // M5a: `reinforce_rate` の修正値があれば所有者ごとに合成する。
+        let modified = self
+            .modifiers
+            .affects(crate::modifiers::ModifierKind::ReinforceRate);
+        if amount <= Fixed::ZERO && !modified {
             return;
         }
         let paid = self
@@ -630,6 +640,14 @@ impl World {
                 .and_then(|p| p.controller)
                 .is_some_and(|c| self.same_top_realm(c, u.owner));
             if !own {
+                continue;
+            }
+            let amount = if modified {
+                self.reinforce_rate(u.owner).mul_int(days_i)
+            } else {
+                amount
+            };
+            if amount <= Fixed::ZERO {
                 continue;
             }
             let need = amount.min(max - u.strength);

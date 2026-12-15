@@ -6,6 +6,7 @@
 //! - `data/scenario.json` (任意。無ければ既定の暦・ラベル・ルール定数)
 //! - `data/units.json` (任意。初期ユニット配置。無ければユニットなし)
 //! - `data/unit_types.json` / `data/terrains.json` / `data/resources.json` (任意。M4d の部隊の種類・地形・資源。[`crate::catalog`])
+//! - `data/modifiers.json` (任意。M5a の修正値と州タグの対応。[`crate::modifiers`])。`provinces.json` の任意 `tags` も M5a
 //! - `map/provinces.png` (8bit RGB PNG。無ければ旧名 `map/japan_provinces.png`)
 
 use std::collections::BTreeMap;
@@ -183,6 +184,9 @@ struct ProvinceDef {
     /// M4d: この土地を直接支配する Realm が毎日得る資源 (資源の id → 量)。
     #[serde(default)]
     production: Option<BTreeMap<String, Fixed>>,
+    /// M5a: 州タグ (`capital` など。意味は `modifiers.json` の `province_tags` と式で決める)。
+    #[serde(default)]
+    tags: Vec<String>,
 }
 
 /// M4d: [`crate::catalog::Catalog::load`] 用 (ファイルが無ければ `None`)。
@@ -426,6 +430,8 @@ fn build_world(
 
     // --- provinces ---
     check_count("provinces", provinces_file.provinces.len())?;
+    // M5a: 州タグ (海域 ID 0 の分は空)。
+    let mut raw_tags: Vec<Vec<String>> = vec![Vec::new()];
     for def in order_by_id(IdKind::Province, provinces_file.provinces, |d| d.id)? {
         let state_id = match (def.kind, def.state_id) {
             (ProvinceKind::Land, None) => {
@@ -509,6 +515,28 @@ fn build_world(
                 production.push((r, *v));
             }
         }
+        if def.tags.len() > crate::modifiers::MAX_PROVINCE_TAGS {
+            return Err(LoadError::Catalog {
+                file: PROVINCES_FILE.to_string(),
+                reason: format!(
+                    "プロヴィンス {} の tags は {} 個までです",
+                    def.id,
+                    crate::modifiers::MAX_PROVINCE_TAGS
+                ),
+            });
+        }
+        for t in &def.tags {
+            if !crate::catalog::is_valid_id(t) {
+                return Err(LoadError::Catalog {
+                    file: PROVINCES_FILE.to_string(),
+                    reason: format!(
+                        "プロヴィンス {} の tag `{t}` は英小文字で始まり英小文字・数字・_ だけの 32 文字以内にしてください",
+                        def.id
+                    ),
+                });
+            }
+        }
+        raw_tags.push(def.tags);
         world.province_terrain.push(terrain);
         world.province_production.push(production);
         world.provinces.push(Province {
@@ -520,7 +548,40 @@ fn build_world(
             controller,
         });
     }
+    install_province_tags(&mut world, raw_tags);
     Ok(world)
+}
+
+/// M5a: 州タグの名前の表 (UTF-8 バイト順) と、各州のタグの添字 (昇順・重複なし) を作る。
+fn install_province_tags(world: &mut World, raw: Vec<Vec<String>>) {
+    let names: std::collections::BTreeSet<&String> = raw.iter().flatten().collect();
+    let names: Vec<String> = names.into_iter().cloned().collect();
+    world.province_tags = raw
+        .iter()
+        .map(|tags| {
+            let mut ids: Vec<u16> = tags
+                .iter()
+                .filter_map(|t| names.binary_search(t).ok().map(|i| i as u16))
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        })
+        .collect();
+    world.tag_names = names;
+}
+
+fn load_modifiers(world: &mut World, dir: &Path) -> Result<(), LoadError> {
+    let path = dir.join(crate::modifiers::MODIFIERS_FILE);
+    let Some(file) = read_optional_json::<crate::modifiers::ModifiersFile>(&path)? else {
+        return Ok(());
+    };
+    let data = crate::modifiers::compile(world, &file).map_err(|errors| LoadError::Script {
+        file: path.display().to_string(),
+        errors,
+    })?;
+    world.modifiers = std::sync::Arc::new(data);
+    Ok(())
 }
 
 /// PNG を読み、全ピクセルを走査して `id_grid` を構築する。
@@ -712,9 +773,16 @@ pub fn load_from_dir_with_warnings(
     world.init_stockpiles();
     world.init_ai();
     load_units(&mut world, dir)?;
+    // M5a: 修正値 (州タグの後、events.json の前)。
+    load_modifiers(&mut world, dir)?;
     // M4d: 式から `realm.resource.<id>` を引けるように、資源の id を写しておく (install より前)。
-    std::sync::Arc::make_mut(&mut world.script).resource_ids =
-        world.catalog.resources.iter().skip(1).map(|r| r.id.clone()).collect();
+    // M5a: 同じく `province.tag.<tag>` と `realm.has_modifier.<id>` の名前も写す。
+    {
+        let script = std::sync::Arc::make_mut(&mut world.script);
+        script.resource_ids = world.catalog.resources.iter().skip(1).map(|r| r.id.clone()).collect();
+        script.tag_ids = world.tag_names.clone();
+        script.modifier_ids = world.modifiers.modifiers.iter().map(|m| m.id.clone()).collect();
+    }
     load_variables(&mut world, dir)?;
     load_scripted(&mut world, dir)?;
     load_id_grid(&mut world, &map_file_path(dir))?;
@@ -742,6 +810,8 @@ pub fn load_from_dir_with_warnings(
     world.id_texture_dirty = true;
     world.lookup_dirty = true;
     world.asset_data_hash = Some(world.data_hash());
+    // M5a: `on_startup` (アセットの data_hash を控えた後。失敗は診断に残る)。
+    world.run_startup_on_actions();
     Ok((world, warnings))
 }
 

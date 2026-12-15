@@ -155,6 +155,18 @@ pub struct World {
     pub(crate) pending_events: Vec<crate::scripted::PendingEvent>,
     /// M4b-2: 次に採番する保留の ID。
     pub(crate) next_pending_event: u32,
+    /// M5a: 州タグの名前 (静的データ。UTF-8 バイト順、全州のタグの和集合)。
+    pub(crate) tag_names: Vec<String>,
+    /// M5a: 各州のタグ (`provinces.json` の `tags`。`index == ProvinceId.0`、`tag_names` の添字の昇順)。
+    /// 1 つでもあれば `data_hash` の対象。
+    pub(crate) province_tags: Vec<Vec<u16>>,
+    /// M5a: 修正値の定義 (`data/modifiers.json`。静的データ)。ファイルがあるときだけ `data_hash` の対象。
+    pub(crate) modifiers: Arc<crate::modifiers::Modifiers>,
+    /// M5a: 動的に付いている修正値 (動的状態。`(陣営, 修正値の番号)` 昇順)。
+    /// `modifiers.json` があるときだけ `state_hash` に書き、`WorldSave` (v6) の対象。
+    pub(crate) active_modifiers: BTreeMap<(RealmId, u16), crate::modifiers::ActiveModifier>,
+    /// M5a: スクリプトの診断 (デバッグ用。`state_hash` にもセーブにも入れない)。
+    pub(crate) diagnostics: crate::diagnostics::Diagnostics,
 }
 
 impl World {
@@ -223,6 +235,11 @@ impl World {
             event_fires: BTreeMap::new(),
             pending_events: Vec::new(),
             next_pending_event: 0,
+            tag_names: Vec::new(),
+            province_tags: vec![Vec::new()],
+            modifiers: Arc::new(crate::modifiers::Modifiers::default()),
+            active_modifiers: BTreeMap::new(),
+            diagnostics: crate::diagnostics::Diagnostics::default(),
             catalog: crate::catalog::Catalog::default(),
             province_terrain: vec![None],
             province_production: vec![Vec::new()],
@@ -613,9 +630,10 @@ impl World {
     // ---- 時間進行 ----
 
     /// 1 ティック進める。処理順は (1) 時計 (`DayChanged` / `MonthChanged`) → (2) 戦闘の解決 →
-    /// (3) ユニットの移動・占領 → (4) 日次処理 (日付が変わった tick のみ): 収入 → 補充 (兵力の回復。
-    /// イベントなし) → 勝敗判定 (`MatchEnded`) → NPC AI (未決着のとき。AI が適用したコマンドの
-    /// イベントもこの戻り値に含む。[`crate::ai`] を参照)。
+    /// (3) ユニットの移動・占領 → (M5a) (2)(3) のイベントへの `on_actions` → (4) 日次処理 (日付が変わった
+    /// tick のみ): 修正値の期限切れ → 収入 → 補充 (兵力の回復。イベントなし) → 勝敗判定 (`MatchEnded`) →
+    /// NPC AI (未決着のとき。AI が適用したコマンドのイベントもこの戻り値に含む。[`crate::ai`] を参照) →
+    /// `on_monthly` → イベント・ディシジョン → (M5a) 日次処理のイベントへの `on_actions`。
     /// 最後に `TickAdvanced` を返す。占領が変わったときだけ `lookup_dirty` を立てる。
     pub fn step(&mut self) -> Vec<WorldEvent> {
         self.advance_ticks(1)
@@ -654,13 +672,18 @@ impl World {
             } else {
                 1
             };
+            let mark = events.len();
             let days = self.advance_clock(chunk, &mut events);
             if !idle {
                 self.resolve_battles(&mut events);
                 self.process_units(&mut events);
             }
+            // M5a: tick 処理と日次処理のそれぞれの後で、出たイベントに `on_actions` を走らせる。
+            self.dispatch_on_actions(&mut events, mark);
             for _ in 0..days {
+                let mark = events.len();
                 self.run_daily(&mut events);
+                self.dispatch_on_actions(&mut events, mark);
             }
             remaining -= chunk;
         }

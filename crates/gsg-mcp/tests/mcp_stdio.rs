@@ -105,3 +105,24 @@ fn bad_json_is_parse_error() {
     assert!(s.handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
     assert!(!s.is_initialized());
 }
+
+#[test]
+fn simulate_returns_diagnostics_only_when_asked() {
+    let proto = assets("prototype");
+    let replies = session(&[
+        call(1, "simulate", json!({ "assets": proto, "seed": 1, "ticks": 240, "diagnostics": true })),
+        call(2, "simulate", json!({ "assets": proto, "seed": 1, "ticks": 240 })),
+    ]);
+    let with = &replies[0]["result"]["structuredContent"];
+    let without = &replies[1]["result"]["structuredContent"];
+    assert_eq!(with["state_hash"], without["state_hash"], "診断の記録は状態を変えない");
+    let jsonl = with["diagnostics_jsonl"].as_str().expect("diagnostics_jsonl は文字列");
+    for line in jsonl.lines() {
+        let d: Value = serde_json::from_str(line).unwrap();
+        assert!(d["kind"].is_string() && d["source"].is_string(), "{d}");
+    }
+    assert!(with["diagnostic_counts"].is_object());
+    assert_eq!(with["diagnostics_truncated"], 0);
+    assert!(without.get("diagnostics_jsonl").is_none());
+    assert!(without.get("diagnostic_counts").is_none());
+}

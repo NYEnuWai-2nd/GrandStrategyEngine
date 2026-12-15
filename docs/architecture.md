@@ -215,6 +215,15 @@ v0.1 と M4a Step 1〜6 の順序と分担は `docs/roadmap_proposal.md` の 2 �
 - 軍の編成は M4d に入れない（Backlog B10）。
 - **汎用性の確認**: 日本地図と無関係な小さなシナリオ（架空の地図、2 種類以上の部隊と地形、2 種類の資源、日本の行政用語を使わない）を Rust の変更なしにデータだけで作れることを M4d の完了条件とする。
 
+### 修正値・州タグ・`on_actions`（M5a Step 1）
+- **修正値の層**（`gsg_core::modifiers`、任意の `data/modifiers.json`）: 修正値は id と効果の列（対象数値ごとに `add` か `mult` のどちらか 1 つ）。対象数値は `unit_attack` / `unit_defense` / `unit_speed` / `resource_income`（`resource` 指定可、既定は主資源）/ `recruit_cost` / `reinforce_rate` の 6 つ。値は `clamp((基礎値 + Σadd) × max(0, 1 + Σmult), min, max)` を `Fixed` で計算し、足す順は修正値 id の昇順 → 同じ修正値なら「付与された分」→ 州タグの州 ID 昇順で固定する（ファイル内の書き順に依らない）。下限・上限は `bounds` で対象ごとに変えられる（既定は下限 0・上限なし）。
+- **州タグ**: `provinces.json` の州に任意の `tags`（英小文字の id、最大 16）を書く。タグの意味は Rust に持たず、`modifiers.json` の `province_tags`（タグ → 修正値 id の列）で「その州を**支配**している陣営に効く静的な修正値」として対応づける。式からは `province.tag.<tag>` で読める。
+- **期限つき修正値**: 陣営ごとの `(realm, 修正値)` → `{until_day, source}` を ID 順の `BTreeMap` に持つ。効果 `add_modifier {id, days?}`（同じものを付け直すと期限を更新）と `remove_modifier {id}` で増減し、日次処理の最初に `until_day <= 今日` のものを外す。式からは `realm.has_modifier.<id>` で読める。
+- **結線**: 戦闘力（攻撃・防御と、AI と GUI が使う必要兵力 `required_attack_strength_with` の補正）と移動速度は部隊の所有陣営、収入は陣営、編成費用は編成する陣営、補充量は部隊の所有陣営の修正値で計算する。UI には `World::modifier_breakdown` が基礎値・寄与ごとの出どころ・残り日数・合成後の値を返す。
+- **`on_actions`**（`data/events.json` の任意の節）: `on_startup`（ロード時、各陣営）/ `on_monthly`（毎月 1 日、各陣営）/ `on_war_declared`（宣戦した側 → された側）/ `on_province_controller_changed`（旧支配者 → 新支配者。`province` と `this` に州を束縛）/ `on_realm_eliminated`（脱落した陣営）。効果は既存の scripted effects をそのまま使い、`realm` は上記の陣営に束縛される。発火は tick の処理・日次処理・コマンド適用の後に、出たイベントの順に幅優先で行い、連鎖は 8 世代まで。決着後は発火しない。
+- **決定論と互換**: 修正値・タグ・`on_actions` の無いシナリオは `data_hash`・`state_hash`・セーブの形が変わらない（それぞれ「あるときだけ足す節」）。`SAVE_FORMAT_VERSION` は 6 で、期限つき修正値を `modifiers` に保存する。同じ `data_hash` の v5 セーブは修正値なしとして読める。
+- **診断**: 効果の失敗と `on_actions` の発火を `gsg-core` が構造化して貯め（I/O はしない）、`gsg-cli run/observe --diagnostics <file>` と `gsg-mcp simulate` の `diagnostics: true` が JSON Lines で出す。診断は状態にもセーブにも入らない。
+
 ### Backlog 設計メモ（必要になったものから昇格）
 - **データ駆動マップモード・Mod Overlay・海路**: Direct Realm / Vassal 色分けや変数ヒートマップの LUT 投影、VFS による ID 単位パッチ合成と `loc/*.json` 多言語化、`adjacencies.json` の `through` を用いた海峡封鎖・海軍移動は、プロトタイプの規模拡大に伴い必要になった時点で昇格させる。
 - **コンテナ・ツリー描画・宣言的 Mod UI**:

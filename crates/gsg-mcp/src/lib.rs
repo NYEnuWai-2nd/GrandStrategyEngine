@@ -9,6 +9,8 @@
 //! - `validate_assets`: シナリオを読み込み、`data_hash`・陣営・プロヴィンス数・決定とイベントの数を返す。
 //! - `simulate`: シードと tick 数を指定して進め、`state_hash`・決着・陣営ごとの陸地・式の値を返す。
 //!   コマンドは `"@<tick> <コンソール行>"` で予約できる (`gsg-cli run --cmd` と同じ書き方)。
+//!   `diagnostics: true` (M5a) でスクリプトの診断 (`on_actions` の発火・効果の失敗) を JSON Lines の
+//!   文字列 `diagnostics_jsonl` と件数 `diagnostic_counts` で返す (ファイルには書かない)。
 //! - `observe`: 複数シードの AI 対 AI の集計 (`gsg-cli observe`)。バランスの基準の合否も返す。
 //! - `list_decisions`: 決定と保留中のイベントの一覧 (コンソールの `decisions`)。
 //!
@@ -33,6 +35,8 @@ pub const PROTOCOL_VERSION: &str = "2025-06-18";
 pub const MAX_SIM_TICKS: u64 = 2_000_000;
 /// `observe` のシード数の上限 (CLI より小さくして、1 回の呼び出しが長くなりすぎないようにする)。
 pub const MAX_OBSERVE_SEEDS: u64 = 1_000;
+/// `simulate` の `diagnostics_jsonl` に入れる行数の上限 (超えた分は `diagnostics_truncated` に数える)。
+pub const MAX_SIM_DIAGNOSTIC_LINES: usize = 1_000;
 
 /// JSON-RPC のエラーコード。
 mod code {
@@ -132,7 +136,9 @@ pub fn tool_definitions() -> Value {
                     "commands": { "type": "array", "items": { "type": "string" },
                         "description": "\"@<tick> <コンソール行>\" の列。例: \"@0 war EJP WJP\"" },
                     "eval": { "type": "array", "items": { "type": "string" },
-                        "description": "終了時に評価する式 (\"[@TAG:] <式>\")" }
+                        "description": "終了時に評価する式 (\"[@TAG:] <式>\")" },
+                    "diagnostics": { "type": "boolean",
+                        "description": "スクリプトの診断 (on_actions の発火・効果の失敗) を diagnostics_jsonl と diagnostic_counts で返す (既定 false)" }
                 },
                 "required": ["assets", "ticks"]
             },
@@ -337,7 +343,18 @@ fn simulate(args: &Value) -> Result<Value, String> {
             "reason": o.reason.as_str(),
         })
     });
-    Ok(json!({
+    let diagnostics = args.get("diagnostics").and_then(Value::as_bool).unwrap_or(false).then(|| {
+        let entries = world.take_diagnostics();
+        let mut jsonl = String::new();
+        for d in entries.iter().take(MAX_SIM_DIAGNOSTIC_LINES) {
+            jsonl.push_str(&serde_json::to_string(d).unwrap_or_default());
+            jsonl.push('\n');
+        }
+        let truncated = (entries.len().saturating_sub(MAX_SIM_DIAGNOSTIC_LINES) as u64)
+            + world.diagnostics_dropped();
+        (jsonl, truncated)
+    });
+    let mut out = json!({
         "data_hash": format_hash(world.data_hash()),
         "seed": seed,
         "start_tick": start_tick,
@@ -349,7 +366,13 @@ fn simulate(args: &Value) -> Result<Value, String> {
         "pending_events": world.pending_events().len(),
         "rejected": rejected,
         "evals": evals,
-    }))
+    });
+    if let Some((jsonl, truncated)) = diagnostics {
+        out["diagnostics_jsonl"] = Value::String(jsonl);
+        out["diagnostic_counts"] = json!(world.diagnostic_counts());
+        out["diagnostics_truncated"] = json!(truncated);
+    }
+    Ok(out)
 }
 
 fn observe(args: &Value) -> Result<Value, String> {
@@ -387,6 +410,7 @@ fn observe(args: &Value) -> Result<Value, String> {
             max_undecided_permille: permille("max_undecided")?,
             max_errors: u64_arg(args, "max_errors")?,
         },
+        diagnostics: false,
     };
     let report = run_observe(&dir, &config)?;
     let passed = report.checks_passed();

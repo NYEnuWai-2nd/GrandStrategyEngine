@@ -125,7 +125,7 @@ fn split_name(name: &str, allow_unit: bool) -> Result<(ScopeKind, String), Strin
     }
     if RESERVED_ROOTS.contains(&segs[0]) {
         return Err(format!(
-            "`{name}`: `{}.*` は資源・ユニット種別・地形の定義のために予約されています",
+            "`{name}`: `{}.*` は資源・ユニット種別・地形・州タグ・修正値の定義のために予約されています",
             segs[0]
         ));
     }

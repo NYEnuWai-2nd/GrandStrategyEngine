@@ -458,6 +458,17 @@ impl Evaluator<'_> {
             Builtin::ProvinceDefenderBonus => {
                 Value::Fixed(w.province_defender_bonus(province(owner)?))
             }
+            Builtin::ProvinceHasTag(k) => {
+                let p = province(owner)?;
+                Value::Bool(
+                    w.province_tags
+                        .get(usize::from(p.0))
+                        .is_some_and(|tags| tags.contains(&k)),
+                )
+            }
+            Builtin::RealmHasModifier(k) => {
+                Value::Bool(w.active_modifiers.contains_key(&(realm(owner)?, k)))
+            }
             Builtin::RealmLandCount => {
                 let r = realm(owner)?;
                 fx(w

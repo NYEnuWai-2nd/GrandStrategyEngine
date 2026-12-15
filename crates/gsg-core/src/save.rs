@@ -51,7 +51,14 @@
 //! v2 → v3 (M4a Step 4): ai_realms と ai_orders を追加
 //! v3 → v4 (M4a Step 7): eliminated_realms を追加
 //! v4 → v5 (M4b-1): variables (カスタム変数のうち既定値と違う値) を追加
+//! v5 → v6 (M5a): modifiers (陣営に動的に付いた修正値。無ければ書かない) を追加
 //! ```
+//!
+//! v5 のセーブも読める (同じ `data_hash` なら「動的な修正値なし」として。v5 の時点のアセットには
+//! `modifiers.json` が無いので、`state_hash` も同じになる)。
+//!
+//! `modifiers` の 1 件は `{ "realm": 1, "id": "capital_lost", "until_day": 120, "source": "on_province_controller_changed" }`
+//! (`until_day` は `null` で無期限)。
 //!
 //! `variables` の値は型の名前をキーにした 1 要素のオブジェクト (`{"fixed": "1.5"}`・`{"bool": true}`・
 //! `{"token": "war"}`・`{"realm": 2}` など)。Token は名前で持つので、`tokens` の宣言順を変えても読める。
@@ -76,8 +83,10 @@ use crate::world::World;
 /// 現行のセーブ形式。
 /// v1: M4a Step 1。v2: M4a Step 3 (`realms[].stockpile` と `match_outcome`)。
 /// v3: M4a Step 4 (`ai_realms` と `ai_orders`)。v4: M4a Step 7 (`eliminated_realms`)。
-/// v5: M4b-1 (`variables`)。
-pub const SAVE_FORMAT_VERSION: u32 = 5;
+/// v5: M4b-1 (`variables`)。v6: M5a (`modifiers`。動的な修正値)。
+pub const SAVE_FORMAT_VERSION: u32 = 6;
+/// 読める最も古いセーブ形式 (v5 は「動的な修正値なし」として読む)。
+pub const OLDEST_SUPPORTED_SAVE_FORMAT_VERSION: u32 = 5;
 
 /// `[u64; 4]` (PRNG の状態語) を `"0x..."` 文字列 4 個の配列で (de)serialize する serde 補助。
 mod hex_u64_array4 {
@@ -243,6 +252,19 @@ pub struct WorldSave {
     /// M4b-2: 次に採番する保留の ID。
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub next_pending_event: u32,
+    /// M5a (v6): 動的な修正値 (`(陣営, 修正値の番号)` 昇順。無ければ書かない)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modifiers: Vec<SavedModifier>,
+}
+
+/// セーブの動的な修正値 1 件 (id は修正値の id)。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedModifier {
+    pub realm: RealmId,
+    pub id: String,
+    pub until_day: Option<u64>,
+    pub source: String,
 }
 
 fn is_zero_u32(v: &u32) -> bool {
@@ -466,6 +488,16 @@ impl World {
                 })
                 .collect(),
             next_pending_event: self.next_pending_event,
+            modifiers: self
+                .active_modifiers
+                .iter()
+                .map(|(&(realm, m), a)| SavedModifier {
+                    realm,
+                    id: self.modifiers.modifiers[usize::from(m)].id.clone(),
+                    until_day: a.until_day,
+                    source: a.source.clone(),
+                })
+                .collect(),
         }
     }
 
@@ -479,7 +511,9 @@ impl World {
     ///
     /// 静的データ (暦・ルールなど) と `id_grid` は `self` のものを使う (`data_hash` で同一性を保証)。
     pub fn apply_save(&mut self, save: &WorldSave) -> Result<(), SaveError> {
-        if save.save_format_version != SAVE_FORMAT_VERSION {
+        if !(OLDEST_SUPPORTED_SAVE_FORMAT_VERSION..=SAVE_FORMAT_VERSION)
+            .contains(&save.save_format_version)
+        {
             return Err(SaveError::UnsupportedVersion {
                 found: save.save_format_version,
                 supported: SAVE_FORMAT_VERSION,
@@ -807,6 +841,34 @@ impl World {
         self.event_fires = fires;
         self.pending_events = pending;
         self.next_pending_event = save.next_pending_event;
+
+        // M5a (v6): 動的な修正値。v5 のセーブには無い (空として読む)。
+        if save.save_format_version < 6 && !save.modifiers.is_empty() {
+            return invalid("v5 のセーブに modifiers があります");
+        }
+        let mut active = std::collections::BTreeMap::new();
+        for (i, sm) in save.modifiers.iter().enumerate() {
+            let m = self
+                .modifiers
+                .index(&sm.id)
+                .ok_or_else(|| format!("modifiers[{i}]: 修正値 `{}` はありません", sm.id))?;
+            if !realm_top_ok(sm.realm) {
+                return invalid(format!("modifiers[{i}] の陣営 {} が不正です", sm.realm));
+            }
+            if active.keys().next_back().is_some_and(|&k| k >= (sm.realm, m)) {
+                return invalid(format!(
+                    "modifiers[{i}] が (陣営, 修正値) の昇順でない (または重複している) です"
+                ));
+            }
+            active.insert(
+                (sm.realm, m),
+                crate::modifiers::ActiveModifier {
+                    until_day: sm.until_day,
+                    source: sm.source.clone(),
+                },
+            );
+        }
+        self.active_modifiers = active;
         Ok(())
     }
 

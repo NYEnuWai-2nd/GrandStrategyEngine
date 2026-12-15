@@ -18,6 +18,9 @@
 //! - `--timeline <日>` で各局の陣営ごとの陸地の数をその間隔で記録する (勢力の推移を見る)。
 //! - イベント・決定 (M4b-2) の発火・実行回数と効果の失敗 (`script_errors`) を数える。
 //!   イベントの無いシナリオでは、これらの欄は出力に現れない。
+//! - M5a: `on_actions` の種類ごとの発火回数 (`on_actions_fired`) を数える。`ObserveConfig::diagnostics`
+//!   (`--diagnostics <file>`) を立てると、各局のスクリプトの診断 ([`GameReport::diagnostics`]) も集める
+//!   (JSON の報告には出さず、CLI が JSON Lines のファイルにする)。
 //! - `--max-win-share` などの基準を指定すると `checks` に合否を出し、外れたら終了コード 4 を返す
 //!   (データを変えるたびにバランスを自動で確かめるため)。
 //!
@@ -32,7 +35,7 @@ use std::time::Instant;
 
 use gsg_core::{
     format_hash, load_from_dir, parse_console_line, ConsoleAction, Fixed, RealmId, ReplayRecorder,
-    World, WorldEvent,
+    ScriptDiagnostic, World, WorldEvent,
 };
 use serde::Serialize;
 
@@ -53,6 +56,8 @@ pub struct ObserveConfig {
     pub timeline_every: Option<u64>,
     /// バランスの基準。
     pub checks: BalanceChecks,
+    /// M5a: 各局のスクリプトの診断を [`GameReport::diagnostics`] に集める。結果の JSON は変わらない。
+    pub diagnostics: bool,
 }
 
 impl Default for ObserveConfig {
@@ -65,6 +70,7 @@ impl Default for ObserveConfig {
             jobs: 1,
             timeline_every: None,
             checks: BalanceChecks::default(),
+            diagnostics: false,
         }
     }
 }
@@ -220,6 +226,12 @@ pub struct GameReport {
     /// M4c-2: 陸地の数の推移 (`--timeline` を指定したときだけ)。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub timeline: Vec<TimelinePoint>,
+    /// M5a: `on_actions` の種類ごとの実行回数 (陣営ごとに 1 回と数える。ロード時の `on_startup` を含む)。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub on_actions_fired: BTreeMap<String, u64>,
+    /// M5a: スクリプトの診断 (`ObserveConfig::diagnostics` のときだけ。古い順)。JSON の報告には出さない。
+    #[serde(skip)]
+    pub diagnostics: Vec<ScriptDiagnostic>,
 }
 
 /// 陸地の数の推移の 1 点。
@@ -317,7 +329,7 @@ fn run_games(base: &World, config: &ObserveConfig, max_days: u64) -> Result<Vec<
     if jobs <= 1 {
         return seeds
             .iter()
-            .map(|&seed| run_game(base.clone(), seed, max_days, config.timeline_every))
+            .map(|&seed| run_game(base.clone(), seed, max_days, config.timeline_every, config.diagnostics))
             .collect();
     }
     let next = AtomicU64::new(0);
@@ -328,7 +340,7 @@ fn run_games(base: &World, config: &ObserveConfig, max_days: u64) -> Result<Vec<
             scope.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::Relaxed) as usize;
                 let Some(&seed) = seeds.get(i) else { break };
-                let r = run_game(base.clone(), seed, max_days, config.timeline_every);
+                let r = run_game(base.clone(), seed, max_days, config.timeline_every, config.diagnostics);
                 results.lock().expect("結果の表のロック")[i] = Some(r);
             });
         }
@@ -419,6 +431,7 @@ fn run_game(
     seed: u64,
     max_days: u64,
     timeline_every: Option<u64>,
+    keep_diagnostics: bool,
 ) -> Result<GameReport, String> {
     let mut recorder = ReplayRecorder::start(&mut world, seed);
     // `gsg-cli run --ai-all` と同じ順 (Realm の並び順) に `ai <TAG> on` を適用する。
@@ -525,6 +538,16 @@ fn run_game(
         }
     }
     let log = recorder.finish(&world);
+    let on_actions_fired: BTreeMap<String, u64> = world
+        .diagnostic_counts()
+        .iter()
+        .filter_map(|(k, &n)| k.strip_prefix("on_action:").map(|a| (a.to_string(), n)))
+        .collect();
+    let diagnostics = if keep_diagnostics {
+        world.take_diagnostics()
+    } else {
+        Vec::new()
+    };
     let counts = world.side_land_counts();
     let outcome = world.match_outcome().copied();
     let realms = {
@@ -562,6 +585,8 @@ fn run_game(
         events_fired,
         decisions_taken,
         timeline,
+        on_actions_fired,
+        diagnostics,
     })
 }
 

@@ -58,6 +58,9 @@ struct RunReport {
     applied: Vec<AppliedEntry>,
     rejected: Vec<RejectedEntry>,
     events: BTreeMap<String, u64>,
+    /// M5a: スクリプトの診断の種類と出どころごとの件数 (`"on_action:on_monthly"` など。無ければ出さない)。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    diagnostics: BTreeMap<String, u64>,
 }
 
 #[derive(Serialize)]
@@ -334,6 +337,8 @@ fn event_kind_name(event: &WorldEvent) -> Option<&'static str> {
         WorldEvent::EventOptionChosen { .. } => Some("EventOptionChosen"),
         WorldEvent::DecisionTaken { .. } => Some("DecisionTaken"),
         WorldEvent::ScriptEffectFailed { .. } => Some("ScriptEffectFailed"),
+        WorldEvent::ModifierAdded { .. } => Some("ModifierAdded"),
+        WorldEvent::ModifierRemoved { .. } => Some("ModifierRemoved"),
     }
 }
 
@@ -525,6 +530,14 @@ pub fn execute_run(args: &RunArgs, assets_dir: &Path) -> CliOutput {
     if args.dump_ai.is_some() {
         world.set_ai_trace(true);
     }
+    // `--diagnostics`: ロード時 (`on_startup`) の分から順に JSON Lines にする。記録は状態に影響しない。
+    let mut diag_lines = String::new();
+    let flush_diagnostics = |world: &mut World, out: &mut String| {
+        if args.diagnostics.is_some() {
+            push_jsonl(out, &world.take_diagnostics());
+        }
+    };
+    flush_diagnostics(&mut world, &mut diag_lines);
 
     loop {
         let tick = world.clock().tick;
@@ -579,6 +592,7 @@ pub fn execute_run(args: &RunArgs, assets_dir: &Path) -> CliOutput {
 
         let step_events = world.step();
         record_events(&mut events, &step_events);
+        flush_diagnostics(&mut world, &mut diag_lines);
         for entry in world.take_ai_trace() {
             ai_lines.push_str(&serde_json::to_string(&entry).expect("AiTraceEntry は常に JSON 化できる"));
             ai_lines.push('\n');
@@ -607,6 +621,7 @@ pub fn execute_run(args: &RunArgs, assets_dir: &Path) -> CliOutput {
         applied,
         rejected,
         events,
+        diagnostics: world.diagnostic_counts().clone(),
     };
 
     if strict_failed {
@@ -644,6 +659,16 @@ pub fn execute_run(args: &RunArgs, assets_dir: &Path) -> CliOutput {
         }
     }
 
+    if let Some(out_path) = &args.diagnostics {
+        flush_diagnostics(&mut world, &mut diag_lines);
+        if let Err(e) = std::fs::write(out_path, &diag_lines) {
+            return CliOutput::err(
+                exit_code::ARG_OR_LOAD_ERROR,
+                format!("診断の記録 `{}` の書き込みに失敗: {e}", out_path.display()),
+            );
+        }
+    }
+
     if let Some(out_path) = &args.save_out {
         let save = world.to_save();
         if let Err(e) = std::fs::write(out_path, format!("{}\n", save.to_json_pretty())) {
@@ -660,6 +685,33 @@ pub fn execute_run(args: &RunArgs, assets_dir: &Path) -> CliOutput {
         format_run_human(&report)
     };
     CliOutput::ok(stdout)
+}
+
+/// 診断を 1 件 1 行の JSON にして足す。
+fn push_jsonl(out: &mut String, entries: &[gsg_core::ScriptDiagnostic]) {
+    for d in entries {
+        out.push_str(&serde_json::to_string(d).expect("ScriptDiagnostic は常に JSON 化できる"));
+        out.push('\n');
+    }
+}
+
+/// `observe --diagnostics`: 局ごとの診断を `seed` を先頭に足した JSON Lines にする (シード順)。
+fn observe_diagnostics_jsonl(report: &gsg_cli::observe::ObserveReport) -> String {
+    #[derive(Serialize)]
+    struct Line<'a> {
+        seed: u64,
+        #[serde(flatten)]
+        diagnostic: &'a gsg_core::ScriptDiagnostic,
+    }
+    let mut out = String::new();
+    for g in &report.games {
+        for d in &g.diagnostics {
+            let line = Line { seed: g.seed, diagnostic: d };
+            out.push_str(&serde_json::to_string(&line).expect("診断は常に JSON 化できる"));
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// `--ai-all` / `--player <TAG>` を、開始 tick に適用するコンソール行 (`ai <TAG> on`) にする。
@@ -812,9 +864,18 @@ pub fn execute_observe(args: &ObserveArgs, assets_dir: &Path) -> CliOutput {
             max_undecided_permille: args.max_undecided,
             max_errors: args.max_errors,
         },
+        diagnostics: args.diagnostics.is_some(),
     };
     match gsg_cli::observe::observe(assets_dir, &config) {
         Ok(report) => {
+            if let Some(path) = &args.diagnostics {
+                if let Err(e) = std::fs::write(path, observe_diagnostics_jsonl(&report)) {
+                    return CliOutput::err(
+                        exit_code::ARG_OR_LOAD_ERROR,
+                        format!("診断の記録 `{}` の書き込みに失敗: {e}", path.display()),
+                    );
+                }
+            }
             let mut out = CliOutput::ok(if args.json {
                 serde_json::to_string_pretty(&report).expect("ObserveReport は常に JSON 化できる")
             } else {

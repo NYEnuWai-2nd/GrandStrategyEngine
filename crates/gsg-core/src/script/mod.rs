@@ -295,6 +295,10 @@ pub(crate) enum Builtin {
     UnitSpeed,
     /// M4d: 土地の防御補正 (地形の `defender_bonus`。無ければ `rules.defender_bonus`)。
     ProvinceDefenderBonus,
+    /// M5a: `province.tag.<tag>` (州タグの名前の添字)。
+    ProvinceHasTag(u16),
+    /// M5a: `realm.has_modifier.<id>` (修正値の番号)。
+    RealmHasModifier(u16),
 }
 
 /// 組み込みのフィールドの表 (スコープ・名前・型・中身)。ここが組み込み状態の唯一の登録先。
@@ -332,7 +336,8 @@ pub(crate) const BUILTINS: &[(ScopeKind, &str, ValueType, Builtin)] = &[
 ];
 
 /// 予約済みの名前空間の先頭 (カスタム変数・式の名前に使えない)。
-pub(crate) const RESERVED_ROOTS: &[&str] = &["resource", "unit_type", "terrain"];
+pub(crate) const RESERVED_ROOTS: &[&str] =
+    &["resource", "unit_type", "terrain", "tag", "has_modifier"];
 
 /// フィールドの中身の出どころ。
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -419,6 +424,10 @@ pub struct Script {
     /// M4d: 既定以外の資源の id (`resources.json` の 2 つ目からの順。`realm.resource.<id>` を引く)。
     /// 静的データの写しで、`data_hash` には `catalog` として別に書く。
     pub(crate) resource_ids: Vec<String>,
+    /// M5a: 州タグの名前 (`World::tag_names` の写し。`province.tag.<tag>` を引く)。
+    pub(crate) tag_ids: Vec<String>,
+    /// M5a: 修正値の id (`Modifiers::modifiers` の順の写し。`realm.has_modifier.<id>` を引く)。
+    pub(crate) modifier_ids: Vec<String>,
 }
 
 impl Script {
@@ -467,7 +476,24 @@ impl Script {
                 access: Access::Readonly,
             });
         }
+        let flag = |src: Builtin| FieldInfo {
+            ty: ValueType::Bool,
+            src: FieldSrc::Builtin(src),
+            access: Access::Readonly,
+        };
+        if scope == ScopeKind::Province {
+            if let Some(tag) = name.strip_prefix("tag.") {
+                if let Ok(k) = self.tag_ids.binary_search_by(|t| t.as_str().cmp(tag)) {
+                    return Some(flag(Builtin::ProvinceHasTag(k as u16)));
+                }
+            }
+        }
         if scope == ScopeKind::Realm {
+            if let Some(id) = name.strip_prefix("has_modifier.") {
+                if let Some(k) = self.modifier_ids.iter().position(|m| m == id) {
+                    return Some(flag(Builtin::RealmHasModifier(k as u16)));
+                }
+            }
             if let Some(id) = name.strip_prefix("resource.") {
                 if let Some(k) = self.resource_ids.iter().position(|r| r == id) {
                     return Some(FieldInfo {

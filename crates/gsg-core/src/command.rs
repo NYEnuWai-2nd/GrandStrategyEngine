@@ -173,7 +173,21 @@ impl World {
     }
 
     /// コマンドを適用する。失敗時は `self` を変更しない。
+    ///
+    /// M5a: 成功したら、コマンドが出したイベント (宣戦・支配の変化など) に `on_actions` を走らせ、
+    /// その効果のイベントも結果に足す。
     pub fn apply_command(&mut self, cmd: SimCommand) -> Result<CommandResult, CommandError> {
+        let mut result = self.apply_command_without_on_actions(cmd)?;
+        self.dispatch_on_actions(&mut result.events, 0);
+        Ok(result)
+    }
+
+    /// `on_actions` を走らせない [`World::apply_command`] (日次処理の中の AI 用。日次処理の最後に
+    /// まとめて走らせるので、ここで走らせると 2 回になる)。
+    pub(crate) fn apply_command_without_on_actions(
+        &mut self,
+        cmd: SimCommand,
+    ) -> Result<CommandResult, CommandError> {
         match cmd {
             SimCommand::SetOwner { state, realm } => self.cmd_set_owner(state, realm),
             SimCommand::SetController { province, realm } => {
