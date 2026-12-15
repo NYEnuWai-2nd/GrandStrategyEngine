@@ -204,16 +204,22 @@ pub fn paint_cover(painter: &Painter, tex: &TextureHandle, rect: Rect, border: O
 
 /// 縦横比を保って `rect` の内側に収めて中央描画する (透過アイコン用)。
 pub fn paint_contain(painter: &Painter, tex: &TextureHandle, rect: Rect) {
+    if let Some(fit) = contain_rect(tex, rect) {
+        painter.image(tex.id(), fit, FULL_UV, Color32::WHITE);
+    }
+}
+
+/// [`paint_contain`] が画像を描く矩形 (縦横比を保って `rect` に内接)。描けないときは `None`。
+pub fn contain_rect(tex: &TextureHandle, rect: Rect) -> Option<Rect> {
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
-        return;
+        return None;
     }
     let tex_size = tex.resolution_vec2();
     if tex_size.x <= 0.0 || tex_size.y <= 0.0 {
-        return;
+        return None;
     }
     let scale = (rect.width() / tex_size.x).min(rect.height() / tex_size.y);
-    let fit = Rect::from_center_size(rect.center(), tex_size * scale);
-    painter.image(tex.id(), fit, FULL_UV, Color32::WHITE);
+    Some(Rect::from_center_size(rect.center(), tex_size * scale))
 }
 
 /// 陣営旗を `rect` 内に描く。3:2 に近い横長枠 (`>= 1.35`) なら全面表示し、正方形枠 (`64×64` 等) では

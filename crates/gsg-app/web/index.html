@@ -77,6 +77,38 @@ async function decodeFlagBitmap(flagBytes) {
   }
 }
 
+// M5c: 最終勢力図の国名 (Native の screens.rs::paint_share_map と同じ規則)。
+// 文字の高さ = h × 地図の描画高さ × 1.5。7.5 px 未満は省き、12〜34 px に収める。
+// 暗いインク (#111111, α 82%) に白いハロー (α 68%)、字間 +0.12 em、中心で回転。
+function drawMapLabels(ctx, labels, dx, dy, dw, dh) {
+  if (!Array.isArray(labels)) return;
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(dx, dy, dw, dh);
+  ctx.clip();
+  for (const l of labels) {
+    const raw = (Number(l.h) || 0) * dh * 1.5;
+    if (!(raw >= 7.5)) continue;
+    const px = Math.min(34, Math.max(12, raw));
+    const halo = Math.min(3, Math.max(1, Math.round(px * 0.075)));
+    ctx.save();
+    ctx.translate(dx + (Number(l.u) || 0) * dw, dy + (Number(l.v) || 0) * dh);
+    ctx.rotate(Number(l.a) || 0);
+    ctx.font = `400 ${px}px ${FONT_STACK}`;
+    if ("letterSpacing" in ctx) ctx.letterSpacing = `${(px * 0.12).toFixed(2)}px`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.lineJoin = "round";
+    ctx.lineWidth = halo * 2;
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.68)";
+    ctx.strokeText(String(l.name || ""), 0, 0);
+    ctx.fillStyle = "rgba(17, 17, 17, 0.82)";
+    ctx.fillText(String(l.name || ""), 0, 0);
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
 async function renderCardBlob(cardJson, mapW, mapH, mapRgbaCopy, flagBytesCopy) {
   const data = JSON.parse(cardJson);
   const flagBmp = await decodeFlagBitmap(flagBytesCopy);
@@ -137,6 +169,7 @@ async function renderCardBlob(cardJson, mapW, mapH, mapRgbaCopy, flagBytesCopy) 
     const dy = mapY + Math.round((mapBoxH - dh) / 2);
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(tmp, dx, dy, dw, dh);
+    drawMapLabels(ctx, data.map_labels, dx, dy, dw, dh);
   }
 
   ctx.strokeStyle = "#111111";

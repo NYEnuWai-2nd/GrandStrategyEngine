@@ -1577,7 +1577,7 @@ impl GsgApp {
         }
     }
 
-    fn open_share_card(&mut self, outcome: Option<gsg_core::MatchOutcome>) {
+    pub(crate) fn open_share_card(&mut self, outcome: Option<gsg_core::MatchOutcome>) {
         self.share_card = Some(crate::share::ShareCardState::new(
             &self.world,
             outcome.as_ref(),

@@ -927,7 +927,18 @@ fn paint_share_map(
     let map_r = widgets::snap_rect(map_r);
     ui.painter().rect_filled(map_r, CornerRadius::ZERO, Color32::from_rgb(142, 164, 184));
     if let Some(tex) = map_tex {
-        gfx::paint_contain(ui.painter(), tex, map_r.shrink(2.0));
+        let inner = map_r.shrink(2.0);
+        gfx::paint_contain(ui.painter(), tex, inner);
+        // M5c: 最終勢力図に国名 (地図の上と同じ字形・ハロー。部隊が無いので大きめ、極小の残党は省く)。
+        if let Some(fit) = gfx::contain_rect(tex, inner) {
+            let painter = ui.painter().with_clip_rect(inner);
+            for l in &summary.map_labels {
+                if let Some(px) = crate::share::share_label_px_scaled(l, fit.height()) {
+                    let center = Pos2::new(fit.left() + l.u * fit.width(), fit.top() + l.v * fit.height());
+                    super::country_labels::paint_label(&painter, &l.name, center, l.angle_rad, px, 1.0);
+                }
+            }
+        }
     }
     ui.painter().rect_stroke(map_r, CornerRadius::ZERO, theme::CELL_STROKE, StrokeKind::Inside);
 

@@ -35,6 +35,43 @@ pub struct ShareStanding {
     pub is_winner: bool,
 }
 
+/// M5c: 結果カードの地図に印字する国名 1 つ。座標は地図スナップショットの切り抜き範囲で正規化 (`0..1`)。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShareMapLabel {
+    pub name: String,
+    /// 中心 (切り抜き範囲の横の割合)。
+    pub u: f32,
+    /// 中心 (切り抜き範囲の縦の割合)。
+    pub v: f32,
+    /// 時計回りの回転 (ラジアン)。
+    pub angle_rad: f32,
+    /// 文字の高さ (切り抜き範囲の高さに対する割合)。
+    pub uv_height: f32,
+}
+
+/// 共有カードの地図ペインには部隊が無いので、文字を地図の上より大きめにする倍率。
+pub const SHARE_LABEL_SCALE: f32 = 1.5;
+/// 共有カードの国名の文字の大きさの範囲 (px)。
+pub const SHARE_LABEL_MIN_PX: f32 = 12.0;
+pub const SHARE_LABEL_MAX_PX: f32 = 34.0;
+/// これより小さくなる国名 (極小の残党) は出さない (倍率を掛けた生の大きさ、px)。
+pub const SHARE_LABEL_CUTOFF_PX: f32 = 7.5;
+
+/// 地図の画像を `image_h` px の高さで描くときの国名の文字の大きさ。小さすぎれば `None`。
+pub fn share_label_px(label: &ShareMapLabel, image_h: f32) -> Option<f32> {
+    let raw = label.uv_height * image_h * SHARE_LABEL_SCALE;
+    (raw >= SHARE_LABEL_CUTOFF_PX).then(|| raw.clamp(SHARE_LABEL_MIN_PX, SHARE_LABEL_MAX_PX))
+}
+
+/// Web 版の 1200×630 カードで地図を描く高さの目安 (640×400 の枠に 4 px の余白で内接、px)。
+pub const SHARE_CARD_MAP_H: f32 = 392.0;
+
+/// 共有モーダル (Native) のように地図を小さく描くときの国名の大きさ。出すかどうかと大きさの比は
+/// 1200×630 のカード ([`SHARE_CARD_MAP_H`]) と同じにし、`image_h` に縮めても 12 px は下回らない。
+pub fn share_label_px_scaled(label: &ShareMapLabel, image_h: f32) -> Option<f32> {
+    share_label_px(label, SHARE_CARD_MAP_H).map(|px| (px * image_h / SHARE_CARD_MAP_H).max(SHARE_LABEL_MIN_PX))
+}
+
 /// X 共有文・結果カードの描画に使う対局サマリ。
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShareSummary {
@@ -58,6 +95,8 @@ pub struct ShareSummary {
     pub final_date: String,
     pub demo_url: String,
     pub standings: Vec<ShareStanding>,
+    /// M5c: 最終勢力図に印字する国名 ([`ShareCardState::new`] が地図の切り抜きに合わせて入れる)。
+    pub map_labels: Vec<ShareMapLabel>,
 }
 
 /// 最終勢力図のオフスクリーン RGBA スナップショット。
@@ -66,6 +105,8 @@ pub struct MapSnapshot {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    /// 元の地図から切り抜いた範囲 (画素、両端を含む `[x0, y0, x1, y1]`)。国名の位置合わせに使う。
+    pub crop: [u32; 4],
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -90,9 +131,12 @@ impl ShareCardState {
         player: Option<RealmId>,
         assets_dir: Option<&Path>,
     ) -> Self {
+        let map = MapSnapshot::render_political_map(world, 640, 440);
+        let mut summary = ShareSummary::from_world(world, outcome, player, assets_dir);
+        summary.map_labels = map.labels_for(world);
         Self {
-            summary: ShareSummary::from_world(world, outcome, player, assets_dir),
-            map: MapSnapshot::render_political_map(world, 640, 440),
+            summary,
+            map,
             map_tex: None,
             card_rect: None,
             status: None,
@@ -184,6 +228,7 @@ impl ShareSummary {
             final_date,
             demo_url,
             standings,
+            map_labels: Vec::new(),
         }
     }
 
@@ -276,12 +321,52 @@ impl ShareSummary {
                 s.is_winner,
             );
         }
+        out.push_str("],\"map_labels\":[");
+        for (i, l) in self.map_labels.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"name\":\"{}\",\"u\":{:.5},\"v\":{:.5},\"a\":{:.5},\"h\":{:.5}}}",
+                json_escape(&l.name),
+                l.u,
+                l.v,
+                l.angle_rad,
+                l.uv_height,
+            );
+        }
         out.push_str("]}");
         out
     }
 }
 
 impl MapSnapshot {
+    /// 地図の国名ラベル (`ui::country_labels`) を、このスナップショットの切り抜き範囲の座標へ移す。
+    /// 中心が切り抜きの外に出るものは落とす。
+    pub fn labels_for(&self, world: &World) -> Vec<ShareMapLabel> {
+        let (mw, mh) = (world.map_width as f32, world.map_height as f32);
+        if mw <= 0.0 || mh <= 0.0 {
+            return Vec::new();
+        }
+        let [x0, y0, x1, y1] = self.crop.map(|v| v as f32);
+        let (cw, ch) = (x1 - x0 + 1.0, y1 - y0 + 1.0);
+        crate::ui::country_labels::country_labels(world)
+            .iter()
+            .filter_map(|l| {
+                let u = (l.center_uv[0] * mw - x0) / cw;
+                let v = (l.center_uv[1] * mh - y0) / ch;
+                ((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)).then(|| ShareMapLabel {
+                    name: l.name.clone(),
+                    u,
+                    v,
+                    angle_rad: l.angle_rad,
+                    uv_height: l.uv_height * mh / ch,
+                })
+            })
+            .collect()
+    }
+
     /// 現在の `World` から最終勢力図 (`MapMode::Country` + 占領斜線 + 国境/前線) の縮小 RGBA を生成する。
     pub fn render_political_map(world: &World, max_w: u32, max_h: u32) -> Self {
         let mw = world.map_width as usize;
@@ -289,7 +374,7 @@ impl MapSnapshot {
         let max_w = max_w.max(64);
         let max_h = max_h.max(64);
         if mw == 0 || mh == 0 || world.id_grid.len() != mw * mh {
-            return solid_ocean_snapshot(160, 110, OCEAN_FALLBACK);
+            return solid_ocean_snapshot(160, 110, OCEAN_FALLBACK, [0, 0, (mw.max(1) - 1) as u32, (mh.max(1) - 1) as u32]);
         }
 
         let mut is_land = vec![false; world.provinces.len()];
@@ -438,17 +523,17 @@ impl MapSnapshot {
             }
         }
 
-        Self { width: out_w, height: out_h, rgba }
+        Self { width: out_w, height: out_h, rgba, crop: [x0 as u32, y0 as u32, x1 as u32, y1 as u32] }
     }
 }
 
-fn solid_ocean_snapshot(width: u32, height: u32, rgb: [u8; 3]) -> MapSnapshot {
+fn solid_ocean_snapshot(width: u32, height: u32, rgb: [u8; 3], crop: [u32; 4]) -> MapSnapshot {
     let count = (width as usize).saturating_mul(height as usize);
     let mut rgba = Vec::with_capacity(count * 4);
     for _ in 0..count {
         rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
     }
-    MapSnapshot { width, height, rgba }
+    MapSnapshot { width, height, rgba, crop }
 }
 
 /// ウィンドウ全画面キャプチャから指定矩形 (`pt` + `pixels_per_point`) を切り出して PNG へ変換する。
@@ -700,6 +785,47 @@ mod tests {
         let json = summary.to_card_json();
         assert!(json.contains(r#"\"国\\改\n行"#), "{json}");
         assert!(!json.contains('\n'), "JSON に生の改行を残さない: {json}");
+    }
+
+    /// M5c: 共有カードの地図に国名が載る (切り抜き範囲の座標で、JSON にも出る)。
+    #[test]
+    fn share_card_carries_country_labels_in_crop_coordinates_and_json() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/prototype");
+        let world = gsg_core::load_from_dir(&root).expect("prototype を読み込めること");
+        let card = ShareCardState::new(&world, None, None, Some(&root));
+        let labels = &card.summary.map_labels;
+        assert_eq!(labels.len(), 4, "4 陣営すべての国名: {labels:?}");
+        for l in labels {
+            assert!((0.0..=1.0).contains(&l.u) && (0.0..=1.0).contains(&l.v), "{l:?}");
+            assert!(l.uv_height > 0.0 && l.uv_height < 0.5, "{l:?}");
+            // 切り抜きの座標から元の地図の画素へ戻すと、その陣営の県の上。
+            let [x0, y0, x1, y1] = card.map.crop.map(|v| v as f32);
+            let x = x0 + l.u * (x1 - x0 + 1.0);
+            let y = y0 + l.v * (y1 - y0 + 1.0);
+            let pid = world.pick_province_uv(x / world.map_width as f32, y / world.map_height as f32);
+            let holder = world.province(pid).and_then(|p| p.controller).map(|c| world.top_realm(c));
+            assert_eq!(holder.and_then(|r| world.realm(r)).map(|r| r.name.as_str()), Some(l.name.as_str()));
+            // Web の 640×400 枠 (画像の高さ ≈ 392 px) では 12〜34 px で描ける。
+            let px = share_label_px(l, 392.0).expect("初期配置ではどの陣営も十分に大きい");
+            assert!((SHARE_LABEL_MIN_PX..=SHARE_LABEL_MAX_PX).contains(&px));
+        }
+        let json: serde_json::Value = serde_json::from_str(&card.summary.to_card_json()).expect("正しい JSON");
+        let arr = json["map_labels"].as_array().expect("map_labels の配列");
+        assert_eq!(arr.len(), 4);
+        assert!(arr.iter().all(|l| l["name"].is_string() && l["u"].is_f64() && l["h"].is_f64()));
+    }
+
+    #[test]
+    fn share_label_size_rule_scales_clamps_and_drops_tiny_remnants() {
+        let l = |h: f32| ShareMapLabel { name: "国".into(), u: 0.5, v: 0.5, angle_rad: 0.0, uv_height: h };
+        assert_eq!(share_label_px(&l(0.01), 400.0), None, "6 px は省く");
+        assert_eq!(share_label_px(&l(0.0125), 400.0), Some(12.0), "7.5 px は 12 px へ");
+        assert_eq!(share_label_px(&l(0.04), 400.0), Some(24.0));
+        assert_eq!(share_label_px(&l(0.2), 400.0), Some(34.0));
+        // 小さく描くモーダルでも、出すかどうかはカードと同じ。大きさは縮めるが 12 px 未満にはしない。
+        assert_eq!(share_label_px_scaled(&l(0.01), 196.0), None);
+        assert_eq!(share_label_px_scaled(&l(0.2), 196.0), Some(17.0));
+        assert_eq!(share_label_px_scaled(&l(0.04), 196.0), Some(12.0));
     }
 
     #[test]

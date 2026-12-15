@@ -29,7 +29,7 @@ const fn shot(name: &'static str, setup: Option<usize>, size: (f32, f32)) -> Sho
 }
 
 /// UI Rev3 のレビュー用の場面。主要画面は 1920×1200、メインのプレイ画面は 1280×720 / 844×390 の変種も撮る。
-const SHOTS: [Shot; 38] = [
+const SHOTS: [Shot; 43] = [
     shot("01_nation_select", Some(0), DESKTOP),
     shot("02_play_player_mode", Some(1), DESKTOP),
     shot("02_play_player_mode_1280x720", None, LAPTOP),
@@ -73,6 +73,12 @@ const SHOTS: [Shot; 38] = [
     shot("21_map_after_cession", Some(21), DESKTOP),
     shot("21_map_after_cession_844x390", Some(21), PHONE),
     shot("22_region_mode_after_cession", Some(22), DESKTOP),
+    // M5c Step 1: 国名ラベル (国家モード・初期配置の拡大なし) と結果共有カードの国名。
+    shot("23_country_labels", Some(23), DESKTOP),
+    shot("23_country_labels_1280x720", None, LAPTOP),
+    shot("23_country_labels_844x390", None, PHONE),
+    shot("24_share_card_labels", Some(24), DESKTOP),
+    shot("24_share_card_labels_844x390", None, PHONE),
 ];
 
 /// 日本の試作シナリオ以外 (EJP・CJP が無い。例: 架空の大陸) で撮る場面。
@@ -668,6 +674,22 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
                 .events;
             app.report_tick_events(&events);
             app.set_map_mode(gsg_core::MapMode::State);
+        }
+        // 23. 国名ラベル: 講和後の地図のまま国家モードへ戻し、全体表示にする。
+        23 => {
+            app.set_map_mode(gsg_core::MapMode::Country);
+            app.camera.reset();
+            app.selected = ProvinceId(0);
+            app.selection.clear();
+            app.toast = None;
+        }
+        // 24. 結果共有カード: 判定で決着させてカードを開く (4 陣営が残る地図に国名)。
+        24 => {
+            setup(12, app, dir)?;
+            let outcome = app.world.match_outcome().copied();
+            app.end_screen = crate::session::EndScreen::Dismissed;
+            app.camera.reset();
+            app.open_share_card(outcome);
         }
         // 架空の大陸などの開発者モード (内部 ID と隣接線)。
         10 => {

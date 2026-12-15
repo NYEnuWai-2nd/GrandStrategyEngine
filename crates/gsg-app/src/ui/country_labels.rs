@@ -261,20 +261,38 @@ fn largest_components(grid: &Grid) -> Vec<(u16, Component)> {
     out
 }
 
-/// ラベルを避けさせたい点 (縮小セル座標) と重み: 陸の県の表示アンカー (部隊のカウンターが出る位置)。
-/// 要所 (★・大都市) のある県はマーカーも重なるので重く数える。
-fn obstacles(world: &World, grid: &Grid) -> Vec<(f64, f64, f64)> {
+/// 全体表示 (拡大率 1) のときの地図の高さの目安 (論理 px)。部隊のカウンターの大きさを縮小セルに直すのに使う。
+/// 拡大すると国名が大きくなってカウンターは大きくならないので、拡大率 1 がいちばん重なりやすい。
+const REF_VIEW_PX: f64 = 1100.0;
+/// カウンターの半幅・半高 (px。`COUNTER_W_MULTI` と `COUNTER_H` に影を足した大きさ)。
+const COUNTER_HALF: (f64, f64) = (26.0, 14.0);
+/// 要所のマーカーがカウンターの下に出る県で、下へ伸ばす分 (px)。
+const LANDMARK_DROP: f64 = 28.0;
+
+/// ラベルを避けさせたい矩形 (縮小セル座標の軸平行の箱): 陸の県の表示アンカーに出る部隊のカウンターと、
+/// その下の要所 (★・大都市) のマーカー。部隊はどの県にも動けるので、いまの位置ではなく全県を見る。
+struct Obstacle {
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+}
+
+fn obstacles(world: &World, grid: &Grid) -> Vec<Obstacle> {
     let anchors = anchors::display_anchors(world);
     let (w, h) = (world.map_width as f64, world.map_height as f64);
     let s = grid.step as f64;
+    let cells_per_px = grid.gh as f64 / REF_VIEW_PX;
+    let (hw, hh) = (COUNTER_HALF.0 * cells_per_px, COUNTER_HALF.1 * cells_per_px);
     world
         .provinces
         .iter()
         .filter(|p| p.id.0 != 0 && p.kind == ProvinceKind::Land)
         .filter_map(|p| {
             let uv = anchors.get(p.id)?;
-            let weight = if landmarks::marker_icons(world, p.id).is_empty() { 1.0 } else { 3.0 };
-            Some((f64::from(uv[0]) * w / s - 0.5, f64::from(uv[1]) * h / s - 0.5, weight))
+            let (x, y) = (f64::from(uv[0]) * w / s - 0.5, f64::from(uv[1]) * h / s - 0.5);
+            let drop = if landmarks::marker_icons(world, p.id).is_empty() { 0.0 } else { LANDMARK_DROP * cells_per_px };
+            Some(Obstacle { x0: x - hw, x1: x + hw, y0: y - hh, y1: y + hh + drop })
         })
         .collect()
 }
@@ -300,7 +318,7 @@ fn place(
     world: &World,
     grid: &Grid,
     comp: &Component,
-    obstacles: &[(f64, f64, f64)],
+    obstacles: &[Obstacle],
     realm: RealmId,
     name: String,
 ) -> CountryLabel {
@@ -373,23 +391,32 @@ fn place(
     let (seed_x, seed_y) = (comp.seed.0 as f64, comp.seed.1 as f64);
     let mut best = (f64::INFINITY, (cx, cy));
     for (k, j) in candidate_offsets() {
-        let (ux, uy) = (cx + k * 0.15 * width * dir.0 + j * 0.75 * height * perp.0, cy + k * 0.15 * width * dir.1 + j * 0.75 * height * perp.1);
+        let (ux, uy) = (cx + k * 0.12 * width * dir.0 + j * 0.6 * height * perp.0, cy + k * 0.12 * width * dir.1 + j * 0.6 * height * perp.1);
         let outside = outside_fraction(comp, (ux, uy), dir, perp, width, height);
         let is_base = k == 0.0 && j == 0.0;
         if !is_base && (outside > 0.34 || !comp.inside(ux, uy)) {
             continue;
         }
+        // 障害物の箱を 3×3 点でなぞり、文字の箱 (少し広げる) に入る点の割合を足す。
         let mut covered = 0.0;
-        for &(ox, oy, weight) in obstacles {
-            let dx = grid.wrap_delta(ox - (seed_x + ux), grid.gw, grid.wrap_x);
-            let dy = grid.wrap_delta(oy - (seed_y + uy), grid.gh, grid.wrap_y);
-            let u = dx * dir.0 + dy * dir.1;
-            let v = dx * perp.0 + dy * perp.1;
-            if u.abs() <= 0.5 * width + 0.6 * height && v.abs() <= height {
-                covered += weight;
+        for o in obstacles {
+            let mut hits = 0;
+            for a in 0..3 {
+                let ox = o.x0 + (o.x1 - o.x0) * f64::from(a) / 2.0;
+                for b in 0..3 {
+                    let oy = o.y0 + (o.y1 - o.y0) * f64::from(b) / 2.0;
+                    let dx = grid.wrap_delta(ox - (seed_x + ux), grid.gw, grid.wrap_x);
+                    let dy = grid.wrap_delta(oy - (seed_y + uy), grid.gh, grid.wrap_y);
+                    let u = dx * dir.0 + dy * dir.1;
+                    let v = dx * perp.0 + dy * perp.1;
+                    if u.abs() <= 0.5 * width + 0.15 * height && v.abs() <= 0.65 * height {
+                        hits += 1;
+                    }
+                }
             }
+            covered += f64::from(hits) / 9.0;
         }
-        let score = covered + 8.0 * outside + 0.35 * (k.abs() + j.abs());
+        let score = covered + 6.0 * outside + 0.08 * (k.abs() + j.abs());
         if score < best.0 {
             best = (score, (ux, uy));
         }
@@ -413,25 +440,11 @@ fn place(
     }
 }
 
-/// 中心の候補 (主軸方向の段 `k`, 直交方向の段 `j`)。基準 (0, 0) から近い順。
-fn candidate_offsets() -> [(f64, f64); 15] {
-    [
-        (0.0, 0.0),
-        (-1.0, 0.0),
-        (1.0, 0.0),
-        (0.0, -1.0),
-        (0.0, 1.0),
-        (-1.0, -1.0),
-        (-1.0, 1.0),
-        (1.0, -1.0),
-        (1.0, 1.0),
-        (-2.0, 0.0),
-        (2.0, 0.0),
-        (-2.0, -1.0),
-        (-2.0, 1.0),
-        (2.0, -1.0),
-        (2.0, 1.0),
-    ]
+/// 中心の候補 (主軸方向の段 `k` = -3..=3, 直交方向の段 `j` = -2..=2)。基準 (0, 0) から近い順 (同じ近さなら k, j の順)。
+fn candidate_offsets() -> Vec<(f64, f64)> {
+    let mut v: Vec<(i32, i32)> = (-3..=3).flat_map(|k| (-2..=2).map(move |j| (k, j))).collect();
+    v.sort_by_key(|&(k, j)| (k.abs() + j.abs(), k, j));
+    v.into_iter().map(|(k, j)| (f64::from(k), f64::from(j))).collect()
 }
 
 /// 文字の箱 (中心 `c`、主軸 `dir` 方向に `width`、直交方向に `height`) のうち、成分の外に出る割合 (9×3 点で見る)。
