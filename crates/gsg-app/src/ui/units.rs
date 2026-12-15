@@ -39,7 +39,12 @@ pub fn marker_radius(view: &OverlayView<'_>) -> f32 {
     let uvpp = view.camera.uv_per_point(view.rect.size(), view.map_size)[0];
     let texels_per_point = uvpp * view.map_size.0.max(1) as f32;
     let points_per_texel = if texels_per_point > 0.0 { 1.0 / texels_per_point } else { 1.0 };
-    (3.0 + 4.0 * points_per_texel.sqrt()).clamp(3.5, 11.0)
+    radius_for_scale(points_per_texel)
+}
+
+/// 地図の 1 テクセルが何ポイントに映るか (`points_per_texel`) から求めるマーカー基準半径。
+pub fn radius_for_scale(points_per_texel: f32) -> f32 {
+    (3.0 + 4.0 * points_per_texel.max(0.0).sqrt()).clamp(3.5, 11.0)
 }
 
 fn centroid(world: &World, id: ProvinceId) -> Option<[f32; 2]> {

@@ -938,9 +938,22 @@ fn paint_share_map(
         if let Some(fit) = gfx::contain_rect(tex, inner) {
             let painter = ui.painter().with_clip_rect(inner);
             for l in &summary.map_labels {
-                if let Some(px) = crate::share::share_label_px_scaled(l, fit.height()) {
-                    let center = Pos2::new(fit.left() + l.u * fit.width(), fit.top() + l.v * fit.height());
+                let Some(px) = crate::share::share_label_px_scaled(l, fit.height()) else {
+                    continue;
+                };
+                let at = |u: f32, v: f32| Pos2::new(fit.left() + u * fit.width(), fit.top() + v * fit.height());
+                let center = at(l.u, l.v);
+                if l.glyphs.is_empty() {
                     super::country_labels::paint_label(&painter, &l.name, center, l.angle_rad, px, 1.0);
+                    continue;
+                }
+                // 小さく描くモーダルで 12 px に切り上げたときは、字の間隔も同じ割合で広げて重ならないようにする。
+                let nominal = crate::share::share_label_px(l, crate::share::SHARE_CARD_MAP_H)
+                    .map_or(px, |p| p * fit.height() / crate::share::SHARE_CARD_MAP_H);
+                let spread = (px / nominal.max(1.0)).max(1.0);
+                for g in &l.glyphs {
+                    let c = center + (at(g.u, g.v) - center) * spread;
+                    super::country_labels::paint_glyph(&painter, g.ch, c, g.angle_rad, px, 1.0);
                 }
             }
         }

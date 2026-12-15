@@ -184,13 +184,26 @@ pub fn marker_rects(m: &LandmarkMarker) -> Vec<Rect> {
 
 /// 画面内に見える要所のマーカーを作る (表にあるタグを持つ県だけ)。
 pub fn build_landmark_markers(view: &OverlayView<'_>, world: &World) -> Vec<LandmarkMarker> {
+    let radius = units::marker_radius(view);
+    let clip = view.rect.expand(marker_side(radius) * 2.0);
+    landmark_markers_with(world, radius, |uv| view.camera.project_uv_point(uv, view.rect, view.map_size), Some(clip), true)
+}
+
+/// 要所のマーカーを、県の表示アンカー (UV) を `project` で移した位置に作る。`clip` の外のものは落とす
+/// (`None` なら落とさない。国名ラベルが画面の外も含めた地図全体のマーカーを知るのに使う)。
+/// `separate` が偽なら、重なったマーカーを左右へずらさない (ずらす前の位置)。
+pub fn landmark_markers_with(
+    world: &World,
+    radius: f32,
+    project: impl Fn([f32; 2]) -> Vec<Pos2>,
+    clip: Option<Rect>,
+    separate: bool,
+) -> Vec<LandmarkMarker> {
     // 表にあるタグも臨時首都もシナリオに無ければ、県を調べるまでもない。
     if world.temporary_capitals().is_empty() && !world.tag_names().iter().any(|t| landmark_icon(world, t).is_some()) {
         return Vec::new();
     }
-    let radius = units::marker_radius(view);
     let side = marker_side(radius);
-    let clip = view.rect.expand(side * 2.0);
     let occupied_by_units: BTreeSet<ProvinceId> = world.units().iter().map(|u| u.location).collect();
     let anchors = super::anchors::display_anchors(world);
     let mut out = Vec::new();
@@ -210,9 +223,9 @@ pub fn build_landmark_markers(view: &OverlayView<'_>, world: &World) -> Vec<Land
         } else {
             0.0
         };
-        for pos in view.camera.project_uv_point(uv, view.rect, view.map_size) {
+        for pos in project(uv) {
             let center = Pos2::new(pos.x, pos.y + drop);
-            if !clip.contains(center) {
+            if clip.is_some_and(|c| !c.contains(center)) {
                 continue;
             }
             out.push(LandmarkMarker {
@@ -225,12 +238,14 @@ pub fn build_landmark_markers(view: &OverlayView<'_>, world: &World) -> Vec<Land
             });
         }
     }
-    separate_overlapping(&mut out);
+    if separate {
+        separate_overlapping(&mut out);
+    }
     out
 }
 
 /// マーカー群の外接矩形。
-fn group_rect(m: &LandmarkMarker) -> Rect {
+pub fn group_rect(m: &LandmarkMarker) -> Rect {
     marker_rects(m).into_iter().reduce(|a, b| a.union(b)).unwrap_or(Rect::NOTHING)
 }
 

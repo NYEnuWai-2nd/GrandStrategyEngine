@@ -47,6 +47,19 @@ pub struct ShareMapLabel {
     pub angle_rad: f32,
     /// 文字の高さ (切り抜き範囲の高さに対する割合)。
     pub uv_height: f32,
+    /// 1 字ずつの位置と回転 (地図の上と同じ背骨に沿う配置)。空なら 1 行で描く。
+    pub glyphs: Vec<ShareGlyph>,
+}
+
+/// 共有カードの国名の 1 字。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShareGlyph {
+    pub ch: char,
+    /// 中心 (切り抜き範囲の割合)。
+    pub u: f32,
+    pub v: f32,
+    /// 時計回りの回転 (ラジアン)。
+    pub angle_rad: f32,
 }
 
 /// 共有カードの地図ペインには部隊が無いので、文字を地図の上より大きめにする倍率。
@@ -65,6 +78,8 @@ pub fn share_label_px(label: &ShareMapLabel, image_h: f32) -> Option<f32> {
 
 /// Web 版の 1200×630 カードで地図を描く高さの目安 (640×400 の枠に 4 px の余白で内接、px)。
 pub const SHARE_CARD_MAP_H: f32 = 392.0;
+/// 同じく地図を描く幅の上限 (px)。
+pub const SHARE_CARD_MAP_W: f32 = 632.0;
 
 /// 共有モーダル (Native) のように地図を小さく描くときの国名の大きさ。出すかどうかと大きさの比は
 /// 1200×630 のカード ([`SHARE_CARD_MAP_H`]) と同じにし、`image_h` に縮めても 12 px は下回らない。
@@ -328,13 +343,27 @@ impl ShareSummary {
             }
             let _ = write!(
                 out,
-                "{{\"name\":\"{}\",\"u\":{:.5},\"v\":{:.5},\"a\":{:.5},\"h\":{:.5}}}",
+                "{{\"name\":\"{}\",\"u\":{:.5},\"v\":{:.5},\"a\":{:.5},\"h\":{:.5},\"g\":[",
                 json_escape(&l.name),
                 l.u,
                 l.v,
                 l.angle_rad,
                 l.uv_height,
             );
+            for (k, g) in l.glyphs.iter().enumerate() {
+                if k > 0 {
+                    out.push(',');
+                }
+                let _ = write!(
+                    out,
+                    "{{\"c\":\"{}\",\"u\":{:.5},\"v\":{:.5},\"a\":{:.5}}}",
+                    json_escape(&g.ch.to_string()),
+                    g.u,
+                    g.v,
+                    g.angle_rad
+                );
+            }
+            out.push_str("]}");
         }
         out.push_str("]}");
         out
@@ -342,7 +371,8 @@ impl ShareSummary {
 }
 
 impl MapSnapshot {
-    /// 地図の国名ラベル (`ui::country_labels`) を、このスナップショットの切り抜き範囲の座標へ移す。
+    /// 地図の国名ラベル (`ui::country_labels`) を、このスナップショットの切り抜き範囲に置く。カードの地図枠
+    /// (`632×392` px) に内接させた大きさで、地図の上と同じ規則 (背骨に沿う・字間・縦書き) で配置する。
     /// 中心が切り抜きの外に出るものは落とす。
     pub fn labels_for(&self, world: &World) -> Vec<ShareMapLabel> {
         let (mw, mh) = (world.map_width as f32, world.map_height as f32);
@@ -351,17 +381,36 @@ impl MapSnapshot {
         }
         let [x0, y0, x1, y1] = self.crop.map(|v| v as f32);
         let (cw, ch) = (x1 - x0 + 1.0, y1 - y0 + 1.0);
-        crate::ui::country_labels::country_labels(world)
-            .iter()
+        let scale = (SHARE_CARD_MAP_W / cw).min(SHARE_CARD_MAP_H / ch);
+        // 周期のある軸では、中心を切り抜きの範囲へ寄せる (字は中心からの相対で置く)。
+        let into = |v: f32, lo: f32, size: f32, wrap: bool| if wrap { lo + (v - lo).rem_euclid(size) } else { v };
+        crate::ui::country_labels::labels_at_scale(world, scale, SHARE_LABEL_MAX_PX)
+            .into_iter()
             .filter_map(|l| {
-                let u = (l.center_uv[0] * mw - x0) / cw;
-                let v = (l.center_uv[1] * mh - y0) / ch;
-                ((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)).then(|| ShareMapLabel {
-                    name: l.name.clone(),
+                let ax = into(l.anchor[0] / scale, x0, mw, world.wrap_x);
+                let ay = into(l.anchor[1] / scale, y0, mh, world.wrap_y);
+                let (u, v) = ((ax - x0) / cw, (ay - y0) / ch);
+                if !((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)) {
+                    return None;
+                }
+                let glyphs = l
+                    .glyphs
+                    .iter()
+                    .map(|g| ShareGlyph {
+                        ch: g.ch,
+                        u: u + (g.pos[0] - l.anchor[0]) / scale / cw,
+                        v: v + (g.pos[1] - l.anchor[1]) / scale / ch,
+                        angle_rad: g.angle,
+                    })
+                    .collect();
+                Some(ShareMapLabel {
+                    angle_rad: l.glyphs.first().map_or(0.0, |g| g.angle),
+                    // カードでは `h × 地図の高さ × 1.5` px で描くので、置いた大きさになるよう割り戻す。
+                    uv_height: l.px / (SHARE_LABEL_SCALE * ch * scale),
+                    name: l.name,
                     u,
                     v,
-                    angle_rad: l.angle_rad,
-                    uv_height: l.uv_height * mh / ch,
+                    glyphs,
                 })
             })
             .collect()
@@ -798,13 +847,17 @@ mod tests {
         for l in labels {
             assert!((0.0..=1.0).contains(&l.u) && (0.0..=1.0).contains(&l.v), "{l:?}");
             assert!(l.uv_height > 0.0 && l.uv_height < 0.5, "{l:?}");
-            // 切り抜きの座標から元の地図の画素へ戻すと、その陣営の県の上。
+            // 切り抜きの座標から元の地図の画素へ戻すと、どの字もその陣営の県の上か、すぐ外の海 (陸に収まらない国名)。
+            assert_eq!(l.glyphs.len(), l.name.chars().count(), "{l:?}");
             let [x0, y0, x1, y1] = card.map.crop.map(|v| v as f32);
-            let x = x0 + l.u * (x1 - x0 + 1.0);
-            let y = y0 + l.v * (y1 - y0 + 1.0);
-            let pid = world.pick_province_uv(x / world.map_width as f32, y / world.map_height as f32);
-            let holder = world.province(pid).and_then(|p| p.controller).map(|c| world.top_realm(c));
-            assert_eq!(holder.and_then(|r| world.realm(r)).map(|r| r.name.as_str()), Some(l.name.as_str()));
+            for g in &l.glyphs {
+                let x = x0 + g.u * (x1 - x0 + 1.0);
+                let y = y0 + g.v * (y1 - y0 + 1.0);
+                let pid = world.pick_province_uv(x / world.map_width as f32, y / world.map_height as f32);
+                let holder = world.province(pid).and_then(|p| p.controller).map(|c| world.top_realm(c));
+                let name = holder.and_then(|r| world.realm(r)).map(|r| r.name.as_str());
+                assert!(name.is_none() || name == Some(l.name.as_str()), "{g:?}: {name:?}");
+            }
             // Web の 640×400 枠 (画像の高さ ≈ 392 px) では 12〜34 px で描ける。
             let px = share_label_px(l, 392.0).expect("初期配置ではどの陣営も十分に大きい");
             assert!((SHARE_LABEL_MIN_PX..=SHARE_LABEL_MAX_PX).contains(&px));
@@ -813,11 +866,12 @@ mod tests {
         let arr = json["map_labels"].as_array().expect("map_labels の配列");
         assert_eq!(arr.len(), 4);
         assert!(arr.iter().all(|l| l["name"].is_string() && l["u"].is_f64() && l["h"].is_f64()));
+        assert!(arr.iter().all(|l| l["g"].as_array().is_some_and(|g| !g.is_empty() && g.iter().all(|c| c["c"].is_string() && c["a"].is_f64()))));
     }
 
     #[test]
     fn share_label_size_rule_scales_clamps_and_drops_tiny_remnants() {
-        let l = |h: f32| ShareMapLabel { name: "国".into(), u: 0.5, v: 0.5, angle_rad: 0.0, uv_height: h };
+        let l = |h: f32| ShareMapLabel { name: "国".into(), u: 0.5, v: 0.5, angle_rad: 0.0, uv_height: h, glyphs: Vec::new() };
         assert_eq!(share_label_px(&l(0.01), 400.0), None, "6 px は省く");
         assert_eq!(share_label_px(&l(0.0125), 400.0), Some(12.0), "7.5 px は 12 px へ");
         assert_eq!(share_label_px(&l(0.04), 400.0), Some(24.0));

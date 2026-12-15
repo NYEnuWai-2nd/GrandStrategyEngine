@@ -79,7 +79,7 @@ async function decodeFlagBitmap(flagBytes) {
 
 // M5c: 最終勢力図の国名 (Native の screens.rs::paint_share_map と同じ規則)。
 // 文字の高さ = h × 地図の描画高さ × 1.5。7.5 px 未満は省き、12〜34 px に収める。
-// 暗いインク (#111111, α 82%) に白いハロー (α 68%)、字間 +0.12 em、中心で回転。
+// 暗いインク (#111111, α 82%) に白いハロー (α 68%)。1 字ずつの位置 g があればその通りに描き、無ければ字間 +0.12 em の 1 行で中心回転。
 function drawMapLabels(ctx, labels, dx, dy, dw, dh) {
   if (!Array.isArray(labels)) return;
   ctx.save();
@@ -91,6 +91,26 @@ function drawMapLabels(ctx, labels, dx, dy, dw, dh) {
     if (!(raw >= 7.5)) continue;
     const px = Math.min(34, Math.max(12, raw));
     const halo = Math.min(3, Math.max(1, Math.round(px * 0.075)));
+    if (Array.isArray(l.g) && l.g.length > 0) {
+      // 2 版: 1 字ずつ、背骨に沿う位置と回転で描く。
+      ctx.font = `400 ${px}px ${FONT_STACK}`;
+      if ("letterSpacing" in ctx) ctx.letterSpacing = "0px";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.lineJoin = "round";
+      ctx.lineWidth = halo * 2;
+      for (const g of l.g) {
+        ctx.save();
+        ctx.translate(dx + (Number(g.u) || 0) * dw, dy + (Number(g.v) || 0) * dh);
+        ctx.rotate(Number(g.a) || 0);
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.68)";
+        ctx.strokeText(String(g.c || ""), 0, 0);
+        ctx.fillStyle = "rgba(17, 17, 17, 0.82)";
+        ctx.fillText(String(g.c || ""), 0, 0);
+        ctx.restore();
+      }
+      continue;
+    }
     ctx.save();
     ctx.translate(dx + (Number(l.u) || 0) * dw, dy + (Number(l.v) || 0) * dh);
     ctx.rotate(Number(l.a) || 0);
