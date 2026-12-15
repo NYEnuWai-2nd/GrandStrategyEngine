@@ -19,6 +19,7 @@ M5a（首都と要所）完了後のコードに照らして着手する。着�
 - `Annex` は `ProvinceControllerChanged` を出さない（M5a の既知の挙動）。割譲は必ず支配・所有の変更イベントを出す経路で作る。
   - 2026-12-15 修正済み: `Annex` も移したプロヴィンスの `ProvinceControllerChanged` を `ProvinceId` 昇順で出す（`RealmAnnexed` の直後）。
 - 試作シナリオでは 1 ステート＝1 地方で、「中部」は 18 県が 1 ステート。
+  - 2026-12-15 確認: 「中部」は 10 県（新潟・富山・石川・福井・山梨・長野・岐阜・静岡・愛知と佐渡島）。CJP の本来の首都（愛知）を含むので、中部の全県割譲は起きない（全県割譲のテストは「東北」で行う）。
 
 ## 実装順序
 
@@ -50,6 +51,13 @@ Step 3 講和 UI と再バランス (gsg-app / assets/prototype)
 - 全県割譲でステートの所有が移り上書きが消える。取り返して割譲し直すと上書きが消える。
 - 停戦中の宣戦はエラー、期限後は可。停戦・上書きをまたぐ継続軌跡テスト（`assert_save_load_trajectory_eq`）。v7 セーブ読込。
 - 首都を占領したまま割譲講和すると、首都だけは元の所有者に戻り、首都陥落デバフも解除される（`on_province_controller_changed` の奪還と同じ扱い）ことをテストで固定する。
+
+### 実装後のメモ（2026-12-15、Step 1 実装）
+- 上書きは `Province` ではなく `World` の `owner_overrides`（州 → 所有者の `BTreeMap`）に持つ。31 か所の `Province` 構造体リテラル（テスト・gsg-app）を変えずに済み、空なら何も書かない。読み取りは `World::owner_override` / `owner_overrides`。
+- 「首都」は本来の首都（`World::original_capital_of` がある州。`rules.capital_tag` が無いシナリオでは割譲できない県は無い）。判定は `World::is_uncedable`。
+- 停戦はどちらの条件の講和でも始まる。組は講和した時点の最上位陣営（`war_key`）。`SetParent` で陣営が変わっても付け替えない。エラーは `CommandError::Truce { a, b, until_day }`（a・b を足した）。
+- `ProvinceOwnerChanged` は県ごとの所有の変化（割譲・併合で上書きが移ったとき）だけ。`SetOwner` / ステートごとの併合 / 正規化によるステートの統合は `StateOwnerChanged` / `RealmAnnexed` で表す。
+- AI の編成目標（平時の「宣戦できるとき隣接する最も弱い相手」）は停戦中の相手も数える（宣戦の候補からは外す）。Step 2 で講和を入れるときに見直す。
 
 ---
 
@@ -83,3 +91,9 @@ Step 3 講和 UI と再バランス (gsg-app / assets/prototype)
 ## 後回し（M5b の試遊後に判断）
 - 同盟・不可侵・関係値、対突出国の包囲網（Carbon 案 M5b Step 1〜2 の残り）。
 - 講和で賠償・属国化などの追加条件。
+
+## Step 1 レビュー追補（2026-12-15、Muse Ember。いずれも低優先度）
+- 停戦の組は講和時点の最上位陣営のまま。`SetParent` で陣営が組み替わると、停戦を迂回・復活しうる（属国を本格的に使うときに見直す）。
+- `ProvinceOwnerChanged` は県単位の所有変化（割譲・上書きの移動）だけ。`SetOwner` などステート単位の変化は `StateOwnerChanged` のみ。
+- 割譲不可は「本来の首都の県そのもの」で、講和の当事者を問わない。
+- セーブ検証は、同じ組が戦争と停戦の両方に入っている手編集セーブを拒否しない（正常系では起きない）。

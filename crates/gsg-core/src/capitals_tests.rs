@@ -217,7 +217,7 @@ fn saves_are_checked_against_the_recomputed_temporary_capital() {
     let mut w = load();
     set_controller(&mut w, 4, AAA);
     let save = w.to_save();
-    assert_eq!(save.save_format_version, 7);
+    assert_eq!(save.save_format_version, crate::save::SAVE_FORMAT_VERSION);
     let text = save.to_json_pretty();
     let mut fresh = load();
     fresh.apply_save(&WorldSave::from_json(&text).unwrap()).unwrap();

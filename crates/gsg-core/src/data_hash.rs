@@ -455,6 +455,20 @@ pub(crate) fn compute(world: &World) -> u64 {
         h.string("rules.capital_tag");
         h.string(tag);
     }
+    // M5b: 停戦の日数も、あるときだけ。
+    if let Some(v) = world.scenario.rules.truce_days {
+        h.string("rules.truce_days");
+        h.u32(v);
+    }
+    // M5b: 県ごとの所有の上書き (動的。`states[].owner` と同じく `data_hash` にも書く。無ければ書かない)。
+    if !world.owner_overrides.is_empty() {
+        h.string("owner_overrides");
+        h.u64(world.owner_overrides.len() as u64);
+        for (p, r) in &world.owner_overrides {
+            h.u16(p.0);
+            h.u16(r.0);
+        }
+    }
 
     h.0
 }
@@ -485,6 +499,10 @@ pub(crate) fn compute(world: &World) -> u64 {
 /// M5a Step 4 (版は 7 のまま): `rules.capital_tag` があるときだけ、見出し `temporary_capitals` に続けて
 /// 臨時首都 (件数、陣営 ID 昇順に陣営・州) を追記する。`ai_war_jitter` を引いた後は、見出し `ai_war_jitter` に
 /// 続けて揺らぎ (件数、`RealmId` 順の raw `i64`) を追記する (`ai_profiles` に `war_margin_jitter` が無ければ書かない)。
+///
+/// M5b Step 1 (版は 7 のまま): 県ごとの所有の上書きがあるときだけ見出し `owner_overrides` (件数、州 ID 昇順に
+/// 州・所有者)、停戦があるときだけ見出し `truces` (件数、`(a, b)` 昇順に a・b・明ける日) を追記する。
+/// 割譲講和・停戦を使わない軌跡のハッシュは M5a と同じ。
 pub const STATE_HASH_VERSION: u32 = 7;
 
 fn opt_id(h: &mut Fnv1a, id: Option<u16>) {
@@ -674,6 +692,24 @@ pub(crate) fn compute_state(world: &World) -> u64 {
         world.temporary_capitals_hash_bytes(&mut buf);
         h.u64(buf.len() as u64);
         h.write(&buf);
+    }
+    // M5b: 県ごとの所有の上書きと停戦 (それぞれ 1 件以上あるときだけ)。
+    if !world.owner_overrides.is_empty() {
+        h.string("owner_overrides");
+        h.u64(world.owner_overrides.len() as u64);
+        for (p, r) in &world.owner_overrides {
+            h.u16(p.0);
+            h.u16(r.0);
+        }
+    }
+    if !world.truces.is_empty() {
+        h.string("truces");
+        h.u64(world.truces.len() as u64);
+        for (&(a, b), &until) in &world.truces {
+            h.u16(a.0);
+            h.u16(b.0);
+            h.u64(until);
+        }
     }
 
     h.0

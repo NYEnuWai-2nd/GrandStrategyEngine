@@ -63,9 +63,16 @@ pub enum SimCommand {
     },
     /// 講和する。双方の陣営間の占領を所有国へ戻す (その後、戦争中でない陣営の占領も正規化)。戦争中でなければエラー。
     /// 双方の陣営間の戦闘は損害なしで終了する。
+    ///
+    /// M5b: `terms` (省略時 `white` = 上の白紙講和。JSON にも書かないので既存のリプレイと同じ) が
+    /// `cede_occupied` なら、双方間の占領地を先に支配者の所有へ移す (本来の首都を除く。[`crate::cession`])。
+    /// 成功すると `rules.truce_days` の停戦が始まる。
+    /// `{"kind":"make_peace","a":1,"b":2,"terms":"cede_occupied"}`。
     MakePeace {
         a: RealmId,
         b: RealmId,
+        #[serde(default, skip_serializing_if = "crate::cession::PeaceTerms::is_white")]
+        terms: crate::cession::PeaceTerms,
     },
     /// デバッグ用: ユニットの兵力を設定する (`0 < strength <= rules.unit_max_strength`)。
     /// JSON では `strength` は文字列の固定小数 (`{"kind":"set_strength","unit":1,"strength":"40"}`)。
@@ -204,7 +211,7 @@ impl World {
             SimCommand::MoveUnit { unit, to } => Self::wrap(self.cmd_move_unit(unit, to)),
             SimCommand::StopUnit { unit } => Self::wrap(self.cmd_stop_unit(unit)),
             SimCommand::DeclareWar { a, b } => Self::wrap(self.cmd_declare_war(a, b)),
-            SimCommand::MakePeace { a, b } => Self::wrap(self.cmd_make_peace(a, b)),
+            SimCommand::MakePeace { a, b, terms } => Self::wrap(self.cmd_make_peace(a, b, terms)),
             SimCommand::SetStrength { unit, strength } => {
                 Self::wrap(self.cmd_set_strength(unit, strength))
             }
@@ -359,7 +366,11 @@ impl World {
         let st = &mut self.states[state.0 as usize];
         st.owner = realm;
         // 旧所有国が占領していた陸地プロヴィンスのみ連動。第三国占領中は維持する。
+        // M5b: 所有の上書きのある県はステートの所有者が変わっても所有者が変わらないので連動しない。
         for pid in &st.provinces {
+            if self.owner_overrides.contains_key(pid) {
+                continue;
+            }
             let prov = &mut self.provinces[pid.0 as usize];
             if prov.kind == ProvinceKind::Land && prov.controller == Some(old_owner) {
                 prov.controller = Some(realm);
@@ -371,8 +382,10 @@ impl World {
             }
         }
         self.lookup_dirty = true;
-
         let linked = events.len() - 1;
+        // M5b: 新しい所有者と同じになった上書きを消す (正規化。上書きが無ければ何もしない)。
+        self.normalize_ownership(&mut events);
+
         Ok(CommandResult {
             message: format!(
                 "ステート {} の所有国を {} → {} に変更しました (連動したプロヴィンス: {})",
@@ -440,6 +453,11 @@ impl World {
             st.owner = by;
             states_transferred += 1;
         }
+        // M5b: 被併合国が割譲で得ていた県 (所有の上書き) も移し (州 ID 昇順に `ProvinceOwnerChanged`)、
+        // 正規化する (上書きが無ければ何もしない)。
+        let mut owner_events = Vec::new();
+        self.transfer_overrides(target, by, &mut owner_events);
+        self.normalize_ownership(&mut owner_events);
         // 支配が実際に移るプロヴィンスには `ProvinceControllerChanged` を出す (併合でも
         // `on_province_controller_changed` を走らせるため。`SetOwner` / `occupy` と同じ形)。
         // `provinces` は `ProvinceId` 昇順なので、イベントも ID 昇順になる。
@@ -493,7 +511,8 @@ impl World {
         self.prune_battles(&mut norm_events);
         self.expel_stranded_units(&mut norm_events);
 
-        // イベント順は決定的: 戦争の終了 (`WarEnded` など) → `RealmAnnexed` → 引き継いだ
+        // イベント順は決定的: 戦争の終了 (`WarEnded` など) → `RealmAnnexed` → (M5b) 上書きの移った県の
+        // `ProvinceOwnerChanged` (`ProvinceId` 昇順) と正規化の `StateOwnerChanged` → 引き継いだ
         // プロヴィンスの `ProvinceControllerChanged` (`ProvinceId` 昇順) → 宗主の解除 →
         // ユニットの解散 → 占領の正規化。`on_actions` はこの順に走るので、`RealmAnnexed` を
         // 見るフックが先、支配の変化を見るフックが後になる。
@@ -504,6 +523,7 @@ impl World {
             states_transferred,
             provinces_transferred,
         });
+        events.extend(owner_events);
         events.extend(province_events);
         events.extend(parent_events);
         events.extend(disband_events);

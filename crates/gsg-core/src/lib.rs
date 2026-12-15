@@ -22,12 +22,15 @@
 //! - [`catalog`][]: 部隊の種類・地形・資源の定義 (M4d。`unit_types.json` / `terrains.json` / `resources.json`)
 //! - [`modifiers`][]: 修正値レイヤー・州タグ・内訳 (M5a。`data/modifiers.json`)
 //! - [`diagnostics`][]: スクリプトの構造化診断 (M5a。I/O は CLI・MCP 側)
+//! - [`capitals`][]: 勝利点と臨時首都 (M5a Step 4)
+//! - [`cession`][]: 県ごとの所有の上書き・割譲講和・停戦 (M5b Step 1)
 
 pub mod adjacency;
 pub mod ai;
 pub mod ai_profile;
 pub mod capitals;
 pub mod catalog;
+pub mod cession;
 pub mod clock;
 mod combat;
 pub mod command;
@@ -62,6 +65,7 @@ pub use clock::{
     DEFAULT_START_DAY, DEFAULT_START_HOUR, DEFAULT_START_MONTH, DEFAULT_START_YEAR,
     MAX_ADVANCE_TICKS, MAX_MONTHS,
 };
+pub use cession::{Cession, PeaceTerms};
 pub use catalog::{Catalog, ResourceId, TerrainId, UnitType, UnitTypeId};
 pub use combat::{attack_outlook, attack_outlook_with, required_attack_strength, required_attack_strength_with, AttackOutlook};
 pub use command::{CommandResult, SimCommand};
@@ -84,7 +88,7 @@ pub use replay::{
 pub use rng::SimRng;
 pub use save::{
     SaveError, SavedAiOrder, SavedBattle, SavedMovement, SavedProvince, SavedRealm, SavedState,
-    SavedModifier, SavedTemporaryCapital, SavedUnit, SavedValue, SavedVariable, WorldSave,
+    SavedModifier, SavedOwnerOverride, SavedTemporaryCapital, SavedTruce, SavedUnit, SavedValue, SavedVariable, WorldSave,
     OLDEST_SUPPORTED_SAVE_FORMAT_VERSION,
     SAVE_FORMAT_VERSION,
 };
@@ -92,7 +96,7 @@ pub use scenario::{
     Labels, Rules, Scenario, DEFAULT_AI_ATTACK_RATIO, DEFAULT_AI_WAR_STRENGTH_RATIO,
     DEFAULT_COMBAT_DAMAGE_RATE, DEFAULT_COMBAT_SPREAD_PERMILLE,
     DEFAULT_DEFENDER_BONUS, DEFAULT_RECOVERY_PER_DAY, DEFAULT_RESOURCE_LABEL,
-    DEFAULT_RETREAT_THRESHOLD, DEFAULT_UNIT_MAX_STRENGTH, DEFAULT_UNIT_SPEED,
+    DEFAULT_RETREAT_THRESHOLD, DEFAULT_UNIT_MAX_STRENGTH, DEFAULT_UNIT_SPEED, MAX_TRUCE_DAYS,
 };
 pub use scripted::{
     AiChoiceCandidate, AiChoiceTrace, Decision, EventsFile, OnAction, OnActionsDef, PendingEvent,

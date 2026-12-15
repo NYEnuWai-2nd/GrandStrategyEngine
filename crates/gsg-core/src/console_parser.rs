@@ -15,7 +15,7 @@
 //! - `hash` (問い合わせ: `data_hash` と `state_hash` を表示)
 //! - `spawn <realm_tag> <province_id>` (ユニット配置)
 //! - `move <unit_id> <province_id>` / `stop <unit_id>` / `disband <unit_id>` (ユニット操作)
-//! - `war <tag> <tag>` / `peace <tag> <tag>` (宣戦・講和)
+//! - `war <tag> <tag>` / `peace <tag> <tag> [cede]` (宣戦・講和。M5b: `cede` で割譲講和)
 //! - `units [realm_tag]` (問い合わせ: ユニット一覧)
 //! - `battles` (問い合わせ: 進行中の戦闘の一覧)
 //! - `setstrength <unit_id> <value>` / `set_strength` (デバッグ: 兵力の設定)
@@ -25,6 +25,7 @@
 //!
 //! コマンド名・国タグは大文字小文字を区別しない。
 
+use crate::cession::PeaceTerms;
 use crate::command::SimCommand;
 use crate::types::{ParseError, ProvinceId, RealmId, StateId, UnitId};
 use crate::world::World;
@@ -184,7 +185,7 @@ pub fn help_text() -> &'static str {
      \x20 stop <unit_id>                      ユニットの移動を中止 / stop a unit\n\
      \x20 disband <unit_id>                   ユニットを解散 / disband a unit\n\
      \x20 war <TAG> <TAG>                     宣戦 (最上位陣営どうし) / declare war\n\
-     \x20 peace <TAG> <TAG>                   講和 (占領を解除) / make peace\n\
+     \x20 peace <TAG> <TAG> [cede]            講和 (占領を解除。cede で占領地を割譲、首都は除く) / make peace\n\
      \x20 units [TAG]                         ユニット一覧 (兵力つき) / list units\n\
      \x20 battles                             進行中の戦闘の一覧 / list ongoing battles\n\
      \x20 setstrength <unit_id> <value>       兵力を設定 (デバッグ) / set unit strength\n\
@@ -448,15 +449,29 @@ pub fn parse_console_line(world: &World, input: &str) -> Result<ConsoleAction, P
             let unit = unit_arg(command, &args, world)?;
             Ok(ConsoleAction::Sim(SimCommand::DisbandUnit { unit }))
         }
-        "war" | "peace" => {
+        "war" => {
             expect_max(command, &args, 2)?;
             let a = realm_arg(world, command, &args, 0, "realm_tag")?;
             let b = realm_arg(world, command, &args, 1, "realm_tag")?;
-            Ok(ConsoleAction::Sim(if command == "war" {
-                SimCommand::DeclareWar { a, b }
-            } else {
-                SimCommand::MakePeace { a, b }
-            }))
+            Ok(ConsoleAction::Sim(SimCommand::DeclareWar { a, b }))
+        }
+        "peace" => {
+            // M5b: `peace <TAG> <TAG> [cede|white]` (省略時は白紙講和)。
+            expect_max(command, &args, 3)?;
+            let a = realm_arg(world, command, &args, 0, "realm_tag")?;
+            let b = realm_arg(world, command, &args, 1, "realm_tag")?;
+            let terms = match args.get(2).map(|t| t.to_ascii_lowercase()) {
+                None => PeaceTerms::White,
+                Some(t) if t == "white" => PeaceTerms::White,
+                Some(t) if t == "cede" || t == "cede_occupied" => PeaceTerms::CedeOccupied,
+                Some(_) => {
+                    return Err(ParseError::UnknownOption {
+                        command: command.to_string(),
+                        option: args[2].to_string(),
+                    })
+                }
+            };
+            Ok(ConsoleAction::Sim(SimCommand::MakePeace { a, b, terms }))
         }
         "units" => {
             expect_max(command, &args, 1)?;
@@ -1049,7 +1064,7 @@ mod tests {
         );
         assert_eq!(
             cmd(&w, "peace BBB AAA"),
-            sim(SimCommand::MakePeace { a: RealmId(2), b: RealmId(1) })
+            sim(SimCommand::MakePeace { a: RealmId(2), b: RealmId(1), terms: Default::default() })
         );
         assert_eq!(cmd(&w, "units"), ConsoleAction::Query(Query::Units(None)));
         assert_eq!(
@@ -1066,7 +1081,9 @@ mod tests {
         assert_eq!(err("spawn AAA 9"), ParseError::UnknownProvince(ProvinceId(9)));
         assert_eq!(err("spawn ZZZ 1"), ParseError::UnknownRealmTag("ZZZ".into()));
         assert!(matches!(err("war AAA"), ParseError::MissingArgument { .. }));
-        assert!(matches!(err("peace AAA BBB CCC"), ParseError::TooManyArguments { .. }));
+        // M5b: 3 つ目は講和の条件 (`cede` / `white`)。それ以外は不明なオプション、4 つ以上は多すぎる。
+        assert!(matches!(err("peace AAA BBB CCC"), ParseError::UnknownOption { .. }));
+        assert!(matches!(err("peace AAA BBB cede x"), ParseError::TooManyArguments { .. }));
         assert!(matches!(err("disband 1 2"), ParseError::TooManyArguments { .. }));
         assert!(matches!(err("units AAA BBB"), ParseError::TooManyArguments { .. }));
         for c in ["spawn <TAG> <province_id>", "move <unit_id> <province_id>", "war <TAG> <TAG>", "units [TAG]"] {

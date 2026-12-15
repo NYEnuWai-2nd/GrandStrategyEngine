@@ -305,6 +305,7 @@ fn event_kind_name(event: &WorldEvent) -> Option<&'static str> {
     match event {
         WorldEvent::StateOwnerChanged { .. } => Some("StateOwnerChanged"),
         WorldEvent::ProvinceControllerChanged { .. } => Some("ProvinceControllerChanged"),
+        WorldEvent::ProvinceOwnerChanged { .. } => Some("ProvinceOwnerChanged"),
         WorldEvent::RealmParentChanged { .. } => Some("RealmParentChanged"),
         WorldEvent::RealmAnnexed { .. } => Some("RealmAnnexed"),
         WorldEvent::WorldReloaded => Some("WorldReloaded"),

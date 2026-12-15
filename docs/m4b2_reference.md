@@ -53,7 +53,7 @@ M4b-2 では宣言的な Trigger / Effect でイベント（出来事）とデ�
 | `set_variable` | `variable`, `value`（式） | `readwrite` のカスタム変数（realm か global スコープ）を書き換える |
 | `reinforce_units` | `amount`（式） | 戦闘中でない部隊の兵力を戻す（種類の上限まで） |
 | `spawn_units` | `unit_type`（省略で既定）, `count`（1〜64） | 陣営が所有して支配している戦闘のない陸のうち ID の最も小さいところに部隊を置く |
-| `declare_war` / `make_peace` | `target`（realm の式、例 `@KYU`） | 宣戦・講和。検証はコマンドと同じ |
+| `declare_war` / `make_peace` | `target`（realm の式、例 `@KYU`）。`make_peace` は任意の `terms`（`white` 既定 / `cede_occupied`。M5b） | 宣戦・講和。検証はコマンドと同じ（停戦中の宣戦は失敗） |
 | `fire_event` | `event` | イベントを起こす（trigger・once・cooldown は見ない）。翌日に解決する |
 | `if` | `limit`（bool の式）, `then`, `else` | 条件で分ける |
 | `call` | `name` | `scripted_effects` の名前を呼ぶ。循環はロード時にエラー |

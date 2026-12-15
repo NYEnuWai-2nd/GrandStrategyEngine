@@ -92,7 +92,7 @@ cargo build --release -p gsg-mcp
 | コマンド | 例 | 内容 |
 | :--- | :--- | :--- |
 | `war <TAG> <TAG>` | `war EJP WJP` | 宣戦する |
-| `peace <TAG> <TAG>` | `peace EJP WJP` | 講和する（占領を解除） |
+| `peace <TAG> <TAG> [cede]` | `peace EJP WJP cede` | 講和する（占領を解除。`cede` を付けると占領地を割譲、首都は除く） |
 | `spawn <TAG> <province_id>` | `spawn EJP 1` | ユニットを配置する |
 | `move <unit_id> <province_id>` | `move 1 13` | ユニットを移動させる |
 | `stop <unit_id>` / `disband <unit_id>` | `stop 1` | 移動を止める / ユニットを解散する |

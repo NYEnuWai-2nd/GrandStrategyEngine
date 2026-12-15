@@ -260,7 +260,7 @@ fn moving_units_are_re_decided_only_when_their_target_became_invalid() {
     let home = spawn(&mut peace, AAA, 1);
     mv(&mut peace, home, 5).unwrap();
     peace.ai_orders.insert(home, attack);
-    apply(&mut peace, SimCommand::MakePeace { a: AAA, b: BBB });
+    apply(&mut peace, SimCommand::MakePeace { a: AAA, b: BBB, terms: Default::default() });
     assert!(peace.unit(home).unwrap().movement.is_some(), "自領内なので移動は残る");
     assert!(unit_needs_orders(&peace, home), "can_enter が偽");
     assert!(re_decided(&peace, home));
@@ -291,7 +291,7 @@ fn blocked_and_retreated_units_are_re_decided() {
     war(&mut w, BBB, CCC);
     mv(&mut w, u, 7).unwrap();
     w.ai_orders.insert(u, AiOrder { target: p(7), attack: true, battle: None });
-    apply(&mut w, SimCommand::MakePeace { a: BBB, b: CCC });
+    apply(&mut w, SimCommand::MakePeace { a: BBB, b: CCC, terms: Default::default() });
     // P6 は自領なので移動は残るが、行き先 P7 には入れない。
     assert!(unit_needs_orders(&w, u));
     let events = steps(&mut w, 4);

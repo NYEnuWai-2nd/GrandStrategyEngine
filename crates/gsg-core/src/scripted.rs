@@ -24,6 +24,7 @@
 //! - `spawn_units` {`unit_type`, `count`}: 陣営が持つ (所有して支配している) 戦闘のない陸のプロヴィンスの
 //!   うち ID の最も小さいところに部隊を置く。無ければ支配しているだけのところ、それも無ければ失敗。
 //! - `declare_war` / `make_peace` {`target`}: realm の式の相手と宣戦・講和する (検証は `SimCommand` と同じ)。
+//!   `make_peace` は任意の `terms` (`white` 既定 / `cede_occupied` で割譲講和。M5b) を取る。
 //! - `fire_event` {`event`}: イベントを起こす (trigger・once・cooldown は見ない)。
 //! - `add_modifier` {`id`, `days` (省略時は無期限)} / `remove_modifier` {`id`} (M5a): 陣営に
 //!   `modifiers.json` の修正値を付ける・外す ([`crate::modifiers`])。付け直すと期限を更新する。
@@ -41,6 +42,8 @@
 //! - `on_province_controller_changed`: 旧支配者 → 新支配者の順 (無主と同じ陣営は飛ばす)。`province` と
 //!   `this` に州を束縛する。旧・新は `province.controller == realm` で見分けられる。
 //! - `on_realm_eliminated`: 脱落した陣営。
+//! - `on_province_owner_changed` (M5b): 県ごとの所有の変化 (割譲講和など、`ProvinceOwnerChanged`) で、
+//!   旧所有者 → 新所有者の順。`province` と `this` に州を束縛する。旧・新は `province.owner == realm` で見分ける。
 //!
 //! 発火は tick の処理の後・日次処理の後・コマンドの適用の後に、出たイベントの順に幅優先で行う
 //! (AI のコマンドは日次処理の後にまとめて)。効果が出したイベントによる連鎖は
@@ -122,6 +125,9 @@ pub struct OnActionsDef {
     pub on_province_controller_changed: Vec<EffectDef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub on_realm_eliminated: Vec<EffectDef>,
+    /// M5b: 県ごとの所有が変わった (`ProvinceOwnerChanged`)。旧所有者 → 新所有者、州を束縛。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_province_owner_changed: Vec<EffectDef>,
 }
 
 impl OnActionsDef {
@@ -136,6 +142,7 @@ impl OnActionsDef {
             OnAction::WarDeclared => &self.on_war_declared,
             OnAction::ProvinceControllerChanged => &self.on_province_controller_changed,
             OnAction::RealmEliminated => &self.on_realm_eliminated,
+            OnAction::ProvinceOwnerChanged => &self.on_province_owner_changed,
         }
     }
 }
@@ -148,15 +155,18 @@ pub enum OnAction {
     WarDeclared,
     ProvinceControllerChanged,
     RealmEliminated,
+    /// M5b
+    ProvinceOwnerChanged,
 }
 
 impl OnAction {
-    pub const ALL: [OnAction; 5] = [
+    pub const ALL: [OnAction; 6] = [
         OnAction::Startup,
         OnAction::Monthly,
         OnAction::WarDeclared,
         OnAction::ProvinceControllerChanged,
         OnAction::RealmEliminated,
+        OnAction::ProvinceOwnerChanged,
     ];
 
     /// JSON での名前 (`on_startup` など)。
@@ -167,12 +177,16 @@ impl OnAction {
             OnAction::WarDeclared => "on_war_declared",
             OnAction::ProvinceControllerChanged => "on_province_controller_changed",
             OnAction::RealmEliminated => "on_realm_eliminated",
+            OnAction::ProvinceOwnerChanged => "on_province_owner_changed",
         }
     }
 
     /// 州 (`province`・`this`) も束縛するか。
     pub const fn binds_province(self) -> bool {
-        matches!(self, OnAction::ProvinceControllerChanged)
+        matches!(
+            self,
+            OnAction::ProvinceControllerChanged | OnAction::ProvinceOwnerChanged
+        )
     }
 }
 
@@ -288,8 +302,11 @@ pub enum EffectDef {
     DeclareWar {
         target: String,
     },
+    /// M5b: `terms` (省略時 `white`) に `cede_occupied` で割譲講和。
     MakePeace {
         target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terms: Option<crate::cession::PeaceTerms>,
     },
     FireEvent {
         event: String,
@@ -341,6 +358,7 @@ pub(crate) enum Effect {
     },
     MakePeace {
         target: Expr,
+        terms: crate::cession::PeaceTerms,
     },
     FireEvent {
         event: u16,
@@ -425,7 +443,7 @@ pub struct Scripted {
     pub events: Vec<ScriptedEvent>,
     pub(crate) ai_conditions: BTreeMap<String, AiConditions>,
     /// M5a: `on_actions` (添字は [`OnAction`] の順)。
-    pub(crate) on_actions: [Vec<Effect>; 5],
+    pub(crate) on_actions: [Vec<Effect>; 6],
 }
 
 impl Scripted {
@@ -443,6 +461,7 @@ impl Scripted {
         self.has_on_action(OnAction::WarDeclared)
             || self.has_on_action(OnAction::ProvinceControllerChanged)
             || self.has_on_action(OnAction::RealmEliminated)
+            || self.has_on_action(OnAction::ProvinceOwnerChanged)
     }
 
     pub fn decision_index(&self, id: &str) -> Option<usize> {
@@ -660,9 +679,12 @@ impl Ctx<'_> {
                 let target = self.expr(&format!("{at}.target"), target, ValueType::Realm)?;
                 Some(Effect::DeclareWar { target })
             }
-            EffectDef::MakePeace { target } => {
+            EffectDef::MakePeace { target, terms } => {
                 let target = self.expr(&format!("{at}.target"), target, ValueType::Realm)?;
-                Some(Effect::MakePeace { target })
+                Some(Effect::MakePeace {
+                    target,
+                    terms: terms.unwrap_or_default(),
+                })
             }
             EffectDef::FireEvent { event } => match self.event_ids.get(event) {
                 Some(&event) => Some(Effect::FireEvent { event }),
@@ -977,7 +999,7 @@ pub(crate) fn compile(world: &World, file: &EventsFile) -> Result<Scripted, Vec<
             },
         );
     }
-    let mut on_actions: [Vec<Effect>; 5] = Default::default();
+    let mut on_actions: [Vec<Effect>; 6] = Default::default();
     for action in OnAction::ALL {
         ctx.province = action.binds_province();
         on_actions[action as usize] = ctx.effects(
@@ -1413,9 +1435,9 @@ impl World {
                 events.extend(ev);
                 Ok(())
             }
-            Effect::MakePeace { target } => {
+            Effect::MakePeace { target, terms } => {
                 let t = self.eval_realm(scope, target)?;
-                let (_, ev) = self.cmd_make_peace(realm, t).map_err(|e| e.to_string())?;
+                let (_, ev) = self.cmd_make_peace(realm, t, *terms).map_err(|e| e.to_string())?;
                 events.extend(ev);
                 Ok(())
             }
@@ -1541,6 +1563,7 @@ impl World {
     ///   で 1 回ずつ。どちらも州を `province` (と `this`) に束縛する。どちらの立場かは
     ///   `province.controller == realm` (新支配者) で見分ける。
     /// - `RealmEliminated { realm }`: `on_realm_eliminated` をその陣営で。
+    /// - (M5b) `ProvinceOwnerChanged`: `on_province_owner_changed` を旧所有者 → 新所有者で 1 回ずつ (州を束縛)。
     ///
     /// M5a Step 4: 走らせる前と各世代の後に、支配・所有の変化から臨時首都を計算し直す
     /// ([`World::refresh_temporary_capitals`]。`TemporaryCapitalChanged` はその世代の末尾に足される)。
@@ -1589,6 +1612,13 @@ impl World {
                     }
                     WorldEvent::RealmEliminated { realm } => {
                         self.run_on_action(OnAction::RealmEliminated, realm, None, events);
+                    }
+                    WorldEvent::ProvinceOwnerChanged { province, from, to } => {
+                        let action = OnAction::ProvinceOwnerChanged;
+                        self.run_on_action(action, from, Some(province), events);
+                        if to != from {
+                            self.run_on_action(action, to, Some(province), events);
+                        }
                     }
                     _ => {}
                 }

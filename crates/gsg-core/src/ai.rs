@@ -25,7 +25,7 @@
 //!    陸地 0 かつ部隊 0 の陣営は敵として扱わない。講和しないので戦争の記録は残るが、それで「戦争中」のまま止まらないように)。
 //!    戦線 = 自陣営の土地が敵の土地と陸路で接していること。戦線が無いときは平時と同じく、他陣営と
 //!    接する自陣営の土地を前線として集結・編成する。
-//! 1. **宣戦** (`declare_war` が有効なときだけ): 戦線が無く、陸路で隣接する戦争中でない
+//! 1. **宣戦** (`declare_war` が有効なときだけ): 戦線が無く、陸路で隣接する戦争中でも停戦中 (M5b) でもない
 //!    他の最上位陣営のうち `自陣営の総兵力 >= required_attack_strength(相手の総兵力) × war_margin`
 //!    (必要兵力は戦闘の式から求める [`crate::required_attack_strength`]。かつ自陣営の
 //!    総兵力 > 0) のものがあれば、総兵力が最も小さい相手 (同じなら ID の小さい方) に `DeclareWar`。
@@ -885,7 +885,7 @@ pub(crate) fn decide_with(
     cmds
 }
 
-/// 宣戦の相手: 隣接する他の最上位陣営のうち、自陣営の総兵力が相手の総兵力に対する必要兵力 × 閾値以上のもので、
+/// 宣戦の相手: 隣接する他の最上位陣営 (M5b: 停戦中の相手を除く) のうち、自陣営の総兵力が相手の総兵力に対する必要兵力 × 閾値以上のもので、
 /// 総兵力が最も小さいもの (同じなら ID の小さい方)。
 fn choose_war_target(
     day: &AiDay,
@@ -908,6 +908,7 @@ fn choose_war_target(
                 && n.0 != 0
                 && world.realm(n).is_some_and(|r| r.parent.is_none())
                 && !world.at_war(realm, n)
+                && world.truce_until(realm, n).is_none()
         })
         .map(|n| (day.side_strength(world, n), n))
         .filter(|&(theirs, n)| {

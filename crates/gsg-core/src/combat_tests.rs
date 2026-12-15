@@ -299,7 +299,7 @@ fn rng_is_drawn_twice_per_resolved_battle_regardless_of_the_situation() {
 fn peace_ends_battles_without_damage() {
     let mut w = no_damage();
     let (a, b) = start_battle(&mut w);
-    let ev = apply(&mut w, SimCommand::MakePeace { a: AAA, b: BBB });
+    let ev = apply(&mut w, SimCommand::MakePeace { a: AAA, b: BBB, terms: Default::default() });
     assert_eq!(ended(&ev), vec![(BattleId(1), None)]);
     assert!(w.battles().is_empty());
     assert_eq!((strength(&w, a), strength(&w, b)), (Fixed::from_int(100), Fixed::from_int(100)));
@@ -363,7 +363,7 @@ fn units_recover_once_a_day_only_outside_battle_in_own_territory() {
     assert_eq!(strength(&w, a), Fixed::from_int(50), "戦闘中");
     assert_eq!(strength(&w, b), Fixed::from_int(50), "戦闘中");
     // 上限で止まる。一括進行 (step_n) でも 1 tick ずつと同じ。
-    apply(&mut w, SimCommand::MakePeace { a: AAA, b: BBB });
+    apply(&mut w, SimCommand::MakePeace { a: AAA, b: BBB, terms: Default::default() });
     apply(&mut w, SimCommand::StopUnit { unit: a });
     let mut bulk = w.clone();
     for _ in 0..(24 * 12) {

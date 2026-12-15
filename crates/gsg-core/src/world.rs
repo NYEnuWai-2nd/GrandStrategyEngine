@@ -179,6 +179,14 @@ pub struct World {
     /// `ai_profiles` に `war_margin_jitter` があるときだけ、最初の AI の判断の前に乱数で引く。空でなければ
     /// `state_hash` に書き、`WorldSave` (v7) の対象。
     pub(crate) ai_war_jitter: Vec<Fixed>,
+    /// M5b: 県ごとの所有の上書き (動的状態。州 → 所有者、ID 昇順。無い州はステートの所有者)。
+    /// 正規化済み (ステートの所有者と同じ値は持たない。ステートの陸地がすべて同じ陣営の上書きなら
+    /// ステートの所有者を移して消す。[`crate::cession`])。1 件以上あるときだけ `state_hash`・`data_hash` に書き、
+    /// `WorldSave` (v8) の対象。
+    pub(crate) owner_overrides: BTreeMap<ProvinceId, RealmId>,
+    /// M5b: 停戦 (動的状態。講和した最上位陣営の組 `(小さい ID, 大きい ID)` → 明ける日 (`day_index`))。
+    /// 1 件以上あるときだけ `state_hash` に書き、`WorldSave` (v8) の対象。
+    pub(crate) truces: BTreeMap<(RealmId, RealmId), u64>,
     /// M5a: スクリプトの診断 (デバッグ用。`state_hash` にもセーブにも入れない)。
     pub(crate) diagnostics: crate::diagnostics::Diagnostics,
 }
@@ -258,6 +266,8 @@ impl World {
             original_capitals: vec![None],
             temporary_capitals: BTreeMap::new(),
             ai_war_jitter: Vec::new(),
+            owner_overrides: BTreeMap::new(),
+            truces: BTreeMap::new(),
             diagnostics: crate::diagnostics::Diagnostics::default(),
             catalog: crate::catalog::Catalog::default(),
             province_terrain: vec![None],
@@ -373,7 +383,8 @@ impl World {
     /// `units` (ID 昇順に id・owner・location・movement の有無・path・progress) /
     /// `next_unit_id` / `wars` (昇順) / 各ユニットの `strength` / `battles` / `next_battle_id` /
     /// 各 Realm の資源 (`stockpile`) / 決着 (`match_outcome`) / AI 担当 (`ai_realms`) と AI の目標 (`ai_orders`) /
-    /// 脱落の印 (`eliminated_realms`。v6)。
+    /// 脱落の印 (`eliminated_realms`。v6)。M5a 以降の「あるときだけ足す節」(修正値・臨時首都・
+    /// M5b の県ごとの所有の上書き・停戦など) は [`STATE_HASH_VERSION`](crate::STATE_HASH_VERSION) の説明を参照。
     /// 静的データ (名前・色・暦・隣接・`id_grid`) は [`World::data_hash`] 側、
     /// dirty フラグ・LUT・経路探索キャッシュなどの派生状態はどちらにも含まない。
     /// 呼ばれたときだけ計算する (毎 tick 自動では計算しない)。
@@ -480,8 +491,12 @@ impl World {
         self.state(state).map_or(RealmId(0), |s| s.owner)
     }
 
-    /// プロヴィンスの所有国(親ステートの `owner`)。ステートなし/存在しないプロヴィンスは `RealmId(0)`。
+    /// プロヴィンスの所有国。M5b: 県ごとの所有の上書き ([`World::owner_override`]) があればそれ、
+    /// 無ければ親ステートの `owner`。ステートなし/存在しないプロヴィンスは `RealmId(0)`。
     pub fn province_owner(&self, prov: ProvinceId) -> RealmId {
+        if let Some(&r) = self.owner_overrides.get(&prov) {
+            return r;
+        }
         self.province(prov)
             .and_then(|p| p.state_id)
             .map_or(RealmId(0), |sid| self.state_owner(sid))

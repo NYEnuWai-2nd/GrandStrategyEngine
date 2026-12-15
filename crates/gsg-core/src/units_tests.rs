@@ -228,9 +228,9 @@ fn command_validation_errors_leave_world_unchanged() {
     assert!(matches!(e, CommandError::AlreadyAtWar { a: AAA, b: BBB }), "{e}");
     let e = err(&mut w, DeclareWar { a: RealmId(0), b: BBB });
     assert!(matches!(e, CommandError::ReservedRealm), "{e}");
-    let e = err(&mut w, MakePeace { a: AAA, b: CCC });
+    let e = err(&mut w, MakePeace { a: AAA, b: CCC, terms: Default::default() });
     assert!(matches!(e, CommandError::NotAtWar { .. }), "{e}");
-    let e = err(&mut w, MakePeace { a: AAA, b: DDD });
+    let e = err(&mut w, MakePeace { a: AAA, b: DDD, terms: Default::default() });
     assert!(matches!(e, CommandError::SameSide { .. }), "{e}");
     assert_eq!(format!("{w:?}"), before, "失敗したコマンドは World を変更しない");
 }
@@ -374,7 +374,7 @@ fn entry_is_rechecked_when_reaching_the_edge() {
     mv(&mut w, a, 5).unwrap();
     w.step();
     // 移動途中で講和 → P4 は中立国の領土になる。ユニットは自国領なので取り消されない。
-    apply(&mut w, SimCommand::MakePeace { a: AAA, b: BBB });
+    apply(&mut w, SimCommand::MakePeace { a: AAA, b: BBB, terms: Default::default() });
     assert!(moving(&w, a));
     let ev = step_until_idle(&mut w, 10);
     assert!(ev.contains(&WorldEvent::UnitMoveBlocked {
@@ -444,7 +444,7 @@ fn peace_restores_occupation_between_the_two_camps_only() {
     w.provinces[8].controller = Some(CCC);
     w.lookup_dirty = false;
     let r = w
-        .apply_command(SimCommand::MakePeace { a: BBB, b: DDD })
+        .apply_command(SimCommand::MakePeace { a: BBB, b: DDD, terms: Default::default() })
         .unwrap();
     assert_eq!(r.events[0], WorldEvent::WarEnded { a: AAA, b: BBB });
     assert_eq!((controller(&w, 4), controller(&w, 3)), (BBB, AAA));
@@ -464,7 +464,7 @@ fn war_end_cancels_moves_in_enemy_territory_and_unit_can_go_home() {
     mv(&mut w, a, 6).unwrap();
     mv(&mut w, home, 1).unwrap();
     w.step();
-    let ev = apply(&mut w, SimCommand::MakePeace { a: AAA, b: BBB });
+    let ev = apply(&mut w, SimCommand::MakePeace { a: AAA, b: BBB, terms: Default::default() });
     assert!(ev.contains(&cancelled(a, MoveCancelReason::WarEnded)));
     assert!(!ev
         .iter()
@@ -640,7 +640,7 @@ fn scenario_run(w: &mut World) -> (Vec<u64>, ReplayLog) {
         (0, SimCommand::MoveUnit { unit: UnitId(3), to: p(3) }),
         (5, SimCommand::StopUnit { unit: UnitId(2) }),
         (6, SimCommand::MoveUnit { unit: UnitId(2), to: p(5) }),
-        (20, SimCommand::MakePeace { a: AAA, b: BBB }),
+        (20, SimCommand::MakePeace { a: AAA, b: BBB, terms: Default::default() }),
         (21, SimCommand::DisbandUnit { unit: UnitId(3) }),
     ];
     let mut i = 0;
@@ -697,7 +697,7 @@ fn state_hash_covers_units_movement_and_wars() {
     let h3 = w.state_hash();
     assert_ne!(h2, h3, "wars");
     // 解散しても next_unit_id が残るので、配置前とは一致しない。
-    apply(&mut w, SimCommand::MakePeace { a: AAA, b: BBB });
+    apply(&mut w, SimCommand::MakePeace { a: AAA, b: BBB, terms: Default::default() });
     apply(&mut w, SimCommand::DisbandUnit { unit: u });
     assert_ne!(w.state_hash(), h0);
     // 版の値そのものはリテラルで書かない (版を上げるたびに直さずに済むように)。
@@ -932,7 +932,7 @@ fn manual_occupation_survives_everything_except_set_parent_annex_and_peace() {
 
     // MakePeace でも、その戦争と無関係な (戦争中でない) 占領が戻る。
     apply(&mut w, SimCommand::SetController { province: p(1), realm: DDD });
-    let ev = apply(&mut w, SimCommand::MakePeace { a: CCC, b: DDD });
+    let ev = apply(&mut w, SimCommand::MakePeace { a: CCC, b: DDD, terms: Default::default() });
     assert_eq!(controller(&w, 1), AAA);
     assert!(ev.contains(&changed(1, DDD, AAA)));
     assert!(hatched(&w).is_empty());
@@ -967,7 +967,7 @@ fn peace_expels_units_stranded_deep_in_former_enemy_land() {
     step_until_idle(&mut w, 40);
     assert_eq!(loc(&w, a), p(6));
     let r = w
-        .apply_command(SimCommand::MakePeace { a: AAA, b: BBB })
+        .apply_command(SimCommand::MakePeace { a: AAA, b: BBB, terms: Default::default() })
         .unwrap();
     assert!(r.events.contains(&WorldEvent::UnitExpelled { unit: a, from: p(6), to: p(3) }));
     assert_eq!(loc(&w, a), p(3));
@@ -990,7 +990,7 @@ fn stranded_unit_without_reachable_own_land_is_disbanded() {
     assert_eq!(loc(&w, d), p(7));
     apply(&mut w, SimCommand::SetOwner { state: crate::types::StateId(4), realm: BBB });
     let r = w
-        .apply_command(SimCommand::MakePeace { a: DDD, b: CCC })
+        .apply_command(SimCommand::MakePeace { a: DDD, b: CCC, terms: Default::default() })
         .unwrap();
     assert!(r.events.contains(&WorldEvent::UnitDisbanded { unit: d }));
     assert!(w.unit(d).is_none());
@@ -1010,7 +1010,7 @@ fn units_in_enterable_land_are_not_expelled() {
     assert_eq!(loc(&w, a2), p(4));
     // AAA-CCC だけ講和。a2 は戦争中の BBB 領にいるので残る。
     let r = w
-        .apply_command(SimCommand::MakePeace { a: AAA, b: CCC })
+        .apply_command(SimCommand::MakePeace { a: AAA, b: CCC, terms: Default::default() })
         .unwrap();
     assert!(!r.events.iter().any(|e| matches!(e, WorldEvent::UnitExpelled { .. })));
     assert_eq!((loc(&w, a1), loc(&w, a2)), (p(1), p(4)));

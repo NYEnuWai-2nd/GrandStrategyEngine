@@ -40,6 +40,7 @@ use crate::types::{
     Unit, UnitId, WorldEvent,
 };
 use crate::catalog::UnitTypeId;
+use crate::cession::PeaceTerms;
 use crate::world::World;
 
 impl World {
@@ -396,6 +397,8 @@ impl World {
         if self.wars.contains(&key) {
             return Err(CommandError::AlreadyAtWar { a: key.0, b: key.1 });
         }
+        // M5b: 停戦中は宣戦できない。
+        self.check_truce(a, b)?;
         self.wars.insert(key);
         Ok((
             format!(
@@ -407,10 +410,14 @@ impl World {
         ))
     }
 
+    /// 講和 (`terms` は [`crate::cession`] を参照)。イベント順は `WarEnded` → (割譲) `ProvinceOwnerChanged` と
+    /// 正規化の `StateOwnerChanged` → 残った占領の返還 → 移動の取消 → 戦闘の終了 → 占領の正規化 → 追放。
+    /// 成功したら停戦を始める。
     pub(crate) fn cmd_make_peace(
         &mut self,
         a: RealmId,
         b: RealmId,
+        terms: PeaceTerms,
     ) -> Result<(String, Vec<WorldEvent>), CommandError> {
         self.check_realm(a)?;
         self.check_realm(b)?;
@@ -422,17 +429,27 @@ impl World {
             return Err(CommandError::NotAtWar { a: key.0, b: key.1 });
         }
         let mut events = Vec::new();
-        let (mut restored, mut cancelled) = self.end_war(key, &mut events);
+        let (mut restored, mut cancelled) = self.end_war(key, terms, &mut events);
+        let ceded = events
+            .iter()
+            .filter(|e| matches!(e, WorldEvent::ProvinceOwnerChanged { .. }))
+            .count();
         let (norm_restored, norm_cancelled) = self.normalize_occupation(&mut events);
         restored += norm_restored;
         cancelled += norm_cancelled;
         self.prune_battles(&mut events);
         let (expelled, stranded_disbanded) = self.expel_stranded_units(&mut events);
+        self.start_truce(key);
         Ok((
             format!(
-                "{} と {} が講和しました (占領解除 {} / 移動取消 {} / 追放 {}{})",
+                "{} と {} が講和しました ({}占領解除 {} / 移動取消 {} / 追放 {}{})",
                 self.realm_label(key.0),
                 self.realm_label(key.1),
+                if terms == PeaceTerms::CedeOccupied {
+                    format!("割譲 {ceded} / ")
+                } else {
+                    String::new()
+                },
                 restored,
                 cancelled,
                 expelled,
@@ -460,7 +477,7 @@ impl World {
             .filter(|&(a, b)| a == realm || b == realm)
             .collect();
         for &key in &keys {
-            self.end_war(key, events);
+            self.end_war(key, PeaceTerms::White, events);
         }
         keys.len()
     }
@@ -609,14 +626,23 @@ impl World {
     }
 
     /// 戦争終了処理 (講和・自動終了で共通)。戻り値は (占領を戻したプロヴィンス数, 移動を取り消したユニット数)。
+    /// M5b: `terms` が `CedeOccupied` なら、占領を戻す前に双方間の占領地を支配者の所有に移す
+    /// (`WarEnded` の直後。[`crate::cession`])。
     fn end_war(
         &mut self,
         key: (RealmId, RealmId),
+        terms: PeaceTerms,
         events: &mut Vec<WorldEvent>,
     ) -> (usize, usize) {
         let (a, b) = key;
         self.wars.remove(&key);
         events.push(WorldEvent::WarEnded { a, b });
+
+        // 0. (M5b) 割譲講和: 占領地の所有を支配者へ移す。残る占領 (本来の首都など) は下の 1. で戻る。
+        if terms == PeaceTerms::CedeOccupied {
+            let cessions = self.peace_cessions(a, b);
+            self.cede_provinces(&cessions, events);
+        }
 
         let tops = self.top_realm_table();
         let top = |id: RealmId| Self::top_of(&tops, id);

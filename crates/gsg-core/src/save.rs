@@ -54,7 +54,12 @@
 //! v5 → v6 (M5a): modifiers (陣営に動的に付いた修正値。無ければ書かない) を追加
 //! v6 → v7 (M5a Step 4): temporary_capitals (臨時首都) と ai_war_jitter (AI の宣戦の閾値の揺らぎ) を追加
 //!   (どちらも無ければ書かない)
+//! v7 → v8 (M5b Step 1): owner_overrides (県ごとの所有の上書き) と truces (停戦) を追加
+//!   (どちらも無ければ書かない。v7 は「上書き・停戦なし」として読む)
 //! ```
+//!
+//! `owner_overrides` の 1 件は `{ "province": 12, "owner": 2 }`、`truces` の 1 件は
+//! `{ "a": 1, "b": 2, "until_day": 400 }` ([`crate::cession`])。
 //!
 //! v6 のセーブは「臨時首都なし」として読む (v6 の時点のアセットには `rules.capital_tag` が無いので、
 //! 同じ `data_hash` なら臨時首都は常に無い)。`temporary_capitals` の 1 件は `{ "realm": 1, "province": 14 }`。
@@ -89,8 +94,8 @@ use crate::world::World;
 /// v1: M4a Step 1。v2: M4a Step 3 (`realms[].stockpile` と `match_outcome`)。
 /// v3: M4a Step 4 (`ai_realms` と `ai_orders`)。v4: M4a Step 7 (`eliminated_realms`)。
 /// v5: M4b-1 (`variables`)。v6: M5a (`modifiers`。動的な修正値)。
-/// v7: M5a Step 4 (`temporary_capitals` と `ai_war_jitter`)。
-pub const SAVE_FORMAT_VERSION: u32 = 7;
+/// v7: M5a Step 4 (`temporary_capitals` と `ai_war_jitter`)。v8: M5b Step 1 (`owner_overrides` と `truces`)。
+pub const SAVE_FORMAT_VERSION: u32 = 8;
 /// 読める最も古いセーブ形式 (v5 は「動的な修正値なし」として読む)。
 pub const OLDEST_SUPPORTED_SAVE_FORMAT_VERSION: u32 = 5;
 
@@ -268,6 +273,29 @@ pub struct WorldSave {
     /// シナリオでは空で、書かない)。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ai_war_jitter: Vec<Fixed>,
+    /// M5b (v8): 県ごとの所有の上書き (州 ID 昇順。無ければ書かない)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owner_overrides: Vec<SavedOwnerOverride>,
+    /// M5b (v8): 停戦 (`(a, b)` 昇順。無ければ書かない)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub truces: Vec<SavedTruce>,
+}
+
+/// セーブの県ごとの所有の上書き 1 件。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedOwnerOverride {
+    pub province: ProvinceId,
+    pub owner: RealmId,
+}
+
+/// セーブの停戦 1 件 (`a < b` の最上位陣営の組と、明ける日 `GameClock::day_index`)。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedTruce {
+    pub a: RealmId,
+    pub b: RealmId,
+    pub until_day: u64,
 }
 
 /// セーブの臨時首都 1 件。
@@ -525,6 +553,16 @@ impl World {
                 .map(|(&realm, &province)| SavedTemporaryCapital { realm, province })
                 .collect(),
             ai_war_jitter: self.ai_war_jitter.clone(),
+            owner_overrides: self
+                .owner_overrides
+                .iter()
+                .map(|(&province, &owner)| SavedOwnerOverride { province, owner })
+                .collect(),
+            truces: self
+                .truces
+                .iter()
+                .map(|(&(a, b), &until_day)| SavedTruce { a, b, until_day })
+                .collect(),
         }
     }
 
@@ -634,6 +672,55 @@ impl World {
             }
             prov.controller = saved.controller;
         }
+
+        // M5b (v8): 県ごとの所有の上書き。v7 以前のセーブには無い (無しとして読む)。陸地・実在の陣営
+        // (無所属以外)・州 ID 昇順で、正規化済み (`World::ownership_is_normalized`) でなければ拒否する。
+        if save.save_format_version < 8 && !save.owner_overrides.is_empty() {
+            return invalid("v7 以前のセーブに owner_overrides があります");
+        }
+        let mut overrides = std::collections::BTreeMap::new();
+        for (i, o) in save.owner_overrides.iter().enumerate() {
+            if overrides.keys().next_back().is_some_and(|&k| k >= o.province) {
+                return invalid(format!(
+                    "owner_overrides[{i}] が州の昇順でない (または重複している) です"
+                ));
+            }
+            if o.owner.0 == 0 || !realm_ok(o.owner) {
+                return invalid(format!("owner_overrides[{i}].owner {} は不正な Realm です", o.owner));
+            }
+            if self.province(o.province).is_none_or(|p| p.kind != ProvinceKind::Land) {
+                return invalid(format!(
+                    "owner_overrides[{i}].province {} は存在しないか陸地ではありません",
+                    o.province
+                ));
+            }
+            overrides.insert(o.province, o.owner);
+        }
+        self.owner_overrides = overrides;
+
+        // M5b (v8): 停戦。`a < b`・実在の陣営 (無所属以外)・昇順・明ける日が今日より後。
+        if save.save_format_version < 8 && !save.truces.is_empty() {
+            return invalid("v7 以前のセーブに truces があります");
+        }
+        let today = crate::clock::GameClock {
+            tick: save.tick,
+            ..self.clock
+        }
+        .day_index();
+        let mut truces = std::collections::BTreeMap::new();
+        for (i, t) in save.truces.iter().enumerate() {
+            if t.a.0 == 0 || !realm_ok(t.a) || !realm_ok(t.b) || t.a >= t.b {
+                return invalid(format!("truces[{i}] の陣営の組 ({}, {}) が不正です", t.a, t.b));
+            }
+            if truces.keys().next_back().is_some_and(|&k| k >= (t.a, t.b)) {
+                return invalid(format!("truces[{i}] が昇順でない (または重複している) です"));
+            }
+            if t.until_day <= today {
+                return invalid(format!("truces[{i}] の明ける日 {} が過ぎています", t.until_day));
+            }
+            truces.insert((t.a, t.b), t.until_day);
+        }
+        self.truces = truces;
 
         if save.realms.len() != self.realms.len() {
             return invalid(format!(
@@ -948,6 +1035,11 @@ impl World {
     /// 「占領は戦争中の陣営間のみ」は検査しない: デバッグ用 `SetController` による平時の占領は
     /// M3c の仕様上ありうる状態で (`manual_occupation_survives_...` テスト)、保存したものが読めなくなるため。
     fn check_save_invariants(&self) -> Result<(), String> {
+        // M5b: 県ごとの所有の上書きは正規化済み (ステートの所有者と同じ上書き・全県が同じ上書きの
+        // ステートが無い) でなければならない。
+        if !self.ownership_is_normalized() {
+            return invalid("owner_overrides が正規化されていません (ステートの所有者と同じ、またはステート全体の上書き)");
+        }
         let realm_count = self.realms.len();
         for (i, _) in self.realms.iter().enumerate() {
             let mut cur = RealmId(i as u16);

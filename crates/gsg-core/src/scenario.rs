@@ -36,6 +36,9 @@
 //! M5a Step 4 の `capital_tag` (任意) は本来の首都を表す州タグの名前で、指定したときだけ臨時首都の
 //! 仕組み ([`crate::capitals`]) が動き、`data_hash` に書く。
 //!
+//! M5b の `truce_days` (任意。既定 0 = 停戦なし) は講和後に同じ陣営どうしが宣戦できない日数で、
+//! 指定したときだけ `data_hash` に書く ([`crate::cession`])。
+//!
 //! `seed` (任意。既定 `0`) は **実行パラメータ** 扱いで `data_hash` に含めない
 //! (リプレイログ側に記録する)。`World::reseed` / CLI の `--seed` で上書きできる。
 
@@ -133,7 +136,13 @@ pub struct Rules {
     /// 仕組みを使わない)。各陣営の本来の首都は、ロード時にその陣営が所有するこのタグの州のうち
     /// ID の最小のもの ([`crate::capitals`])。
     pub capital_tag: Option<String>,
+    /// M5b: 講和した陣営どうしが宣戦できない日数 (0..=[`MAX_TRUCE_DAYS`]。省略時・0 は停戦なし)。
+    /// 講和した日から数えてこの日数が過ぎた日の日次処理で停戦が明ける ([`crate::cession`])。
+    pub truce_days: Option<u32>,
 }
+
+/// M5b: `rules.truce_days` の上限。
+pub const MAX_TRUCE_DAYS: u32 = 36_500;
 
 impl Rules {
     /// ユニットが 1 tick に進む辺コスト量 (省略時は [`DEFAULT_UNIT_SPEED`])。
@@ -343,6 +352,11 @@ impl Rules {
         if let Some(v) = self.ai_reserve_stockpile {
             if v < Fixed::ZERO {
                 return bad("ai_reserve_stockpile", v.to_string(), "0 以上 / must be >= 0");
+            }
+        }
+        if let Some(v) = self.truce_days {
+            if v > MAX_TRUCE_DAYS {
+                return bad("truce_days", v.to_string(), "0..=36500");
             }
         }
         if let Some(tag) = &self.capital_tag {

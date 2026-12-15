@@ -251,6 +251,14 @@ pub enum WorldEvent {
         old_controller: RealmId,
         new_controller: RealmId,
     },
+    /// M5b: 県ごとの所有が変わった (割譲講和・併合で所有の上書きが移ったとき。[`crate::cession`])。
+    /// ステート単位の所有の変更 (`SetOwner` / 併合) は `StateOwnerChanged` / `RealmAnnexed` で表し、
+    /// このイベントは出さない。
+    ProvinceOwnerChanged {
+        province: ProvinceId,
+        from: RealmId,
+        to: RealmId,
+    },
     /// `SetParent` による宗主の変更。
     RealmParentChanged {
         realm: RealmId,
@@ -656,6 +664,9 @@ pub enum CommandError {
     AlreadyAtWar { a: RealmId, b: RealmId },
     #[error("国 {a} と国 {b} は戦争中ではありません / not at war")]
     NotAtWar { a: RealmId, b: RealmId },
+    /// M5b: 講和した陣営どうしは停戦の期限 (`until_day` = `GameClock::day_index`。この日から宣戦できる) まで宣戦できない。
+    #[error("国 {a} と国 {b} は停戦中です (日 {until_day} まで) / truce until day {until_day}")]
+    Truce { a: RealmId, b: RealmId, until_day: u64 },
     #[error("兵力 {value} は 0 より大きく {max} 以下が必要です / strength out of range")]
     InvalidStrength { value: Fixed, max: Fixed },
     #[error("このシナリオでは部隊編成 (資源の仕組み) が無効です / recruiting is disabled (no resource rules)")]

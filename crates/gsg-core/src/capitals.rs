@@ -9,7 +9,8 @@
 //!
 //! # 本来の首都 ([`World::original_capital`])
 //! ロード時に、各陣営が**所有**する `capital_tag` の州のうち ID の最小のもの。静的で、占領・併合・割譲が
-//! あっても変わらない (占領されても本来の首都のまま)。
+//! あっても変わらない (占領されても本来の首都のまま)。M5b の割譲講和は本来の首都を割譲しない
+//! ([`crate::cession`])。
 //!
 //! # 臨時首都 ([`World::temporary_capital`])
 //! 陣営が本来の首都を**直接支配していない**間だけある。候補は、その陣営が所有 ([`World::province_owner`])
@@ -17,8 +18,8 @@
 //! 支配・所有が変わるたびに全陣営を決定論的に計算し直す (候補の中で最大のものを毎回選ぶので、
 //! より VP の高い自領を取り返せばそちらへ移る)。本来の首都を取り返すと消える。
 //!
-//! 計算し直すのは、支配・所有が変わりうるイベント (`ProvinceControllerChanged` / `StateOwnerChanged` /
-//! `RealmAnnexed`) が出たとき。tick の処理・日次処理・コマンドの適用・`on_actions` の各世代の後で、
+//! 計算し直すのは、支配・所有が変わりうるイベント (`ProvinceControllerChanged` / `ProvinceOwnerChanged` (M5b) /
+//! `StateOwnerChanged` / `RealmAnnexed`) が出たとき。tick の処理・日次処理・コマンドの適用・`on_actions` の各世代の後で、
 //! `on_actions` を走らせる前に行う ([`World::dispatch_on_actions`])。変わった陣営ごとに (ID 昇順)
 //! [`WorldEvent::TemporaryCapitalChanged`] を出す。ロード時 (`on_startup` の前) にも計算するが、イベントは出さない。
 //!
@@ -179,6 +180,7 @@ impl World {
                 matches!(
                     e,
                     WorldEvent::ProvinceControllerChanged { .. }
+                        | WorldEvent::ProvinceOwnerChanged { .. }
                         | WorldEvent::StateOwnerChanged { .. }
                         | WorldEvent::RealmAnnexed { .. }
                 )
