@@ -1568,6 +1568,8 @@ impl World {
     /// M5a Step 4: 走らせる前と各世代の後に、支配・所有の変化から臨時首都を計算し直す
     /// ([`World::refresh_temporary_capitals`]。`TemporaryCapitalChanged` はその世代の末尾に足される)。
     pub(crate) fn dispatch_on_actions(&mut self, events: &mut Vec<WorldEvent>, start: usize) {
+        // M5b Step 2: 戦争中の組の支配の変化 (戦線が動いた日) を記録する。
+        self.note_front_moves(&events[start..]);
         self.refresh_temporary_capitals(events, start);
         if !self.scripted.has_event_on_actions() {
             return;

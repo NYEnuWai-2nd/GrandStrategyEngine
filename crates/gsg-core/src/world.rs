@@ -187,6 +187,16 @@ pub struct World {
     /// M5b: 停戦 (動的状態。講和した最上位陣営の組 `(小さい ID, 大きい ID)` → 明ける日 (`day_index`))。
     /// 1 件以上あるときだけ `state_hash` に書き、`WorldSave` (v8) の対象。
     pub(crate) truces: BTreeMap<(RealmId, RealmId), u64>,
+    /// M5b Step 2: 戦争の開始日と戦線が最後に動いた日 (動的状態。`(小さい ID, 大きい ID)` → 日 (`day_index`))。
+    /// `ai_profiles` に `peace` があるシナリオだけ記録する ([`crate::peace`])。1 件以上あるときだけ
+    /// `state_hash` に書き、`WorldSave` (v9) の対象。
+    pub(crate) war_started: BTreeMap<(RealmId, RealmId), crate::peace::WarDates>,
+    /// M5b Step 2: プレイヤー (AI 担当でない陣営) への講和の提案 (動的状態。`(提案した陣営, 相手)` → 内容。
+    /// 最上位陣営の組ごとに 1 件まで)。1 件以上あるときだけ `state_hash` に書き、`WorldSave` (v9) の対象。
+    pub(crate) peace_proposals: BTreeMap<(RealmId, RealmId), crate::peace::PendingPeace>,
+    /// M5b Step 2: `ai_profiles.<name>.peace.weariness` の式 (静的データ。プロファイル名 → 型付け済みの式)。
+    /// 定義は `ai_profiles` 側で `data_hash` に入る。
+    pub(crate) peace_weariness: Arc<BTreeMap<String, crate::script::Expr>>,
     /// M5a: スクリプトの診断 (デバッグ用。`state_hash` にもセーブにも入れない)。
     pub(crate) diagnostics: crate::diagnostics::Diagnostics,
 }
@@ -268,6 +278,9 @@ impl World {
             ai_war_jitter: Vec::new(),
             owner_overrides: BTreeMap::new(),
             truces: BTreeMap::new(),
+            war_started: BTreeMap::new(),
+            peace_proposals: BTreeMap::new(),
+            peace_weariness: Arc::new(BTreeMap::new()),
             diagnostics: crate::diagnostics::Diagnostics::default(),
             catalog: crate::catalog::Catalog::default(),
             province_terrain: vec![None],

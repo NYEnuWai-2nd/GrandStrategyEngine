@@ -74,6 +74,23 @@ pub enum SimCommand {
         #[serde(default, skip_serializing_if = "crate::cession::PeaceTerms::is_white")]
         terms: crate::cession::PeaceTerms,
     },
+    /// M5b Step 2: `from` の陣営が `to` の陣営に講和を提案する (`terms` 省略時は白紙)。相手が AI 担当なら
+    /// その場で受諾判定し ([`crate::peace::peace_acceptance`])、受諾なら `MakePeace` と同じ講和をする
+    /// (拒否もエラーではなく `PeaceAnswered` で返す)。相手がプレイヤーなら提案を保留にする ([`crate::peace`])。
+    /// `{"kind":"propose_peace","from":1,"to":2,"terms":"cede_occupied"}`。
+    ProposePeace {
+        from: RealmId,
+        to: RealmId,
+        #[serde(default, skip_serializing_if = "crate::cession::PeaceTerms::is_white")]
+        terms: crate::cession::PeaceTerms,
+    },
+    /// M5b Step 2: `to` の陣営が `from` の陣営の保留中の講和の提案に答える
+    /// (`{"kind":"respond_peace","from":2,"to":1,"accept":true}`)。
+    RespondPeace {
+        from: RealmId,
+        to: RealmId,
+        accept: bool,
+    },
     /// デバッグ用: ユニットの兵力を設定する (`0 < strength <= rules.unit_max_strength`)。
     /// JSON では `strength` は文字列の固定小数 (`{"kind":"set_strength","unit":1,"strength":"40"}`)。
     SetStrength {
@@ -212,6 +229,12 @@ impl World {
             SimCommand::StopUnit { unit } => Self::wrap(self.cmd_stop_unit(unit)),
             SimCommand::DeclareWar { a, b } => Self::wrap(self.cmd_declare_war(a, b)),
             SimCommand::MakePeace { a, b, terms } => Self::wrap(self.cmd_make_peace(a, b, terms)),
+            SimCommand::ProposePeace { from, to, terms } => {
+                Self::wrap(self.cmd_propose_peace(from, to, terms))
+            }
+            SimCommand::RespondPeace { from, to, accept } => {
+                Self::wrap(self.cmd_respond_peace(from, to, accept))
+            }
             SimCommand::SetStrength { unit, strength } => {
                 Self::wrap(self.cmd_set_strength(unit, strength))
             }

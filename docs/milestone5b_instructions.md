@@ -74,6 +74,15 @@ Step 3 講和 UI と再バランス (gsg-app / assets/prototype)
 - AI 同士の講和で戦争が永遠に続かない（`observe` で戦争期間の分布を報告）。
 - プレイヤーへの提案の期限切れが決定論的。
 
+### 実装後のメモ（2026-12-15、Step 2 実装）
+- 判定・提案・応答は `gsg_core::peace`。式と理由コードの一覧は `docs/architecture.md` の「講和の判断・提案と応答」。重みは `ai_profiles.<name>.peace`（書かなければ講和の AI も戦争の日付の記録も無く、既存シナリオの軌跡は変わらない）。
+- 提案の期限は `rules.peace_proposal_days`（既定 30）。期限切れは `PeaceAnswered { accepted: false, reason: expired }`。`PeaceProposed` に `expires_day` を足した。
+- AI は「割譲（現状のまま）→ 白紙」の順に条件を探す。白紙を先にすると膠着した戦争でほぼ滅んだ陣営が全土を取り戻し、時間切れが 20% 前後に増えた（`docs/balance_m5b.md`）。
+- 首都の項は両陣営の間だけで数える（第三の陣営に取られた首都は数えない）。
+- Step 1 のメモの「AI の編成目標は停戦中の相手も数える」は見直した: 平時の目標は停戦中でない隣国を優先する（全員が停戦中ならこれまでどおり全員）。
+- Step 3 のデータの再バランス（`truce_days` と講和の重み、`balance_m5b.md`）は Step 2 で済ませた。勝利の支配率を 0.92 → 0.88 にした。
+- GUI（Step 3）が使う API: `peace_acceptance` / `PeaceVerdict`（`factors` の内訳つき）/ `PeaceReason::text_ja`、`World::peace_cessions`（Step 1）/ `truce_until`（Step 1）/ `peace_proposals_to` / `peace_proposal_between` / `war_days`、`SimCommand::ProposePeace` / `RespondPeace`、`WorldEvent::PeaceProposed` / `PeaceAnswered`、`CommandError::PeaceProposalPending` / `NoPeaceProposal`。
+
 ---
 
 ## Step 3: 講和 UI と再バランス（GUI / Sonnet ＋ データ / Opus）
@@ -97,3 +106,9 @@ Step 3 講和 UI と再バランス (gsg-app / assets/prototype)
 - `ProvinceOwnerChanged` は県単位の所有変化（割譲・上書きの移動）だけ。`SetOwner` などステート単位の変化は `StateOwnerChanged` のみ。
 - 割譲不可は「本来の首都の県そのもの」で、講和の当事者を問わない。
 - セーブ検証は、同じ組が戦争と停戦の両方に入っている手編集セーブを拒否しない（正常系では起きない）。
+
+## Step 2 レビュー追補（2026-12-15、Muse Ember）
+
+- 修正済み: 陣営を `ai <realm> on` にしたとき、その陣営宛ての保留中の提案が残り続け、AI の月初の提案も止まっていた。AI 担当にした時点で期限切れ（`PeaceAnswered{accepted:false, reason:Expired}`）として外す（`withdraw_peace_proposals_to`）。
+- 記録のみ（中）: `note_front_moves` は処理時点の `top_realm` で前線の動きを数えるため、`SetParent` の後は膠着の判定がずれる。膠着の重み `stalled_per_year` は既定 0 なので現状は影響なし。重みを使うときに直す。
+- 記録のみ（低）: 属国の親を付け替えると、古い最上位陣営の組の `war_started` が残る（Step 1 の仕様を引き継いだもの）。

@@ -448,6 +448,24 @@ pub enum WorldEvent {
         source: String,
         reason: String,
     },
+    /// M5b Step 2: `from` が AI 担当でない陣営 `to` に講和を提案した (最上位陣営)。`to` は
+    /// `RespondPeace` で答える。`expires_day` (`GameClock::day_index`) の日次処理までに答えが無ければ
+    /// `PeaceAnswered { reason: Expired }` で拒否になる ([`crate::peace`])。
+    PeaceProposed {
+        from: RealmId,
+        to: RealmId,
+        terms: crate::cession::PeaceTerms,
+        expires_day: u64,
+    },
+    /// M5b Step 2: `to` が `from` の講和の提案に答えた (AI の受諾判定・プレイヤーの応答・期限切れ)。
+    /// 受諾なら直後に講和のイベント (`WarEnded` …) が続く。`reason` は GUI で 1 行に訳すコード。
+    PeaceAnswered {
+        from: RealmId,
+        to: RealmId,
+        terms: crate::cession::PeaceTerms,
+        accepted: bool,
+        reason: crate::peace::PeaceReason,
+    },
 }
 
 /// 決着の理由 ([`WorldEvent::MatchEnded`] / [`MatchOutcome`])。
@@ -667,6 +685,12 @@ pub enum CommandError {
     /// M5b: 講和した陣営どうしは停戦の期限 (`until_day` = `GameClock::day_index`。この日から宣戦できる) まで宣戦できない。
     #[error("国 {a} と国 {b} は停戦中です (日 {until_day} まで) / truce until day {until_day}")]
     Truce { a: RealmId, b: RealmId, until_day: u64 },
+    /// M5b Step 2: 同じ陣営の組に答えを待っている講和の提案がある。
+    #[error("国 {from} から国 {to} への講和の提案が答えを待っています / a peace proposal is already pending")]
+    PeaceProposalPending { from: RealmId, to: RealmId },
+    /// M5b Step 2: 答える講和の提案が無い (期限切れ・戦争の終了を含む)。
+    #[error("国 {from} から国 {to} への講和の提案はありません / no pending peace proposal")]
+    NoPeaceProposal { from: RealmId, to: RealmId },
     #[error("兵力 {value} は 0 より大きく {max} 以下が必要です / strength out of range")]
     InvalidStrength { value: Fixed, max: Fixed },
     #[error("このシナリオでは部隊編成 (資源の仕組み) が無効です / recruiting is disabled (no resource rules)")]

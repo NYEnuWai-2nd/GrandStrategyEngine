@@ -80,6 +80,14 @@
 //! 判断そのもの ([`decide_daily`]) は乱数を使わない (揺らぎは引いた値を読むだけ)。書かないシナリオは
 //! 乱数を消費せず、判断も `state_hash` も変わらない。
 //!
+//! # 講和 (M5b Step 2)
+//! プロファイルの `peace.propose` が真なら、毎月 1 日に 1. の宣戦より先に講和を検討する ([`crate::peace`] の
+//! 「AI からの提案」)。AI どうしの講和が成立した日は、その陣営の残りの判断 (宣戦・編成・部隊運用) をしない
+//! (支配が変わるので翌日に判断し直す)。日次処理は講和が成立したら [`AiDay`] と [`BattleIndex`] を作り直す。
+//! `--dump-ai` では [`AiTraceEntry::peace`] に、検討した相手と条件・双方の判定・結果を出す。
+//! 平時の編成の目標 (2.) の「宣戦できるとき隣接する最も弱い陣営」は、停戦中でない相手を優先する
+//! (全員と停戦中ならその中から。停戦が無いシナリオの判断は変わらない)。
+//!
 //! # 目標が無効になる条件 ([`unit_needs_orders`])
 //! 止まっている (移動の取り消し・停止・`UnitMoveBlocked`・退却・到着を含む) / 行き先に入れない /
 //! 攻撃の行き先が自陣営の支配になった / 向かっていた戦闘が終わり、行き先がもう敵地でない。
@@ -144,6 +152,29 @@ pub struct AiTraceEntry {
     /// M4b-2: その日に検討した決定とイベントの選択肢 (`events.json` が無ければ空で、出力にも出ない)。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub choices: Vec<crate::scripted::AiChoiceTrace>,
+    /// M5b Step 2: その日に検討した講和 (月初で `peace.propose` が真の日だけ。無ければ出力に出ない)。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub peace: Vec<AiPeaceTrace>,
+}
+
+/// M5b Step 2: 講和の検討 1 件 (`--dump-ai`)。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AiPeaceTrace {
+    /// 相手の陣営。
+    pub enemy: String,
+    /// 戦争の日数。
+    pub days: u64,
+    /// 検討した条件 (`white` / `cede`。`too_early` と `pending` では `None`)。
+    pub terms: Option<&'static str>,
+    /// 自分がその条件を受けるか (`peace_acceptance(相手, 自分, 条件)`)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mine: Option<crate::peace::PeaceVerdict>,
+    /// 相手 (AI) がその条件を受けるか。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theirs: Option<crate::peace::PeaceVerdict>,
+    /// 結果: `too_early` (`min_days` 未満) / `pending` (答えを待つ提案がある) / `self_rejects` /
+    /// `enemy_rejects` / `peace` (講和した) / `proposed` (プレイヤーに提案した)。
+    pub action: &'static str,
 }
 
 fn tag_of(world: &World, realm: RealmId) -> String {
@@ -786,6 +817,35 @@ pub(crate) fn decide_with(
     enemies.sort_unstable();
     enemies.dedup();
 
+    // M5b Step 2: 月初の講和の検討 (宣戦より先)。AI どうしで講和したら、この日の残りの判断はしない。
+    let mut peace_trace = Vec::new();
+    if profile.peace.propose && !enemies.is_empty() && world.is_month_start() {
+        let made_peace = plan_peace(
+            world,
+            realm,
+            &enemies,
+            &profile,
+            &mut cmds,
+            trace.is_some().then_some(&mut peace_trace),
+        );
+        if made_peace {
+            if let Some(t) = trace {
+                *t = AiTraceEntry {
+                    tick: world.clock.tick,
+                    day: world.clock.day_index(),
+                    realm: tag_of(world, realm),
+                    profile: profile.name.clone(),
+                    strength: day.side_strength(world, realm),
+                    enemies: enemies.iter().map(|&e| tag_of(world, e)).collect(),
+                    has_front: has_front(day, realm, &enemies),
+                    peace: peace_trace,
+                    ..AiTraceEntry::default()
+                };
+            }
+            return cmds;
+        }
+    }
+
     let mut war_trace = None;
     if profile.declare_war && !has_front(day, realm, &enemies) {
         let condition = world.ai_condition(realm, crate::scripted::AiCondition::DeclareWar);
@@ -880,9 +940,80 @@ pub(crate) fn decide_with(
             recruit: recruit_trace.unwrap_or_default(),
             units: units_trace,
             choices: Vec::new(),
+            peace: peace_trace,
         };
     }
     cmds
+}
+
+/// M5b Step 2: 月初の講和の検討 ([`crate::peace`] の「AI からの提案」)。AI どうしで講和するコマンドを
+/// 積んだら `true` (その日の残りの判断はしない)。プレイヤーへの提案は積んで続ける。
+fn plan_peace(
+    world: &World,
+    realm: RealmId,
+    enemies: &[RealmId],
+    profile: &AiProfile,
+    cmds: &mut Vec<SimCommand>,
+    mut trace: Option<&mut Vec<AiPeaceTrace>>,
+) -> bool {
+    use crate::cession::PeaceTerms;
+    use crate::peace::peace_acceptance;
+    let w = &profile.peace;
+    for &enemy in enemies {
+        let days = world.war_days(realm, enemy);
+        let mut note = |terms: Option<PeaceTerms>, mine, theirs, action: &'static str| {
+            if let Some(t) = trace.as_deref_mut() {
+                t.push(AiPeaceTrace {
+                    enemy: tag_of(world, enemy),
+                    days,
+                    terms: terms.map(PeaceTerms::console_name),
+                    mine,
+                    theirs,
+                    action,
+                });
+            }
+        };
+        if days < u64::from(w.min_days) {
+            note(None, None, None, "too_early");
+            continue;
+        }
+        if world.peace_proposal_between(realm, enemy).is_some() {
+            note(None, None, None, "pending");
+            continue;
+        }
+        // 占領地の割譲 (現状のまま) → 白紙の順。白紙を先にすると、膠着した戦争で負けている側が
+        // 占領地をすべて取り戻し、ほぼ滅んだ陣営が立ち直って決着が遠のくため。
+        let order = [PeaceTerms::CedeOccupied, PeaceTerms::White];
+        let enemy_ai = world.is_ai(enemy);
+        for terms in order {
+            let mine = peace_acceptance(world, enemy, realm, terms);
+            if !mine.accept {
+                note(Some(terms), Some(mine), None, "self_rejects");
+                continue;
+            }
+            if !enemy_ai {
+                note(Some(terms), Some(mine), None, "proposed");
+                cmds.push(SimCommand::ProposePeace {
+                    from: realm,
+                    to: enemy,
+                    terms,
+                });
+                break;
+            }
+            let theirs = peace_acceptance(world, realm, enemy, terms);
+            if theirs.accept {
+                note(Some(terms), Some(mine), Some(theirs), "peace");
+                cmds.push(SimCommand::ProposePeace {
+                    from: realm,
+                    to: enemy,
+                    terms,
+                });
+                return true;
+            }
+            note(Some(terms), Some(mine), Some(theirs), "enemy_rejects");
+        }
+    }
+    false
 }
 
 /// 宣戦の相手: 隣接する他の最上位陣営 (M5b: 停戦中の相手を除く) のうち、自陣営の総兵力が相手の総兵力に対する必要兵力 × 閾値以上のもので、
@@ -1031,10 +1162,14 @@ fn army_goal(ctx: &Ctx<'_>, front_len: usize, own_len: usize) -> Fixed {
         return front.max(required_attack_strength_with(total, bonus) * ctx.profile.attack_margin);
     }
     let opponent = if ctx.profile.declare_war {
-        day.neighbor_sides
-            .get(&ctx.realm)
+        // M5b Step 2: 停戦中でない相手を優先する (全員と停戦中ならその中から)。停戦が無ければ従来どおり。
+        let neighbors = day.neighbor_sides.get(&ctx.realm);
+        let open = |n: &&RealmId| world.truce_until(ctx.realm, **n).is_none();
+        let any_open = neighbors.into_iter().flatten().any(|n| open(&n));
+        neighbors
             .into_iter()
             .flatten()
+            .filter(|n| !any_open || open(n))
             .map(|&n| (day.side_strength(world, n), n))
             .min()
             .map_or(Fixed::ZERO, |(s, n)| {
@@ -1405,7 +1540,7 @@ impl World {
         }
         self.draw_ai_war_jitter();
         self.prune_ai_orders();
-        let day = AiDay::new(self);
+        let mut day = AiDay::new(self);
         let mut scratch = AiScratch::new(self.adjacency.num_provinces());
         let mut battles = BattleIndex::new(self);
         for realm in realms {
@@ -1415,10 +1550,15 @@ impl World {
                 log.push(entry);
             }
             let stale = cmds.iter().any(|c| battles.affected_by(c));
+            let first = events.len();
             for cmd in cmds {
                 self.apply_ai_command(realm, cmd, events);
             }
-            if stale {
+            // M5b Step 2: 講和で支配・戦争が変わったら、残りの陣営のために集計を作り直す。
+            if events[first..].iter().any(|e| matches!(e, WorldEvent::WarEnded { .. })) {
+                day = AiDay::new(self);
+                battles = BattleIndex::new(self);
+            } else if stale {
                 battles = BattleIndex::new(self);
             }
         }
@@ -1519,8 +1659,12 @@ impl World {
                 Vec::new(),
             ));
         }
+        let mut events = Vec::new();
         if enabled {
             self.ai_realms.insert(realm);
+            // AI は保留中の提案に答えないので、この陣営宛ての提案は期限切れとして外す
+            // (残すと AI 自身の月初の講和の提案も止まる)。
+            self.withdraw_peace_proposals_to(realm, &mut events);
         } else {
             self.ai_realms.remove(&realm);
             let owned: Vec<UnitId> = self
@@ -1536,7 +1680,10 @@ impl World {
         let done = if enabled { "AI 担当にしました" } else { "AI 担当から外しました" };
         Ok((
             format!("{} を {done}", self.realm_label(realm)),
-            vec![WorldEvent::RealmAiChanged { realm, enabled }],
+            {
+                events.push(WorldEvent::RealmAiChanged { realm, enabled });
+                events
+            },
         ))
     }
 }

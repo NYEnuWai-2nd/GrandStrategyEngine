@@ -18,17 +18,19 @@
     "reinforce_cost_per_strength": 0.5,
     "recruit_cost": 60,
     "recruit_initial_strength": 55,
-    "victory_land_ratio": 0.92,
+    "victory_land_ratio": 0.88,
     "max_days": 900,
     "ai_declare_war": true,
     "ai_war_strength_ratio": 0.9,
     "ai_attack_ratio": 1.0,
     "ai_reserve_stockpile": 15,
-    "capital_tag": "capital"
+    "capital_tag": "capital",
+    "truce_days": 90
   },
   "ai_profiles": {
     "default": {
       "war_margin_jitter": 0.3,
+      "peace": { "propose": true, "per_year": 0.5, "min_days": 120 },
       "province_tags": {
         "capital": { "attack": 2, "defend": 1, "garrison": 2 },
         "metropolis": { "attack": 1 }

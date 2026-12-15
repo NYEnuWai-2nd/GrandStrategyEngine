@@ -56,6 +56,19 @@
 //!
 //! 州タグの重みと二重に効かないように、`attack` / `defend` のそれぞれで **州タグの重みの合計と VP の重みの
 //! 大きい方** を使う (首都タグと VP 10 を持つ州が両方の分だけ上がることはない)。書かないシナリオの判断は変わらない。
+//!
+//! # 講和の重み (M5b Step 2)
+//! `peace` に講和の受諾判定 ([`crate::peace`]) の重みと、AI から講和を提案するか (`propose`) を書く。
+//!
+//! ```json
+//! "default": { "peace": { "propose": true, "strength": "1", "occupation": "2", "victory_points": "1",
+//!                         "capital": "1", "per_year": "0.5", "stalled_per_year": "0", "cession": "2", "threshold": "0",
+//!                         "min_days": 90, "weariness": "realm.war_weariness / 100" } }
+//! ```
+//!
+//! どの陣営のプロファイルにも `peace` が無いシナリオでは、AI は講和を提案せず、戦争の開始日も記録しない
+//! (判断も `state_hash` も M5b Step 1 と同じ)。受諾判定そのもの (プレイヤーの提案への答え) は既定の重みで動く。
+//! `weariness` は陣営 (`realm`) を束縛した fixed の式で、ロード時に型を検査する。
 
 use std::collections::BTreeMap;
 
@@ -184,6 +197,90 @@ impl AiVpWeight {
 /// `victory_points.attack` / `defend` の上限 (勝利点 1 あたりの段階)。
 pub const MAX_AI_VP_WEIGHT: i64 = 16;
 
+/// M5b Step 2: `peace` の生表現 (モジュール説明の「講和の重み」。省略した項目は既定値)。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AiPeaceDef {
+    /// 月初に AI から講和を提案するか (既定 `false`)。
+    pub propose: Option<bool>,
+    /// 兵力差 `(自 − 相手) / (自 + 相手)` の重み。
+    pub strength: Option<Fixed>,
+    /// 占領の差 (相手の領土のうち占領した割合 − 自領土のうち占領された割合) の重み。
+    pub occupation: Option<Fixed>,
+    /// 県の価値 = `1 + 勝利点 × victory_points`。
+    pub victory_points: Option<Fixed>,
+    /// 本来の首都の喪失 (相手の首都の占領) の重み。
+    pub capital: Option<Fixed>,
+    /// 戦争 1 年 (365 日) あたりに下がる継戦意欲。
+    pub per_year: Option<Fixed>,
+    /// 戦線が動かない (両陣営の間で支配が変わらない) 1 年あたりに下がる継戦意欲。
+    pub stalled_per_year: Option<Fixed>,
+    /// 割譲の差 (失う県の割合 − 得る県の割合) の重み。
+    pub cession: Option<Fixed>,
+    /// 継戦意欲がこの値未満なら受諾する。
+    pub threshold: Option<Fixed>,
+    /// AI が提案するのは戦争がこの日数以上続いてから (既定 90)。
+    pub min_days: Option<u32>,
+    /// 厭戦の式 (陣営を束縛した fixed。値の分だけ継戦意欲を下げる)。
+    pub weariness: Option<String>,
+}
+
+/// 講和の重みの既定値。
+pub const DEFAULT_PEACE_MIN_DAYS: u32 = 90;
+/// 講和の重み (`strength` など) の上限。
+pub const MAX_AI_PEACE_WEIGHT: i64 = 100;
+
+/// M5b Step 2: 解決済みの講和の重み。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AiPeace {
+    pub propose: bool,
+    pub strength: Fixed,
+    pub occupation: Fixed,
+    pub victory_points: Fixed,
+    pub capital: Fixed,
+    pub per_year: Fixed,
+    pub stalled_per_year: Fixed,
+    pub cession: Fixed,
+    pub threshold: Fixed,
+    pub min_days: u32,
+    /// 厭戦の式を書いたプロファイルの名前 (式は [`crate::World`] がロード時に型付けして持つ)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weariness: Option<String>,
+}
+
+impl Default for AiPeace {
+    fn default() -> Self {
+        Self {
+            propose: false,
+            strength: Fixed::ONE,
+            occupation: Fixed::from_int(2),
+            victory_points: Fixed::ONE,
+            capital: Fixed::ONE,
+            per_year: Fixed::from_milli(500),
+            stalled_per_year: Fixed::ZERO,
+            cession: Fixed::from_int(2),
+            threshold: Fixed::ZERO,
+            min_days: DEFAULT_PEACE_MIN_DAYS,
+            weariness: None,
+        }
+    }
+}
+
+impl AiPeaceDef {
+    fn fixed_entries(&self) -> [(&'static str, Option<Fixed>); 8] {
+        [
+            ("strength", self.strength),
+            ("occupation", self.occupation),
+            ("victory_points", self.victory_points),
+            ("capital", self.capital),
+            ("per_year", self.per_year),
+            ("stalled_per_year", self.stalled_per_year),
+            ("cession", self.cession),
+            ("threshold", self.threshold),
+        ]
+    }
+}
+
 /// `province_tags.<tag>.garrison` の上限。
 pub const MAX_AI_TAG_GARRISON: i64 = 10;
 
@@ -216,6 +313,9 @@ pub struct AiProfileDef {
     /// M5a Step 4: 勝利点の重み (書かなければ出力にも出ない)。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub victory_points: Option<AiVpWeightDef>,
+    /// M5b Step 2: 講和の重み (書かなければ出力にも出ない)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peace: Option<AiPeaceDef>,
 }
 
 fn is_zero_fixed(v: &Fixed) -> bool {
@@ -247,6 +347,9 @@ pub struct AiProfile {
     /// M5a Step 4: 勝利点の重み (0 なら勝利点を見ない)。
     #[serde(skip_serializing_if = "AiVpWeight::is_zero")]
     pub vp_weight: AiVpWeight,
+    /// M5b Step 2: 講和の重み (`peace` を書かなければ既定値)。
+    #[serde(skip)]
+    pub peace: AiPeace,
 }
 
 impl AiProfile {
@@ -265,6 +368,7 @@ impl AiProfile {
             priorities: AiPriorities::default(),
             tag_weights: BTreeMap::new(),
             vp_weight: AiVpWeight::default(),
+            peace: AiPeace::default(),
         }
     }
 
@@ -272,11 +376,11 @@ impl AiProfile {
     pub fn resolve(rules: &Rules, profiles: &BTreeMap<String, AiProfileDef>, name: Option<&str>) -> Self {
         let mut p = Self::from_rules(rules);
         if let Some(def) = profiles.get(DEFAULT_PROFILE_NAME) {
-            p.overlay(def);
+            p.overlay(DEFAULT_PROFILE_NAME, def);
         }
         if let Some(name) = name {
             if let Some(def) = profiles.get(name) {
-                p.overlay(def);
+                p.overlay(name, def);
             }
             p.name = Some(name.to_string());
         }
@@ -284,7 +388,7 @@ impl AiProfile {
     }
 
     /// `def` の指定された項目だけを上書きする。
-    fn overlay(&mut self, def: &AiProfileDef) {
+    fn overlay(&mut self, name: &str, def: &AiProfileDef) {
         let p = self;
         if let Some(v) = def.declare_war {
             p.declare_war = v;
@@ -342,6 +446,33 @@ impl AiProfile {
             }
             if let Some(v) = vp.defend {
                 p.vp_weight.defend = v;
+            }
+        }
+        if let Some(d) = &def.peace {
+            let w = &mut p.peace;
+            if let Some(v) = d.propose {
+                w.propose = v;
+            }
+            let slots: [(&mut Fixed, Option<Fixed>); 8] = [
+                (&mut w.strength, d.strength),
+                (&mut w.occupation, d.occupation),
+                (&mut w.victory_points, d.victory_points),
+                (&mut w.capital, d.capital),
+                (&mut w.per_year, d.per_year),
+                (&mut w.stalled_per_year, d.stalled_per_year),
+                (&mut w.cession, d.cession),
+                (&mut w.threshold, d.threshold),
+            ];
+            for (slot, value) in slots {
+                if let Some(v) = value {
+                    *slot = v;
+                }
+            }
+            if let Some(v) = d.min_days {
+                w.min_days = v;
+            }
+            if d.weariness.is_some() {
+                w.weariness = Some(name.to_string());
             }
         }
     }
@@ -452,6 +583,28 @@ pub(crate) fn validate_profiles(profiles: &BTreeMap<String, AiProfileDef>) -> Re
                 }
             }
         }
+        if let Some(peace) = &def.peace {
+            let max = Fixed::from_int(MAX_AI_PEACE_WEIGHT);
+            for (key, value) in peace.fixed_entries() {
+                let Some(v) = value else { continue };
+                // threshold だけは負も書ける (継戦意欲がこの値未満なら受諾)。
+                let min = if key == "threshold" { -max } else { Fixed::ZERO };
+                if v < min || v > max {
+                    return Err(invalid(
+                        name,
+                        format!("peace.{key} {v} は {min}..={max} / out of range"),
+                    ));
+                }
+            }
+            if let Some(v) = peace.min_days {
+                if v > 36500 {
+                    return Err(invalid(name, format!("peace.min_days {v} は 0..=36500 / out of range")));
+                }
+            }
+            if peace.weariness.as_deref().is_some_and(|w| w.trim().is_empty()) {
+                return Err(invalid(name, "peace.weariness が空です / empty expression"));
+            }
+        }
     }
     Ok(())
 }
@@ -543,6 +696,29 @@ pub(crate) fn canonical_bytes(profiles: &BTreeMap<String, AiProfileDef>) -> Vec<
                 }
             }
             out.push(0xfd);
+        }
+        // M5b Step 2: 書かれたときだけ足す。
+        if let Some(peace) = &def.peace {
+            put_str(&mut out, "peace");
+            if let Some(v) = peace.propose {
+                put_str(&mut out, "propose");
+                out.push(u8::from(v));
+            }
+            for (key, value) in peace.fixed_entries() {
+                if let Some(v) = value {
+                    put_str(&mut out, key);
+                    out.extend_from_slice(&v.raw().to_le_bytes());
+                }
+            }
+            if let Some(v) = peace.min_days {
+                put_str(&mut out, "min_days");
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            if let Some(w) = &peace.weariness {
+                put_str(&mut out, "weariness");
+                put_str(&mut out, w);
+            }
+            out.push(0xfc);
         }
         out.push(0xff);
     }

@@ -39,6 +39,9 @@
 //! M5b の `truce_days` (任意。既定 0 = 停戦なし) は講和後に同じ陣営どうしが宣戦できない日数で、
 //! 指定したときだけ `data_hash` に書く ([`crate::cession`])。
 //!
+//! M5b Step 2 の `peace_proposal_days` (任意。既定 30) はプレイヤーへの講和の提案が答えを待つ日数で、
+//! 指定したときだけ `data_hash` に書く ([`crate::peace`])。
+//!
 //! `seed` (任意。既定 `0`) は **実行パラメータ** 扱いで `data_hash` に含めない
 //! (リプレイログ側に記録する)。`World::reseed` / CLI の `--seed` で上書きできる。
 
@@ -139,10 +142,16 @@ pub struct Rules {
     /// M5b: 講和した陣営どうしが宣戦できない日数 (0..=[`MAX_TRUCE_DAYS`]。省略時・0 は停戦なし)。
     /// 講和した日から数えてこの日数が過ぎた日の日次処理で停戦が明ける ([`crate::cession`])。
     pub truce_days: Option<u32>,
+    /// M5b Step 2: プレイヤーへの講和の提案の期限 (1..=[`MAX_PEACE_PROPOSAL_DAYS`] 日。省略時は
+    /// [`DEFAULT_PEACE_PROPOSAL_DAYS`])。提案した日 + この日数の日次処理で答えが無ければ拒否とみなす。
+    pub peace_proposal_days: Option<u32>,
 }
 
 /// M5b: `rules.truce_days` の上限。
 pub const MAX_TRUCE_DAYS: u32 = 36_500;
+/// M5b Step 2: `rules.peace_proposal_days` の既定値と上限。
+pub const DEFAULT_PEACE_PROPOSAL_DAYS: u32 = 30;
+pub const MAX_PEACE_PROPOSAL_DAYS: u32 = 3_650;
 
 impl Rules {
     /// ユニットが 1 tick に進む辺コスト量 (省略時は [`DEFAULT_UNIT_SPEED`])。
@@ -357,6 +366,11 @@ impl Rules {
         if let Some(v) = self.truce_days {
             if v > MAX_TRUCE_DAYS {
                 return bad("truce_days", v.to_string(), "0..=36500");
+            }
+        }
+        if let Some(v) = self.peace_proposal_days {
+            if v == 0 || v > MAX_PEACE_PROPOSAL_DAYS {
+                return bad("peace_proposal_days", v.to_string(), "1..=3650");
             }
         }
         if let Some(tag) = &self.capital_tag {

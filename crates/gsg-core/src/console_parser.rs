@@ -16,6 +16,7 @@
 //! - `spawn <realm_tag> <province_id>` (ユニット配置)
 //! - `move <unit_id> <province_id>` / `stop <unit_id>` / `disband <unit_id>` (ユニット操作)
 //! - `war <tag> <tag>` / `peace <tag> <tag> [cede]` (宣戦・講和。M5b: `cede` で割譲講和)
+//! - `propose <from> <to> [cede]` / `respond <from> <to> <yes|no>` (M5b Step 2: 講和の提案と応答)
 //! - `units [realm_tag]` (問い合わせ: ユニット一覧)
 //! - `battles` (問い合わせ: 進行中の戦闘の一覧)
 //! - `setstrength <unit_id> <value>` / `set_strength` (デバッグ: 兵力の設定)
@@ -87,8 +88,10 @@ const COMMAND_NAMES: &[&str] = &[
     "move",
     "path",
     "peace",
+    "propose",
     "realms",
     "recruit",
+    "respond",
     "setcontroller",
     "setowner",
     "setparent",
@@ -106,6 +109,8 @@ const NO_PARENT: &str = "none";
 const PATH_CLEAR: &str = "clear";
 /// `ai <tag> on|off` の値 (補完候補の順)。
 const AI_SWITCHES: [&str; 2] = ["off", "on"];
+/// `respond <from> <to> yes|no` の値 (補完候補の順)。
+const PEACE_ANSWERS: [&str; 2] = ["no", "yes"];
 
 /// 入力されたコマンド名を正規名へ解決する(大文字小文字は無視)。
 fn canonical_command(name: &str) -> Option<&'static str> {
@@ -124,6 +129,8 @@ fn canonical_command(name: &str) -> Option<&'static str> {
         "disband" => Some("disband"),
         "war" => Some("war"),
         "peace" => Some("peace"),
+        "propose" | "propose_peace" => Some("propose"),
+        "respond" | "respond_peace" => Some("respond"),
         "units" => Some("units"),
         "battles" => Some("battles"),
         "setstrength" | "set_strength" => Some("setstrength"),
@@ -155,7 +162,7 @@ fn arg_kind(command: &str, idx: usize) -> Option<ArgKind> {
             Some(ArgKind::Realm)
         }
         ("spawn" | "recruit" | "ai" | "decide" | "choose" | "decisions", 0)
-        | ("war" | "peace", 0 | 1)
+        | ("war" | "peace" | "propose" | "respond", 0 | 1)
         | ("units", 0) => Some(ArgKind::Realm),
         ("setcontroller", 0) | ("info", 0) | ("adj", 0) | ("spawn" | "move" | "recruit", 1) => {
             Some(ArgKind::ProvinceId)
@@ -186,6 +193,8 @@ pub fn help_text() -> &'static str {
      \x20 disband <unit_id>                   ユニットを解散 / disband a unit\n\
      \x20 war <TAG> <TAG>                     宣戦 (最上位陣営どうし) / declare war\n\
      \x20 peace <TAG> <TAG> [cede]            講和 (占領を解除。cede で占領地を割譲、首都は除く) / make peace\n\
+     \x20 propose <FROM> <TO> [cede]         講和を提案 (AI はその場で判定、プレイヤーには保留) / propose peace\n\
+     \x20 respond <FROM> <TO> <yes|no>       FROM からの講和の提案に TO が答える / answer a peace proposal\n\
      \x20 units [TAG]                         ユニット一覧 (兵力つき) / list units\n\
      \x20 battles                             進行中の戦闘の一覧 / list ongoing battles\n\
      \x20 setstrength <unit_id> <value>       兵力を設定 (デバッグ) / set unit strength\n\
@@ -455,8 +464,8 @@ pub fn parse_console_line(world: &World, input: &str) -> Result<ConsoleAction, P
             let b = realm_arg(world, command, &args, 1, "realm_tag")?;
             Ok(ConsoleAction::Sim(SimCommand::DeclareWar { a, b }))
         }
-        "peace" => {
-            // M5b: `peace <TAG> <TAG> [cede|white]` (省略時は白紙講和)。
+        "peace" | "propose" => {
+            // M5b: `peace <TAG> <TAG> [cede|white]` (省略時は白紙講和)。M5b Step 2: `propose` も同じ形。
             expect_max(command, &args, 3)?;
             let a = realm_arg(world, command, &args, 0, "realm_tag")?;
             let b = realm_arg(world, command, &args, 1, "realm_tag")?;
@@ -471,7 +480,34 @@ pub fn parse_console_line(world: &World, input: &str) -> Result<ConsoleAction, P
                     })
                 }
             };
-            Ok(ConsoleAction::Sim(SimCommand::MakePeace { a, b, terms }))
+            Ok(ConsoleAction::Sim(if command == "peace" {
+                SimCommand::MakePeace { a, b, terms }
+            } else {
+                SimCommand::ProposePeace { from: a, to: b, terms }
+            }))
+        }
+        "respond" => {
+            // M5b Step 2: `respond <FROM> <TO> <yes|no>` (TO が FROM の提案に答える)。
+            expect_max(command, &args, 3)?;
+            let from = realm_arg(world, command, &args, 0, "from_tag")?;
+            let to = realm_arg(world, command, &args, 1, "to_tag")?;
+            let accept = match args.get(2).map(|t| t.to_ascii_lowercase()) {
+                Some(t) if matches!(t.as_str(), "yes" | "y" | "accept") => true,
+                Some(t) if matches!(t.as_str(), "no" | "n" | "reject") => false,
+                Some(_) => {
+                    return Err(ParseError::UnknownOption {
+                        command: command.to_string(),
+                        option: args[2].to_string(),
+                    })
+                }
+                None => {
+                    return Err(ParseError::MissingArgument {
+                        command: command.to_string(),
+                        argument: "yes|no",
+                    })
+                }
+            };
+            Ok(ConsoleAction::Sim(SimCommand::RespondPeace { from, to, accept }))
         }
         "units" => {
             expect_max(command, &args, 1)?;
@@ -669,6 +705,15 @@ pub fn autocomplete_candidates(world: &World, prefix: &str) -> Vec<String> {
 
     let command = canonical_command(&done[0].to_lowercase());
     let base = format!("{} ", done.join(" "));
+    if command == Some("respond") && done.len() == 3 {
+        out.extend(
+            PEACE_ANSWERS
+                .iter()
+                .filter(|v| v.starts_with(&current_lc))
+                .map(|v| format!("{base}{v}")),
+        );
+        return out;
+    }
     if command == Some("ai") && done.len() == 2 {
         out.extend(
             AI_SWITCHES
@@ -865,7 +910,7 @@ mod tests {
             vec![
                 "adj", "ai", "annex", "battles", "choose", "decide", "decisions", "disband", "eval",
                 "hash", "info", "move", "path",
-                "peace", "realms", "recruit", "setcontroller", "setowner", "setparent",
+                "peace", "propose", "realms", "recruit", "respond", "setcontroller", "setowner", "setparent",
                 "setstrength", "setvar", "spawn", "stop", "units", "war"
             ]
         );
@@ -1005,7 +1050,7 @@ mod tests {
     fn autocompletes_adj_and_path() {
         let w = sample_world();
         assert_eq!(autocomplete_candidates(&w, "a"), vec!["adj", "ai", "annex"]);
-        assert_eq!(autocomplete_candidates(&w, "p"), vec!["path", "peace"]);
+        assert_eq!(autocomplete_candidates(&w, "p"), vec!["path", "peace", "propose"]);
         assert_eq!(
             autocomplete_candidates(&w, "adj "),
             vec!["adj 1", "adj 2", "adj 3"]

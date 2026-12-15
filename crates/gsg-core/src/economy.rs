@@ -374,11 +374,12 @@ impl World {
 
     // ---- 日次処理 ----
 
-    /// 1 日ぶんの日次処理: 修正値の期限切れ (M5a) → 停戦の明け (M5b) → 収入 → 補充 → 脱落 → 勝敗判定 → NPC AI →
+    /// 1 日ぶんの日次処理: 修正値の期限切れ (M5a) → 停戦の明け (M5b) → 講和の提案の期限切れ (M5b Step 2) → 収入 → 補充 → 脱落 → 勝敗判定 → NPC AI →
     /// `on_monthly` (M5a、月初だけ) → イベント・ディシジョン (モジュール説明と [`crate::ai`] を参照)。
     pub(crate) fn run_daily(&mut self, events: &mut Vec<WorldEvent>) {
         self.expire_modifiers(events);
         self.expire_truces();
+        self.expire_peace_proposals(events);
         self.collect_income();
         self.recover_units(1);
         self.update_eliminations(events);

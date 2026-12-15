@@ -42,6 +42,7 @@ pub mod fixed;
 pub mod loc;
 pub mod loader;
 pub mod modifiers;
+pub mod peace;
 pub mod pathfind;
 pub mod replay;
 pub mod rng;
@@ -66,6 +67,7 @@ pub use clock::{
     MAX_ADVANCE_TICKS, MAX_MONTHS,
 };
 pub use cession::{Cession, PeaceTerms};
+pub use peace::{peace_acceptance, PeaceFactors, PeaceProposal, PeaceReason, PeaceVerdict};
 pub use catalog::{Catalog, ResourceId, TerrainId, UnitType, UnitTypeId};
 pub use combat::{attack_outlook, attack_outlook_with, required_attack_strength, required_attack_strength_with, AttackOutlook};
 pub use command::{CommandResult, SimCommand};

@@ -2088,7 +2088,7 @@ fn land_control_below_100_percent_shows_a_plain_victory_with_the_rule_and_the_ra
     run_frame(&ctx, &mut app, vec![]);
     let text = frame_text(&ctx, &mut app, vec![]);
     assert!(text.contains("勝利") && !text.contains("完全制圧"), "{text}");
-    assert!(text.contains("国土の 92% を支配しました（"), "{text}");
+    assert!(text.contains("国土の 88% を支配しました（"), "{text}");
     assert!(text.contains("支配率勝利（1 日）"), "{text}");
 }
 

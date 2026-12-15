@@ -21,6 +21,9 @@
 //! - M5a: `on_actions` の種類ごとの発火回数 (`on_actions_fired`) を数える。`ObserveConfig::diagnostics`
 //!   (`--diagnostics <file>`) を立てると、各局のスクリプトの診断 ([`GameReport::diagnostics`]) も集める
 //!   (JSON の報告には出さず、CLI が JSON Lines のファイルにする)。
+//! - M5b Step 2: 戦争ごとの終わり方 (`peace` = 講和などの `WarEnded` / `elimination` = 片方が脱落したまま /
+//!   `ongoing` = 局の終わりにまだ続いている) と日数を数え、`summary.wars` に分布を出す。講和の提案と応答
+//!   (`PeaceProposed` / `PeaceAnswered`) の回数と、成立した講和の条件も数える。
 //! - `--max-win-share` などの基準を指定すると `checks` に合否を出し、外れたら終了コード 4 を返す
 //!   (データを変えるたびにバランスを自動で確かめるため)。
 //!
@@ -157,6 +160,35 @@ pub struct Summary {
     /// M4c-2: 決定の id ごとの実行回数の合計。
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub decisions_taken: BTreeMap<String, u64>,
+    /// M5b Step 2: 戦争の終わり方と日数。
+    pub wars: WarSummary,
+}
+
+/// M5b Step 2: 全局の戦争の集計。
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct WarSummary {
+    pub declared: u64,
+    /// 局の途中で終わった戦争 (`WarEnded`。AI 対 AI では講和)。
+    pub peace: u64,
+    /// 局の終わりに残っていて、片方が脱落していた戦争。
+    pub elimination: u64,
+    /// 局の終わりにまだ続いていた戦争 (どちらも脱落していない)。
+    pub ongoing: u64,
+    /// 終わった戦争 (講和と脱落) の日数 (脱落は脱落した日まで)。
+    pub duration: Option<DayStats>,
+    /// 講和で終わった戦争の日数。
+    pub peace_duration: Option<DayStats>,
+    /// 局の終わりに続いていた戦争の、その時点までの日数。
+    pub ongoing_duration: Option<DayStats>,
+    /// 成立した講和の条件 (`white` / `cede`) → 回数 (`PeaceAnswered` の受諾)。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub peace_terms: BTreeMap<String, u64>,
+    /// 講和の応答の理由 (`<受諾 accept|拒否 reject>:<理由のコード>`) → 回数。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub peace_answers: BTreeMap<String, u64>,
+    /// プレイヤーへの講和の提案 (`PeaceProposed`) の回数。
+    #[serde(skip_serializing_if = "is_zero")]
+    pub proposals_to_player: u64,
 }
 
 /// 日数の分布 (整数。平均は 0.1 日単位の切り捨て)。
@@ -232,6 +264,15 @@ pub struct GameReport {
     /// M5a: スクリプトの診断 (`ObserveConfig::diagnostics` のときだけ。古い順)。JSON の報告には出さない。
     #[serde(skip)]
     pub diagnostics: Vec<ScriptDiagnostic>,
+    /// M5b Step 2: 成立した講和の条件 → 回数。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub peace_terms: BTreeMap<String, u64>,
+    /// M5b Step 2: 講和の応答の理由 → 回数。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub peace_answers: BTreeMap<String, u64>,
+    /// M5b Step 2: プレイヤーへの講和の提案の回数。
+    #[serde(skip_serializing_if = "is_zero")]
+    pub proposals_to_player: u64,
 }
 
 /// 陸地の数の推移の 1 点。
@@ -263,6 +304,10 @@ pub struct WarReport {
     pub day: u64,
     pub a: String,
     pub b: String,
+    /// M5b Step 2: 終わった日 (`peace` は `WarEnded` の日、`elimination` は脱落した日。`ongoing` は `None`)。
+    pub end_day: Option<u64>,
+    /// M5b Step 2: 終わり方 (`peace` / `elimination` / `ongoing`)。
+    pub ended_by: &'static str,
 }
 
 /// 実行時間 (`--timing`。決定論の対象外)。
@@ -465,7 +510,12 @@ fn run_game(
         })
         .collect();
     sample_provinces(&world, &mut trackers);
-    let mut wars = Vec::new();
+    let mut wars: Vec<WarReport> = Vec::new();
+    // M5b Step 2: 続いている戦争 (`(a, b)` → `wars` の添字)。
+    let mut open_wars: BTreeMap<(RealmId, RealmId), usize> = BTreeMap::new();
+    let mut peace_terms: BTreeMap<String, u64> = BTreeMap::new();
+    let mut peace_answers: BTreeMap<String, u64> = BTreeMap::new();
+    let mut proposals_to_player = 0u64;
     let (mut battles, mut recruited, mut failed) = (0u64, 0u64, 0u64);
     let mut captures_by_province: BTreeMap<u16, u64> = BTreeMap::new();
     let mut script_errors = 0u64;
@@ -482,11 +532,35 @@ fn run_game(
         let day = world.clock().day_index() - start_day;
         for ev in &events {
             match ev {
-                WorldEvent::WarDeclared { a, b } => wars.push(WarReport {
-                    day,
-                    a: tag_of(&world, *a),
-                    b: tag_of(&world, *b),
-                }),
+                WorldEvent::WarDeclared { a, b } => {
+                    open_wars.insert((*a, *b), wars.len());
+                    wars.push(WarReport {
+                        day,
+                        a: tag_of(&world, *a),
+                        b: tag_of(&world, *b),
+                        end_day: None,
+                        ended_by: "ongoing",
+                    });
+                }
+                WorldEvent::WarEnded { a, b } => {
+                    if let Some(i) = open_wars.remove(&(*a, *b)) {
+                        wars[i].end_day = Some(day);
+                        wars[i].ended_by = "peace";
+                    }
+                }
+                WorldEvent::PeaceProposed { .. } => proposals_to_player += 1,
+                WorldEvent::PeaceAnswered {
+                    terms,
+                    accepted,
+                    reason,
+                    ..
+                } => {
+                    if *accepted {
+                        *peace_terms.entry(terms.console_name().to_string()).or_insert(0) += 1;
+                    }
+                    let key = format!("{}:{}", if *accepted { "accept" } else { "reject" }, reason.code());
+                    *peace_answers.entry(key).or_insert(0) += 1;
+                }
                 WorldEvent::BattleStarted { .. } => battles += 1,
                 WorldEvent::UnitRecruited { .. } => recruited += 1,
                 WorldEvent::ProvinceControllerChanged { province, .. } => {
@@ -535,6 +609,14 @@ fn run_game(
         }
         if finished {
             break;
+        }
+    }
+    // M5b Step 2: 局の終わりに残っている戦争は、片方が脱落していれば `elimination` (脱落した日まで)。
+    for (&(a, b), &i) in &open_wars {
+        let elim = |r: RealmId| trackers.iter().find(|t| t.realm == r).and_then(|t| t.eliminated_day);
+        if let Some(d) = [elim(a), elim(b)].into_iter().flatten().min() {
+            wars[i].end_day = Some(d.max(wars[i].day));
+            wars[i].ended_by = "elimination";
         }
     }
     let log = recorder.finish(&world);
@@ -587,6 +669,9 @@ fn run_game(
         timeline,
         on_actions_fired,
         diagnostics,
+        peace_terms,
+        peace_answers,
+        proposals_to_player,
     })
 }
 
@@ -631,7 +716,35 @@ fn summarize(games: &[GameReport]) -> Summary {
     let mut script_errors = 0;
     let mut events_fired: BTreeMap<String, u64> = BTreeMap::new();
     let mut decisions_taken: BTreeMap<String, u64> = BTreeMap::new();
+    let mut wars = WarSummary::default();
+    let (mut ended_days, mut peace_days, mut ongoing_days) = (Vec::new(), Vec::new(), Vec::new());
     for g in games {
+        for w in &g.wars {
+            wars.declared += 1;
+            let len = w.end_day.unwrap_or(g.end_day).saturating_sub(w.day);
+            match w.ended_by {
+                "peace" => {
+                    wars.peace += 1;
+                    peace_days.push(len);
+                    ended_days.push(len);
+                }
+                "elimination" => {
+                    wars.elimination += 1;
+                    ended_days.push(len);
+                }
+                _ => {
+                    wars.ongoing += 1;
+                    ongoing_days.push(len);
+                }
+            }
+        }
+        for (k, v) in &g.peace_terms {
+            *wars.peace_terms.entry(k.clone()).or_insert(0) += v;
+        }
+        for (k, v) in &g.peace_answers {
+            *wars.peace_answers.entry(k.clone()).or_insert(0) += v;
+        }
+        wars.proposals_to_player += g.proposals_to_player;
         failed += g.ai_command_failed;
         script_errors += g.script_errors;
         for (k, v) in &g.events_fired {
@@ -669,18 +782,14 @@ fn summarize(games: &[GameReport]) -> Summary {
     for (tag, s) in &mut realms {
         s.max_provinces_mean_x10 = max_sum.get(tag).copied().unwrap_or(0) * 10 / n.max(1);
     }
-    end_days.sort_unstable();
-    let end_day = (!end_days.is_empty()).then(|| DayStats {
-        min: end_days[0],
-        p25: percentile(&end_days, 1, 4),
-        median: percentile(&end_days, 1, 2),
-        p75: percentile(&end_days, 3, 4),
-        max: end_days[end_days.len() - 1],
-        mean_x10: end_days.iter().sum::<u64>() * 10 / end_days.len() as u64,
-    });
+    let decided = end_days.len() as u64;
+    let end_day = day_stats(end_days);
+    wars.duration = day_stats(ended_days);
+    wars.peace_duration = day_stats(peace_days);
+    wars.ongoing_duration = day_stats(ongoing_days);
     Summary {
         games: n,
-        decided: end_days.len() as u64,
+        decided,
         winners,
         reasons,
         end_day,
@@ -689,7 +798,21 @@ fn summarize(games: &[GameReport]) -> Summary {
         script_errors,
         events_fired,
         decisions_taken,
+        wars,
     }
+}
+
+/// 日数の分布 (空なら `None`)。
+fn day_stats(mut days: Vec<u64>) -> Option<DayStats> {
+    days.sort_unstable();
+    (!days.is_empty()).then(|| DayStats {
+        min: days[0],
+        p25: percentile(&days, 1, 4),
+        median: percentile(&days, 1, 2),
+        p75: percentile(&days, 3, 4),
+        max: days[days.len() - 1],
+        mean_x10: days.iter().sum::<u64>() * 10 / days.len() as u64,
+    })
 }
 
 fn x10(v: u64) -> String {
@@ -726,6 +849,30 @@ pub fn format_human(r: &ObserveReport) -> String {
             d.max,
             x10(d.mean_x10)
         );
+    }
+    let w = &s.wars;
+    let stats = |d: &Option<DayStats>| {
+        d.as_ref().map_or_else(
+            || "-".to_string(),
+            |d| format!("最小 {} / 25% {} / 中央 {} / 75% {} / 最大 {}", d.min, d.p25, d.median, d.p75, d.max),
+        )
+    };
+    let _ = writeln!(
+        out,
+        "戦争: 宣戦 {} / 講和 {} / 脱落 {} / 継続中 {}",
+        w.declared, w.peace, w.elimination, w.ongoing
+    );
+    let _ = writeln!(out, "  終わった戦争の日数: {}", stats(&w.duration));
+    let _ = writeln!(out, "  講和までの日数: {}", stats(&w.peace_duration));
+    let _ = writeln!(out, "  継続中の戦争の日数: {}", stats(&w.ongoing_duration));
+    if !w.peace_terms.is_empty() {
+        let _ = writeln!(out, "  講和の条件: {}", join(&w.peace_terms));
+    }
+    if !w.peace_answers.is_empty() {
+        let _ = writeln!(out, "  講和の応答: {}", join(&w.peace_answers));
+    }
+    if w.proposals_to_player > 0 {
+        let _ = writeln!(out, "  プレイヤーへの提案: {}", w.proposals_to_player);
     }
     let _ = writeln!(out, "AiCommandFailed: {}", s.ai_command_failed);
     if s.script_errors > 0 {

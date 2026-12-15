@@ -802,6 +802,8 @@ pub fn load_from_dir_with_warnings(
         script.modifier_ids = world.modifiers.modifiers.iter().map(|m| m.id.clone()).collect();
     }
     load_variables(&mut world, dir)?;
+    // M5b Step 2: 講和の重みの厭戦の式 (変数の後)。
+    crate::peace::compile_weariness(&mut world)?;
     load_scripted(&mut world, dir)?;
     load_id_grid(&mut world, &map_file_path(dir))?;
     let extra: Vec<AdjacencyEntry> =

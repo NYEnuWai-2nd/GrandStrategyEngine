@@ -56,7 +56,15 @@
 //!   (どちらも無ければ書かない)
 //! v7 → v8 (M5b Step 1): owner_overrides (県ごとの所有の上書き) と truces (停戦) を追加
 //!   (どちらも無ければ書かない。v7 は「上書き・停戦なし」として読む)
+//! v8 → v9 (M5b Step 2): war_started (戦争の開始日) と peace_proposals (プレイヤーへの講和の提案) を追加
+//!   (どちらも無ければ書かない。v8 は「どちらも無し」として読む)
 //! ```
+//!
+//! `war_started` の 1 件は `{ "a": 1, "b": 2, "day": 120, "front_moved": 180 }` (戦争中の組だけ。
+//! `front_moved` は戦線が最後に動いた日)、`peace_proposals` の 1 件は
+//! `{ "from": 2, "to": 1, "terms": "cede_occupied", "expires_day": 150 }` ([`crate::peace`])。
+//! v8 までのコードは `ai_profiles` の `peace` を読めない (そのシナリオのセーブは作れない) ので、
+//! 同じ `data_hash` の v8 セーブには開始日も提案も無い。
 //!
 //! `owner_overrides` の 1 件は `{ "province": 12, "owner": 2 }`、`truces` の 1 件は
 //! `{ "a": 1, "b": 2, "until_day": 400 }` ([`crate::cession`])。
@@ -95,7 +103,8 @@ use crate::world::World;
 /// v3: M4a Step 4 (`ai_realms` と `ai_orders`)。v4: M4a Step 7 (`eliminated_realms`)。
 /// v5: M4b-1 (`variables`)。v6: M5a (`modifiers`。動的な修正値)。
 /// v7: M5a Step 4 (`temporary_capitals` と `ai_war_jitter`)。v8: M5b Step 1 (`owner_overrides` と `truces`)。
-pub const SAVE_FORMAT_VERSION: u32 = 8;
+/// v9: M5b Step 2 (`war_started` と `peace_proposals`)。
+pub const SAVE_FORMAT_VERSION: u32 = 9;
 /// 読める最も古いセーブ形式 (v5 は「動的な修正値なし」として読む)。
 pub const OLDEST_SUPPORTED_SAVE_FORMAT_VERSION: u32 = 5;
 
@@ -279,6 +288,33 @@ pub struct WorldSave {
     /// M5b (v8): 停戦 (`(a, b)` 昇順。無ければ書かない)。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub truces: Vec<SavedTruce>,
+    /// M5b Step 2 (v9): 戦争の開始日 (`(a, b)` 昇順。無ければ書かない)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub war_started: Vec<SavedWarStart>,
+    /// M5b Step 2 (v9): プレイヤーへの講和の提案 (`(from, to)` 昇順。無ければ書かない)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peace_proposals: Vec<SavedPeaceProposal>,
+}
+
+/// セーブの戦争の開始日 1 件 (`a < b` の最上位陣営の組)。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedWarStart {
+    pub a: RealmId,
+    pub b: RealmId,
+    pub day: u64,
+    pub front_moved: u64,
+}
+
+/// セーブの講和の提案 1 件。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedPeaceProposal {
+    pub from: RealmId,
+    pub to: RealmId,
+    #[serde(default, skip_serializing_if = "crate::cession::PeaceTerms::is_white")]
+    pub terms: crate::cession::PeaceTerms,
+    pub expires_day: u64,
 }
 
 /// セーブの県ごとの所有の上書き 1 件。
@@ -563,6 +599,26 @@ impl World {
                 .iter()
                 .map(|(&(a, b), &until_day)| SavedTruce { a, b, until_day })
                 .collect(),
+            war_started: self
+                .war_started
+                .iter()
+                .map(|(&(a, b), d)| SavedWarStart {
+                    a,
+                    b,
+                    day: d.started,
+                    front_moved: d.front_moved,
+                })
+                .collect(),
+            peace_proposals: self
+                .peace_proposals
+                .iter()
+                .map(|(&(from, to), p)| SavedPeaceProposal {
+                    from,
+                    to,
+                    terms: p.terms,
+                    expires_day: p.expires_day,
+                })
+                .collect(),
         }
     }
 
@@ -801,6 +857,69 @@ impl World {
             wars.insert((a, b));
         }
         self.wars = wars;
+
+        // M5b Step 2 (v9): 戦争の開始日 (戦争中の組だけ・今日以前) と講和の提案 (戦争中の組・組ごとに 1 件・
+        // 期限が今日より後)。v8 以前のセーブには無い (無しとして読む)。
+        if save.save_format_version < 9
+            && (!save.war_started.is_empty() || !save.peace_proposals.is_empty())
+        {
+            return invalid("v8 以前のセーブに war_started / peace_proposals があります");
+        }
+        let today = crate::clock::GameClock {
+            tick: save.tick,
+            ..self.clock
+        }
+        .day_index();
+        let mut war_started = std::collections::BTreeMap::new();
+        for (i, w) in save.war_started.iter().enumerate() {
+            if !self.wars.contains(&(w.a, w.b)) {
+                return invalid(format!("war_started[{i}] ({}, {}) は戦争中の組ではありません", w.a, w.b));
+            }
+            if war_started.keys().next_back().is_some_and(|&k| k >= (w.a, w.b)) {
+                return invalid(format!("war_started[{i}] が昇順でない (または重複している) です"));
+            }
+            if w.day > w.front_moved || w.front_moved > today {
+                return invalid(format!(
+                    "war_started[{i}] の日 ({}, {}) は 開始日 <= 戦線が動いた日 <= 今日 が必要です",
+                    w.day, w.front_moved
+                ));
+            }
+            war_started.insert(
+                (w.a, w.b),
+                crate::peace::WarDates {
+                    started: w.day,
+                    front_moved: w.front_moved,
+                },
+            );
+        }
+        self.war_started = war_started;
+        let mut proposals = std::collections::BTreeMap::new();
+        for (i, p) in save.peace_proposals.iter().enumerate() {
+            let pair = if p.from < p.to { (p.from, p.to) } else { (p.to, p.from) };
+            if p.from.0 == 0 || p.to.0 == 0 || !self.wars.contains(&pair) {
+                return invalid(format!(
+                    "peace_proposals[{i}] ({}, {}) は戦争中の組ではありません",
+                    p.from, p.to
+                ));
+            }
+            if proposals.keys().next_back().is_some_and(|&k| k >= (p.from, p.to)) {
+                return invalid(format!("peace_proposals[{i}] が昇順でない (または重複している) です"));
+            }
+            if proposals.contains_key(&(p.to, p.from)) {
+                return invalid(format!("peace_proposals[{i}] と同じ組の提案が既にあります"));
+            }
+            if p.expires_day <= today {
+                return invalid(format!("peace_proposals[{i}] の期限 {} が過ぎています", p.expires_day));
+            }
+            proposals.insert(
+                (p.from, p.to),
+                crate::peace::PendingPeace {
+                    terms: p.terms,
+                    expires_day: p.expires_day,
+                },
+            );
+        }
+        self.peace_proposals = proposals;
 
         self.battles = save
             .battles

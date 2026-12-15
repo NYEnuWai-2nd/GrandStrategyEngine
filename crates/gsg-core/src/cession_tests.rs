@@ -525,7 +525,6 @@ fn overrides_and_truces_survive_save_load() {
     assert_eq!(moved.units().last().unwrap().location, p(3), "割譲された自領へ入れる");
     let save = w.to_save();
     assert_eq!(save.save_format_version, SAVE_FORMAT_VERSION);
-    assert_eq!(SAVE_FORMAT_VERSION, 8);
     assert_eq!(save.owner_overrides.len(), 1);
     assert_eq!(save.truces.len(), 1);
     let text = save.to_json_pretty();

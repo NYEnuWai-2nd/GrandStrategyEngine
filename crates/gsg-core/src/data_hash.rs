@@ -460,6 +460,11 @@ pub(crate) fn compute(world: &World) -> u64 {
         h.string("rules.truce_days");
         h.u32(v);
     }
+    // M5b Step 2: 講和の提案の期限も、あるときだけ。
+    if let Some(v) = world.scenario.rules.peace_proposal_days {
+        h.string("rules.peace_proposal_days");
+        h.u32(v);
+    }
     // M5b: 県ごとの所有の上書き (動的。`states[].owner` と同じく `data_hash` にも書く。無ければ書かない)。
     if !world.owner_overrides.is_empty() {
         h.string("owner_overrides");
@@ -503,6 +508,11 @@ pub(crate) fn compute(world: &World) -> u64 {
 /// M5b Step 1 (版は 7 のまま): 県ごとの所有の上書きがあるときだけ見出し `owner_overrides` (件数、州 ID 昇順に
 /// 州・所有者)、停戦があるときだけ見出し `truces` (件数、`(a, b)` 昇順に a・b・明ける日) を追記する。
 /// 割譲講和・停戦を使わない軌跡のハッシュは M5a と同じ。
+///
+/// M5b Step 2 (版は 7 のまま): 戦争の開始日があるときだけ見出し `war_started` (件数、`(a, b)` 昇順に
+/// a・b・開始日・戦線が最後に動いた日)、プレイヤーへの講和の提案があるときだけ見出し `peace_proposals` (件数、`(from, to)` 昇順に
+/// from・to・条件 (白紙 0 / 割譲 1)・期限の日) を追記する。開始日は `ai_profiles` に `peace` があるシナリオだけ
+/// 記録するので、講和の AI を使わない軌跡のハッシュは M5b Step 1 と同じ。
 pub const STATE_HASH_VERSION: u32 = 7;
 
 fn opt_id(h: &mut Fnv1a, id: Option<u16>) {
@@ -709,6 +719,30 @@ pub(crate) fn compute_state(world: &World) -> u64 {
             h.u16(a.0);
             h.u16(b.0);
             h.u64(until);
+        }
+    }
+    // M5b Step 2: 戦争の開始日と、プレイヤーへの講和の提案 (それぞれ 1 件以上あるときだけ)。
+    if !world.war_started.is_empty() {
+        h.string("war_started");
+        h.u64(world.war_started.len() as u64);
+        for (&(a, b), d) in &world.war_started {
+            h.u16(a.0);
+            h.u16(b.0);
+            h.u64(d.started);
+            h.u64(d.front_moved);
+        }
+    }
+    if !world.peace_proposals.is_empty() {
+        h.string("peace_proposals");
+        h.u64(world.peace_proposals.len() as u64);
+        for (&(from, to), p) in &world.peace_proposals {
+            h.u16(from.0);
+            h.u16(to.0);
+            h.u8(match p.terms {
+                crate::cession::PeaceTerms::White => 0,
+                crate::cession::PeaceTerms::CedeOccupied => 1,
+            });
+            h.u64(p.expires_day);
         }
     }
 

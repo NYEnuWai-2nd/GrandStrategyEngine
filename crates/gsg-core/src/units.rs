@@ -400,6 +400,8 @@ impl World {
         // M5b: 停戦中は宣戦できない。
         self.check_truce(a, b)?;
         self.wars.insert(key);
+        // M5b Step 2: 講和の AI を使うシナリオだけ開始日を記録する。
+        self.record_war_start(key);
         Ok((
             format!(
                 "{} と {} が戦争状態に入りました",
@@ -636,6 +638,8 @@ impl World {
     ) -> (usize, usize) {
         let (a, b) = key;
         self.wars.remove(&key);
+        // M5b Step 2: 開始日とその組の保留中の講和の提案も消す。
+        self.forget_war(key);
         events.push(WorldEvent::WarEnded { a, b });
 
         // 0. (M5b) 割譲講和: 占領地の所有を支配者へ移す。残る占領 (本来の首都など) は下の 1. で戻る。
