@@ -450,7 +450,7 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                     let tip = HoiTooltip::new("交戦中の陣営")
                         .icon(Picto::Swords, theme::DANGER)
                         .summary(p.enemies.join("・"), theme::DANGER)
-                        .line("現在戦争状態にある陣営です（講和はできません）")
+                        .line("現在戦争状態にある陣営です（外交パネルから講和できます）")
                         .hint("タップで外交・勢力一覧を開く");
                     let mut cell = StatusCell::new(TouchKind::Action, tip).glyph(Glyph::Picto(Picto::Swords), theme::DANGER);
                     cell.danger = true;
@@ -463,7 +463,7 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                     TouchKind::Action,
                     HoiTooltip::new("外交・勢力一覧")
                         .icon(Picto::Globe, theme::TEXT_PRIMARY)
-                        .line("全陣営の支配率・交戦状況の確認と宣戦布告を行います")
+                        .line("全陣営の支配率・交戦状況の確認、講和と宣戦布告を行います")
                         .hint("タップで一覧を開閉"),
                 )
                 .glyph(Glyph::Picto(Picto::Globe), theme::TEXT_PRIMARY)
@@ -894,7 +894,7 @@ pub fn map_mode_strip(ctx: &egui::Context, state: &MapStripState) -> Vec<HudActi
                             MapMode::State => (
                                 format!("{}マップ（地方）", state.labels.state),
                                 "県を束ねる地方（ステート）単位で色分けします",
-                                None,
+                                Some("割譲された県は、新しい所有国の色の斜線で表示されます"),
                                 "ショートカット: 2",
                                 state.labels.state.clone(),
                             ),
@@ -1239,7 +1239,7 @@ pub fn diplomacy_popup(
                             let name = realm_display(world, r.id, mode);
                             let ratio = super::format_percent1(world.side_land_ratio(r.id));
                             widgets::paint_text_left(ui.painter(), row, flag_r.right() + theme::SPACE_SM, &name, &theme::body(), theme::TEXT_PRIMARY);
-                            let badge_w = 20.0 * theme::U;
+                            let badge_w = 24.0 * theme::U;
                             let badge_r = Rect::from_min_max(
                                 Pos2::new(row.right() - badge_w - theme::SPACE_XS, row.top() + 4.0),
                                 Pos2::new(row.right() - theme::SPACE_XS, row.bottom() - 4.0),
@@ -1261,15 +1261,26 @@ pub fn diplomacy_popup(
                                     let tip = HoiTooltip::new(format!("{name}（交戦中）"))
                                         .icon(Picto::Swords, theme::DANGER)
                                         .summary(format!("支配率 {ratio}"), theme::DANGER)
-                                        .line("現在この陣営と戦争状態です（部隊を進軍させて占領できます）");
+                                        .line("現在この陣営と戦争状態です（部隊を進軍させて占領できます）")
+                                        .note("下の「白紙講和」「占領地で講和」で戦争を終えられます");
                                     widgets::touch(ui, badge_r, ("dip_war_badge", r.id.0), tip, TouchKind::Reference);
+                                }
+                                Some(p) if super::peace::truce_days_left(world, p, r.id).is_some() => {
+                                    let days = super::peace::truce_days_left(world, p, r.id).unwrap_or(0);
+                                    widgets::paint_bw_cell(ui.painter(), badge_r, theme::BORDER, 1.0);
+                                    widgets::paint_text_center(ui.painter(), badge_r, &format!("停戦 あと{days}日"), &theme::small(), theme::TEXT_PRIMARY);
+                                    let tip = HoiTooltip::new(format!("{name}と停戦中"))
+                                        .icon(Picto::Swords, theme::TEXT_SECONDARY)
+                                        .summary(format!("あと {days} 日"), theme::TEXT_PRIMARY)
+                                        .line("講和したあとしばらくは、同じ相手へ宣戦布告できません");
+                                    widgets::touch(ui, badge_r, ("dip_truce", r.id.0), tip, TouchKind::Reference);
                                 }
                                 Some(_) => {
                                     let tip = HoiTooltip::new(format!("{name}へ宣戦布告"))
                                         .icon(Picto::Swords, theme::DANGER)
                                         .summary(format!("相手の支配率 {ratio}"), theme::DANGER)
                                         .line("戦争状態に入り、この陣営の領土へ進軍できるようになります")
-                                        .note("この対局では一度宣戦すると講和はできません")
+                                        .note(format!("戦争は講和で終えられます{}", crate::ui::peace::truce_suffix(world)))
                                         .hint("タップで確認ダイアログを開きます");
                                     let t = widgets::touch(ui, badge_r, ("dip_war", r.id.0), tip, TouchKind::Action);
                                     let look = widgets::cell_look(false, true, t.hovered);
@@ -1280,6 +1291,12 @@ pub fn diplomacy_popup(
                                     }
                                 }
                                 None => {}
+                            }
+                            // M5b: 戦争中の相手には講和の 2 択 (見込みと理由は常に見える)。
+                            if let Some(p) = player.filter(|&p| world.at_war(p, r.id)) {
+                                if let Some(terms) = super::peace::paint_option_rows(ui, world, p, r.id, mode) {
+                                    actions.push(InspectorAction::ProposePeace { target: r.id, terms });
+                                }
                             }
                         }
                     });
@@ -1573,6 +1590,8 @@ pub enum ProvinceAction {
     Recruit { owner: RealmId, cost: Fixed, blocked: Option<String>, options: Vec<RecruitOption> },
     DeclareWar { target: RealmId },
     AtWar { with: RealmId },
+    /// M5b: 講和したばかりで宣戦できない (停戦の残り日数)。
+    Truce { with: RealmId, days: u64 },
 }
 
 /// 部隊の種類ごとの編成の選択肢 (M4d。種類が 2 つ以上のシナリオ)。
@@ -1665,6 +1684,8 @@ pub fn province_action(world: &World, player: Option<RealmId>, prov: ProvinceId)
     let target = world.top_realm(holder);
     if world.at_war(player, target) {
         ProvinceAction::AtWar { with: target }
+    } else if let Some(days) = super::peace::truce_days_left(world, player, target) {
+        ProvinceAction::Truce { with: target, days }
     } else {
         ProvinceAction::DeclareWar { target }
     }
@@ -1708,6 +1729,10 @@ pub enum InspectorAction {
     /// `unit_type` が `None` なら既定の種類 (M4d)。
     Recruit { owner: RealmId, province: ProvinceId, unit_type: Option<UnitTypeId> },
     DeclareWar(RealmId),
+    /// M5b: 戦争中の相手へ講和を提案する (白紙 / 占領地の割譲)。相手が AI なら答えはその場で返る。
+    ProposePeace { target: RealmId, terms: gsg_core::PeaceTerms },
+    /// M5b: 相手 (`from`) からの講和の提案に答える (提案カードの受諾 / 拒否)。
+    RespondPeace { from: RealmId, accept: bool },
     PickMoveTarget,
     CancelMovePick,
     StopUnit(UnitId),
@@ -2294,6 +2319,18 @@ fn recruit_blocked_note(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt
     ui.painter().galley(widgets::snap_pos(pos), g, theme::DANGER);
 }
 
+/// 停戦中の相手の県を選んだときの行 (宣戦ボタンの代わり。押せない理由を残り日数つきで常に見せる)。
+fn truce_note(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, text: &str, tip: HoiTooltip) {
+    let width = ui.available_width();
+    let g = ui.painter().layout(text.to_string(), theme::small(), theme::TEXT_SECONDARY, width - 2.0 * theme::SPACE_SM);
+    let h = widgets::ceil4(g.size().y + 2.0 * theme::SPACE_SM).max(theme::MIN_TOUCH);
+    let note = widgets::snap_rect(widgets::full_width_rect(ui, h));
+    let t = widgets::touch(ui, note, salt, tip, TouchKind::Reference);
+    widgets::paint_cell(ui.painter(), note, widgets::cell_look(false, false, t.hovered));
+    let pos = Pos2::new(note.left() + theme::SPACE_SM, note.center().y - g.size().y * 0.5);
+    ui.painter().galley(widgets::snap_pos(pos), g, theme::TEXT_SECONDARY);
+}
+
 // ---- 3. 左下: 県ビュー (`bottom: 0, left: 0, width: 280`。この県の事実だけ) ----
 
 /// 県の日収 (`物資/日`。M4d では資源ごと)。資源が無効なら `None`。
@@ -2665,7 +2702,7 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                         let tip = HoiTooltip::new(format!("{target_name}に宣戦布告"))
                             .icon(Picto::Swords, theme::DANGER)
                             .line("戦争状態に入り、この陣営の領土へ進軍できます")
-                            .note("この対局では一度宣戦すると講和はできません")
+                            .note("戦争は外交パネルの講和で終えられます")
                             .hint("タップで確認ダイアログを開きます");
                         if widgets::label_button(
                             ui,
@@ -2680,6 +2717,15 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                         ) {
                             actions.push(InspectorAction::DeclareWar(target));
                         }
+                    }
+                    ProvinceAction::Truce { with, days } => {
+                        let name = realm_display(world, with, c.mode);
+                        let text = format!("{name}とは停戦中（あと {days} 日）");
+                        let tip = HoiTooltip::new("停戦中")
+                            .icon(Picto::Swords, theme::TEXT_SECONDARY)
+                            .summary(format!("あと {days} 日"), theme::TEXT_PRIMARY)
+                            .line("講和したあとしばらくは、同じ相手へ宣戦布告できません");
+                        truce_note(ui, "prov_truce", &text, tip);
                     }
                     ProvinceAction::AtWar { .. } | ProvinceAction::None => {}
                 }

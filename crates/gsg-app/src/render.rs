@@ -354,7 +354,7 @@ impl MapGpu {
         }
 
         if self.lut_needs_upload(world, mode) {
-            let tables = world.build_lookup(mode);
+            let tables = display_lookup(world, mode);
             write_texture(queue, &self.primary_lut, &tables.primary, 4, lut_extent());
             write_texture(queue, &self.secondary_lut, &tables.secondary, 4, lut_extent());
             write_texture(
@@ -370,6 +370,27 @@ impl MapGpu {
             world.lookup_dirty = false;
         }
     }
+}
+
+/// 表示用の LUT。コアの `build_lookup` に、地方 (State) マップモードの所有の混在表示を足す (M5b Step 3)。
+///
+/// 国家モードは県の所有 (`World::province_owner`。割譲の上書き込み) で塗られるのでそのままでよい。
+/// 地方モードは地方ごとの固定色で、占領の斜線も出さないので、割譲された県 (所有の上書きのある県) は
+/// 地方の色と新しい所有国の色の斜線にして、1 つの地方に所有が混ざっていることを見せる
+/// (斜線は国家モードの占領と同じ仕組み: `primary.a = 255` で `secondary` の色と縞にする)。
+pub fn display_lookup(world: &World, mode: MapMode) -> gsg_core::LookupTables {
+    let mut tables = world.build_lookup(mode);
+    if mode == MapMode::State {
+        for (&province, &owner) in world.owner_overrides() {
+            let i = usize::from(province.0) * 4;
+            let color = world.realm(world.top_realm(owner)).map_or([0, 0, 0], |r| r.color);
+            if let (Some(p), Some(s)) = (tables.primary.get_mut(i..i + 4), tables.secondary.get_mut(i..i + 4)) {
+                p[3] = 255;
+                s.copy_from_slice(&[color[0], color[1], color[2], 255]);
+            }
+        }
+    }
+    tables
 }
 
 /// 起動時に GPU リソースを作成して `callback_resources` に登録する (`None` なら組み込みシェーダー)。

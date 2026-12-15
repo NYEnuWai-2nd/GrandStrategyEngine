@@ -6,7 +6,8 @@ use std::path::Path;
 
 use eframe::egui;
 use gsg_core::{
-    CommandError, Fixed, ProvinceId, ProvinceKind, RealmId, SimCommand, ResourceId, UnitId, UnitTypeId, WorldEvent,
+    CommandError, Fixed, PeaceTerms, ProvinceId, ProvinceKind, RealmId, SimCommand, ResourceId, UnitId, UnitTypeId,
+    WorldEvent,
 };
 
 use crate::ui::breakdown::{self, BreakdownAction, BreakdownState};
@@ -563,7 +564,53 @@ impl GsgApp {
             }
             Err(e) => {
                 self.console.push(LogKind::Error, ui::error_chain(&e));
-                self.notify("宣戦布告できませんでした", true);
+                let text = match e {
+                    CommandError::Truce { until_day, .. } => {
+                        let days = until_day.saturating_sub(self.world.clock().day_index());
+                        format!("停戦中のため宣戦布告できません（あと {days} 日）")
+                    }
+                    _ => "宣戦布告できませんでした".to_string(),
+                };
+                self.notify(text, true);
+            }
+        }
+    }
+
+    /// M5b: 戦争中の `target` へ講和を提案する (1 タップ。相手が AI ならその場で答えが返り、通知に出る)。
+    pub(crate) fn propose_peace(&mut self, target: RealmId, terms: PeaceTerms) {
+        let Some(player) = self.player else {
+            return;
+        };
+        match self.apply_sim(SimCommand::ProposePeace { from: player, to: target, terms }) {
+            Ok(result) => {
+                self.console.push(LogKind::Success, result.message);
+                self.report_tick_events(&result.events);
+            }
+            Err(e) => {
+                self.console.push(LogKind::Error, ui::error_chain(&e));
+                let text = match e {
+                    CommandError::PeaceProposalPending { .. } => "すでに講和を提案しています",
+                    CommandError::NotAtWar { .. } => "戦争中ではありません",
+                    _ => "講和を提案できませんでした",
+                };
+                self.notify(text, true);
+            }
+        }
+    }
+
+    /// M5b: 相手 (`from`) からの講和の提案に答える (提案カードの受諾 / 拒否)。
+    pub(crate) fn respond_peace(&mut self, from: RealmId, accept: bool) {
+        let Some(player) = self.player else {
+            return;
+        };
+        match self.apply_sim(SimCommand::RespondPeace { from, to: player, accept }) {
+            Ok(result) => {
+                self.console.push(LogKind::Success, result.message);
+                self.report_tick_events(&result.events);
+            }
+            Err(e) => {
+                self.console.push(LogKind::Error, ui::error_chain(&e));
+                self.notify("講和の提案に答えられませんでした（期限切れかもしれません）", true);
             }
         }
     }
@@ -660,6 +707,111 @@ impl GsgApp {
             .collect();
     }
 
+    /// M5b Step 3: 講和の提案・答え・終戦・割譲の通知。自陣営に関わるものはトースト、ほかの陣営どうしの分は履歴だけ
+    /// (観戦中はすべてトースト)。割譲は 1 回の講和ごとに「割譲する側 → 受ける側」で県の数をまとめて 1 行にする。
+    /// 開発者モードのコンソールには内部 ID つきの 1 行を出す。
+    fn report_peace_events(&mut self, events: &[WorldEvent]) {
+        let player_involved = |app: &Self, a: RealmId, b: RealmId| app.is_player_side(a) || app.is_player_side(b);
+        let province = self.world.scenario().labels.province.clone();
+        let mut ceded: std::collections::BTreeMap<(RealmId, RealmId), usize> = std::collections::BTreeMap::new();
+        let peace_in_batch = events.iter().any(|e| matches!(e, WorldEvent::WarEnded { .. }));
+        for e in events {
+            match *e {
+                WorldEvent::PeaceProposed { from, to, terms, expires_day } => {
+                    let days = expires_day.saturating_sub(self.world.clock().day_index());
+                    let dev = |app: &Self| {
+                        let (f, t) = (ui::realm_display(&app.world, from, UiMode::Developer), ui::realm_display(&app.world, to, UiMode::Developer));
+                        format!("{f}が{t}に{}を提案しました（日 {expires_day} まで）", ui::peace::terms_name(terms))
+                    };
+                    let line = dev(self);
+                    self.console.push(LogKind::Info, line);
+                    if self.is_player_side(to) {
+                        let name = ui::realm_display(&self.world, from, self.ui_mode);
+                        let text = format!("{name}が{}を提案しました（あと {days} 日。受諾・拒否は画面下のカード）", ui::peace::terms_name(terms));
+                        self.push_notice(text, false, false);
+                    }
+                }
+                WorldEvent::PeaceAnswered { from, to, terms, accepted, reason } => {
+                    let reason_text = ui::peace::reason_text(reason);
+                    let (df, dt) = (
+                        ui::realm_display(&self.world, from, UiMode::Developer),
+                        ui::realm_display(&self.world, to, UiMode::Developer),
+                    );
+                    let verdict = if accepted { "受諾" } else { "拒否" };
+                    self.console.push(
+                        LogKind::Info,
+                        format!("{dt}が{df}の{}を{verdict}しました（{reason_text}）", ui::peace::terms_name(terms)),
+                    );
+                    let name = |app: &Self, r: RealmId| ui::realm_display(&app.world, r, app.ui_mode);
+                    if self.is_player_side(from) {
+                        // プレイヤーが出した提案への、相手 (AI) の答え。
+                        let text = if accepted {
+                            format!("{}が{}を受諾しました（{reason_text}）", name(self, to), ui::peace::terms_name(terms))
+                        } else {
+                            format!("{}は講和を拒否しました（{reason_text}）", name(self, to))
+                        };
+                        self.push_notice(text, !accepted, false);
+                    } else if self.is_player_side(to) {
+                        // プレイヤーへの提案の結果 (期限切れ・自分の答え)。受諾なら続く終戦の通知に任せる。
+                        let text = match (accepted, reason) {
+                            (_, gsg_core::PeaceReason::Expired) => {
+                                Some(format!("{}の講和の提案は期限切れになりました", name(self, from)))
+                            }
+                            (false, _) => Some(format!("{}の講和の提案を拒否しました", name(self, from))),
+                            (true, _) => None,
+                        };
+                        if let Some(text) = text {
+                            self.push_notice(text, false, false);
+                        }
+                    }
+                }
+                WorldEvent::WarEnded { a, b } => {
+                    let (da, db) = (
+                        ui::realm_display(&self.world, a, UiMode::Developer),
+                        ui::realm_display(&self.world, b, UiMode::Developer),
+                    );
+                    self.console.push(LogKind::Info, format!("{da}と{db}の戦争が終わりました"));
+                    let truce = ui::peace::truce_days_left(&self.world, a, b)
+                        .map(|d| format!("（停戦 {d} 日）"))
+                        .unwrap_or_default();
+                    let text = format!(
+                        "{}と{}の戦争が終わりました{truce}",
+                        ui::realm_display(&self.world, a, self.ui_mode),
+                        ui::realm_display(&self.world, b, self.ui_mode),
+                    );
+                    let mine = player_involved(self, a, b);
+                    self.push_notice(text, false, !mine && self.player.is_some());
+                }
+                WorldEvent::ProvinceOwnerChanged { province: p, from, to } => {
+                    let (from, to) = (self.world.top_realm(from), self.world.top_realm(to));
+                    *ceded.entry((from, to)).or_insert(0) += 1;
+                    let place = ui::province_display(&self.world, p, UiMode::Developer);
+                    let (df, dt) = (
+                        ui::realm_display(&self.world, from, UiMode::Developer),
+                        ui::realm_display(&self.world, to, UiMode::Developer),
+                    );
+                    self.console.push(LogKind::Info, format!("{place}の所有が{df}から{dt}へ移りました"));
+                }
+                _ => {}
+            }
+        }
+        for ((from, to), n) in ceded {
+            let (f, t) = (ui::realm_display(&self.world, from, self.ui_mode), ui::realm_display(&self.world, to, self.ui_mode));
+            let text = if peace_in_batch {
+                // 同じ処理の終戦の通知を上書きするので、停戦の日数はこちらに載せる。
+                let truce = ui::peace::truce_days_left(&self.world, from, to)
+                    .map(|d| format!("（停戦 {d} 日）"))
+                    .unwrap_or_default();
+                format!("{f}が{t}へ {n} {province}を割譲しました{truce}")
+            } else {
+                format!("{f}の {n} {province}が{t}の領土になりました")
+            };
+            let mine = player_involved(self, from, to);
+            // 失うのは自陣営に不利な知らせなので赤、得るのは通常。
+            self.push_notice(text, self.is_player_side(from), !mine && self.player.is_some());
+        }
+    }
+
     /// M5a: 修正値の付与・解除 (首都陥落とその奪還など) の 1 行通知。自陣営と自陣営の交戦相手の分はトースト、
     /// ほかの陣営の分は履歴だけ (観戦中はすべてトースト)。赤 (エラー) にするのは自陣営に不利な知らせだけ。
     fn report_modifier_event(&mut self, e: &WorldEvent) {
@@ -701,6 +853,7 @@ impl GsgApp {
     }
 
     pub(crate) fn report_tick_events(&mut self, events: &[WorldEvent]) {
+        self.report_peace_events(events);
         for e in events {
             if let WorldEvent::ProvinceControllerChanged {
                 province,
@@ -795,6 +948,8 @@ impl GsgApp {
                 WorldEvent::WarDeclared { a, b } => self.is_player_side(a) || self.is_player_side(b),
                 WorldEvent::BattleStarted { .. } => self.event_relevant(e),
                 WorldEvent::EventFired { realm, .. } => self.is_player_side(realm),
+                // M5b: AI からの講和の提案は、考える時間のために一時停止する (カードで 1 タップで答える)。
+                WorldEvent::PeaceProposed { to, .. } => self.is_player_side(to),
                 WorldEvent::ProvinceControllerChanged {
                     old_controller,
                     new_controller,
@@ -956,6 +1111,8 @@ impl GsgApp {
                 }
                 InspectorAction::Recruit { owner, province, unit_type } => self.recruit_at(owner, province, unit_type),
                 InspectorAction::DeclareWar(target) => self.confirm = Some(Confirm::DeclareWar(target)),
+                InspectorAction::ProposePeace { target, terms } => self.propose_peace(target, terms),
+                InspectorAction::RespondPeace { from, accept } => self.respond_peace(from, accept),
                 InspectorAction::PickMoveTarget => {
                     self.move_pick = self.selection.ids().iter().any(|&u| self.can_command_unit(u));
                 }
@@ -1213,6 +1370,7 @@ impl GsgApp {
         }
         self.apply_inspector_actions(dip_actions);
 
+
         // M4b-2: 政策ポップアップと出来事の窓。
         for a in screens::decisions_popup(ctx, &self.world, self.player, self.decisions_open, compact) {
             match a {
@@ -1233,7 +1391,16 @@ impl GsgApp {
                 .find(|p| p.realm == me && !self.events_later.contains(&p.id))
                 .copied()
         });
-        if let Some(pending) = next_event.filter(|_| !self.modal_active() && !self.menu_open) {
+        let event_shown = next_event.is_some() && !self.modal_active() && !self.menu_open;
+        // M5b: AI からの講和の提案カード (非モーダル)。モーダル・出来事の窓・外交/履歴の窓の間は出さない
+        // (compact では重なる。提案は状態から作るので、窓を閉じればまた出る)。
+        if let (Some(player), false) =
+            (self.player, self.modal_active() || event_shown || self.diplomacy_open || self.log_open)
+        {
+            let actions = ui::peace::proposal_card(ctx, &self.world, player, self.ui_mode);
+            self.apply_inspector_actions(actions);
+        }
+        if let Some(pending) = next_event.filter(|_| event_shown) {
             match screens::event_modal(ctx, &self.world, pending) {
                 Some(EventAction::Choose { pending, option }) => self.choose_event_option(pending, option),
                 Some(EventAction::Later(id)) => {
@@ -1361,8 +1528,9 @@ impl GsgApp {
                 Confirm::DeclareWar(target) => (
                     "宣戦布告".to_string(),
                     format!(
-                        "{}に宣戦布告します。この対局では講和できません。よろしいですか？",
-                        ui::realm_display(&self.world, target, self.ui_mode)
+                        "{}に宣戦布告します。戦争は外交パネルの講和で終えられます{}。よろしいですか？",
+                        ui::realm_display(&self.world, target, self.ui_mode),
+                        ui::peace::truce_suffix(&self.world)
                     ),
                     "宣戦する",
                     true,

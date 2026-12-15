@@ -275,7 +275,7 @@ fn recruit_button_is_shown_on_own_land_and_issues_recruit_unit() {
 }
 
 #[test]
-fn declare_war_needs_confirmation_and_there_is_no_peace_button() {
+fn declare_war_needs_confirmation_and_peace_is_offered_only_in_the_diplomacy_panel() {
     let ctx = egui::Context::default();
     let mut app = playing_as("declare", "EJP");
     let (ejp, cjp) = (realm(&app, "EJP"), realm(&app, "CJP"));
@@ -294,13 +294,14 @@ fn declare_war_needs_confirmation_and_there_is_no_peace_button() {
     assert_eq!(app.world.state_hash(), hash);
     run_frame(&ctx, &mut app, vec![]); // 新しいウィンドウは 1 フレーム目はサイズ測定だけ
     let dialog = frame_text(&ctx, &mut app, vec![]);
-    assert!(dialog.contains("講和できません"), "全面戦争の注意:\n{dialog}");
+    assert!(dialog.contains("講和で終えられます"), "宣戦の確認では、講和で終えられることを伝える:\n{dialog}");
+    assert!(!dialog.contains("講和できません"), "{dialog}");
     // 確認中は Esc で取り消せる。
     run_frame(&ctx, &mut app, vec![key(egui::Key::Escape)]);
     assert_eq!(app.confirm, None);
     assert!(!app.world.at_war(ejp, cjp));
 
-    // 「はい」で DeclareWar が送られる。以後は「交戦中」の表示で、講和の操作はどこにもない。
+    // 「はい」で DeclareWar が送られる。以後は「交戦中」の表示になり、講和の操作は外交パネルにだけある (県パネルには出ない)。
     app.apply_inspector_actions(vec![InspectorAction::DeclareWar(cjp)]);
     app.resolve_confirm(false);
     assert!(!app.world.at_war(ejp, cjp));
@@ -311,6 +312,10 @@ fn declare_war_needs_confirmation_and_there_is_no_peace_button() {
     let after = frame_text(&ctx, &mut app, vec![]);
     assert!(after.contains("交戦中"), "{after}");
     assert!(!after.contains("宣戦布告") && !after.contains("講和"), "{after}");
+    app.diplomacy_open = true;
+    run_frame(&ctx, &mut app, vec![]);
+    let panel = frame_text(&ctx, &mut app, vec![]);
+    assert!(panel.contains("白紙講和") && panel.contains("占領地で講和"), "外交パネルに講和の 2 択:\n{panel}");
 }
 
 #[test]
@@ -2166,6 +2171,447 @@ fn conquest_by_the_winning_ai_after_the_player_lost_is_only_a_toast() {
     app.check_match_end();
     assert_eq!(app.end_screen, EndScreen::ConquestDismissed, "負けた側には祝いの画面を出さない");
     assert!(app.last_notice().is_some_and(|n| n.text.contains("完全制圧")));
+}
+
+// ---------------------------------------------------------------------------
+// M5b Step 3: 講和の画面 (外交パネルの講和ボタン・AI からの提案カード・割譲の通知と地図)
+// ---------------------------------------------------------------------------
+
+/// 1 フレーム回し、描かれた文字とその矩形を返す (タップの位置探し用)。
+fn text_rects(ctx: &egui::Context, app: &mut GsgApp, size: egui::Vec2, events: Vec<egui::Event>, time: f64) -> Vec<(String, Rect)> {
+    fn collect(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            egui::Shape::Text(t) => out.push((t.galley.text().to_string(), Rect::from_min_size(t.pos, t.galley.size()))),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+            _ => {}
+        }
+    }
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+        events,
+        time: Some(time),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| app.update_frame(ui, std::time::Instant::now()));
+    out.textures_delta.clear();
+    let mut texts = Vec::new();
+    out.shapes.iter().for_each(|cs| collect(&cs.shape, &mut texts));
+    texts
+}
+
+/// 新しいウィンドウの寸法測定 (1 フレーム目) を済ませるために数フレーム回し、最後のフレームの文字を返す。
+fn settle(ctx: &egui::Context, app: &mut GsgApp, size: egui::Vec2, t: &mut f64) -> Vec<(String, Rect)> {
+    let mut texts = Vec::new();
+    for _ in 0..3 {
+        *t += 0.05;
+        texts = text_rects(ctx, app, size, vec![], *t);
+    }
+    texts
+}
+
+fn all_text(texts: &[(String, Rect)]) -> String {
+    texts.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>().join("\n")
+}
+
+/// `pos` を 1 回タップする (押して離す)。直後に 2 フレーム回して反映を待つ。
+fn tap(ctx: &egui::Context, app: &mut GsgApp, size: egui::Vec2, pos: Pos2, t: &mut f64) {
+    *t += 0.05;
+    text_rects(ctx, app, size, vec![egui::Event::PointerMoved(pos), button(pos, true, NONE)], *t);
+    *t += 0.05;
+    text_rects(ctx, app, size, vec![button(pos, false, NONE)], *t);
+    settle(ctx, app, size, t);
+}
+
+/// 文字が `needle` と一致する矩形のうち `nth` 番目 (上から下・左から右の順) の中央をタップする。
+fn tap_text(ctx: &egui::Context, app: &mut GsgApp, size: egui::Vec2, needle: &str, nth: usize, t: &mut f64) {
+    let texts = settle(ctx, app, size, t);
+    let mut hits: Vec<Rect> = texts.iter().filter(|(s, _)| s == needle).map(|(_, r)| *r).collect();
+    hits.sort_by(|a, b| (a.center().y, a.center().x).partial_cmp(&(b.center().y, b.center().x)).unwrap());
+    let r = hits.get(nth).unwrap_or_else(|| panic!("`{needle}` ({nth} 番目) が画面にない:\n{}", all_text(&texts)));
+    tap(ctx, app, size, r.center(), t);
+}
+
+/// `tag` の陣営が所有する、割譲できる (本来の首都でない) 陸の県を ID 昇順に。
+fn cedable_of(app: &GsgApp, tag: &str) -> Vec<ProvinceId> {
+    let r = realm(app, tag);
+    app.world
+        .provinces
+        .iter()
+        .filter(|p| p.id.0 != 0 && p.kind == ProvinceKind::Land && app.world.province_owner(p.id) == r && !app.world.is_uncedable(p.id))
+        .map(|p| p.id)
+        .collect()
+}
+
+/// `a` が `b` の割譲できる県を `n` 個占領している状態にする (コマンドで支配を移す。戦争中であること)。
+fn occupy(app: &mut GsgApp, a: &str, b: &str, n: usize) -> Vec<ProvinceId> {
+    let owner_a = realm(app, a);
+    let picked: Vec<ProvinceId> = cedable_of(app, b).into_iter().take(n).collect();
+    for &province in &picked {
+        app.world.apply_command(SimCommand::SetController { province, realm: owner_a }).unwrap();
+    }
+    picked
+}
+
+/// 外交パネルを開いて 2 フレーム回した画面の文字。
+fn open_diplomacy(ctx: &egui::Context, app: &mut GsgApp, size: egui::Vec2, t: &mut f64) -> Vec<(String, Rect)> {
+    app.diplomacy_open = true;
+    settle(ctx, app, size, t)
+}
+
+#[test]
+fn peace_flow_declare_occupy_cede_and_see_the_truce_with_taps_only() {
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("peace_flow", "EJP");
+    let (ejp, cjp) = (realm(&app, "EJP"), realm(&app, "CJP"));
+    let mut t = 1.0;
+    settle(&ctx, &mut app, size, &mut t);
+
+    // 1. 「外交」→ CJP の「宣戦布告」→ 確認の「宣戦する」 (タップだけ)。
+    tap_text(&ctx, &mut app, size, "外交", 0, &mut t);
+    assert!(app.diplomacy_open, "外交ボタンで外交パネルが開く");
+    let foes: Vec<RealmId> = app.top_realms().into_iter().filter(|&r| r != ejp).collect();
+    let nth = foes.iter().position(|&r| r == cjp).expect("CJP は他陣営");
+    tap_text(&ctx, &mut app, size, "宣戦布告", nth, &mut t);
+    assert_eq!(app.confirm, Some(Confirm::DeclareWar(cjp)));
+    tap_text(&ctx, &mut app, size, "宣戦する", 0, &mut t);
+    assert!(app.world.at_war(ejp, cjp), "確認の「宣戦する」で宣戦布告が送られる");
+
+    // 2. 戦争中の相手には講和の 2 択。まだ占領していないので「占領地で講和（0県）」は押せない。
+    let texts = settle(&ctx, &mut app, size, &mut t);
+    let screen = all_text(&texts);
+    assert!(screen.contains("白紙講和") && screen.contains("占領地で講和（0県）"), "{screen}");
+    assert!(screen.contains("占領地がありません"), "押せない理由は常に見える:\n{screen}");
+    let hash = app.world.state_hash();
+    tap_text(&ctx, &mut app, size, "占領地で講和（0県）", 0, &mut t);
+    assert_eq!(app.world.state_hash(), hash, "押せない割譲講和は何も送らない");
+
+    // 3. 部分占領 (コマンドで支配を移す): EJP が CJP の 3 県、CJP が EJP の 1 県を占領。
+    let taken = occupy(&mut app, "EJP", "CJP", 3);
+    let lost = occupy(&mut app, "CJP", "EJP", 1);
+    assert!(taken.len() == 3 && lost.len() == 1);
+    let texts = settle(&ctx, &mut app, size, &mut t);
+    let screen = all_text(&texts);
+    assert!(screen.contains("占領地で講和（4県）"), "移る県の数 (得る 3 + 失う 1) が見える:\n{screen}");
+    // 受諾の見込み (〇/×) と理由は、コアの判定そのままで、常に見える。
+    let options = crate::ui::peace::peace_options(&app.world, ejp, cjp);
+    for opt in &options {
+        let (mark, reason, _) = opt.outlook_line();
+        assert!(screen.contains(mark.expect("相手は AI")), "{} の見込みの印:\n{screen}", opt.label);
+        assert!(screen.contains(&reason), "{} の理由 `{reason}`:\n{screen}", opt.label);
+        let verdict = gsg_core::peace_acceptance(&app.world, ejp, cjp, opt.terms);
+        assert_eq!(opt.outlook, Some((verdict.accept, verdict.reason)));
+    }
+
+    // 4. 受けない状況でタップ: 相手は拒否し、戦争は続く (拒否のトースト)。
+    let cede = &options[1];
+    assert!(cede.enabled && cede.provinces == 4 && cede.gain == 3 && cede.lose == 1);
+    if cede.outlook.is_some_and(|(accept, _)| accept) {
+        // 見込みが 〇 のデータなら、先に相手を強くして × にする (拒否の表示を確かめるため)。
+        panic!("初期の見込みは × のはず: {:?}", cede.outlook);
+    }
+    tap_text(&ctx, &mut app, size, "占領地で講和（4県）", 0, &mut t);
+    assert!(app.world.at_war(ejp, cjp), "拒否されたので戦争は続く");
+    assert!(app.notices.iter().any(|n| n.error && n.text.contains("講和を拒否")), "{:?}", app.notices);
+
+    // 5. 相手を追い込む (CJP の部隊を解散し、CJP の割譲できる県をすべて占領)。見込みは 〇 になる。
+    let units: Vec<UnitId> = app.world.units().iter().filter(|u| u.owner == cjp).map(|u| u.id).collect();
+    for unit in units {
+        app.world.apply_command(SimCommand::DisbandUnit { unit }).unwrap();
+    }
+    let all_cjp = cedable_of(&app, "CJP").len();
+    occupy(&mut app, "EJP", "CJP", all_cjp);
+    let cede = crate::ui::peace::peace_options(&app.world, ejp, cjp)[1].clone();
+    assert!(cede.outlook.is_some_and(|(accept, _)| accept), "追い込めば受ける見込み: {cede:?}");
+    let label = cede.label.clone();
+    let texts = settle(&ctx, &mut app, size, &mut t);
+    let screen = all_text(&texts);
+    assert!(screen.contains(&label) && screen.contains("〇"), "{screen}");
+
+    // 6. 受諾される: 占領した県が EJP の所有になり、戦争が終わり、停戦の日数が見える。
+    let owners_before: Vec<RealmId> = taken.iter().map(|&p| app.world.province_owner(p)).collect();
+    assert!(owners_before.iter().all(|&o| o == cjp));
+    tap_text(&ctx, &mut app, size, &label, 0, &mut t);
+    assert!(!app.world.at_war(ejp, cjp), "受諾されて戦争が終わる");
+    for &p in &taken {
+        assert_eq!(app.world.province_owner(p), ejp, "占領した県は EJP の所有になる");
+        assert_eq!(app.world.owner_override(p), Some(ejp));
+    }
+    assert!(
+        app.notices.iter().any(|n| n.text.contains("割譲") && n.text.contains("中日本同盟")),
+        "割譲は 1 回の講和ごとにまとめて通知する: {:?}",
+        app.notices.iter().map(|n| &n.text).collect::<Vec<_>>()
+    );
+    assert!(app.notices.iter().any(|n| n.text.contains("戦争が終わりました") && n.text.contains("停戦")));
+
+    // 7. 停戦: 外交パネルに残り日数があり、宣戦布告のボタンは出ない。再び宣戦しようとしてもコアが拒否する。
+    let texts = settle(&ctx, &mut app, size, &mut t);
+    let screen = all_text(&texts);
+    let days = app.world.scenario().rules.truce_days.expect("prototype は truce_days がある");
+    assert!(screen.contains(&format!("停戦 あと{days}日")), "停戦の残り日数:\n{screen}");
+    assert!(screen.contains("占領している") || !screen.contains("白紙講和"), "戦争が終わったので講和の 2 択は消える:\n{screen}");
+    assert!(!screen.contains("白紙講和"), "{screen}");
+    let cjp_row_war_buttons = texts.iter().filter(|(s, _)| s == "宣戦布告").count();
+    assert_eq!(cjp_row_war_buttons, foes.len() - 1, "停戦中の CJP には宣戦布告のボタンを出さない");
+    app.declare_war_on(cjp);
+    assert!(!app.world.at_war(ejp, cjp));
+    assert!(app.last_notice().is_some_and(|n| n.error && n.text.contains("停戦中")), "{:?}", app.last_notice());
+    // 県パネルにも停戦が出る (宣戦ボタンの代わり)。
+    app.diplomacy_open = false;
+    app.selected = land_of(&app, "CJP");
+    let texts = settle(&ctx, &mut app, size, &mut t);
+    let screen = all_text(&texts);
+    assert!(screen.contains("停戦中（あと"), "{screen}");
+    assert!(!texts.iter().any(|(s, _)| s == "宣戦布告"), "停戦中は宣戦布告のボタンを出さない: {screen}");
+    // 経過日数に応じて停戦の残りが減る。
+    app.run_line("tick 240");
+    assert_eq!(crate::ui::peace::truce_days_left(&app.world, ejp, cjp), Some(u64::from(days) - 10));
+}
+
+#[test]
+fn white_peace_button_returns_occupied_provinces_and_a_full_cession_flips_the_state() {
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("white_peace", "EJP");
+    let (ejp, cjp) = (realm(&app, "EJP"), realm(&app, "CJP"));
+    app.run_line("war EJP CJP");
+    let mut t = 1.0;
+    // 弱い相手に占領されている状況: CJP が EJP の 2 県を占領。EJP の見込みは自由だが白紙は押せる。
+    let lost = occupy(&mut app, "CJP", "EJP", 2);
+    open_diplomacy(&ctx, &mut app, size, &mut t);
+    // 白紙講和を提案 (相手が受けるかは判定どおり)。
+    let verdict = gsg_core::peace_acceptance(&app.world, ejp, cjp, gsg_core::PeaceTerms::White);
+    tap_text(&ctx, &mut app, size, "白紙講和", 0, &mut t);
+    assert_eq!(!app.world.at_war(ejp, cjp), verdict.accept, "タップの結果は判定どおり");
+    if verdict.accept {
+        for &p in &lost {
+            assert_eq!(app.world.province_owner(p), ejp, "白紙講和は所有を変えない");
+            assert_eq!(app.world.province(p).unwrap().controller, Some(ejp), "占領地は元の持ち主へ戻る");
+        }
+        assert!(app.world.owner_overrides().is_empty());
+    } else {
+        assert!(app.notices.iter().any(|n| n.error && n.text.contains("講和を拒否")));
+    }
+}
+
+#[test]
+fn ai_peace_proposal_card_accepts_with_one_tap_and_fits_the_compact_layout() {
+    use crate::ui::{peace, theme};
+    let size = egui::vec2(844.0, 390.0);
+    let ctx = egui::Context::default();
+    theme::apply(&ctx);
+    let mut app = playing_as("card_accept", "EJP");
+    let (ejp, cjp) = (realm(&app, "EJP"), realm(&app, "CJP"));
+    app.run_line("war EJP CJP");
+    let taken = occupy(&mut app, "EJP", "CJP", 2);
+    occupy(&mut app, "CJP", "EJP", 1);
+    app.selected = land_of(&app, "EJP");
+    let mut t = 1.0;
+    let card = |ctx: &egui::Context| layer_visible(ctx, egui::Order::Foreground, peace::proposal_card_id());
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(!card(&ctx), "提案が無ければカードは出ない");
+
+    // AI (CJP) が占領地での講和を提案する: PeaceProposed が出て、カードが開く。時間は自動で止まる。
+    app.tick_driver.paused = false;
+    let events = app
+        .apply_sim(SimCommand::ProposePeace { from: cjp, to: ejp, terms: gsg_core::PeaceTerms::CedeOccupied })
+        .unwrap()
+        .events;
+    assert!(matches!(events.as_slice(), [gsg_core::WorldEvent::PeaceProposed { .. }]));
+    app.report_tick_events(&events);
+    assert!(app.tick_driver.paused, "自分への講和の提案は自動一時停止する");
+    assert!(app.notices.iter().any(|n| n.text.contains("講和を提案") && n.text.contains("中日本同盟")));
+    let texts = settle(&ctx, &mut app, size, &mut t);
+    assert!(card(&ctx), "提案でカードが開く");
+    let screen = all_text(&texts);
+    let pending = app.world.peace_proposal_between(ejp, cjp).expect("保留中の提案");
+    for needle in [
+        "中日本同盟が講和を提案",
+        "占領地で講和（3県）",
+        "あなたが2県を得て、1県を失います",
+        "受諾",
+        "拒否",
+    ] {
+        assert!(screen.contains(needle), "カードに `{needle}`:\n{screen}");
+    }
+    assert!(screen.contains(&format!("期限 {}", peace::date_text(&app.world, pending.expires_day))), "期限の日付:\n{screen}");
+    assert!(screen.contains(&format!("あと {} 日", pending.expires_day - app.world.clock().day_index())), "{screen}");
+
+    // 844×390 の圧縮レイアウトに収まり、恒常 HUD と重ならない (トーストのように別レイヤー)。
+    let rect = ctx.memory(|m| m.area_rect(peace::proposal_card_id())).expect("card");
+    let screen_rect = Rect::from_min_size(Pos2::ZERO, size);
+    assert!(
+        rect.min.x >= -0.5 && rect.min.y >= -0.5 && rect.max.x <= screen_rect.max.x + 0.5 && rect.max.y <= screen_rect.max.y + 0.5,
+        "画面内に収まる: {rect:?}"
+    );
+    assert!(rect.height() <= 160.0 && rect.width() <= peace::CARD_W + 1.0, "{rect:?}");
+    for (name, r) in persistent_rects(&ctx) {
+        assert!(!overlaps(rect, r), "提案カード {rect:?} が {name} {r:?} に重なっている");
+    }
+    // モーダルではない: カードを出したまま他の操作 (県の選択解除など) ができ、時間も進められる。
+    assert!(!app.modal_active());
+
+    // 「受諾」の 1 タップで講和が成立し、占領地が移り、カードが閉じる。
+    tap_text(&ctx, &mut app, size, "受諾", 0, &mut t);
+    assert!(!app.world.at_war(ejp, cjp), "受諾で戦争が終わる");
+    for &p in &taken {
+        assert_eq!(app.world.province_owner(p), ejp);
+    }
+    assert!(app.world.peace_proposal_between(ejp, cjp).is_none());
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(!card(&ctx), "答えるとカードは閉じる");
+    assert!(app.notices.iter().any(|n| n.text.contains("割譲") && n.text.contains("東日本連邦")), "{:?}", app.notices);
+}
+
+#[test]
+fn ai_peace_proposal_card_reject_expiry_and_war_end_close_it() {
+    use crate::ui::{peace, theme};
+    let size = egui::vec2(844.0, 390.0);
+    let ctx = egui::Context::default();
+    theme::apply(&ctx);
+    let mut app = playing_as("card_reject", "EJP");
+    let (ejp, cjp) = (realm(&app, "EJP"), realm(&app, "CJP"));
+    app.run_line("war EJP CJP");
+    let mut t = 1.0;
+    let card = |ctx: &egui::Context| layer_visible(ctx, egui::Order::Foreground, peace::proposal_card_id());
+    let propose = |app: &mut GsgApp, terms| {
+        let events = app.apply_sim(SimCommand::ProposePeace { from: cjp, to: ejp, terms }).unwrap().events;
+        app.report_tick_events(&events);
+    };
+
+    // 拒否: 1 タップで提案が消え、戦争は続く。
+    propose(&mut app, gsg_core::PeaceTerms::White);
+    let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
+    assert!(card(&ctx) && screen.contains("白紙講和") && screen.contains("占領している県は元の持ち主へ戻ります"), "{screen}");
+    tap_text(&ctx, &mut app, size, "拒否", 0, &mut t);
+    assert!(app.world.at_war(ejp, cjp), "拒否したので戦争は続く");
+    assert!(app.world.peace_proposal_between(ejp, cjp).is_none());
+    assert!(app.notices.iter().any(|n| n.text.contains("講和の提案を拒否しました")));
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(!card(&ctx), "拒否するとカードは閉じる");
+    // 拒否のあとは、同じ相手がもう一度提案できる (保留が残らない)。
+    propose(&mut app, gsg_core::PeaceTerms::White);
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(card(&ctx));
+
+    // 期限切れ: 期限の日の日次処理で拒否として外れ、カードが閉じて通知が出る。
+    let pending = app.world.peace_proposal_between(ejp, cjp).unwrap();
+    let today = app.world.clock().day_index();
+    let ticks_per_day = app.world.clock().ticks_to_next_day();
+    let _ = ticks_per_day;
+    let days = pending.expires_day - today;
+    assert!(days >= 1);
+    // 期限の前日まではカードが残る。
+    app.run_line(&format!("tick {}", 24 * (days - 1)));
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(card(&ctx), "期限の前の日まではカードが残る");
+    assert!(app.world.peace_proposal_between(ejp, cjp).is_some());
+    let screen = all_text(&text_rects(&ctx, &mut app, size, vec![], t + 0.05));
+    assert!(screen.contains("あと 1 日"), "残り日数が減る:\n{screen}");
+    app.run_line("tick 48");
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(app.world.peace_proposal_between(ejp, cjp).is_none(), "期限が来て提案は消える");
+    assert!(!card(&ctx), "期限切れでカードは閉じる");
+    assert!(app.world.at_war(ejp, cjp));
+    assert!(app.notices.iter().any(|n| n.text.contains("期限切れ") && n.text.contains("中日本同盟")), "{:?}", app.notices);
+
+    // 戦争が他の方法で終わった (白紙講和のコマンド) ときも、提案ごとカードが閉じる。
+    propose(&mut app, gsg_core::PeaceTerms::White);
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(card(&ctx));
+    app.world.apply_command(SimCommand::MakePeace { a: ejp, b: cjp, terms: gsg_core::PeaceTerms::White }).unwrap();
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(!card(&ctx), "戦争が終わればカードは閉じる");
+}
+
+#[test]
+fn peace_proposal_card_stays_clear_of_the_dev_strip_and_modals_hide_it() {
+    use crate::ui::{peace, theme};
+    let size = egui::vec2(1280.0, 720.0);
+    let ctx = egui::Context::default();
+    theme::apply(&ctx);
+    let mut app = playing_as("card_layout", "EJP");
+    let (ejp, cjp) = (realm(&app, "EJP"), realm(&app, "CJP"));
+    app.run_line("war EJP CJP");
+    app.ui_mode = UiMode::Developer;
+    let events = app.apply_sim(SimCommand::ProposePeace { from: cjp, to: ejp, terms: gsg_core::PeaceTerms::White }).unwrap().events;
+    app.report_tick_events(&events);
+    let mut t = 1.0;
+    settle(&ctx, &mut app, size, &mut t);
+    let card = ctx.memory(|m| m.area_rect(peace::proposal_card_id())).expect("card");
+    let dev = ctx.memory(|m| m.area_rect(hud::dev_strip_id())).expect("dev strip");
+    assert!(!overlaps(card, dev), "開発者帯 {dev:?} に重ならない: {card:?}");
+    for (name, r) in persistent_rects(&ctx) {
+        assert!(!overlaps(card, r), "{name} {r:?} に重ならない: {card:?}");
+    }
+    // 確認ダイアログ (モーダル) の間はカードを出さない。
+    app.confirm = Some(Confirm::Restart);
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(!layer_visible(&ctx, egui::Order::Foreground, peace::proposal_card_id()));
+}
+
+#[test]
+fn ceded_provinces_paint_in_the_new_owner_colour_and_stripe_in_the_region_mode() {
+    use gsg_core::MapMode;
+    let mut app = playing_as("map_cession", "EJP");
+    let (ejp, cjp) = (realm(&app, "EJP"), realm(&app, "CJP"));
+    app.run_line("war EJP CJP");
+    let taken = occupy(&mut app, "EJP", "CJP", 2);
+    let rgb = |w: &gsg_core::World, r: RealmId| w.realm(r).unwrap().color;
+    let px = |lut: &[u8], p: ProvinceId| -> [u8; 4] { let i = usize::from(p.0) * 4; [lut[i], lut[i + 1], lut[i + 2], lut[i + 3]] };
+
+    // 占領中 (所有はまだ CJP): 国家モードは CJP の色に占領の斜線。
+    let before = crate::render::display_lookup(&app.world, MapMode::Country);
+    for &p in &taken {
+        let c = rgb(&app.world, cjp);
+        assert_eq!(px(&before.primary, p), [c[0], c[1], c[2], 255]);
+    }
+    app.run_line("peace EJP CJP cede");
+    assert!(!app.world.at_war(ejp, cjp));
+    app.world.lookup_dirty = true; // 実アプリでは割譲の時点で立つ (確認のため明示)
+    let country = crate::render::display_lookup(&app.world, MapMode::Country);
+    let c = rgb(&app.world, ejp);
+    for &p in &taken {
+        assert_eq!(px(&country.primary, p), [c[0], c[1], c[2], 0], "割譲された県は新しい所有国の色 (斜線なし)");
+    }
+    // 同じ地方の残りの県は元の所有国の色のまま (地方の過半数ではなく県ごとに塗る)。
+    let state = app.world.province(taken[0]).unwrap().state_id.unwrap();
+    let rest: Vec<ProvinceId> = app
+        .world
+        .provinces
+        .iter()
+        .filter(|p| p.state_id == Some(state) && !taken.contains(&p.id) && p.kind == ProvinceKind::Land)
+        .map(|p| p.id)
+        .collect();
+    assert!(!rest.is_empty(), "同じ地方に割譲されなかった県がある");
+    let c_cjp = rgb(&app.world, cjp);
+    for &p in &rest {
+        assert_eq!(px(&country.primary, p)[..3], c_cjp[..]);
+    }
+    // 国境の判定 (階層 LUT の所有者) も県ごと。
+    let owner_of = |lut: &[u16], p: ProvinceId| lut[usize::from(p.0) * 4 + 1];
+    assert_eq!(owner_of(&country.hierarchy, taken[0]), ejp.0);
+    assert_eq!(owner_of(&country.hierarchy, rest[0]), cjp.0);
+
+    // 地方モード: 地方の固定色に、割譲された県だけ新しい所有国の色の斜線を重ねる (混在が見える)。
+    let region = crate::render::display_lookup(&app.world, MapMode::State);
+    let base = app.world.build_lookup(MapMode::State);
+    for &p in &taken {
+        assert_eq!(px(&region.primary, p)[3], 255, "割譲された県は斜線");
+        assert_eq!(px(&region.primary, p)[..3], px(&base.primary, p)[..3], "地方の色は残す");
+        assert_eq!(px(&region.secondary, p)[..3], c[..], "斜線の相手は新しい所有国の色");
+    }
+    for &p in &rest {
+        assert_eq!(px(&region.primary, p)[3], 0, "割譲されていない県は地方色のまま");
+    }
+    // 割譲が無ければ地方モードの表示はコアのまま。
+    let fresh = playing_as("map_cession_fresh", "EJP");
+    assert_eq!(
+        crate::render::display_lookup(&fresh.world, MapMode::State).primary,
+        fresh.world.build_primary_lut(MapMode::State)
+    );
 }
 
 #[path = "landmark_tests.rs"]

@@ -1,0 +1,399 @@
+//! M5b Step 3: 講和の画面 (外交パネルの講和ボタン・AI からの提案カード・通知の文言)。
+//!
+//! 画面 1 行ルール: 「講和すると、占領している県をそのまま自分の領土にできる（講和後しばらくは再び戦えない）」
+//!
+//! - **外交パネル** ([`paint_option_rows`]): 戦争中の相手ごとに「白紙講和」「占領地で講和（N 県）」の 2 行。
+//!   各行は 1 タップで提案し、右に受諾の見込み (`〇` / `×`) と理由 1 行を **常に** 出す (ホバー・長押し不要)。
+//!   見込みも理由もコアの [`gsg_core::peace_acceptance`] の結果をそのまま訳したもの。
+//! - **提案カード** ([`proposal_card`]): 相手 (AI) からの提案を 1 タップで受諾 / 拒否する非モーダルのカード。
+//!   カードの開閉は World の保留中の提案 (`World::peace_proposals_to`) だけで決まるので、提案が出たとき・
+//!   答えたとき・期限が切れたとき・戦争が終わったときにそのまま開閉し、セーブ・ロードをまたいでも崩れない。
+//! - 通知の文言 ([`terms_text`] ほか) はここに置き、`session.rs` が使う。
+
+use eframe::egui::{self, Pos2, Rect, Vec2};
+use gsg_core::{peace_acceptance, PeaceProposal, PeaceReason, PeaceTerms, RealmId, World};
+
+use super::hud::InspectorAction;
+use super::icons::{self, Icon as Picto, PictogramAtlas};
+use super::theme;
+use super::widgets::{self, CellLook, Glyph, HoiTooltip, TouchKind};
+use super::{loc, realm_display, UiMode};
+
+/// 受諾の見込みの印 (`〇` = 受けそう / `×` = 受けない)。
+pub const MARK_OK: &str = "〇";
+pub const MARK_NG: &str = "×";
+
+/// 提案カードの最大幅 (`88U`)。
+pub const CARD_W: f32 = 88.0 * theme::U;
+
+pub fn proposal_card_id() -> egui::Id {
+    egui::Id::unique("gsg_peace_card")
+}
+
+// ---------------------------------------------------------------------------
+// 文言
+// ---------------------------------------------------------------------------
+
+/// 講和の条件の名前 (`白紙講和` / `占領地で講和`)。
+pub fn terms_name(terms: PeaceTerms) -> &'static str {
+    match terms {
+        PeaceTerms::White => "白紙講和",
+        PeaceTerms::CedeOccupied => "占領地で講和",
+    }
+}
+
+/// 理由コードの 1 行 (文言の表 `peace.reason.<code>` があればそれ、無ければコアの既定)。
+pub fn reason_text(reason: PeaceReason) -> String {
+    loc::t(&format!("peace.reason.{}", reason.code()), reason.text_ja())
+}
+
+/// 画面 1 行ルール (外交パネル・提案カードの長押しの詳細)。
+pub fn one_line_rule(world: &World) -> String {
+    format!("講和すると、占領している県をそのまま自分の領土にできます{}", truce_suffix(world))
+}
+
+/// 停戦のあるシナリオだけ「（講和後しばらくは再び戦えません）」。
+pub fn truce_suffix(world: &World) -> &'static str {
+    if world.scenario().rules.truce_days.is_some_and(|d| d > 0) {
+        "（講和後しばらくは再び戦えません）"
+    } else {
+        ""
+    }
+}
+
+/// 停戦の残り日数 (`a` と `b` の陣営が停戦中のときだけ。`World::truce_until` は明ける日を返す)。
+pub fn truce_days_left(world: &World, a: RealmId, b: RealmId) -> Option<u64> {
+    world.truce_until(a, b).map(|until| until.saturating_sub(world.clock().day_index()))
+}
+
+/// 日付 (`day_index`) の `1936年3月4日` 表記。
+pub fn date_text(world: &World, day: u64) -> String {
+    let (y, m, d) = world.clock().ymd_at_day(day);
+    format!("{y}年{m}月{d}日")
+}
+
+// ---------------------------------------------------------------------------
+// 外交パネルの講和の 2 択
+// ---------------------------------------------------------------------------
+
+/// 講和ボタン 1 つ分の表示内容。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeaceOption {
+    pub terms: PeaceTerms,
+    /// ボタンの文字 (`白紙講和` / `占領地で講和（3県）`)。
+    pub label: String,
+    /// 割譲講和で所有が移る県の数 (白紙は 0)。
+    pub provinces: usize,
+    /// うち自分が得る県 / 失う県。
+    pub gain: usize,
+    pub lose: usize,
+    /// 押せるか (移る県が無い割譲講和は押せない)。
+    pub enabled: bool,
+    /// 相手が AI のときの受諾の見込み (`accept`, `reason`)。人間の相手は `None` (返答待ち)。
+    pub outlook: Option<(bool, PeaceReason)>,
+}
+
+impl PeaceOption {
+    /// 右に出す 1 行 (印と理由)。印の色の判定用に `(印, 理由, 受けそうか)` を返す。
+    pub fn outlook_line(&self) -> (Option<&'static str>, String, bool) {
+        if !self.enabled {
+            return (None, "占領地がありません".to_string(), false);
+        }
+        match self.outlook {
+            Some((true, reason)) => (Some(MARK_OK), reason_text(reason), true),
+            Some((false, reason)) => (Some(MARK_NG), reason_text(reason), false),
+            None => (None, "相手が答えます".to_string(), false),
+        }
+    }
+}
+
+/// `player` が戦争中の `foe` に出せる講和の 2 択 (白紙・占領地)。受諾の見込みは `peace_acceptance` そのまま。
+pub fn peace_options(world: &World, player: RealmId, foe: RealmId) -> [PeaceOption; 2] {
+    let cessions = world.peace_cessions(player, foe);
+    let me = world.top_realm(player);
+    let gain = cessions.iter().filter(|c| world.top_realm(c.to) == me).count();
+    let lose = cessions.len() - gain;
+    let province = world.scenario().labels.province.clone();
+    let outlook = |terms| {
+        world.is_ai(world.top_realm(foe)).then(|| {
+            let v = peace_acceptance(world, player, foe, terms);
+            (v.accept, v.reason)
+        })
+    };
+    [
+        PeaceOption {
+            terms: PeaceTerms::White,
+            label: terms_name(PeaceTerms::White).to_string(),
+            provinces: 0,
+            gain: 0,
+            lose: 0,
+            enabled: true,
+            outlook: outlook(PeaceTerms::White),
+        },
+        PeaceOption {
+            terms: PeaceTerms::CedeOccupied,
+            label: format!("{}（{}{province}）", terms_name(PeaceTerms::CedeOccupied), cessions.len()),
+            provinces: cessions.len(),
+            gain,
+            lose,
+            enabled: !cessions.is_empty(),
+            outlook: outlook(PeaceTerms::CedeOccupied),
+        },
+    ]
+}
+
+/// 長押しで出す詳細 (1 行ルールと、移る県の内訳・停戦の長さ)。
+fn option_tip(world: &World, opt: &PeaceOption, foe_name: &str) -> HoiTooltip {
+    let province = &world.scenario().labels.province;
+    let mut tip = HoiTooltip::new(format!("{}（{foe_name}）", terms_name(opt.terms))).icon(Picto::Flag, theme::TEXT_PRIMARY);
+    match opt.terms {
+        PeaceTerms::White => {
+            tip = tip.line(format!("占領している{province}を元の持ち主へ戻して、戦争を終えます"));
+        }
+        PeaceTerms::CedeOccupied => {
+            if opt.enabled {
+                tip = tip
+                    .summary(format!("得る {}{province} / 失う {}{province}", opt.gain, opt.lose), theme::TEXT_PRIMARY)
+                    .line(format!("占領している{province}をそのまま自分の領土にして、戦争を終えます"))
+                    .note("首都は割譲できず、元の持ち主へ戻ります");
+            } else {
+                tip = tip.line(format!("割譲できる{province}がありません（占領した{province}が必要です）"));
+            }
+        }
+    }
+    if let Some(days) = world.scenario().rules.truce_days.filter(|&d| d > 0) {
+        tip = tip.note(format!("講和したあと {days} 日は再び戦えません"));
+    }
+    let (mark, reason, ok) = opt.outlook_line();
+    if let Some(mark) = mark {
+        let who = if ok { "受けそうです" } else { "受けません" };
+        tip = tip.colored(format!("{mark} 相手は{who}（{reason}）"), if ok { theme::POSITIVE } else { theme::DANGER });
+    }
+    tip.hint("タップで提案します")
+}
+
+/// 外交パネルの戦争中の相手 1 つ分: 講和の 2 行 (全幅・高さ `ACTION_H`)。タップされた条件を返す。
+///
+/// 行の左に条件、右に `〇`/`×` と理由 1 行を置く。見込みは常に見える (ホバー不要)。
+pub fn paint_option_rows(
+    ui: &mut egui::Ui,
+    world: &World,
+    player: RealmId,
+    foe: RealmId,
+    mode: UiMode,
+) -> Option<PeaceTerms> {
+    let foe_name = realm_display(world, foe, mode);
+    let mut tapped = None;
+    for opt in peace_options(world, player, foe) {
+        let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::ACTION_H));
+        let tip = option_tip(world, &opt, &foe_name);
+        let kind = if opt.enabled { TouchKind::Action } else { TouchKind::Reference };
+        let salt = ("peace_opt", foe.0, opt.terms.console_name());
+        let t = widgets::touch(ui, row, salt, tip, kind);
+        let look = if opt.enabled {
+            widgets::cell_look(false, false, t.hovered)
+        } else {
+            CellLook { fill: theme::SURFACE_BG, stroke: theme::CELL_STROKE, fg: theme::TEXT_SECONDARY }
+        };
+        widgets::paint_cell(ui.painter(), row, look);
+        let painter = ui.painter();
+        let label_w = widgets::paint_text_left(painter, row, row.left() + theme::SPACE_SM, &opt.label, &theme::body(), look.fg);
+        // 右側: 印 + 理由 (残りの幅に収める)。
+        let (mark, reason, ok) = opt.outlook_line();
+        let mut x = row.left() + theme::SPACE_SM + label_w + theme::SPACE_SM;
+        if let Some(mark) = mark {
+            let color = if ok { theme::POSITIVE } else { theme::DANGER };
+            x += widgets::paint_text_left(painter, row, x, mark, &theme::body(), color) + theme::SPACE_XS;
+        }
+        let avail = (row.right() - theme::SPACE_SM - x).max(1.0);
+        let galley = widgets::layout_truncated(painter, &reason, &theme::small(), theme::TEXT_SECONDARY, avail);
+        let pos = Pos2::new(x, row.center().y - galley.size().y * 0.5);
+        painter.galley(widgets::snap_pos(pos), galley, theme::TEXT_SECONDARY);
+        if t.fired {
+            tapped = Some(opt.terms);
+        }
+    }
+    tapped
+}
+
+// ---------------------------------------------------------------------------
+// AI からの提案カード
+// ---------------------------------------------------------------------------
+
+/// 提案カード 1 枚分の表示内容。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProposalView {
+    pub from: RealmId,
+    pub terms: PeaceTerms,
+    pub expires_day: u64,
+    /// 期限までの日数 (今日が期限の日なら 0)。
+    pub days_left: u64,
+    /// 条件を受けたとき自分が得る県 / 失う県 (白紙は 0)。
+    pub gain: usize,
+    pub lose: usize,
+}
+
+impl ProposalView {
+    /// 1 行目: 条件 (割譲は県の数つき)。
+    pub fn title(&self, world: &World) -> String {
+        match self.terms {
+            PeaceTerms::White => terms_name(self.terms).to_string(),
+            PeaceTerms::CedeOccupied => {
+                format!("{}（{}{}）", terms_name(self.terms), self.gain + self.lose, world.scenario().labels.province)
+            }
+        }
+    }
+
+    /// 2 行目: 何が起きるか (得る / 失う県)。
+    pub fn detail(&self, world: &World) -> String {
+        let province = &world.scenario().labels.province;
+        match (self.terms, self.gain, self.lose) {
+            (PeaceTerms::White, _, _) => format!("占領している{province}は元の持ち主へ戻ります"),
+            (PeaceTerms::CedeOccupied, g, 0) => format!("あなたが{g}{province}を得ます"),
+            (PeaceTerms::CedeOccupied, 0, l) => format!("あなたが{l}{province}を失います"),
+            (PeaceTerms::CedeOccupied, g, l) => format!("あなたが{g}{province}を得て、{l}{province}を失います"),
+        }
+    }
+
+    /// 3 行目: 期限。
+    pub fn deadline(&self, world: &World) -> String {
+        format!("期限 {}（あと {} 日）", date_text(world, self.expires_day), self.days_left)
+    }
+}
+
+/// `player` 宛ての保留中の提案 (`from` 昇順)。
+pub fn proposal_views(world: &World, player: RealmId) -> Vec<ProposalView> {
+    let today = world.clock().day_index();
+    world
+        .peace_proposals_to(player)
+        .into_iter()
+        .map(|p: PeaceProposal| {
+            let (gain, lose) = match p.terms {
+                PeaceTerms::White => (0, 0),
+                PeaceTerms::CedeOccupied => {
+                    let cessions = world.peace_cessions(player, p.from);
+                    let me = world.top_realm(player);
+                    let gain = cessions.iter().filter(|c| world.top_realm(c.to) == me).count();
+                    (gain, cessions.len() - gain)
+                }
+            };
+            ProposalView {
+                from: p.from,
+                terms: p.terms,
+                expires_day: p.expires_day,
+                days_left: p.expires_day.saturating_sub(today),
+                gain,
+                lose,
+            }
+        })
+        .collect()
+}
+
+/// カードの置き場所: 画面下の中央 (左パネル・右下のマップモード帯・開発者帯を避ける)。
+/// 戻り値は `(左端, 幅, 下からの余白)`。
+fn card_slot(ctx: &egui::Context) -> (f32, f32, f32) {
+    let screen = ctx.content_rect();
+    let rect_of = |id: egui::Id| {
+        let visible = ctx.memory(|m| m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, id)));
+        visible.then(|| ctx.memory(|m| m.area_rect(id))).flatten()
+    };
+    let gap = theme::SPACE_XS;
+    let left_limit = [super::hud::army_panel_id(), super::hud::province_panel_id()]
+        .into_iter()
+        .filter_map(rect_of)
+        .map(|r| r.right() + gap)
+        .fold(gap, f32::max);
+    let right_limit = rect_of(super::hud::map_mode_strip_id()).map_or(screen.width() - gap, |r| r.left() - gap);
+    let bottom = rect_of(super::hud::dev_strip_id()).map_or(gap, |r| screen.bottom() - r.top() + gap);
+    let mut w = widgets::ceil4(CARD_W.min(screen.width() - theme::MODAL_SCREEN_PAD));
+    let left = widgets::snap(((screen.width() - w) * 0.5).max(left_limit));
+    w = widgets::ceil4(w.min(right_limit - left)).max(theme::MIN_TOUCH * 4.0);
+    (left, w, bottom)
+}
+
+/// `[アイコン タイトル ... 右の補助文字]` の黒地反転の見出し帯 (閉じるボタン無し)。
+fn card_header(ui: &mut egui::Ui, atlas: &PictogramAtlas, title: &str, right: &str) {
+    let rect = widgets::snap_rect(widgets::full_width_rect(ui, theme::WIN_HEAD_H));
+    let painter = ui.painter();
+    painter.rect_filled(rect, egui::CornerRadius::ZERO, theme::HEADER_BG);
+    let ic = Rect::from_center_size(Pos2::new(rect.left() + theme::SPACE_SM + 8.0, rect.center().y), Vec2::splat(16.0));
+    icons::paint_icon(painter, atlas, Picto::Flag, ic, theme::HEADER_FG);
+    let right_w = widgets::text_width(painter, right, &theme::small());
+    widgets::paint_text_right(painter, rect, rect.right() - theme::SPACE_SM, right, &theme::small(), theme::HEADER_MUTED);
+    let x = ic.right() + theme::SPACE_SM;
+    let galley = widgets::layout_truncated(
+        painter,
+        title,
+        &theme::large(),
+        theme::HEADER_FG,
+        (rect.right() - theme::SPACE_MD - right_w - x).max(20.0),
+    );
+    let pos = Pos2::new(x, rect.center().y - galley.size().y * 0.5);
+    painter.galley(widgets::snap_pos(pos), galley, theme::HEADER_FG);
+}
+
+/// AI からの提案カード (非モーダル)。`受諾` / `拒否` の 1 タップで `RespondPeace` を返す。
+///
+/// 提案が無ければ何も出さない。複数あるときは先頭 (`from` 昇順) を出し、見出しに残りの件数を添える。
+pub fn proposal_card(ctx: &egui::Context, world: &World, player: RealmId, mode: UiMode) -> Vec<InspectorAction> {
+    let mut actions = Vec::new();
+    let views = proposal_views(world, player);
+    let Some(view) = views.first() else {
+        return actions;
+    };
+    let atlas = icons::atlas(ctx);
+    let (left, w, bottom) = card_slot(ctx);
+    let from_name = realm_display(world, view.from, mode);
+    let more = if views.len() > 1 { format!("（ほか {} 件）", views.len() - 1) } else { String::new() };
+    let title = format!("{from_name}が講和を提案{more}");
+    let right = format!("あと {} 日", view.days_left);
+    egui::Area::new(proposal_card_id())
+        .fade_in(false)
+        .movable(false)
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(left, -bottom))
+        .show(ctx, |ui| {
+            widgets::bw_panel_frame().show(ui, |ui| {
+                ui.set_width(w - 2.0 * theme::PANEL_BORDER_WIDTH);
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                card_header(ui, &atlas, &title, &right);
+                let lines = [
+                    (view.title(world), theme::body(), theme::TEXT_PRIMARY, theme::STRIP_H),
+                    (view.detail(world), theme::small(), theme::TEXT_PRIMARY, 5.0 * theme::U),
+                    (view.deadline(world), theme::small(), theme::TEXT_SECONDARY, 5.0 * theme::U),
+                ];
+                for (text, font, color, h) in lines {
+                    let row = widgets::full_width_rect(ui, h);
+                    let g = widgets::layout_truncated(ui.painter(), &text, &font, color, row.width() - 2.0 * theme::SPACE_SM);
+                    let pos = Pos2::new(row.left() + theme::SPACE_SM, row.center().y - g.size().y * 0.5);
+                    ui.painter().galley(widgets::snap_pos(pos), g, color);
+                }
+                ui.add_space(theme::SPACE_XS);
+                let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::ACTION_H));
+                let inner = Rect::from_min_max(
+                    Pos2::new(row.left() + theme::SPACE_XS, row.top()),
+                    Pos2::new(row.right() - theme::SPACE_XS, row.bottom()),
+                );
+                let half = widgets::snap((inner.width() - theme::SPACE_XS) * 0.5);
+                let yes = Rect::from_min_size(inner.min, Vec2::new(half, inner.height()));
+                let no = Rect::from_min_max(Pos2::new(yes.right() + theme::SPACE_XS, inner.top()), inner.max);
+                let yes_tip = HoiTooltip::new("講和を受諾")
+                    .icon(Picto::Flag, theme::TEXT_PRIMARY)
+                    .line(view.detail(world))
+                    .note(one_line_rule(world))
+                    .hint("タップで受諾します");
+                if widgets::label_button(ui, "peace_card_yes", &atlas, yes, Some(Glyph::Picto(Picto::Flag)), "受諾", true, false, yes_tip) {
+                    actions.push(InspectorAction::RespondPeace { from: view.from, accept: true });
+                }
+                let no_tip = HoiTooltip::new("講和を拒否")
+                    .icon(Picto::Swords, theme::DANGER)
+                    .line("戦争を続けます")
+                    .hint("タップで拒否します");
+                if widgets::label_button(ui, "peace_card_no", &atlas, no, Some(Glyph::Picto(Picto::Swords)), "拒否", false, false, no_tip) {
+                    actions.push(InspectorAction::RespondPeace { from: view.from, accept: false });
+                }
+                ui.add_space(theme::SPACE_XS);
+            });
+        });
+    actions
+}

@@ -10,6 +10,7 @@ pub mod icons;
 pub mod landmarks;
 pub mod loc;
 pub mod outcome;
+pub mod peace;
 pub mod screens;
 pub mod selection;
 pub mod theme;

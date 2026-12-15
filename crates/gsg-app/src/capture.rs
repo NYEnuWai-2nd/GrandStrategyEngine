@@ -29,7 +29,7 @@ const fn shot(name: &'static str, setup: Option<usize>, size: (f32, f32)) -> Sho
 }
 
 /// UI Rev3 のレビュー用の場面。主要画面は 1920×1200、メインのプレイ画面は 1280×720 / 844×390 の変種も撮る。
-const SHOTS: [Shot; 31] = [
+const SHOTS: [Shot; 38] = [
     shot("01_nation_select", Some(0), DESKTOP),
     shot("02_play_player_mode", Some(1), DESKTOP),
     shot("02_play_player_mode_1280x720", None, LAPTOP),
@@ -65,6 +65,14 @@ const SHOTS: [Shot; 31] = [
     // M5a Step 4: 首都陥落 → 臨時首都 (☆) への遷都のトースト。県パネルは臨時首都 (要所の行と勝利点)。
     shot("18_temporary_capital", Some(18), DESKTOP),
     shot("18_temporary_capital_844x390", Some(18), PHONE),
+    // M5b Step 3: 戦争中の外交パネル (講和の 2 択と見込み) / AI からの講和の提案カード / 講和後の地図 (割譲された県)。
+    shot("19_diplomacy_peace_options", Some(19), DESKTOP),
+    shot("19_diplomacy_peace_options_844x390", Some(19), PHONE),
+    shot("20_peace_proposal_card", Some(20), DESKTOP),
+    shot("20_peace_proposal_card_844x390", Some(20), PHONE),
+    shot("21_map_after_cession", Some(21), DESKTOP),
+    shot("21_map_after_cession_844x390", Some(21), PHONE),
+    shot("22_region_mode_after_cession", Some(22), DESKTOP),
 ];
 
 /// 日本の試作シナリオ以外 (EJP・CJP が無い。例: 架空の大陸) で撮る場面。
@@ -227,7 +235,10 @@ impl Capture {
 fn skip_shot(shot: &Shot, app: &GsgApp) -> bool {
     let needs_events = shot.name.starts_with("10_");
     let needs_landmarks = ["15_", "16_", "17_", "18_"].iter().any(|p| shot.name.starts_with(p));
-    (needs_events && !app.world.scripted().is_present()) || (needs_landmarks && !has_landmarks(app))
+    let needs_peace = ["19_", "20_", "21_", "22_"].iter().any(|p| shot.name.starts_with(p));
+    (needs_events && !app.world.scripted().is_present())
+        || (needs_landmarks && !has_landmarks(app))
+        || (needs_peace && !(app.world.scenario().rules.truce_days.is_some() && app.find_top_realm("CJP").is_some()))
 }
 
 /// 絵のある州タグ (首都・大都市) と、それに対応する修正値があるシナリオか。
@@ -298,6 +309,39 @@ fn stage_relocation(app: &mut GsgApp, capital: ProvinceId) -> Result<(), String>
         app.camera.zoom = 2.0;
     }
     Ok(())
+}
+
+/// 戦争中の CJP の、割譲できる県 (本来の首都などを除く) を ID 昇順に。
+fn cjp_cedable(app: &GsgApp) -> Vec<ProvinceId> {
+    let Some(cjp) = app.find_top_realm("CJP") else { return Vec::new() };
+    app.world
+        .provinces
+        .iter()
+        .filter(|p| p.id.0 != 0 && app.world.province_owner(p.id) == cjp && !app.world.is_uncedable(p.id))
+        .map(|p| p.id)
+        .collect()
+}
+
+/// 新しい対局で EJP が CJP に宣戦し、CJP の割譲できる県を `n` 個占領した状態にする。占領した県を返す。
+fn peace_scene(app: &mut GsgApp, n: usize) -> Result<Vec<ProvinceId>, String> {
+    fresh_match(app)?;
+    ensure_war(app)?;
+    let ejp = app.player.ok_or_else(|| "プレイヤー陣営が未設定です".to_string())?;
+    let picked: Vec<ProvinceId> = cjp_cedable(app).into_iter().take(n).collect();
+    for &province in &picked {
+        app.apply_sim(SimCommand::SetController { province, realm: ejp })
+            .map_err(|e| format!("SetController failed: {e}"))?;
+    }
+    app.selected = ProvinceId(0);
+    app.selection.clear();
+    app.army_panel_open = false;
+    if let Some(&first) = picked.first() {
+        if let Some(uv) = crate::ui::anchors::anchor_uv(&app.world, first) {
+            app.camera.center_on(uv);
+            app.camera.zoom = 2.0;
+        }
+    }
+    Ok(picked)
 }
 
 fn exec_ok(app: &mut GsgApp, line: &str) -> Result<(), String> {
@@ -572,6 +616,58 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
         18 => {
             let capital = landmark_scene(app)?;
             stage_relocation(app, capital)?;
+        }
+        // 19. 戦争中の外交パネル: 占領地で講和 (N県) と白紙講和の見込み (〇/×) と理由。相手の部隊を解散させて追い込む。
+        19 => {
+            peace_scene(app, 3)?;
+            let cjp = app.find_top_realm("CJP").ok_or_else(|| "CJP がありません".to_string())?;
+            let units: Vec<_> = app.world.units().iter().filter(|u| u.owner == cjp).map(|u| u.id).collect();
+            for unit in units {
+                app.apply_sim(SimCommand::DisbandUnit { unit }).map_err(|e| format!("DisbandUnit failed: {e}"))?;
+            }
+            app.diplomacy_open = true;
+        }
+        // 20. AI (CJP) からの講和の提案カード (非モーダル。右の外交パネルは閉じたまま)。
+        20 => {
+            peace_scene(app, 2)?;
+            let (ejp, cjp) = (
+                app.player.ok_or_else(|| "プレイヤー陣営が未設定です".to_string())?,
+                app.find_top_realm("CJP").ok_or_else(|| "CJP がありません".to_string())?,
+            );
+            let events = app
+                .apply_sim(SimCommand::ProposePeace { from: cjp, to: ejp, terms: gsg_core::PeaceTerms::CedeOccupied })
+                .map_err(|e| format!("ProposePeace failed: {e}"))?
+                .events;
+            app.report_tick_events(&events);
+        }
+        // 21. 講和のあとの地図 (国家モード): 割譲された県が EJP の色。トースト 「N 県を割譲」。
+        21 => {
+            peace_scene(app, 3)?;
+            let (ejp, cjp) = (
+                app.player.ok_or_else(|| "プレイヤー陣営が未設定です".to_string())?,
+                app.find_top_realm("CJP").ok_or_else(|| "CJP がありません".to_string())?,
+            );
+            let events = app
+                .apply_sim(SimCommand::MakePeace { a: ejp, b: cjp, terms: gsg_core::PeaceTerms::CedeOccupied })
+                .map_err(|e| format!("MakePeace failed: {e}"))?
+                .events;
+            app.report_tick_events(&events);
+        }
+        // 22. 同じ状況の地方モード: 地方色に、割譲された県だけ新しい所有国の色の斜線。
+        22 => {
+            let ejp_cjp = {
+                peace_scene(app, 3)?;
+                (
+                    app.player.ok_or_else(|| "プレイヤー陣営が未設定です".to_string())?,
+                    app.find_top_realm("CJP").ok_or_else(|| "CJP がありません".to_string())?,
+                )
+            };
+            let events = app
+                .apply_sim(SimCommand::MakePeace { a: ejp_cjp.0, b: ejp_cjp.1, terms: gsg_core::PeaceTerms::CedeOccupied })
+                .map_err(|e| format!("MakePeace failed: {e}"))?
+                .events;
+            app.report_tick_events(&events);
+            app.set_map_mode(gsg_core::MapMode::State);
         }
         // 架空の大陸などの開発者モード (内部 ID と隣接線)。
         10 => {
