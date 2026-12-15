@@ -7,8 +7,8 @@
 //!   大きい順に 3 つまでを候補にし、ふつうは最大の塊に置く (DANIA がグリーンランドに出るのと同じ)。
 //! - **背骨**: 塊の主軸 (2 次モーメント) を横切る帯ごとに陸の幅と中点を測り、幅の 2 乗で重みを付けた 2 次曲線で
 //!   なぞる。曲がりは弦の 12% (サジッタ) まで。海峡の短い切れ目は背骨の途中としてつなぐ。
-//! - **向き**: 横書きは背骨の接線に沿って 1 字ずつ回す (±85° まで。HoI4 の日本語・中国語表示と同じく、縦長の国でも字を回して軸に沿わせる)。漢字・かなの国名は縦書き (上から下) も試す
-//!   (軸が垂直から 35° 以内なら主軸に沿って、そうでなければ真下へ)。良さが 1.6 倍を超えて勝つときだけ縦書き。
+//! - **向き**: 国名は必ず横書き。背骨の接線に沿って 1 字ずつ回す (±90° まで。HoI4 の日本語・中国語表示と同じく、
+//!   縦長の国でも字を回して軸に沿わせる)。字を立てて縦に並べる縦書きはしない。
 //! - **大きさと字間**: 文字の高さは陸の幅の 72% まで、長さは背骨の 95% まで。字間を広げて背骨の 8 割を埋める
 //!   (HoI4 の広い字間)。背骨ごとに置ける最大の大きさを探し、その大きさと 2 段下までの全候補から「良さ」が最大のものを選ぶ。
 //!   良さ = 大きさ × (1 − マーカーに隠れる割合)² × 海に出た字・陸の外の隅・中心からのずれ・傾きの減点。
@@ -43,15 +43,11 @@ const SECOND_PART_RATIO: f64 = 0.25;
 /// 主軸の長さ比 (固有値比の平方根) がこれ未満なら水平に書く。
 const STRAIGHT_ELONGATION: f64 = 1.25;
 /// 横書きで許す傾き (度)。
-const MAX_HORIZONTAL_DEG: f64 = 85.0;
-/// 縦書きを試すのは、主軸が垂直からこの角度以内のとき (度)。
-const VERTICAL_WITHIN_DEG: f64 = 35.0;
+const MAX_HORIZONTAL_DEG: f64 = 90.0;
 /// 背骨の曲がりの上限 (サジッタ / 弦)。
 const MAX_SAGITTA: f64 = 0.12;
 /// 字 1 つがマーカー (部隊・要所) に隠れてよい割合の上限。マーカーは国名の上に描く。
 const MAX_COVER: f32 = 0.45;
-/// 縦書きは、横書きより良さがこの倍率を超えるときだけ選ぶ。
-const VERTICAL_HANDICAP: f64 = 1.6;
 /// 横書きの傾き 90° あたりの減点 (水平に近いほど良い)。
 const TILT_HANDICAP: f64 = 0.3;
 /// 文字の高さの上限 (陸の幅に対する割合)。
@@ -86,8 +82,6 @@ pub const MAX_PX_COMPACT: f32 = 28.0;
 pub const FADE_START_ZOOM: f32 = 2.2;
 /// この拡大率で消える (以上は描かない)。
 pub const FADE_END_ZOOM: f32 = 4.2;
-/// 縦書きで 90° 回す字 (長音など)。
-const ROTATE_IN_VERTICAL: [char; 4] = ['ー', '〜', '…', '－'];
 
 // ---------------------------------------------------------------------------
 // 領土: 縮小格子と陣営ごとの塊・背骨 (領土が変わったときだけ作る)
@@ -245,8 +239,6 @@ struct Spine {
     /// 帯ごとの `(u の中心, 陸の幅)` (セル)。
     bins: Vec<(f64, f64)>,
     max_width: f64,
-    /// 縦書き (上から下へ流す)。
-    vertical: bool,
     /// 曲がりの係数 (1, 0.5, 0) ごとの弧長表 `(u, s)`。
     arcs: [Vec<(f64, f64)>; 3],
 }
@@ -512,7 +504,7 @@ fn solve3(m: [[f64; 3]; 3], r: [f64; 3]) -> Option<[f64; 3]> {
 }
 
 /// 塊の画素 (`pixels`、重心 `(mx, my)`) から、向き `e` の背骨を作る。
-fn spine_along(pixels: &[(i32, i32)], (mx, my): (f64, f64), e: (f64, f64), vertical: bool) -> Option<Spine> {
+fn spine_along(pixels: &[(i32, i32)], (mx, my): (f64, f64), e: (f64, f64)) -> Option<Spine> {
     let n = (-e.1, e.0);
     let uv: Vec<(f64, f64)> = pixels
         .iter()
@@ -634,15 +626,14 @@ fn spine_along(pixels: &[(i32, i32)], (mx, my): (f64, f64), e: (f64, f64), verti
         u1,
         bins: bins.iter().flatten().map(|b| (b.0, b.2)).collect(),
         max_width,
-        vertical,
         arcs: [Vec::new(), Vec::new(), Vec::new()],
     };
     spine.build_arcs();
     Some(spine)
 }
 
-/// 塊 1 つの背骨 (主軸に沿う横書き・縦書き、水平の横書き)。並びは試す順。
-fn part_spines(pixels: &[(i32, i32)], vertical_ok: bool) -> Vec<Spine> {
+/// 塊 1 つの背骨 (主軸に沿う横書きと、水平の横書き)。並びは試す順。
+fn part_spines(pixels: &[(i32, i32)]) -> Vec<Spine> {
     let n = pixels.len() as f64;
     let (mx, my) = pixels.iter().fold((0.0, 0.0), |(sx, sy), &(x, y)| (sx + f64::from(x), sy + f64::from(y)));
     let (mx, my) = (mx / n, my / n);
@@ -667,25 +658,11 @@ fn part_spines(pixels: &[(i32, i32)], vertical_ok: bool) -> Vec<Spine> {
             e = (-e.0, -e.1);
         }
         let tilt = e.1.atan2(e.0).to_degrees().abs();
-        // 縦書き: 下へ流れる向き (e.y > 0)。
-        let mut ev = (theta.cos(), theta.sin());
-        if ev.1 < 0.0 {
-            ev = (-ev.0, -ev.1);
-        }
-        let from_vertical = 90.0 - ev.1.atan2(ev.0.abs()).to_degrees();
-        if vertical_ok && from_vertical <= VERTICAL_WITHIN_DEG {
-            out.extend(spine_along(pixels, (mx, my), ev, true));
-        }
         if tilt <= MAX_HORIZONTAL_DEG {
-            out.extend(spine_along(pixels, (mx, my), e, false));
+            out.extend(spine_along(pixels, (mx, my), e));
         }
     }
-    // 縦書きできる国名には、丸い塊や横長の塊でも真下へ流す縦書きを候補に足す (狭い画面で横に入りきらない国のため)。
-    // 横書きを優先するので、縦書きが大きく勝つときだけ選ばれる。
-    if vertical_ok && !out.iter().any(|s| s.vertical) {
-        out.extend(spine_along(pixels, (mx, my), (0.0, 1.0), true));
-    }
-    out.extend(spine_along(pixels, (mx, my), (1.0, 0.0), false));
+    out.extend(spine_along(pixels, (mx, my), (1.0, 0.0)));
     out
 }
 
@@ -719,10 +696,9 @@ fn build_territory(world: &World, table: &[RealmId]) -> Option<Territory> {
         };
         let chars: Vec<char> = name.chars().collect();
         let advances = chars.iter().map(|&c| advance_of(c)).collect();
-        let vertical_ok = chars.iter().all(|c| !c.is_ascii());
         let parts = pixel_parts
             .iter()
-            .map(|px| Part { area: px.len(), spines: part_spines(px, vertical_ok), samples: part_samples(px) })
+            .map(|px| Part { area: px.len(), spines: part_spines(px), samples: part_samples(px) })
             .filter(|p| !p.spines.is_empty())
             .collect::<Vec<_>>();
         if parts.is_empty() {
@@ -757,7 +733,6 @@ pub struct PlacedLabel {
     pub name: String,
     /// 文字の大きさ (配置の段の px)。
     pub px: f32,
-    pub vertical: bool,
     /// 文字列の中心 (配置の段の px)。
     pub anchor: [f32; 2],
     pub glyphs: Vec<PlacedGlyph>,
@@ -962,7 +937,7 @@ fn candidate_order() -> Vec<(usize, usize, f64, f64)> {
 fn try_place(env: &Env<'_>, shape: &RealmShape, spine: &Spine, h: f64, (k, t, shift, perp): (usize, usize, f64, f64)) -> Option<(Vec<PlacedGlyph>, PlaceStats)> {
     let cell = env.cell_px;
     let n = shape.chars.len();
-    let adv: Vec<f64> = if spine.vertical { vec![h; n] } else { shape.advances.iter().map(|a| a * h).collect() };
+    let adv: Vec<f64> = shape.advances.iter().map(|a| a * h).collect();
     let glyphs_len: f64 = adv.iter().sum();
     let span_arc = (spine.s_at(k, spine.u1) - spine.s_at(k, spine.u0)) * cell;
     let tmin = f64::from(TRACKING);
@@ -994,10 +969,7 @@ fn try_place(env: &Env<'_>, shape: &RealmShape, spine: &Spine, h: f64, (k, t, sh
         let u = spine.u_at(k, sc / cell);
         let p = spine.point(u, kf, d / cell);
         let tangent = spine.tangent_angle(u, kf);
-        let mut angle = if spine.vertical { tangent - std::f64::consts::FRAC_PI_2 } else { tangent };
-        if spine.vertical && ROTATE_IN_VERTICAL.contains(&ch) {
-            angle += std::f64::consts::FRAC_PI_2;
-        }
+        let angle = tangent;
         let g = PlacedGlyph {
             ch,
             pos: [((p.0 + 0.5) * cell) as f32, ((p.1 + 0.5) * cell) as f32],
@@ -1081,7 +1053,7 @@ fn shape_bounds(shape: &RealmShape, cell_px: f64, opts: Options) -> Rect {
     )
 }
 
-/// 候補の良さ: 大きいほど良く、マーカーに隠れるほど・海に出るほど・陸からはみ出るほど・縦書きや傾きが大きいほど悪い。
+/// 候補の良さ: 大きいほど良く、マーカーに隠れるほど・海に出るほど・陸からはみ出るほど・傾きが大きいほど悪い。
 fn quality(h: f64, st: PlaceStats, spine: &Spine, cand: (usize, usize, f64, f64)) -> f64 {
     upper_quality(h, spine, cand) * (1.0 - st.cover).powi(2) * (1.0 - st.water) * (1.0 - 0.4 * st.outside)
 }
@@ -1092,9 +1064,9 @@ fn upper_quality(h: f64, spine: &Spine, (k, t, shift, perp): (usize, usize, f64,
     h * (1.0 - 0.04 * penalty) * spine_family(spine)
 }
 
-/// 書き方による良さの倍率: 縦書きは割り引き、横書きは傾くほど少し割り引く。
+/// 書き方による良さの倍率: 傾くほど少し割り引く。
 fn spine_family(spine: &Spine) -> f64 {
-    if spine.vertical { 1.0 / VERTICAL_HANDICAP } else { 1.0 - TILT_HANDICAP * (spine.tilt_deg() / 90.0) }
+    1.0 - TILT_HANDICAP * (spine.tilt_deg() / 90.0)
 }
 
 /// 塊 1 つの陸の上で、いちばん良い配置と、その良さ。
@@ -1106,8 +1078,7 @@ fn search_part(env: &Env<'_>, shape: &RealmShape, part: &Part, em_min: f64, opts
         .spines
         .iter()
         .map(|s| {
-            let len_em = if s.vertical { shape.chars.len() as f64 * (1.0 + f64::from(TRACKING)) - f64::from(TRACKING) } else { em_min };
-            (HEIGHT_OF_WIDTH * s.max_width * cell).min(LENGTH_OF_SPAN * (s.u1 - s.u0) * cell / len_em).min(opts.max_px).max(f64::from(MIN_PX))
+            (HEIGHT_OF_WIDTH * s.max_width * cell).min(LENGTH_OF_SPAN * (s.u1 - s.u0) * cell / em_min).min(opts.max_px).max(f64::from(MIN_PX))
         })
         .collect();
     // 背骨ごとに、置ける最大の大きさを二分探索で探し (小さいほど置きやすい)、その大きさと 2 段下までの全候補から選ぶ。
@@ -1143,7 +1114,7 @@ fn search_part(env: &Env<'_>, shape: &RealmShape, part: &Part, em_min: f64, opts
                 if let Some((glyphs, st)) = try_place(env, shape, spine, h, cand) {
                     let q = quality(h, st, spine, cand);
                     if best.as_ref().is_none_or(|b| q > b.1 + 1e-9) {
-                        best = Some((finish(shape, spine, h, glyphs), q));
+                        best = Some((finish(shape, h, glyphs), q));
                     }
                 }
             }
@@ -1152,13 +1123,12 @@ fn search_part(env: &Env<'_>, shape: &RealmShape, part: &Part, em_min: f64, opts
     best
 }
 
-fn finish(shape: &RealmShape, spine: &Spine, h: f64, glyphs: Vec<PlacedGlyph>) -> PlacedLabel {
+fn finish(shape: &RealmShape, h: f64, glyphs: Vec<PlacedGlyph>) -> PlacedLabel {
     let (first, last) = (glyphs[0].pos, glyphs[glyphs.len() - 1].pos);
     PlacedLabel {
         realm: shape.realm,
         name: shape.name.clone(),
         px: h as f32,
-        vertical: spine.vertical,
         anchor: [0.5 * (first[0] + last[0]), 0.5 * (first[1] + last[1])],
         glyphs,
     }
@@ -1372,9 +1342,15 @@ pub fn clamp_px(raw_px: f32, max_px: f32) -> Option<f32> {
     (raw_px >= MIN_PX - 1e-3).then(|| raw_px.min(max_px))
 }
 
-/// ハローの半径 (`clamp(round(px * 0.075), 1, 3)`)。
+/// 字を太らせる幅 (`clamp(px * 0.02, 0.5, 1)`)。インクを周りにこの幅だけずらして重ねて描く
+/// (地図の字は 1 種類の太さの書体なので、白い縁に負けないよう字そのものを太くする)。
+pub fn ink_spread(px: f32) -> f32 {
+    (px * 0.02).clamp(0.5, 1.0)
+}
+
+/// ハローの半径 = 太らせた字の外側に `clamp(round(px * 0.04), 1, 2)` px の白い縁。
 pub fn halo_radius(px: f32) -> f32 {
-    (px * 0.075).round().clamp(1.0, 3.0)
+    ink_spread(px) + (px * 0.04).round().clamp(1.0, 2.0)
 }
 
 /// 画面に描く字 1 つ。
@@ -1453,11 +1429,12 @@ pub fn build_label_placements(view: &OverlayView<'_>, world: &World, compact: bo
     out
 }
 
-/// `galley` を中心 `center` で `angle` 回して、白いハロー → 暗いインクの順に描く。`size` は見た目の大きさ。
+/// `galley` を中心 `center` で `angle` 回して、白いハロー → 太らせた暗いインクの順に描く。`size` は見た目の大きさ。
 fn paint_with_halo(painter: &Painter, galley: Arc<egui::Galley>, size: egui::Vec2, center: Pos2, angle: f32, px: f32, opacity: f32) {
-    let r = halo_radius(px);
-    let d = r * std::f32::consts::FRAC_1_SQRT_2;
-    let offsets = [(r, 0.0), (-r, 0.0), (0.0, r), (0.0, -r), (d, d), (d, -d), (-d, d), (-d, -d)];
+    let ring = |r: f32| {
+        let d = r * std::f32::consts::FRAC_1_SQRT_2;
+        [(r, 0.0), (-r, 0.0), (0.0, r), (0.0, -r), (d, d), (d, -d), (-d, d), (-d, -d)]
+    };
     let shape = |pos: Pos2, color: Color32| {
         egui::epaint::TextShape::new(pos, galley.clone(), color)
             .with_override_text_color(color)
@@ -1467,8 +1444,11 @@ fn paint_with_halo(painter: &Painter, galley: Arc<egui::Galley>, size: egui::Vec
     // 回転は左上を軸にするので、中心が `center` に来るよう左上を回して置く。
     let rot = egui::emath::Rot2::from_angle(angle);
     let top_left = center - rot * (size * 0.5);
-    for (dx, dy) in offsets {
+    for (dx, dy) in ring(halo_radius(px)) {
         painter.add(shape(top_left + egui::vec2(dx, dy), theme::MAP_LABEL_HALO));
+    }
+    for (dx, dy) in ring(ink_spread(px)) {
+        painter.add(shape(top_left + egui::vec2(dx, dy), theme::MAP_LABEL_INK));
     }
     painter.add(shape(top_left, theme::MAP_LABEL_INK));
 }
@@ -1643,7 +1623,7 @@ mod tests {
                     }
                     eprintln!(
                         "{what}: {}",
-                        layout.labels.iter().map(|l| format!("{} {:.0}px{}{}", l.name, l.px, if l.vertical { " 縦" } else { "" }, "")).collect::<Vec<_>>().join(", ")
+                        layout.labels.iter().map(|l| format!("{} {:.0}px", l.name, l.px)).collect::<Vec<_>>().join(", ")
                     );
                 }
             }
@@ -1705,25 +1685,21 @@ mod tests {
     }
 
     #[test]
-    fn spine_rules_horizontal_tilted_vertical_and_round() {
-        // 横長: 主軸に沿う横書き (水平) と水平の横書き。縦書きは真下へ流す 1 本だけ (横書きを優先して選ぶ)。
-        let wide = part_spines(&rect_pixels(40, 8), true);
-        assert!(wide.iter().filter(|s| s.vertical).count() == 1);
-        assert!(wide.iter().all(|s| s.e.1.abs() < 1e-9 || s.e == (0.0, 1.0)));
-        assert!(part_spines(&rect_pixels(40, 8), false).iter().all(|s| !s.vertical));
-        // 縦長: 全角なら縦書きを最初に試す。ASCII の名前は縦書きなし。
-        let tall = part_spines(&rect_pixels(8, 40), true);
-        assert!(tall[0].vertical && tall[0].e.1 > 0.99, "上から下へ");
-        assert!(part_spines(&rect_pixels(8, 40), false).iter().all(|s| !s.vertical));
-        // 丸い塊は水平と、真下へ流す縦書き。
-        let round = part_spines(&rect_pixels(20, 20), true);
-        assert_eq!(round.len(), 2);
-        assert!(round.iter().any(|s| !s.vertical && s.e == (1.0, 0.0)));
-        assert!(round.iter().any(|s| s.vertical && s.e == (0.0, 1.0)));
-        // 斜め 45° の帯: 横書きは ±85° 以内なので主軸に沿う。縦書きは主軸に沿わせず、真下へ流す 1 本だけ。
+    fn spine_rules_horizontal_tilted_and_round() {
+        // 横長: 主軸に沿う横書き (水平) と水平の横書き。縦書きはない。
+        let wide = part_spines(&rect_pixels(40, 8));
+        assert!(wide.iter().all(|s| s.e.1.abs() < 1e-9));
+        // 縦長: 主軸 (90°) に沿って横書きを回す (字を立てる縦書きはしない)。最後に水平の横書き。
+        let tall = part_spines(&rect_pixels(8, 40));
+        assert!(tall[0].e.1.abs() > 0.99 && tall[0].tilt_deg() > 89.0, "主軸に沿って 90° 回す");
+        assert_eq!(tall.last().map(|s| s.e), Some((1.0, 0.0)));
+        // 丸い塊は水平だけ。
+        let round = part_spines(&rect_pixels(20, 20));
+        assert_eq!(round.len(), 1);
+        assert_eq!(round[0].e, (1.0, 0.0));
+        // 斜め 45° の帯: 横書きは ±90° 以内なので主軸に沿う。
         let diag: Vec<(i32, i32)> = (0..40).flat_map(|t| (0..6).map(move |k| (t + k, t - k))).collect();
-        let sp = part_spines(&diag, true);
-        assert!(sp.iter().all(|s| !s.vertical || s.e == (0.0, 1.0)));
+        let sp = part_spines(&diag);
         let a = sp[0].e.1.atan2(sp[0].e.0).to_degrees();
         assert!((a - 45.0).abs() < 5.0, "主軸 {a}°");
         // 曲がりはサジッタ 12% まで。
@@ -1780,9 +1756,11 @@ mod tests {
         assert_eq!(clamp_px(12.0, MAX_PX), Some(12.0));
         assert_eq!(clamp_px(80.0, MAX_PX), Some(48.0));
         assert_eq!(clamp_px(80.0, MAX_PX_COMPACT), Some(28.0));
-        assert_eq!(halo_radius(12.0), 1.0);
-        assert_eq!(halo_radius(28.0), 2.0);
-        assert_eq!(halo_radius(48.0), 3.0);
+        assert_eq!(ink_spread(12.0), 0.5);
+        assert_eq!(ink_spread(48.0), 0.96);
+        assert_eq!(halo_radius(12.0), 1.5, "白い縁は太らせた字の外に 1 px");
+        assert_eq!(halo_radius(28.0), 1.56);
+        assert_eq!(halo_radius(48.0), 2.96, "48 px では外に 2 px");
         assert!((em_width("東日本連邦") - 5.48).abs() < 1e-6);
         assert!((em_width("AB") - (1.24 + 0.12)).abs() < 1e-6);
         let sizes = sizes_from(48.0);

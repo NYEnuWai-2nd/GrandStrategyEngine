@@ -374,7 +374,7 @@ impl ShareSummary {
 
 impl MapSnapshot {
     /// 地図の国名ラベル (`ui::country_labels`) を、このスナップショットの切り抜き範囲に置く。地図の上と同じ規則
-    /// (自国の陸の主な塊に沿う・字間・縦書き・陸に入りきらない国名は出さない) で配置する。
+    /// (自国の陸の主な塊に沿う・字間・必ず横書き・陸に入りきらない国名は出さない) で配置する。
     /// 中心が切り抜きの外に出るものは落とす。
     pub fn labels_for(&self, world: &World) -> Vec<ShareMapLabel> {
         let (mw, mh) = (world.map_width as f32, world.map_height as f32);
@@ -850,7 +850,7 @@ mod tests {
         let card = ShareCardState::new(&world, None, None, Some(&root));
         let labels = &card.summary.map_labels;
         // 陸に入りきらない国名は出さない (共有モーダルの大きさで配置するので、小さな陣営は省かれることがある)。
-        assert!(labels.len() >= 2 && labels.iter().any(|l| l.name == "東日本連邦"), "大きな陣営の国名は出る: {labels:?}");
+        assert!(labels.iter().any(|l| l.name == "東日本連邦"), "大きな陣営の国名は出る: {labels:?}");
         for l in labels {
             assert!((0.0..=1.0).contains(&l.u) && (0.0..=1.0).contains(&l.v), "{l:?}");
             assert!(l.uv_height > 0.0 && l.uv_height < 0.5, "{l:?}");

@@ -90,7 +90,9 @@ function drawMapLabels(ctx, labels, dx, dy, dw, dh) {
     const raw = (Number(l.h) || 0) * dh * 1.5;
     if (!(raw >= 7.5)) continue;
     const px = Math.min(34, Math.max(12, raw));
-    const halo = Math.min(3, Math.max(1, Math.round(px * 0.075)));
+    // 字を太らせる幅と、その外の白い縁 (country_labels.rs の ink_spread / halo_radius と同じ)。
+    const spread = Math.min(1, Math.max(0.5, px * 0.02));
+    const halo = spread + Math.min(2, Math.max(1, Math.round(px * 0.04)));
     if (Array.isArray(l.g) && l.g.length > 0) {
       // 2 版: 1 字ずつ、背骨に沿う位置と回転で描く。
       ctx.font = `400 ${px}px ${FONT_STACK}`;
@@ -103,7 +105,11 @@ function drawMapLabels(ctx, labels, dx, dy, dw, dh) {
         ctx.save();
         ctx.translate(dx + (Number(g.u) || 0) * dw, dy + (Number(g.v) || 0) * dh);
         ctx.rotate(Number(g.a) || 0);
+        ctx.lineWidth = halo * 2;
         ctx.strokeStyle = "rgba(255, 255, 255, 0.68)";
+        ctx.strokeText(String(g.c || ""), 0, 0);
+        ctx.lineWidth = spread * 2;
+        ctx.strokeStyle = "rgba(17, 17, 17, 0.82)";
         ctx.strokeText(String(g.c || ""), 0, 0);
         ctx.fillStyle = "rgba(17, 17, 17, 0.82)";
         ctx.fillText(String(g.c || ""), 0, 0);
@@ -121,6 +127,9 @@ function drawMapLabels(ctx, labels, dx, dy, dw, dh) {
     ctx.lineJoin = "round";
     ctx.lineWidth = halo * 2;
     ctx.strokeStyle = "rgba(255, 255, 255, 0.68)";
+    ctx.strokeText(String(l.name || ""), 0, 0);
+    ctx.lineWidth = spread * 2;
+    ctx.strokeStyle = "rgba(17, 17, 17, 0.82)";
     ctx.strokeText(String(l.name || ""), 0, 0);
     ctx.fillStyle = "rgba(17, 17, 17, 0.82)";
     ctx.fillText(String(l.name || ""), 0, 0);
