@@ -92,7 +92,7 @@ function drawMapLabels(ctx, labels, dx, dy, dw, dh) {
     const px = Math.min(34, Math.max(12, raw));
     // 字を太らせる幅と、その外の白い縁 (country_labels.rs の ink_spread / halo_radius と同じ)。
     const spread = Math.min(1, Math.max(0.5, px * 0.02));
-    const halo = spread + Math.min(2, Math.max(1, Math.round(px * 0.04)));
+    const halo = spread + Math.min(3, Math.max(1.5, px * 0.05 + 0.75));
     if (Array.isArray(l.g) && l.g.length > 0) {
       // 2 版: 1 字ずつ、背骨に沿う位置と回転で描く。
       ctx.font = `400 ${px}px ${FONT_STACK}`;

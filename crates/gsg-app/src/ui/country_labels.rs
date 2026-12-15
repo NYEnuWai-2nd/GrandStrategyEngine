@@ -1348,9 +1348,9 @@ pub fn ink_spread(px: f32) -> f32 {
     (px * 0.02).clamp(0.5, 1.0)
 }
 
-/// ハローの半径 = 太らせた字の外側に `clamp(round(px * 0.04), 1, 2)` px の白い縁。
+/// ハローの半径 = 太らせた字の外側に `clamp(px * 0.05 + 0.75, 1.5, 3)` px の白い縁 (cp11 で cp10 より太く)。
 pub fn halo_radius(px: f32) -> f32 {
-    ink_spread(px) + (px * 0.04).round().clamp(1.0, 2.0)
+    ink_spread(px) + (px * 0.05 + 0.75).clamp(1.5, 3.0)
 }
 
 /// 画面に描く字 1 つ。
@@ -1431,9 +1431,13 @@ pub fn build_label_placements(view: &OverlayView<'_>, world: &World, compact: bo
 
 /// `galley` を中心 `center` で `angle` 回して、白いハロー → 太らせた暗いインクの順に描く。`size` は見た目の大きさ。
 fn paint_with_halo(painter: &Painter, galley: Arc<egui::Galley>, size: egui::Vec2, center: Pos2, angle: f32, px: f32, opacity: f32) {
+    // 半径 r の円周上に n 個ずらす位置。縁が 2 px を超えると 8 方向では角が欠けて見えるので 16 方向にする。
     let ring = |r: f32| {
-        let d = r * std::f32::consts::FRAC_1_SQRT_2;
-        [(r, 0.0), (-r, 0.0), (0.0, r), (0.0, -r), (d, d), (d, -d), (-d, d), (-d, -d)]
+        let n = if r > 2.0 { 16 } else { 8 };
+        (0..n).map(move |i| {
+            let a = i as f32 * std::f32::consts::TAU / n as f32;
+            (r * a.cos(), r * a.sin())
+        })
     };
     let shape = |pos: Pos2, color: Color32| {
         egui::epaint::TextShape::new(pos, galley.clone(), color)
@@ -1758,9 +1762,10 @@ mod tests {
         assert_eq!(clamp_px(80.0, MAX_PX_COMPACT), Some(28.0));
         assert_eq!(ink_spread(12.0), 0.5);
         assert_eq!(ink_spread(48.0), 0.96);
-        assert_eq!(halo_radius(12.0), 1.5, "白い縁は太らせた字の外に 1 px");
-        assert_eq!(halo_radius(28.0), 1.56);
-        assert_eq!(halo_radius(48.0), 2.96, "48 px では外に 2 px");
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        assert!(near(halo_radius(12.0), 2.0), "白い縁は太らせた字の外に 1.5 px");
+        assert!(near(halo_radius(28.0), 2.71));
+        assert!(near(halo_radius(48.0), 3.96), "48 px では外に 3 px");
         assert!((em_width("東日本連邦") - 5.48).abs() < 1e-6);
         assert!((em_width("AB") - (1.24 + 0.12)).abs() < 1e-6);
         let sizes = sizes_from(48.0);
