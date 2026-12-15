@@ -256,7 +256,7 @@ fn find_assets_dir(cli: Option<&Path>, cwd: &Path, exe: Option<&Path>) -> Result
 /// 文末は「〜しました」「〜されました」に揃える。開発者モードは内部 ID (`ユニット #1` / `大阪 (27)` /
 /// `戦闘 #3`) を含め、プレイヤーモードは含めない (ユニットは単に「ユニット」と呼ぶ)。
 fn event_note(world: &World, e: &gsg_core::WorldEvent, mode: UiMode) -> Option<String> {
-    use gsg_core::{BattleSide, MatchEndReason, MoveBlockReason, WorldEvent};
+    use gsg_core::{BattleSide, MoveBlockReason, WorldEvent};
     let place = |p: ProvinceId| ui::province_display(world, p, mode);
     let realm = |r: gsg_core::RealmId| ui::realm_display(world, r, mode);
     let unit = |id: UnitId| match mode {
@@ -310,17 +310,7 @@ fn event_note(world: &World, e: &gsg_core::WorldEvent, mode: UiMode) -> Option<S
                 ),
             }
         }
-        WorldEvent::MatchEnded { winner, reason } => {
-            let why = match reason {
-                MatchEndReason::LandControl => "支配率が勝利条件に達しました",
-                MatchEndReason::Elimination => "他の陣営がすべて脱落しました",
-                MatchEndReason::TimeLimit => "期限に達しました",
-            };
-            match winner {
-                Some(w) => format!("{why}。{}の勝利で決着しました", realm(w)),
-                None => format!("{why}。勝者なしで決着しました"),
-            }
-        }
+        WorldEvent::MatchEnded { winner, reason } => ui::outcome::match_end_note(world, winner, reason, realm),
         WorldEvent::WarDeclared { a, b } => {
             format!("{}と{}が戦争状態に入りました", realm(a), realm(b))
         }

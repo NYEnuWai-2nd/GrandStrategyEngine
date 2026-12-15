@@ -1,0 +1,74 @@
+# Milestone 5a 実装指示：首都と要所
+
+前提資料: [`docs/plan_longterm_and_m5_carbon.md`](plan_longterm_and_m5_carbon.md)（4 節 M5a、D1〜D6・Neon Q1〜Q4 の推奨）、[`docs/plan_m5_and_beyond_draft.md`](plan_m5_and_beyond_draft.md)、[`docs/architecture.md`](architecture.md)、[`docs/milestone4a_instructions.md`](milestone4a_instructions.md)（共通ルール・GUI 規則）。
+現行コード（`9d4a16b` ＋ 決着画面の作り分け）に照らした実装指示です。
+
+**画面 1 行ルール**: 「首都・大都市を持つと収入が増え、首都を奪われると 90 日間全軍の戦闘力が下がる（奪還で解除）」
+
+## 決定事項（2026-12-15 ユーザー承認）
+
+| # | 決定 |
+|---|---|
+| D1 | M5a（首都と要所）→ M5b（講和と包囲網）→ M5c（国名・初回案内 → v0.2）。国名を急ぐ場合は M5b と並列で M5c Step 1 を前倒し |
+| D2 | 日本シナリオの面白さ優先。ただし固有 ID の Rust 直書き禁止、汎用タグ＋データで組み、`fictional_continent` でもデータのみで動くこと |
+| D4 | `data/modifiers.json` を新設（任意ファイル）。既存の `terrains.json`・部隊種別の補正は「基礎値」として残し移さない |
+| D5 | 初期の対象数値は 6 種: `unit_attack` / `unit_defense` / `unit_speed` / `resource_income`（資源指定可、既定は主資源）/ `recruit_cost` / `reinforce_rate` |
+| D6 | `SAVE_FORMAT_VERSION` 5 → 6。同一 `data_hash` の v5 セーブは「アクティブ修正値なし」として読めること |
+| 首都陥落 | 方式 A: 陥落時に 90 日の期限つき修正値（戦闘力低下）を付与し、奪還で即解除。値はデータで指定 |
+| M5b 範囲 | まず「占領地を割譲して講和」（県単位の所有上書き）を出し、同盟・包囲網は試遊後に判断（本書の対象外） |
+
+## 0. 共通ルール
+
+- M4a までの共通ルールをすべて引き継ぐ（gsg-core は UI 非依存・外部クレート追加なし、シミュレーション中に浮動小数・`HashMap` 反復順・時刻・スレッドを使わない、`data_hash` は静的データのみ・`state_hash` は動的状態のみ）。
+- 完了条件: `cargo test --workspace` 全件パス、`cargo clippy --workspace --all-targets -- -D warnings` と wasm32 の clippy が警告ゼロ。
+- **`assets/`（0x412409b7a4d549b9）と `assets/examples/fictional_continent`（0xb1a464a88c0645b6）の `data_hash` を変えない**。新しい JSON フィールド・ファイルはすべて任意。修正値を使わないシナリオでは `state_hash` も M4 と一致すること。
+- 動的状態を足したら `state_hash` と `WorldSave` の両方に入れ、継続軌跡ヘルパ `assert_save_load_trajectory_eq` で検査する。
+- 着手前に影響調査（変更ファイル・公開 API・JSON フィールド）を報告に含める。
+- リポジトリは公開中。`local_maps/`・個人パス・秘密情報を含めない。git commit はユーザーの指示があったときのみ。
+
+## 実装順序
+
+```text
+Step 1 修正値レイヤー・州タグ・on_actions・診断 (gsg-core / gsg-cli / gsg-mcp)
+   ↓
+Step 2 要所マーカーと 1 タップ内訳 (gsg-app)      Step 3 AI の要所評価とシナリオ調整 (gsg-core ai / assets/prototype)
+```
+
+Step 2 と Step 3 は変更ファイルが重ならないので並行してよい。
+
+---
+
+## Step 1: 修正値レイヤー・州タグ・最小 `on_actions`
+
+### 変更内容
+1. **修正値定義** `data/modifiers.json`（任意）: `id`、表示名キー、効果の配列（対象数値・`add` または `mult`・資源指定）。ローダーと静的検証（未知の対象数値・未知の資源・重複 ID）。
+2. **合成式**: `final = clamp((base + Σadd) × max(0, 1 + Σmult), min, max)` を `Fixed` で計算。加算・乗算の順序は出典 ID 昇順で決定論的にする。
+3. **動的な修正値**: `Realm` スコープのみ。`(modifier_id, 出典, 期限 tick or 無期限)` を ID 昇順で保持。日付境界で期限切れを除去。`state_hash`・`WorldSave` に入れる。
+4. **州タグ** `provinces.json` の任意 `tags`（例 `capital`, `metropolis`）。タグ→静的修正値の対応はシナリオデータ（例 `modifiers.json` の `province_tags` 節）で指定し、その州を**支配している** `Realm` に寄与させる。どのタグが首都かは Rust に直書きしない。
+5. **`on_actions`**: `data/events.json` の任意節 `"on_actions"` に 5 種 `on_startup` / `on_monthly` / `on_war_declared` / `on_province_controller_changed` / `on_realm_eliminated`。既存の `scripted_effects`・効果 AST をそのまま呼べること。スコープ（州・旧支配者・新支配者など）は影響調査の上で最小限に決めて報告。
+6. **効果の追加**: `add_modifier { id, days? }` / `remove_modifier { id }`。首都陥落の 90 日デバフと奪還での解除は、この 2 つと `on_province_controller_changed` ＋州タグ条件でデータだけで書けること（Step 1 では fictional_continent かテスト用データで実証、本番データは Step 3）。
+7. **結線**: 戦闘（`required_attack_strength_with` を含む攻撃・防御）、移動速度、収入、募集コスト、補充速度に合成値を通す。UI 用に `modifier_breakdown(realm, 対象数値) -> 基礎値・各出典の寄与・残り日数` を返す API を用意。
+8. **セーブ**: `SAVE_FORMAT_VERSION = 6`。v5 は同一 `data_hash` なら修正値空で読み込み可。
+9. **診断**: gsg-core に I/O は入れない。スクリプト実行エラー・`on_actions` 発火の構造化診断を集約し、`gsg-cli`（`observe` 等）と `gsg-mcp` が JSONL で出力できるようにする。
+
+### 対象外
+GUI 表示、AI の評価変更、既存の地形・部隊データの移行、`Realm` 以外のスコープへの動的付与。
+
+### テスト
+- `assets/`・`fictional_continent` の `data_hash` 不変、修正値なしシナリオで既存の `state_hash` 系テストが無修正で通る。
+- 期限つき修正値の付与 → 期限切れをまたぐ継続軌跡テスト。v5 セーブ読込テスト。
+- 合成式の境界（mult 合計が −1 以下で 0 に張り付く、clamp）、出典順序に依存しない決定論。
+- 乱数振れ幅 0 で「必要兵力」と実際の戦闘結果が修正値込みで一致。
+- 首都陥落 → 90 日デバフ → 奪還で解除、をデータのみで記述した統合テスト。
+- `gsg-cli validate` が未知の修正値 ID・対象数値・タグ参照を検出。
+
+---
+
+## Step 2: 要所マーカーと 1 タップ内訳（概要、着手時に詳細化）
+地図上の首都 ★・大都市ピクトグラム（GUI 規則 9: 単色ピクトグラム）、上部バー収支・州パネル・戦闘予測から 1 タップで開く内訳カード（基礎値・出典・残り日数）、首都陥落／奪還の 1 行通知。ホバー依存ゼロ、compact（844×390）で見切れなし。
+
+## Step 3: AI の要所評価とシナリオ調整（概要、着手時に詳細化）
+AI の防衛・攻撃評価に州タグ／修正値の価値を反映（`ai_profiles` で重み調整、`--dump-ai` 対応）。`assets/prototype/` に 4 陣営の首都と大都市、首都陥落データを投入し、`balance_sweep.py` 256 試合で 4 陣営勝率 15〜35%・時間切れ < 10%・中央値 400〜650 日、放置プレイヤーは勝てない。`observe --timing` の劣化 +15% 以内。
+
+## 後回しメモ
+- 1 県 1 国モード（2026-12-15 検討）: 1 県 1 州では 1 戦で滅亡・講和が併合と同義になるため、本番は 1 県 3〜4 州（約 150〜200 州、県内の地域区分）で、地図生成ツールと AI 高速化とともに M7（戦国）前後で扱う。データのみの試作実験はいつでも可。

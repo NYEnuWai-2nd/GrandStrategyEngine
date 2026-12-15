@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use eframe::egui;
 use gsg_core::{MapMode, MatchOutcome, ProvinceKind, RealmId, World};
 
+use crate::ui::outcome::{self, OutcomeKind, Stance};
 use crate::ui::screens;
-use crate::ui::theme;
 
 /// Web デモの基本 URL。
 pub const DEMO_BASE_URL: &str = "https://nyenuwai-2nd.github.io/GrandStrategyEngine/";
@@ -47,6 +47,14 @@ pub struct ShareSummary {
     pub player_tag: Option<String>,
     pub player_ratio: Option<String>,
     pub elapsed_days: u64,
+    /// 経過日数の行・カードの注記に出す結果ラベル (`完全制圧（312 日）`)。
+    pub result_label: String,
+    pub kind: OutcomeKind,
+    pub stance: Stance,
+    /// 全土の呼び名 (`日本全土` / `全土`)。
+    pub territory: String,
+    /// 勝者の支配率 (`62.3%`)。
+    pub winner_ratio: Option<String>,
     pub final_date: String,
     pub demo_url: String,
     pub standings: Vec<ShareStanding>,
@@ -117,30 +125,10 @@ impl ShareSummary {
             DEMO_BASE_URL.to_string()
         };
 
-        let (headline, fill, subtitle, elapsed_days, winner_id) = match outcome {
-            Some(o) => {
-                let (head, fill, _) = screens::end_headline(world, o, player);
-                let winner_name = o.winner.and_then(|w| world.realm(w)).map(|r| r.name.as_str());
-                let sub = match winner_name {
-                    Some(name) => format!("{name}の勝利 — {}", screens::reason_text(o.reason)),
-                    None => screens::reason_text(o.reason).to_string(),
-                };
-                (head.to_string(), fill, sub, screens::elapsed_days(world, o), o.winner)
-            }
-            None => {
-                let sub = match player.and_then(|p| world.realm(p)) {
-                    Some(r) => format!("{} — すべての領土と部隊を失いました", r.name),
-                    None => "すべての領土と部隊を失いました".to_string(),
-                };
-                (
-                    "敗北".to_string(),
-                    theme::DANGER_BG,
-                    sub,
-                    world.clock().total_days(),
-                    None,
-                )
-            }
-        };
+        let territory = outcome::territory_label(assets_dir);
+        let report = outcome::classify(world, outcome, player, territory);
+        let (fill, _) = report.colors();
+        let winner_id = outcome.and_then(|o| o.winner);
 
         let winner_name = winner_id.and_then(|w| world.realm(w)).map(|r| r.name.clone());
         let final_date = world
@@ -179,15 +167,20 @@ impl ShareSummary {
             .map(|s| s.ratio_text.clone());
 
         Self {
-            headline,
+            headline: report.headline.to_string(),
             accent: [fill.r(), fill.g(), fill.b()],
-            subtitle,
+            subtitle: report.subtitle.clone(),
             scenario_name,
             winner_name,
             player_name,
             player_tag,
             player_ratio,
-            elapsed_days,
+            elapsed_days: report.days,
+            result_label: report.result_label.clone(),
+            kind: report.kind,
+            stance: report.stance,
+            territory: territory.to_string(),
+            winner_ratio: report.winner_ratio.clone(),
             final_date,
             demo_url,
             standings,
@@ -198,20 +191,29 @@ impl ShareSummary {
     pub fn post_text(&self) -> String {
         let days = self.elapsed_days;
         let scen = &self.scenario_name;
-        let body = match (self.headline.as_str(), &self.player_name, &self.winner_name) {
-            ("勝利", Some(player), _) => {
-                let pct = self.player_ratio.as_deref().unwrap_or("100.0%");
-                format!("{player}で勝利！（支配率 {pct}・{days}日 / {scen}）")
+        let terr = &self.territory;
+        let top = self.winner_ratio.as_deref().unwrap_or("-");
+        let you = self.player_name.as_deref();
+        let winner = self.winner_name.as_deref();
+        let pct = self.player_ratio.as_deref().unwrap_or("100.0%");
+        let body = match (self.kind, self.stance, you, winner) {
+            (OutcomeKind::Eliminated, _, Some(p), Some(w)) => format!("{p}は滅亡…（{days}日 / 勝者: {w} / {scen}）"),
+            (OutcomeKind::Eliminated, _, Some(p), None) => format!("{p}は滅亡…（{days}日で脱落 / {scen}）"),
+            (OutcomeKind::TotalConquest, Stance::Win, Some(p), _) => {
+                format!("{p}で{terr}を統一！完全制圧（{days}日 / {scen}）")
             }
-            ("敗北", Some(player), Some(winner)) => {
-                format!("{player}で敗北…（{days}日 / 勝者: {winner} / {scen}）")
+            (OutcomeKind::TotalConquest, _, _, Some(w)) => format!("{w}が{terr}を統一！完全制圧（{days}日 / {scen}）"),
+            (OutcomeKind::TimeLimit, Stance::Win, Some(p), _) => {
+                format!("{p}で判定勝ち！（{days}日・支配率 {pct} / {scen}）")
             }
-            ("敗北", Some(player), None) => {
-                format!("{player}で敗北…（{days}日で脱落 / {scen}）")
+            (OutcomeKind::TimeLimit, Stance::Loss, Some(p), Some(w)) => {
+                format!("{p}で判定負け…（{days}日 / 勝者: {w}（支配率 {top}） / {scen}）")
             }
-            (_, _, Some(winner)) => {
-                format!("{winner}が制覇！（{days}日 / {scen}）")
-            }
+            (OutcomeKind::TimeLimit, _, _, Some(w)) => format!("{w}が判定勝ち！（{days}日・支配率 {top} / {scen}）"),
+            (_, Stance::Win, Some(p), _) => format!("{p}で勝利！（支配率 {pct}・{days}日 / {scen}）"),
+            (_, Stance::Loss, Some(p), Some(w)) => format!("{p}で敗北…（{days}日 / 勝者: {w} / {scen}）"),
+            (_, Stance::Loss, Some(p), None) => format!("{p}で敗北…（{days}日で脱落 / {scen}）"),
+            (_, _, _, Some(w)) => format!("{w}が制覇！（{days}日 / {scen}）"),
             _ => format!("対局終了（{days}日 / {scen}）"),
         };
         format!("{body}\n#GrandStrategyEngine")
@@ -243,7 +245,7 @@ impl ShareSummary {
         let _ = write!(
             out,
             "{{\"headline\":\"{}\",\"accent\":\"{}\",\"subtitle\":\"{}\",\"scenario_name\":\"{}\",\
-             \"player_name\":{},\"player_ratio\":{},\"elapsed_days\":{},\"final_date\":\"{}\",\
+             \"player_name\":{},\"player_ratio\":{},\"elapsed_days\":{},\"result_label\":\"{}\",\"final_date\":\"{}\",\
              \"demo_url\":\"{}\",\"standings\":[",
             json_escape(&self.headline),
             hex(self.accent),
@@ -252,6 +254,7 @@ impl ShareSummary {
             opt_str(&self.player_name),
             opt_str(&self.player_ratio),
             self.elapsed_days,
+            json_escape(&self.result_label),
             json_escape(&self.final_date),
             json_escape(&self.demo_url),
         );
@@ -631,14 +634,57 @@ mod tests {
         assert_eq!(s_lose.demo_url, format!("{DEMO_BASE_URL}#fictional"));
 
         let s_elim = ShareSummary::from_world(&world, None, Some(RealmId(2)), None);
-        assert_eq!(s_elim.headline, "敗北");
-        assert!(s_elim.post_text().contains("西日本連合で敗北…"), "{}", s_elim.post_text());
+        assert_eq!(s_elim.headline, "滅亡");
+        assert!(s_elim.post_text().contains("西日本連合は滅亡…"), "{}", s_elim.post_text());
+        assert_eq!(s_elim.result_label, "滅亡（0 日）");
 
         let s_spec = ShareSummary::from_world(&world, Some(&win), None, None);
         assert_eq!(s_spec.headline, "決着");
         assert!(s_spec.post_text().contains("東日本連邦が制覇！"), "{}", s_spec.post_text());
         assert_eq!(s_spec.standings.len(), 2);
         assert!(s_spec.standings.iter().all(|r| Fixed::from_int(0).raw() == 0 && !r.ratio_text.is_empty()));
+    }
+
+    #[test]
+    fn share_summary_reports_total_conquest_and_time_limit_outcomes() {
+        let mut world = fixture_world();
+        world.scenario.rules.max_days = Some(900);
+        let proto = Some(Path::new("assets/prototype"));
+
+        // 判定 (期限): 東日本連邦が 1 位 (同率は ID の小さい方)。
+        let judged = MatchOutcome { winner: Some(RealmId(1)), reason: MatchEndReason::TimeLimit, tick: 24 * 900 };
+        let win = ShareSummary::from_world(&world, Some(&judged), Some(RealmId(1)), proto);
+        assert_eq!(win.headline, "判定勝ち");
+        assert_eq!(win.subtitle, "期限（900 日）に達し、支配率 1 位（50.0%）で勝利");
+        assert_eq!(win.result_label, "判定勝ち（900 日・支配率 50.0%）");
+        assert_eq!(win.post_text(), "東日本連邦で判定勝ち！（900日・支配率 50.0% / 試作シナリオ）\n#GrandStrategyEngine");
+        let lose = ShareSummary::from_world(&world, Some(&judged), Some(RealmId(2)), proto);
+        assert_eq!(lose.headline, "判定負け");
+        assert_eq!(
+            lose.post_text(),
+            "西日本連合で判定負け…（900日 / 勝者: 東日本連邦（支配率 50.0%） / 試作シナリオ）\n#GrandStrategyEngine"
+        );
+        let spec = ShareSummary::from_world(&world, Some(&judged), None, proto);
+        assert_eq!(spec.headline, "判定");
+        assert!(spec.post_text().starts_with("東日本連邦が判定勝ち！"), "{}", spec.post_text());
+        assert!(spec.to_card_json().contains("\"result_label\":\"判定（900 日・首位 50.0%）\""), "{}", spec.to_card_json());
+
+        // 完全制圧: 東日本連邦がすべての陸を支配する。
+        world.provinces[2].controller = Some(RealmId(1));
+        let total = MatchOutcome { winner: Some(RealmId(1)), reason: MatchEndReason::LandControl, tick: 24 * 312 };
+        let win = ShareSummary::from_world(&world, Some(&total), Some(RealmId(1)), proto);
+        assert_eq!((win.headline.as_str(), win.subtitle.as_str()), ("完全制圧", "日本全土を統一しました"));
+        assert_eq!(win.result_label, "完全制圧（312 日）");
+        assert_eq!(
+            win.post_text(),
+            "東日本連邦で日本全土を統一！完全制圧（312日 / 試作シナリオ）\n#GrandStrategyEngine"
+        );
+        let dead = ShareSummary::from_world(&world, Some(&total), Some(RealmId(2)), proto);
+        assert_eq!(dead.headline, "滅亡");
+        assert_eq!(dead.post_text(), "西日本連合は滅亡…（312日 / 勝者: 東日本連邦 / 試作シナリオ）\n#GrandStrategyEngine");
+        let spec = ShareSummary::from_world(&world, Some(&total), None, Some(Path::new("assets/examples/fictional_continent")));
+        assert_eq!(spec.headline, "完全制圧");
+        assert!(spec.post_text().starts_with("東日本連邦が全土を統一！完全制圧（312日"), "{}", spec.post_text());
     }
 
     #[test]

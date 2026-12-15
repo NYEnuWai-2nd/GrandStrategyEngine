@@ -387,8 +387,9 @@ fn match_end_pauses_automatically_and_shows_the_end_screen() {
     assert!(app.tick_driver.paused, "決着で自動的に一時停止");
     run_frame(&ctx, &mut app, vec![]);
     let text = frame_text(&ctx, &mut app, vec![]);
-    assert!(text.contains("勝利"), "勝利の表示:\n{text}");
-    assert!(text.contains("経過日数"), "{text}");
+    assert!(text.contains("完全制圧"), "全土を支配した決着は 完全制圧:\n{text}");
+    assert!(text.contains("日本全土を統一しました"), "{text}");
+    assert!(text.contains("結果") && text.contains("完全制圧（1 日）"), "{text}");
     assert!(text.contains("最初からやり直す") && text.contains("観戦を続ける"), "{text}");
     for name in ["東日本連邦", "中日本同盟", "西日本連合"] {
         assert!(text.contains(name), "各陣営の最終状態: {name}\n{text}");
@@ -401,9 +402,9 @@ fn match_end_pauses_automatically_and_shows_the_end_screen() {
     assert!(app.tick_driver.paused);
 
     // 「観戦を続ける」で画面を閉じる (一時停止のまま)。再び出さない。
-    app.end_screen = EndScreen::Dismissed;
+    app.dismiss_end_screen();
     run_frame(&ctx, &mut app, vec![]);
-    assert_eq!(app.end_screen, EndScreen::Dismissed);
+    assert_eq!(app.end_screen, EndScreen::ConquestDismissed, "決着が 100% だったので祝いは済み扱い");
     let text = frame_text(&ctx, &mut app, vec![]);
     assert!(!text.contains("観戦を続ける"), "{text}");
 }
@@ -444,11 +445,11 @@ fn loading_a_finished_match_does_not_pop_the_end_screen_again() {
     app.run_line("tick 24");
     run_frame(&ctx, &mut app, vec![]);
     assert_eq!(app.end_screen, EndScreen::Shown);
-    app.end_screen = EndScreen::Dismissed;
+    app.dismiss_end_screen();
     app.quick_save();
     app.end_screen = EndScreen::None;
     app.quick_load();
-    assert_eq!(app.end_screen, EndScreen::Dismissed);
+    assert_eq!(app.end_screen, EndScreen::ConquestDismissed);
 }
 
 #[test]
@@ -534,7 +535,7 @@ fn player_mode_screens_show_no_internal_ids_rgb_or_dev_tools() {
     run_frame(&ctx, &mut app, vec![]);
     run_frame(&ctx, &mut app, vec![]);
     let end = frame_text(&ctx, &mut app, vec![]);
-    assert!(end.contains("勝利"), "{end}");
+    assert!(end.contains("完全制圧"), "{end}");
     check("終局画面", &end);
     assert!(!app.console.open, "プレイヤーモードにコンソールはない");
 }
@@ -1652,7 +1653,7 @@ fn end_screen_continue_dismisses_the_screen_and_keeps_the_match() {
     run_frame_sized(&ctx, &mut app, size, vec![egui::Event::PointerMoved(cont), button(cont, true, NONE)], t);
     t += 0.05;
     run_frame_sized(&ctx, &mut app, size, vec![button(cont, false, NONE)], t);
-    assert_eq!(app.end_screen, EndScreen::Dismissed);
+    assert_eq!(app.end_screen, EndScreen::ConquestDismissed);
     assert_eq!(app.phase, Phase::Playing);
 }
 
@@ -1819,7 +1820,7 @@ fn eliminated_player_sees_defeat_screen_before_global_match_end_and_keeps_state_
     assert!(app.tick_driver.paused, "滅亡時は自動で一時停止する");
     run_frame(&ctx, &mut app, vec![]);
     let text = frame_text(&ctx, &mut app, vec![]);
-    assert!(text.contains("敗北") && text.contains("すべての領土と部隊を失いました"), "{text}");
+    assert!(text.contains("滅亡") && text.contains("すべての領土と部隊を失いました"), "{text}");
 
     let hash = app.world.state_hash();
     app.end_screen = EndScreen::PlayerDefeatedDismissed;
@@ -2042,4 +2043,115 @@ fn begin_match_focuses_camera_on_player_and_resets_for_spectate() {
 
     app.begin_match(None);
     assert!((app.camera.zoom - 1.0).abs() < 1e-6, "観戦時は全体表示に戻る: {}", app.camera.zoom);
+}
+
+/// 最小のステートだけ `other` に残して、残りをすべて `who` のものにする (支配率は 100% 未満の勝利)。
+fn win_with_all_but_one_state(app: &mut GsgApp, who: &str, other: &str) -> gsg_core::StateId {
+    let (r, o) = (realm(app, who), realm(app, other));
+    let smallest = app
+        .world
+        .states
+        .iter()
+        .filter(|s| s.id.0 != 0)
+        .min_by_key(|s| s.provinces.len())
+        .map(|s| s.id)
+        .unwrap();
+    let states: Vec<_> = app.world.states.iter().map(|s| s.id).filter(|id| id.0 != 0).collect();
+    for state in states {
+        let realm = if state == smallest { o } else { r };
+        app.world.apply_command(SimCommand::SetOwner { state, realm }).unwrap();
+    }
+    app.run_line("tick 24");
+    smallest
+}
+
+#[test]
+fn land_control_below_100_percent_shows_a_plain_victory_with_the_rule_and_the_ratio() {
+    let ctx = egui::Context::default();
+    let mut app = playing_as("end_land_control", "EJP");
+    win_with_all_but_one_state(&mut app, "EJP", "WJP");
+    let o = *app.world.match_outcome().expect("決着");
+    assert_eq!(o.reason, gsg_core::MatchEndReason::LandControl);
+    run_frame(&ctx, &mut app, vec![]);
+    run_frame(&ctx, &mut app, vec![]);
+    let text = frame_text(&ctx, &mut app, vec![]);
+    assert!(text.contains("勝利") && !text.contains("完全制圧"), "{text}");
+    assert!(text.contains("国土の 90% を支配しました（"), "{text}");
+    assert!(text.contains("支配率勝利（1 日）"), "{text}");
+}
+
+#[test]
+fn time_limit_shows_a_judged_result_with_the_deadline_and_the_top_ratio() {
+    let ctx = egui::Context::default();
+    let mut app = playing_as("end_time_limit", "EJP");
+    app.world.scenario.rules.max_days = Some(3);
+    app.run_line("tick 72");
+    let o = *app.world.match_outcome().expect("期限で決着");
+    assert_eq!(o.reason, gsg_core::MatchEndReason::TimeLimit);
+    let report = crate::ui::outcome::classify(&app.world, Some(&o), app.player, app.territory());
+    assert!(["判定勝ち", "判定負け"].contains(&report.headline), "{report:?}");
+    assert!(report.subtitle.contains("期限（3 日）に達し"), "{report:?}");
+    assert!(report.result_label.starts_with(report.headline) && report.result_label.contains("3 日・"), "{report:?}");
+    run_frame(&ctx, &mut app, vec![]);
+    run_frame(&ctx, &mut app, vec![]);
+    let text = frame_text(&ctx, &mut app, vec![]);
+    assert!(text.contains(report.headline) && text.contains("期限（3 日）に達し"), "{text}");
+    assert!(text.contains(&report.result_label), "{text}");
+
+    // 結果共有のカードにも同じ分類が出る。
+    let summary = crate::share::ShareSummary::from_world(&app.world, Some(&o), app.player, app.assets_dir.as_deref());
+    assert_eq!(summary.headline, report.headline);
+    assert_eq!(summary.result_label, report.result_label);
+    assert!(summary.post_text().contains(if report.headline == "判定勝ち" { "判定勝ち！" } else { "判定負け…" }));
+}
+
+#[test]
+fn conquering_everything_after_a_land_control_win_celebrates_once_and_keeps_the_outcome() {
+    let ctx = egui::Context::default();
+    let mut app = playing_as("end_conquest_later", "EJP");
+    let smallest = win_with_all_but_one_state(&mut app, "EJP", "WJP");
+    let decided = *app.world.match_outcome().expect("決着");
+    run_frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.end_screen, EndScreen::Shown);
+    app.dismiss_end_screen();
+    assert_eq!(app.end_screen, EndScreen::Dismissed, "100% 未満の勝ちは続けて遊べる");
+    run_frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.end_screen, EndScreen::Dismissed, "まだ全土ではない");
+
+    // 残りの 1 ステートも取る → 一度だけ 完全制圧 の祝い。
+    let ejp = realm(&app, "EJP");
+    app.world.apply_command(SimCommand::SetOwner { state: smallest, realm: ejp }).unwrap();
+    app.tick_driver.paused = false;
+    app.check_match_end();
+    assert_eq!(app.end_screen, EndScreen::Conquest);
+    assert!(app.tick_driver.paused);
+    let notice = app.last_notice().cloned().expect("完全制圧の通知");
+    assert!(notice.text.contains("日本全土を統一しました（完全制圧）") && !notice.error, "{notice:?}");
+    assert_eq!(*app.world.match_outcome().unwrap(), decided, "決着の事実は元のまま");
+    assert!(app.modal_active());
+    run_frame(&ctx, &mut app, vec![]);
+    let text = frame_text(&ctx, &mut app, vec![]);
+    assert!(text.contains("完全制圧") && text.contains("日本全土を統一しました"), "{text}");
+
+    app.end_screen = EndScreen::ConquestDismissed;
+    let count = app.notices.len();
+    app.check_match_end();
+    run_frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.end_screen, EndScreen::ConquestDismissed, "二度は出さない");
+    assert_eq!(app.notices.len(), count);
+    assert_eq!(*app.world.match_outcome().unwrap(), decided);
+}
+
+#[test]
+fn conquest_by_the_winning_ai_after_the_player_lost_is_only_a_toast() {
+    let ctx = egui::Context::default();
+    let mut app = playing_as("end_conquest_loser", "WJP");
+    let smallest = win_with_all_but_one_state(&mut app, "EJP", "WJP");
+    run_frame(&ctx, &mut app, vec![]);
+    app.dismiss_end_screen();
+    let ejp = realm(&app, "EJP");
+    app.world.apply_command(SimCommand::SetOwner { state: smallest, realm: ejp }).unwrap();
+    app.check_match_end();
+    assert_eq!(app.end_screen, EndScreen::ConquestDismissed, "負けた側には祝いの画面を出さない");
+    assert!(app.last_notice().is_some_and(|n| n.text.contains("完全制圧")));
 }

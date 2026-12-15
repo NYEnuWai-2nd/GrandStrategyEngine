@@ -29,7 +29,7 @@ const fn shot(name: &'static str, setup: Option<usize>, size: (f32, f32)) -> Sho
 }
 
 /// UI Rev3 のレビュー用の場面。主要画面は 1920×1200、メインのプレイ画面は 1280×720 / 844×390 の変種も撮る。
-const SHOTS: [Shot; 18] = [
+const SHOTS: [Shot; 23] = [
     shot("01_nation_select", Some(0), DESKTOP),
     shot("02_play_player_mode", Some(1), DESKTOP),
     shot("02_play_player_mode_1280x720", None, LAPTOP),
@@ -49,6 +49,12 @@ const SHOTS: [Shot; 18] = [
     // M4b-2: 政策の一覧と出来事の窓 (events.json のあるシナリオだけ。無ければ飛ばす)。
     shot("10_decisions_and_event", Some(9), DESKTOP),
     shot("10_decisions_and_event_844x390", None, PHONE),
+    // 終局の種類ごとの画面 (支配率勝利 / 判定勝ち / 滅亡 / 続行後の完全制圧)。完全制圧は 08_match_end。
+    shot("11_end_land_control", Some(11), DESKTOP),
+    shot("12_end_time_limit", Some(12), DESKTOP),
+    shot("12_end_time_limit_844x390", None, PHONE),
+    shot("13_end_player_eliminated", Some(13), DESKTOP),
+    shot("14_end_conquest_after_win", Some(14), DESKTOP),
 ];
 
 /// 日本の試作シナリオ以外 (EJP・CJP が無い。例: 架空の大陸) で撮る場面。
@@ -224,6 +230,50 @@ fn exec_ok(app: &mut GsgApp, line: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 新しい対局 (EJP) をプレイヤーモードで始める。終局の場面を独立に作るための下準備。
+fn fresh_match(app: &mut GsgApp) -> Result<(), String> {
+    app.restart();
+    app.ui_mode = crate::ui::UiMode::Player;
+    app.show_adjacency_overlay = false;
+    let ejp = app.find_top_realm("EJP").ok_or_else(|| "EJP がありません".to_string())?;
+    app.begin_match(Some(ejp));
+    Ok(())
+}
+
+/// 最小のステートだけ CJP に残して、残りすべてをプレイヤー陣営のものにし、決着まで進める。
+fn win_all_but_smallest_state(app: &mut GsgApp) -> Result<gsg_core::StateId, String> {
+    let ejp = app.player.ok_or_else(|| "プレイヤー陣営が未設定です".to_string())?;
+    let cjp = app.find_top_realm("CJP").ok_or_else(|| "CJP がありません".to_string())?;
+    let smallest = app
+        .world
+        .states
+        .iter()
+        .filter(|s| s.id.0 != 0)
+        .min_by_key(|s| s.provinces.len())
+        .map(|s| s.id)
+        .ok_or_else(|| "ステートがありません".to_string())?;
+    let states: Vec<_> = app.world.states.iter().map(|s| s.id).filter(|id| id.0 != 0).collect();
+    for state in states {
+        let realm = if state == smallest { cjp } else { ejp };
+        app.world
+            .apply_command(SimCommand::SetOwner { state, realm })
+            .map_err(|e| format!("SetOwner {state:?} failed: {e}"))?;
+    }
+    exec_ok(app, "tick 24")?;
+    if app.world.match_outcome().is_none() {
+        return Err("支配率の勝利で決着しませんでした (victory_land_ratio が無いデータです)".to_string());
+    }
+    Ok(smallest)
+}
+
+/// EJP と CJP を戦争状態にする (試作シナリオは最初から交戦中のことがあるので、その場合はそのまま)。
+fn ensure_war(app: &mut GsgApp) -> Result<(), String> {
+    match exec_ok(app, "war EJP CJP") {
+        Err(e) if e.contains("already at war") => Ok(()),
+        other => other,
+    }
+}
+
 fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
     match step {
         // 1. 国選択モーダル
@@ -260,7 +310,7 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
         // 5. Rev2 コア戦闘シーン: 宣戦・進軍・戦闘中・左中(戦闘綱引き) + 左下(戦闘県) + 赤アラート + バブル
         4 => {
             app.diplomacy_open = false;
-            exec_ok(app, "war EJP CJP")?;
+            ensure_war(app)?;
             let unit = app.world.units_at(ProvinceId(13)).next().map(|u| u.id);
             if let Some(u) = unit {
                 app.selection.set_single(u);
@@ -332,7 +382,7 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
         }
         // 8. 開発者モード (画面下中央に開発者帯 + 隣接線 + 内部 ID)
         7 => {
-            app.end_screen = crate::session::EndScreen::Dismissed;
+            app.dismiss_end_screen();
             app.ui_mode = crate::ui::UiMode::Developer;
             app.show_adjacency_overlay = true;
             app.selected = ProvinceId(23);
@@ -346,7 +396,7 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
             app.show_adjacency_overlay = false;
             let ejp = app.find_top_realm("EJP").ok_or_else(|| "EJP がありません".to_string())?;
             app.begin_match(Some(ejp));
-            exec_ok(app, "war EJP CJP")?;
+            ensure_war(app)?;
             exec_ok(app, "setvar realm.war_weariness EJP 65")?;
             for _ in 0..200 {
                 if app.world.pending_events().iter().any(|p| p.realm == ejp) {
@@ -361,6 +411,56 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
             app.selection.clear();
             app.army_panel_open = false;
             app.decisions_open = true;
+        }
+        // 11. 支配率勝利 (100% 未満): 最小のステートだけ他国に残して勝つ。
+        11 => {
+            fresh_match(app)?;
+            win_all_but_smallest_state(app)?;
+        }
+        // 12. 判定勝ち: 期限を 3 日に縮めて決着させる。
+        12 => {
+            fresh_match(app)?;
+            app.world.scenario.rules.max_days = Some(3);
+            exec_ok(app, "tick 72")?;
+            if app.world.match_outcome().is_none() {
+                return Err("場面 12_end_time_limit で期限の決着になりませんでした".to_string());
+            }
+        }
+        // 13. 滅亡: 他陣営が残るまま、プレイヤー陣営が領土と部隊をすべて失う。
+        13 => {
+            fresh_match(app)?;
+            let ejp = app.player.ok_or_else(|| "プレイヤー陣営が未設定です".to_string())?;
+            let cjp = app.find_top_realm("CJP").ok_or_else(|| "CJP がありません".to_string())?;
+            let states: Vec<_> = app.world.states.iter().filter(|s| s.owner == ejp).map(|s| s.id).collect();
+            for state in states {
+                app.world
+                    .apply_command(SimCommand::SetOwner { state, realm: cjp })
+                    .map_err(|e| format!("SetOwner {state:?} failed: {e}"))?;
+            }
+            let units: Vec<_> = app.world.units().iter().filter(|u| u.owner == ejp).map(|u| u.id).collect();
+            for unit in units {
+                app.world
+                    .apply_command(SimCommand::DisbandUnit { unit })
+                    .map_err(|e| format!("DisbandUnit {unit:?} failed: {e}"))?;
+            }
+            exec_ok(app, &format!("tick {}", app.world.clock().ticks_to_next_day()))?;
+            if !app.world.eliminated_realms().contains(&ejp) {
+                return Err("場面 13_end_player_eliminated で脱落しませんでした".to_string());
+            }
+        }
+        // 14. 支配率勝利のあとに続けて遊び、残りも取って完全制圧 (祝いの画面)。
+        14 => {
+            fresh_match(app)?;
+            let smallest = win_all_but_smallest_state(app)?;
+            app.dismiss_end_screen();
+            let ejp = app.player.ok_or_else(|| "プレイヤー陣営が未設定です".to_string())?;
+            app.world
+                .apply_command(SimCommand::SetOwner { state: smallest, realm: ejp })
+                .map_err(|e| format!("SetOwner {smallest:?} failed: {e}"))?;
+            app.check_match_end();
+            if app.end_screen != crate::session::EndScreen::Conquest {
+                return Err("場面 14_end_conquest_after_win で完全制圧の祝いが出ませんでした".to_string());
+            }
         }
         // 架空の大陸などの開発者モード (内部 ID と隣接線)。
         10 => {

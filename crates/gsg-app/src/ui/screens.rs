@@ -6,10 +6,11 @@
 use std::path::PathBuf;
 
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, StrokeKind, Vec2};
-use gsg_core::{Fixed, MatchEndReason, MatchOutcome, RealmId, World};
+use gsg_core::{Fixed, MatchOutcome, RealmId, World};
 
 use super::gfx;
 use super::icons;
+use super::outcome::{self, EndReport};
 use super::theme;
 use super::widgets::{self, ButtonStyle};
 use super::{format_fixed1, format_percent1, realm_color, UiMode, UiScale};
@@ -358,39 +359,10 @@ pub enum EndAction {
     Share,
 }
 
-pub fn reason_text(reason: MatchEndReason) -> &'static str {
-    match reason {
-        MatchEndReason::LandControl => "支配率が勝利条件に達しました",
-        MatchEndReason::Elimination => "他の陣営がすべて脱落しました",
-        MatchEndReason::TimeLimit => "期限に達しました",
-    }
-}
-
-pub fn end_headline(world: &World, outcome: &MatchOutcome, player: Option<RealmId>) -> (&'static str, Color32, Color32) {
-    match (outcome.winner, player) {
-        (None, _) => ("勝者なし", theme::HEADER_BG, theme::HEADER_FG),
-        (Some(w), Some(p)) if world.same_top_realm(w, p) => ("勝利", theme::POSITIVE, theme::HEADER_FG),
-        (Some(_), Some(_)) => ("敗北", theme::DANGER_BG, theme::DANGER_FG),
-        (Some(_), None) => ("決着", theme::HEADER_BG, theme::HEADER_FG),
-    }
-}
-
-pub fn elapsed_days(world: &World, outcome: &MatchOutcome) -> u64 {
-    let mut clock = *world.clock();
-    clock.tick = outcome.tick;
-    clock.total_days()
-}
-
-fn render_end_modal(
-    ctx: &egui::Context,
-    world: &World,
-    headline: &str,
-    fill: Color32,
-    fg: Color32,
-    subtitle: &str,
-    days: u64,
-) -> Vec<EndAction> {
+fn render_end_modal(ctx: &egui::Context, world: &World, report: &EndReport) -> Vec<EndAction> {
     let mut actions = Vec::new();
+    let (fill, fg) = report.colors();
+    let (headline, subtitle) = (report.headline, report.subtitle.as_str());
     let rows = standings(world);
     panel(
         ctx,
@@ -400,22 +372,26 @@ fn render_end_modal(
         Vec2::ZERO,
         modal_width(ctx, theme::MODAL_W),
         |ui| {
-            let rect = widgets::full_width_rect(ui, 2.0 * theme::BAR_H);
+            // 見出しと 1 行説明が 1 行に収まるときは右端に並べ、狭い画面では説明を見出しの下の段に移す。
+            let head_w = ui.painter().layout_no_wrap(headline.to_owned(), theme::display(), fg).size().x;
+            let sub_w = ui.painter().layout_no_wrap(subtitle.to_owned(), theme::small(), fg).size().x;
+            let stacked = head_w + sub_w + 3.0 * theme::SPACE_MD > ui.available_width();
+            let rect = widgets::full_width_rect(ui, if stacked { 18.0 * theme::U } else { 2.0 * theme::BAR_H });
             ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
-            widgets::paint_text_left(
-                ui.painter(),
-                rect,
-                rect.left() + theme::SPACE_MD,
-                headline,
-                &theme::display(),
-                fg,
-            );
-            widgets::paint_text_right(ui.painter(), rect, rect.right() - theme::SPACE_MD, subtitle, &theme::small(), fg);
+            if stacked {
+                let head = Rect::from_min_size(rect.min, egui::vec2(rect.width(), 12.0 * theme::U));
+                let sub = Rect::from_min_max(Pos2::new(rect.left(), head.bottom()), rect.max);
+                widgets::paint_text_left(ui.painter(), head, rect.left() + theme::SPACE_MD, headline, &theme::display(), fg);
+                widgets::paint_text_left(ui.painter(), sub, rect.left() + theme::SPACE_MD, subtitle, &theme::small(), fg);
+            } else {
+                widgets::paint_text_left(ui.painter(), rect, rect.left() + theme::SPACE_MD, headline, &theme::display(), fg);
+                widgets::paint_text_right(ui.painter(), rect, rect.right() - theme::SPACE_MD, subtitle, &theme::small(), fg);
+            }
             let info = widgets::full_width_rect(ui, theme::BAR_H);
             ui.painter().rect_filled(info, CornerRadius::ZERO, theme::SURFACE_BG);
             widgets::paint_edges(ui.painter(), info, [false, false, true, false], theme::BORDER);
-            widgets::paint_text_left(ui.painter(), info, info.left() + theme::SPACE_MD, "経過日数", &theme::small(), theme::TEXT_SECONDARY);
-            widgets::paint_text_right(ui.painter(), info, info.right() - theme::SPACE_MD, &format!("{days} 日"), &theme::mono(), theme::TEXT_PRIMARY);
+            widgets::paint_text_left(ui.painter(), info, info.left() + theme::SPACE_MD, "結果", &theme::small(), theme::TEXT_SECONDARY);
+            widgets::paint_text_right(ui.painter(), info, info.right() - theme::SPACE_MD, &report.result_label, &theme::mono(), theme::TEXT_PRIMARY);
             scrolled_standings(ui, |ui| standings_table(ui, world, &rows, None, false));
             let inner_w = ui.available_width() - 2.0 * theme::SPACE_MD;
             let (restart_w, cont_w) = (40.0 * theme::U, 32.0 * theme::U);
@@ -466,30 +442,19 @@ fn render_end_modal(
     actions
 }
 
-pub fn end_screen(ctx: &egui::Context, world: &World, outcome: &MatchOutcome, player: Option<RealmId>) -> Vec<EndAction> {
-    let (headline, fill, fg) = end_headline(world, outcome, player);
-    let winner = outcome.winner.and_then(|w| world.realm(w)).map(|r| r.name.as_str());
-    let sub = match winner {
-        Some(name) => format!("{}の勝利 — {}", name, reason_text(outcome.reason)),
-        None => reason_text(outcome.reason).to_string(),
-    };
-    render_end_modal(ctx, world, headline, fill, fg, &sub, elapsed_days(world, outcome))
+pub fn end_screen(
+    ctx: &egui::Context,
+    world: &World,
+    outcome: &MatchOutcome,
+    player: Option<RealmId>,
+    territory: &str,
+) -> Vec<EndAction> {
+    render_end_modal(ctx, world, &outcome::classify(world, Some(outcome), player, territory))
 }
 
-pub fn defeat_screen(ctx: &egui::Context, world: &World, player: Option<RealmId>) -> Vec<EndAction> {
-    let sub = match player.and_then(|p| world.realm(p)) {
-        Some(r) => format!("{} — すべての領土と部隊を失いました", r.name),
-        None => "すべての領土と部隊を失いました".to_string(),
-    };
-    render_end_modal(
-        ctx,
-        world,
-        "敗北",
-        theme::DANGER_BG,
-        theme::DANGER_FG,
-        &sub,
-        world.clock().total_days(),
-    )
+/// 決着前に操作中の陣営が脱落したときの画面 (見出しは「滅亡」)。
+pub fn defeat_screen(ctx: &egui::Context, world: &World, player: Option<RealmId>, territory: &str) -> Vec<EndAction> {
+    render_end_modal(ctx, world, &outcome::classify(world, None, player, territory))
 }
 
 // ---------------------------------------------------------------------------
@@ -971,7 +936,7 @@ fn paint_share_map(
         ui.painter(),
         cap,
         cap.left(),
-        &format!("最終勢力図 · {}（{}日）", summary.final_date, summary.elapsed_days),
+        &format!("最終勢力図 · {}（{}）", summary.final_date, summary.result_label),
         &theme::small(),
         theme::TEXT_SECONDARY,
     );
@@ -1227,6 +1192,7 @@ pub fn share_modal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gsg_core::MatchEndReason;
 
     #[test]
     fn end_headline_depends_on_who_won() {
@@ -1234,10 +1200,12 @@ mod tests {
         world.realms.push(gsg_core::Realm { id: RealmId(1), tag: "AAA".into(), name: "甲".into(), color: [1, 2, 3], parent: None });
         world.realms.push(gsg_core::Realm { id: RealmId(2), tag: "BBB".into(), name: "乙".into(), color: [4, 5, 6], parent: None });
         let out = |winner| MatchOutcome { winner, reason: MatchEndReason::TimeLimit, tick: 0 };
-        assert_eq!(end_headline(&world, &out(Some(RealmId(1))), Some(RealmId(1))).0, "勝利");
-        assert_eq!(end_headline(&world, &out(Some(RealmId(2))), Some(RealmId(1))).0, "敗北");
-        assert_eq!(end_headline(&world, &out(Some(RealmId(2))), None).0, "決着");
-        assert_eq!(end_headline(&world, &out(None), Some(RealmId(1))).0, "勝者なし");
+        let head = |o: MatchOutcome, p| outcome::classify(&world, Some(&o), p, "全土").headline;
+        assert_eq!(head(out(Some(RealmId(1))), Some(RealmId(1))), "判定勝ち");
+        // 領土も部隊も無い陣営は 判定負け ではなく 滅亡。
+        assert_eq!(head(out(Some(RealmId(2))), Some(RealmId(1))), "滅亡");
+        assert_eq!(head(out(Some(RealmId(2))), None), "判定");
+        assert_eq!(head(out(None), Some(RealmId(1))), "勝者なし");
     }
 
     // ---------------------------------------------------------------------------
@@ -1361,7 +1329,7 @@ mod tests {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         let end_text = render_texts(&ctx, |c| {
-            let _ = end_screen(c, &world, &outcome, Some(RealmId(1)));
+            let _ = end_screen(c, &world, &outcome, Some(RealmId(1)), "日本全土");
         });
         assert!(end_text.contains("結果を共有"), "{end_text}");
 

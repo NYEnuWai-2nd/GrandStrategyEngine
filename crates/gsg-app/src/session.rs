@@ -59,6 +59,11 @@ pub enum EndScreen {
     Dismissed,
     PlayerDefeated,
     PlayerDefeatedDismissed,
+    /// 決着のあとに続けて遊び、勝者が陸地の 100% を支配した (一度だけ出す「完全制圧」の祝い。
+    /// 決着の事実 (`World::match_outcome`) は変わらない)。
+    Conquest,
+    /// 完全制圧を済ませた (または決着の時点で完全制圧だった) あと。もう出さない。
+    ConquestDismissed,
 }
 
 pub const NOTICE_CAP: usize = 64;
@@ -225,9 +230,30 @@ impl GsgApp {
         self.world.eliminated_realms().contains(&self.world.top_realm(p))
     }
 
+    /// 全土 (陸地の 100%) の呼び名。
+    pub(crate) fn territory(&self) -> &'static str {
+        ui::outcome::territory_label(self.assets_dir.as_deref())
+    }
+
+    /// 終局画面を閉じて続行する。決着の時点で (または既に) 完全制圧なら、祝いも済んだことにする。
+    pub(crate) fn dismiss_end_screen(&mut self) {
+        self.end_screen = if ui::outcome::total_conqueror(&self.world).is_some() {
+            EndScreen::ConquestDismissed
+        } else {
+            EndScreen::Dismissed
+        };
+    }
+
     pub(crate) fn check_match_end(&mut self) {
         if self.world.match_outcome().is_some() {
-            if !matches!(self.end_screen, EndScreen::Shown | EndScreen::Dismissed) {
+            if matches!(self.end_screen, EndScreen::Dismissed) {
+                if let Some(side) = ui::outcome::total_conqueror(&self.world) {
+                    self.begin_conquest(side);
+                }
+            } else if !matches!(
+                self.end_screen,
+                EndScreen::Shown | EndScreen::Conquest | EndScreen::ConquestDismissed
+            ) {
                 self.end_screen = EndScreen::Shown;
                 self.tick_driver.paused = true;
             }
@@ -236,14 +262,30 @@ impl GsgApp {
             self.tick_driver.paused = true;
             if let Some(p) = self.player {
                 let name = ui::realm_display(&self.world, p, self.ui_mode);
-                self.notify(format!("{name}はすべての領土と部隊を失い、敗北しました"), true);
+                self.notify(format!("{name}はすべての領土と部隊を失い、滅亡しました"), true);
             }
+        }
+    }
+
+    /// 決着のあとに続けて、`side` が陸地の 100% を支配した。一度だけ「完全制圧」を伝える (決着の事実は変えない)。
+    /// 操作中の陣営が勝者側か観戦なら祝いの画面を、負けた側ならトーストだけにする。
+    fn begin_conquest(&mut self, side: RealmId) {
+        let name = ui::realm_display(&self.world, side, self.ui_mode);
+        let text = format!("{name}が{}を統一しました（完全制圧）", self.territory());
+        let celebrate = self.player.is_none_or(|p| self.world.same_top_realm(p, side));
+        self.console.push(LogKind::Success, text.clone());
+        self.notify(text, false);
+        if celebrate {
+            self.end_screen = EndScreen::Conquest;
+            self.tick_driver.paused = true;
+        } else {
+            self.end_screen = EndScreen::ConquestDismissed;
         }
     }
 
     pub(crate) fn modal_active(&self) -> bool {
         self.phase == Phase::NationSelect
-            || matches!(self.end_screen, EndScreen::Shown | EndScreen::PlayerDefeated)
+            || matches!(self.end_screen, EndScreen::Shown | EndScreen::PlayerDefeated | EndScreen::Conquest)
             || self.share_card.is_some()
             || self.confirm.is_some()
     }
@@ -318,7 +360,11 @@ impl GsgApp {
         self.player_units.clear();
         self.infer_player();
         self.end_screen = if self.world.match_outcome().is_some() {
-            EndScreen::Dismissed
+            if ui::outcome::total_conqueror(&self.world).is_some() {
+                EndScreen::ConquestDismissed
+            } else {
+                EndScreen::Dismissed
+            }
         } else if self.is_player_eliminated() {
             EndScreen::PlayerDefeatedDismissed
         } else {
@@ -1169,20 +1215,41 @@ impl GsgApp {
 
         if self.end_screen == EndScreen::Shown {
             if let Some(outcome) = self.world.match_outcome().copied() {
-                let actions = screens::end_screen(ctx, &self.world, &outcome, self.player);
+                let actions = screens::end_screen(ctx, &self.world, &outcome, self.player, self.territory());
                 // 確認・共有ダイアログが開いている間は、背後の終局画面の操作を受け付けない。
                 if self.confirm.is_none() && self.share_card.is_none() {
                     for a in actions {
                         match a {
                             EndAction::Restart => self.confirm = Some(Confirm::Restart),
-                            EndAction::Continue => self.end_screen = EndScreen::Dismissed,
+                            EndAction::Continue => self.dismiss_end_screen(),
                             EndAction::Share => self.open_share_card(Some(outcome)),
                         }
                     }
                 }
             }
+        } else if self.end_screen == EndScreen::Conquest {
+            // 決着のあとに全土を制圧した祝い。決着そのものは World の match_outcome のまま。
+            if let Some(side) = ui::outcome::total_conqueror(&self.world) {
+                let shown = gsg_core::MatchOutcome {
+                    winner: Some(side),
+                    reason: gsg_core::MatchEndReason::LandControl,
+                    tick: self.world.clock().tick,
+                };
+                let actions = screens::end_screen(ctx, &self.world, &shown, self.player, self.territory());
+                if self.confirm.is_none() && self.share_card.is_none() {
+                    for a in actions {
+                        match a {
+                            EndAction::Restart => self.confirm = Some(Confirm::Restart),
+                            EndAction::Continue => self.end_screen = EndScreen::ConquestDismissed,
+                            EndAction::Share => self.open_share_card(Some(shown)),
+                        }
+                    }
+                }
+            } else {
+                self.end_screen = EndScreen::ConquestDismissed;
+            }
         } else if self.end_screen == EndScreen::PlayerDefeated {
-            let actions = screens::defeat_screen(ctx, &self.world, self.player);
+            let actions = screens::defeat_screen(ctx, &self.world, self.player, self.territory());
             if self.confirm.is_none() && self.share_card.is_none() {
                 for a in actions {
                     match a {

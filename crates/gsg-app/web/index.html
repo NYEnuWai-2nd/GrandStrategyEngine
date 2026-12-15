@@ -144,7 +144,7 @@ async function renderCardBlob(cardJson, mapW, mapH, mapRgbaCopy, flagBytesCopy) 
   ctx.fillStyle = "#4a5263";
   ctx.font = `500 18px ${FONT_STACK}`;
   ctx.textBaseline = "top";
-  ctx.fillText(`最終勢力図 · ${data.final_date || ""}（経過 ${data.elapsed_days ?? 0} 日）`, mapX, mapY + mapBoxH + 12);
+  ctx.fillText(`最終勢力図 · ${data.final_date || ""}（${data.result_label || `経過 ${data.elapsed_days ?? 0} 日`}）`, mapX, mapY + mapBoxH + 12);
 
   // 右ペイン: 勢力順位表
   const listX = 708;

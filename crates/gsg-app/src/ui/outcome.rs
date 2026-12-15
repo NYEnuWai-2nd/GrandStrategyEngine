@@ -1,0 +1,516 @@
+//! 終局の分類: `World` + `MatchOutcome` + 操作中の陣営 → 見出し・色・1 行説明・結果ラベル (純粋関数)。
+//!
+//! 終局画面・結果共有カード・決着の通知が同じ分類を使う。コア (`gsg-core`) の `MatchEndReason`
+//! (支配率 / 全滅 / 期限) に加えて、**完全制圧** (勝者が陸地の 100% を支配) と **滅亡** (操作中の陣営が
+//! すべての領土と部隊を失った) を GUI 側で区別する。これは表示だけの分類で、`World` の `match_outcome`
+//! (決着の事実) は変えない。
+
+use std::path::Path;
+
+use eframe::egui::Color32;
+use gsg_core::{MatchEndReason, MatchOutcome, RealmId, World};
+
+use super::{format_percent1, theme};
+
+/// 操作中の陣営から見た結果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stance {
+    Win,
+    Loss,
+    /// 観戦 (操作する陣営がない)。
+    Spectator,
+}
+
+/// 結果の種類。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutcomeKind {
+    /// 支配率が勝利条件に達した (陸地の 100% 未満)。
+    LandControl,
+    /// 勝者が陸地の 100% を支配した。
+    TotalConquest,
+    /// 他の陣営がすべて脱落した (陸地の 100% 未満)。
+    Elimination,
+    /// 期限 (`max_days`) に達し、支配率 1 位が勝った。
+    TimeLimit,
+    /// 操作中の陣営がすべての領土と部隊を失った。
+    Eliminated,
+    /// 勝者なし。
+    NoWinner,
+}
+
+/// 見出しの配色。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Positive,
+    Danger,
+    Neutral,
+}
+
+impl Tone {
+    /// (帯の背景, 文字色)。トークン表の色だけ。
+    pub fn colors(self) -> (Color32, Color32) {
+        match self {
+            Tone::Positive => (theme::POSITIVE, theme::HEADER_FG),
+            Tone::Danger => (theme::DANGER_BG, theme::DANGER_FG),
+            Tone::Neutral => (theme::HEADER_BG, theme::HEADER_FG),
+        }
+    }
+}
+
+/// 終局画面・共有カードに出す分類結果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EndReport {
+    pub kind: OutcomeKind,
+    pub stance: Stance,
+    pub tone: Tone,
+    /// 見出し (勝利 / 敗北 / 決着 / 完全制圧 / 滅亡 / 判定勝ち / 判定負け / 判定 / 勝者なし)。
+    pub headline: &'static str,
+    /// 1 行の説明。
+    pub subtitle: String,
+    /// 経過日数の行に出す文字列 (`完全制圧（312 日）`)。
+    pub result_label: String,
+    /// 決着までの経過日数。
+    pub days: u64,
+    /// 勝者の支配率 (勝者なし・滅亡 (勝者不明) は `None`)。
+    pub winner_ratio: Option<String>,
+}
+
+impl EndReport {
+    pub fn colors(&self) -> (Color32, Color32) {
+        self.tone.colors()
+    }
+}
+
+/// 決着時点 (`outcome.tick`) までの経過日数。
+pub fn elapsed_days(world: &World, outcome: &MatchOutcome) -> u64 {
+    let mut clock = *world.clock();
+    clock.tick = outcome.tick;
+    clock.total_days()
+}
+
+/// 理由の短い説明 (通知・勝者なしの副題)。
+pub fn reason_text(reason: MatchEndReason) -> &'static str {
+    match reason {
+        MatchEndReason::LandControl => "支配率が勝利条件に達しました",
+        MatchEndReason::Elimination => "他の陣営がすべて脱落しました",
+        MatchEndReason::TimeLimit => "期限に達しました",
+    }
+}
+
+/// 全土 (陸プロヴィンスのすべて) の呼び名。日本地図のシナリオは「日本全土」、それ以外は「全土」。
+pub fn territory_label(assets_dir: Option<&Path>) -> &'static str {
+    let name = assets_dir.and_then(|p| p.file_name()).and_then(|s| s.to_str());
+    let in_examples = assets_dir.is_some_and(|p| p.to_string_lossy().contains("examples"));
+    match name {
+        Some("prototype" | "assets") if !in_examples => "日本全土",
+        _ => "全土",
+    }
+}
+
+/// `side` (の最上位陣営) が陸プロヴィンスのすべてを支配しているか (陸地が 1 つもなければ `false`)。
+pub fn holds_all_land(world: &World, side: RealmId) -> bool {
+    let total = world.land_province_count();
+    let top = world.top_realm(side);
+    total > 0
+        && world
+            .side_land_counts()
+            .get(usize::from(top.0))
+            .is_some_and(|&n| n == total)
+}
+
+/// 陸地の 100% を支配している最上位陣営 (いなければ `None`)。
+pub fn total_conqueror(world: &World) -> Option<RealmId> {
+    world
+        .realms
+        .iter()
+        .filter(|r| r.id.0 != 0 && r.parent.is_none())
+        .map(|r| r.id)
+        .find(|&r| holds_all_land(world, r))
+}
+
+/// `90.0%` → `90%` (小数が 0 のときは省く)。
+fn percent_short(ratio: gsg_core::Fixed) -> String {
+    let t = format_percent1(ratio);
+    t.strip_suffix(".0%").map_or(t.clone(), |head| format!("{head}%"))
+}
+
+fn stance_of(world: &World, winner: RealmId, player: Option<RealmId>) -> Stance {
+    match player {
+        Some(p) if world.same_top_realm(winner, p) => Stance::Win,
+        Some(_) => Stance::Loss,
+        None => Stance::Spectator,
+    }
+}
+
+fn plain_headline(stance: Stance) -> (&'static str, Tone) {
+    match stance {
+        Stance::Win => ("勝利", Tone::Positive),
+        Stance::Loss => ("敗北", Tone::Danger),
+        Stance::Spectator => ("決着", Tone::Neutral),
+    }
+}
+
+/// 終局の分類。`outcome == None` は「決着前に操作中の陣営が脱落した」画面 (`滅亡`)。
+///
+/// 勝者の支配率・陸地の 100% は **現在の** `World` から求める (終局画面は決着の日のまま止まっているので
+/// 決着時点と同じ)。`territory` は全土の呼び名 ([`territory_label`])。
+pub fn classify(world: &World, outcome: Option<&MatchOutcome>, player: Option<RealmId>, territory: &str) -> EndReport {
+    let Some(o) = outcome else {
+        let days = world.clock().total_days();
+        let subtitle = match player.and_then(|p| world.realm(world.top_realm(p))) {
+            Some(r) => format!("{} — すべての領土と部隊を失いました", r.name),
+            None => "すべての領土と部隊を失いました".to_string(),
+        };
+        return EndReport {
+            kind: OutcomeKind::Eliminated,
+            stance: Stance::Loss,
+            tone: Tone::Danger,
+            headline: "滅亡",
+            subtitle,
+            result_label: format!("滅亡（{days} 日）"),
+            days,
+            winner_ratio: None,
+        };
+    };
+    let days = elapsed_days(world, o);
+    let Some(winner) = o.winner else {
+        return EndReport {
+            kind: OutcomeKind::NoWinner,
+            stance: player.map_or(Stance::Spectator, |_| Stance::Loss),
+            tone: Tone::Neutral,
+            headline: "勝者なし",
+            subtitle: format!("{} — 勝者なし", reason_text(o.reason)),
+            result_label: format!("勝者なし（{days} 日）"),
+            days,
+            winner_ratio: None,
+        };
+    };
+    let top = world.top_realm(winner);
+    let stance = stance_of(world, winner, player);
+    let name = world.realm(top).map_or("勝者", |r| r.name.as_str());
+    let ratio = world.side_land_ratio(top);
+    let ratio_text = format_percent1(ratio);
+    let winner_ratio = Some(ratio_text.clone());
+    let total = holds_all_land(world, top);
+
+    // 操作中の陣営が脱落した (勝者が別にいる)。
+    if stance == Stance::Loss && player.is_some_and(|p| world.is_realm_eliminated(p)) {
+        let subtitle = if total {
+            format!("{name}が{territory}を統一しました")
+        } else {
+            "すべての領土と部隊を失いました".to_string()
+        };
+        return EndReport {
+            kind: OutcomeKind::Eliminated,
+            stance,
+            tone: Tone::Danger,
+            headline: "滅亡",
+            subtitle,
+            result_label: format!("滅亡（{days} 日）"),
+            days,
+            winner_ratio,
+        };
+    }
+
+    let report = |kind, tone, headline: &'static str, subtitle: String, result_label: String| EndReport {
+        kind,
+        stance,
+        tone,
+        headline,
+        subtitle,
+        result_label,
+        days,
+        winner_ratio: winner_ratio.clone(),
+    };
+
+    if total {
+        return match stance {
+            Stance::Win => report(
+                OutcomeKind::TotalConquest,
+                Tone::Positive,
+                "完全制圧",
+                format!("{territory}を統一しました"),
+                format!("完全制圧（{days} 日）"),
+            ),
+            Stance::Loss => report(
+                OutcomeKind::TotalConquest,
+                Tone::Danger,
+                "敗北",
+                format!("{name}が{territory}を統一しました"),
+                format!("完全制圧（{days} 日）"),
+            ),
+            Stance::Spectator => report(
+                OutcomeKind::TotalConquest,
+                Tone::Neutral,
+                "完全制圧",
+                format!("{name}が{territory}を統一しました"),
+                format!("完全制圧（{days} 日）"),
+            ),
+        };
+    }
+
+    match o.reason {
+        MatchEndReason::LandControl => {
+            let (headline, tone) = plain_headline(stance);
+            let what = match world.scenario().rules.victory_land_ratio {
+                Some(r) => format!("国土の {} を支配しました（{ratio_text}）", percent_short(r)),
+                None => format!("支配率が勝利条件に達しました（{ratio_text}）"),
+            };
+            let subtitle = match stance {
+                Stance::Win => what,
+                _ => format!("{name}が{}", what.replace("支配率が勝利条件に達しました", "勝利条件に達しました")),
+            };
+            report(OutcomeKind::LandControl, tone, headline, subtitle, format!("支配率{headline}（{days} 日）"))
+        }
+        MatchEndReason::Elimination => {
+            let (headline, tone) = plain_headline(stance);
+            let subtitle = match stance {
+                Stance::Win => "他の陣営がすべて脱落しました".to_string(),
+                _ => format!("{name}以外の陣営がすべて脱落しました"),
+            };
+            report(OutcomeKind::Elimination, tone, headline, subtitle, format!("最後の生き残り（{days} 日）"))
+        }
+        MatchEndReason::TimeLimit => {
+            let (headline, tone) = match stance {
+                Stance::Win => ("判定勝ち", Tone::Positive),
+                Stance::Loss => ("判定負け", Tone::Danger),
+                Stance::Spectator => ("判定", Tone::Neutral),
+            };
+            let limit = world
+                .scenario()
+                .rules
+                .max_days
+                .map_or_else(|| "期限".to_string(), |d| format!("期限（{d} 日）"));
+            let subtitle = match stance {
+                Stance::Win => format!("{limit}に達し、支配率 1 位（{ratio_text}）で勝利"),
+                _ => format!("{limit}に達し、{name}が支配率 1 位（{ratio_text}）で勝利"),
+            };
+            let top_label = if stance == Stance::Win { "支配率" } else { "首位" };
+            report(
+                OutcomeKind::TimeLimit,
+                tone,
+                headline,
+                subtitle,
+                format!("{headline}（{days} 日・{top_label} {ratio_text}）"),
+            )
+        }
+    }
+}
+
+/// 決着の通知文 (HUD のトースト・コンソール共通)。`realm` は陣営名の表示関数。
+pub fn match_end_note(
+    world: &World,
+    winner: Option<RealmId>,
+    reason: MatchEndReason,
+    realm: impl Fn(RealmId) -> String,
+) -> String {
+    match winner {
+        Some(w) if holds_all_land(world, w) => format!("全土を統一しました。{}の完全制圧で決着しました", realm(w)),
+        Some(w) => format!("{}。{}の勝利で決着しました", reason_text(reason), realm(w)),
+        None => format!("{}。勝者なしで決着しました", reason_text(reason)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gsg_core::{Fixed, Province, ProvinceId, ProvinceKind, Realm, Scenario, State, StateId};
+
+    const A: RealmId = RealmId(1);
+    const B: RealmId = RealmId(2);
+    const C: RealmId = RealmId(3);
+
+    /// 陸 4 つ (A=2, B=1, C=1) と 1 つの海。支配率は A 50%, B 25%, C 25%。
+    fn world() -> World {
+        let mut w = World::empty([1, 2, 3]);
+        for (id, tag, name) in [(1u16, "AAA", "甲"), (2, "BBB", "乙"), (3, "CCC", "丙")] {
+            w.realms.push(Realm { id: RealmId(id), tag: tag.into(), name: name.into(), color: [id as u8, 0, 0], parent: None });
+        }
+        for (i, owner) in [A, A, B, C].into_iter().enumerate() {
+            let id = i as u16 + 1;
+            w.states.push(State {
+                id: StateId(id),
+                name: format!("S{id}"),
+                owner,
+                color: [1, 1, 1],
+                provinces: vec![ProvinceId(id)],
+            });
+            w.provinces.push(Province {
+                id: ProvinceId(id),
+                name: format!("P{id}"),
+                rgb: [id as u8, 0, 0],
+                kind: ProvinceKind::Land,
+                state_id: Some(StateId(id)),
+                controller: Some(owner),
+            });
+        }
+        w.provinces.push(Province {
+            id: ProvinceId(5),
+            name: "海".into(),
+            rgb: [9, 9, 9],
+            kind: ProvinceKind::Sea,
+            state_id: None,
+            controller: None,
+        });
+        let mut s = Scenario::default();
+        s.rules.victory_land_ratio = Some(Fixed::from_milli(500));
+        s.rules.max_days = Some(900);
+        w.scenario = s;
+        w
+    }
+
+    fn out(winner: Option<RealmId>, reason: MatchEndReason, tick: u64) -> MatchOutcome {
+        MatchOutcome { winner, reason, tick }
+    }
+
+    fn conquer_all(w: &mut World, who: RealmId) {
+        for p in w.provinces.iter_mut().filter(|p| p.kind == ProvinceKind::Land) {
+            p.controller = Some(who);
+        }
+    }
+
+    #[test]
+    fn land_control_below_100_percent_reports_the_rule_and_the_actual_ratio() {
+        let w = world();
+        let o = out(Some(A), MatchEndReason::LandControl, 24 * 245);
+        let win = classify(&w, Some(&o), Some(A), "日本全土");
+        assert_eq!((win.kind, win.headline, win.tone), (OutcomeKind::LandControl, "勝利", Tone::Positive));
+        assert_eq!(win.subtitle, "国土の 50% を支配しました（50.0%）");
+        assert_eq!(win.result_label, "支配率勝利（245 日）");
+        assert_eq!(win.days, 245);
+
+        let lose = classify(&w, Some(&o), Some(B), "日本全土");
+        assert_eq!((lose.headline, lose.tone, lose.stance), ("敗北", Tone::Danger, Stance::Loss));
+        assert_eq!(lose.subtitle, "甲が国土の 50% を支配しました（50.0%）");
+        assert_eq!(lose.result_label, "支配率敗北（245 日）");
+
+        let spec = classify(&w, Some(&o), None, "日本全土");
+        assert_eq!((spec.headline, spec.tone), ("決着", Tone::Neutral));
+        assert_eq!(spec.result_label, "支配率決着（245 日）");
+    }
+
+    #[test]
+    fn rule_value_keeps_its_decimal_when_it_is_not_a_whole_percent() {
+        let mut w = world();
+        w.scenario.rules.victory_land_ratio = Some(Fixed::from_milli(375));
+        let o = out(Some(A), MatchEndReason::LandControl, 24);
+        assert!(classify(&w, Some(&o), Some(A), "").subtitle.starts_with("国土の 37.5% を"), "{:?}", classify(&w, Some(&o), Some(A), ""));
+    }
+
+    #[test]
+    fn holding_every_land_province_is_a_total_conquest_for_any_reason() {
+        let mut w = world();
+        conquer_all(&mut w, A);
+        assert!(holds_all_land(&w, A) && !holds_all_land(&w, B));
+        assert_eq!(total_conqueror(&w), Some(A));
+        for reason in [MatchEndReason::LandControl, MatchEndReason::Elimination, MatchEndReason::TimeLimit] {
+            let o = out(Some(A), reason, 24 * 312);
+            let win = classify(&w, Some(&o), Some(A), "日本全土");
+            assert_eq!((win.kind, win.headline, win.tone), (OutcomeKind::TotalConquest, "完全制圧", Tone::Positive), "{reason:?}");
+            assert_eq!(win.subtitle, "日本全土を統一しました");
+            assert_eq!(win.result_label, "完全制圧（312 日）");
+        }
+        let o = out(Some(A), MatchEndReason::LandControl, 24 * 312);
+        // 観戦 / 他の地名のシナリオ。
+        let spec = classify(&w, Some(&o), None, "全土");
+        assert_eq!((spec.headline, spec.tone), ("完全制圧", Tone::Neutral));
+        assert_eq!(spec.subtitle, "甲が全土を統一しました");
+        // 負けた側は領土を失い部隊も無ければ滅亡。部隊が残っていれば敗北のまま。
+        let dead = classify(&w, Some(&o), Some(B), "日本全土");
+        assert_eq!((dead.kind, dead.headline), (OutcomeKind::Eliminated, "滅亡"), "{dead:?}");
+        assert_eq!(dead.subtitle, "甲が日本全土を統一しました");
+        assert_eq!(dead.result_label, "滅亡（312 日）");
+    }
+
+    #[test]
+    fn elimination_is_not_total_conquest_while_neutral_land_remains() {
+        let mut w = world();
+        // B と C の領土を無所属にする (A の支配は 2/4 のまま)。ユニットも無いので B, C は脱落。
+        for p in w.provinces.iter_mut().filter(|p| p.id.0 >= 3 && p.kind == ProvinceKind::Land) {
+            p.controller = None;
+        }
+        let o = out(Some(A), MatchEndReason::Elimination, 24 * 40);
+        let win = classify(&w, Some(&o), Some(A), "日本全土");
+        assert_eq!((win.kind, win.headline), (OutcomeKind::Elimination, "勝利"));
+        assert_eq!(win.subtitle, "他の陣営がすべて脱落しました");
+        assert_eq!(win.result_label, "最後の生き残り（40 日）");
+        let spec = classify(&w, Some(&o), None, "日本全土");
+        assert_eq!((spec.headline, spec.subtitle.as_str()), ("決着", "甲以外の陣営がすべて脱落しました"));
+        // 脱落した操作陣営は 滅亡。
+        let dead = classify(&w, Some(&o), Some(C), "日本全土");
+        assert_eq!((dead.kind, dead.headline), (OutcomeKind::Eliminated, "滅亡"));
+        assert_eq!(dead.subtitle, "すべての領土と部隊を失いました");
+
+        // 全土を支配していれば Elimination でも 完全制圧。
+        conquer_all(&mut w, A);
+        assert_eq!(classify(&w, Some(&o), Some(A), "日本全土").headline, "完全制圧");
+    }
+
+    #[test]
+    fn time_limit_is_a_judged_result_with_the_top_ratio() {
+        let w = world();
+        let o = out(Some(A), MatchEndReason::TimeLimit, 24 * 900);
+        let win = classify(&w, Some(&o), Some(A), "日本全土");
+        assert_eq!((win.kind, win.headline, win.tone), (OutcomeKind::TimeLimit, "判定勝ち", Tone::Positive));
+        assert_eq!(win.subtitle, "期限（900 日）に達し、支配率 1 位（50.0%）で勝利");
+        assert_eq!(win.result_label, "判定勝ち（900 日・支配率 50.0%）");
+
+        let lose = classify(&w, Some(&o), Some(B), "日本全土");
+        assert_eq!((lose.headline, lose.tone), ("判定負け", Tone::Danger));
+        assert_eq!(lose.subtitle, "期限（900 日）に達し、甲が支配率 1 位（50.0%）で勝利");
+        assert_eq!(lose.result_label, "判定負け（900 日・首位 50.0%）");
+
+        let spec = classify(&w, Some(&o), None, "日本全土");
+        assert_eq!((spec.headline, spec.tone), ("判定", Tone::Neutral));
+        assert_eq!(spec.result_label, "判定（900 日・首位 50.0%）");
+
+        let mut w = w;
+        w.scenario.rules.max_days = None;
+        assert!(classify(&w, Some(&o), Some(A), "").subtitle.starts_with("期限に達し、"));
+    }
+
+    #[test]
+    fn eliminated_player_without_a_decision_reads_as_destroyed() {
+        let mut w = world();
+        for p in w.provinces.iter_mut().filter(|p| p.id.0 == 4) {
+            p.controller = None;
+        }
+        let r = classify(&w, None, Some(C), "日本全土");
+        assert_eq!((r.kind, r.headline, r.tone, r.stance), (OutcomeKind::Eliminated, "滅亡", Tone::Danger, Stance::Loss));
+        assert_eq!(r.subtitle, "丙 — すべての領土と部隊を失いました");
+        assert_eq!(r.result_label, "滅亡（0 日）");
+        let r = classify(&w, None, None, "日本全土");
+        assert_eq!(r.subtitle, "すべての領土と部隊を失いました");
+    }
+
+    #[test]
+    fn no_winner_keeps_the_reason_and_a_neutral_tone() {
+        let w = world();
+        let r = classify(&w, Some(&out(None, MatchEndReason::TimeLimit, 24 * 900)), Some(A), "日本全土");
+        assert_eq!((r.kind, r.headline, r.tone), (OutcomeKind::NoWinner, "勝者なし", Tone::Neutral));
+        assert_eq!(r.result_label, "勝者なし（900 日）");
+    }
+
+    #[test]
+    fn territory_label_names_japan_only_for_the_japan_scenarios() {
+        assert_eq!(territory_label(Some(Path::new("assets/prototype"))), "日本全土");
+        assert_eq!(territory_label(Some(Path::new("assets"))), "日本全土");
+        assert_eq!(territory_label(Some(Path::new("assets/examples/fictional_continent"))), "全土");
+        assert_eq!(territory_label(Some(Path::new("assets/examples/prototype"))), "全土");
+        assert_eq!(territory_label(Some(Path::new("mods/other"))), "全土");
+        assert_eq!(territory_label(None), "全土");
+    }
+
+    #[test]
+    fn match_end_note_names_total_conquest() {
+        let mut w = world();
+        let name = |r: RealmId| w_name(r);
+        fn w_name(r: RealmId) -> String {
+            format!("R{}", r.0)
+        }
+        assert_eq!(match_end_note(&w, Some(A), MatchEndReason::TimeLimit, name), "期限に達しました。R1の勝利で決着しました");
+        conquer_all(&mut w, A);
+        assert_eq!(match_end_note(&w, Some(A), MatchEndReason::LandControl, name), "全土を統一しました。R1の完全制圧で決着しました");
+        assert!(match_end_note(&w, None, MatchEndReason::Elimination, name).ends_with("勝者なしで決着しました"));
+    }
+}

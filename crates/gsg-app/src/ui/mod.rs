@@ -6,6 +6,7 @@ pub mod gfx;
 pub mod hud;
 pub mod loc;
 pub mod icons;
+pub mod outcome;
 pub mod screens;
 pub mod selection;
 pub mod theme;
