@@ -43,6 +43,7 @@ ALL_ICONS = [
     "policy",
     "shield",
     "star",
+    "star_hollow",
     "supply",
     "swords",
 ]
@@ -300,6 +301,31 @@ def draw_star() -> Image.Image:
     return img
 
 
+def draw_star_hollow() -> Image.Image:
+    """Outline of the capital star (temporary-capital marker): the `star` shape with a concentric star knocked out.
+
+    The inner star is the outer one scaled by 0.58 about its centre, so every edge keeps a uniform ~5.7 px stroke
+    (style: 4-6 px lines, 4 px minimum gap).
+    """
+    img, draw = _new_canvas()
+    cx, cy = 32.0, 35.0
+    r_out = 31.0
+    r_in = r_out * 0.5
+    inner_scale = 0.58
+
+    def star(scale: float) -> list[tuple[float, float]]:
+        pts = []
+        for i in range(10):
+            ang = -math.pi / 2.0 + i * math.pi / 5.0
+            r = (r_out if i % 2 == 0 else r_in) * scale
+            pts.append((cx + r * math.cos(ang), cy + r * math.sin(ang)))
+        return pts
+
+    draw.polygon(_pts(star(1.0)), fill=255)
+    draw.polygon(_pts(star(inner_scale)), fill=0)
+    return img
+
+
 def draw_city() -> Image.Image:
     """Three flat-roofed towers of different heights with 4px window slots (metropolis marker)."""
     img, draw = _new_canvas()
@@ -319,6 +345,7 @@ GENERATORS: dict[str, Callable[[], Image.Image]] = {
     "iron": draw_iron,
     "policy": draw_policy,
     "star": draw_star,
+    "star_hollow": draw_star_hollow,
     "supply": draw_supply,
 }
 

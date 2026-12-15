@@ -681,6 +681,25 @@ impl GsgApp {
         self.push_notice(text, mine && added == harmful, !notable && self.player.is_some());
     }
 
+    /// M5a Step 4: 遷都・本来の首都の奪還の 1 行通知。対象の選び方は修正値の通知と同じ (自陣営と自陣営の交戦相手の
+    /// 分はトースト、ほかの陣営の分は履歴だけ。観戦中はすべてトースト)。赤にするのは自陣営が遷都するとき
+    /// (= 本来の首都を失っている) だけで、奪還や相手の遷都は赤くしない。
+    fn report_capital_event(&mut self, e: &WorldEvent) {
+        let WorldEvent::TemporaryCapitalChanged { realm, to, .. } = *e else {
+            return;
+        };
+        if let Some(text) = event_note(&self.world, e, UiMode::Developer) {
+            self.console.push(LogKind::Info, text);
+        }
+        let Some(text) = event_note(&self.world, e, self.ui_mode) else {
+            return;
+        };
+        let mine = self.is_player_side(realm);
+        let notable = mine
+            || self.player.is_some_and(|p| self.world.at_war(self.world.top_realm(p), self.world.top_realm(realm)));
+        self.push_notice(text, mine && to.is_some(), !notable && self.player.is_some());
+    }
+
     pub(crate) fn report_tick_events(&mut self, events: &[WorldEvent]) {
         for e in events {
             if let WorldEvent::ProvinceControllerChanged {
@@ -711,6 +730,10 @@ impl GsgApp {
             }
             if matches!(e, WorldEvent::ModifierAdded { .. } | WorldEvent::ModifierRemoved { .. }) {
                 self.report_modifier_event(e);
+                continue;
+            }
+            if matches!(e, WorldEvent::TemporaryCapitalChanged { .. }) {
+                self.report_capital_event(e);
                 continue;
             }
             let (kind, error, is_unit) = match *e {

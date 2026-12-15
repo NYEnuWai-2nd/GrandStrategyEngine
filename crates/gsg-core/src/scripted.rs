@@ -1472,6 +1472,11 @@ impl World {
         if realm.0 == 0 || self.match_outcome.is_some() {
             return;
         }
+        // 脱落した陣営には `on_realm_eliminated` 以外を走らせない (最後の州を失った同じ日の
+        // 支配変更フックが、もう復活しない陣営に修正値を残さないように)。
+        if action != OnAction::RealmEliminated && self.eliminated_realms.contains(&realm) {
+            return;
+        }
         let data = Arc::clone(&self.scripted);
         let effects = &data.on_actions[action as usize];
         if effects.is_empty() {

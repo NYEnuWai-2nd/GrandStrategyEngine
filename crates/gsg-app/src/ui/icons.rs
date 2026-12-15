@@ -1,4 +1,4 @@
-//! 組み込みピクトグラム (18 種の 64×64 `.a8` アルファマスク) の読み込みと描画。
+//! 組み込みピクトグラム (19 種の 64×64 `.a8` アルファマスク) の読み込みと描画。
 //!
 //! 外部画像デコーダを増やさず `include_bytes!` で 4,096 bytes の生アルファマスクを埋め込み、
 //! 初回使用時に白 RGB + α テクスチャとして 1 回だけ `egui::Context` にアップロードする。
@@ -11,7 +11,7 @@ pub const ICON_DIM: usize = 64;
 /// 1 ファイルあたりの生バイト数 (`64 × 64`)。
 pub const ICON_BYTES: usize = ICON_DIM * ICON_DIM;
 
-/// UI で使う 18 種類のピクトグラム。
+/// UI で使う 19 種類のピクトグラム。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
     Supply,
@@ -34,10 +34,12 @@ pub enum Icon {
     Star,
     /// 地図の大都市マーカー (州タグ `metropolis`)。
     City,
+    /// 地図の臨時首都マーカー (中抜きの星)。州タグではなく動的な状態 (`World::temporary_capital_of`) から出る。
+    StarHollow,
 }
 
 impl Icon {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Supply,
         Self::Flag,
         Self::Crown,
@@ -56,6 +58,7 @@ impl Icon {
         Self::Iron,
         Self::Star,
         Self::City,
+        Self::StarHollow,
     ];
 
     const fn index(self) -> usize {
@@ -78,6 +81,7 @@ impl Icon {
             Self::Iron => 15,
             Self::Star => 16,
             Self::City => 17,
+            Self::StarHollow => 18,
         }
     }
 
@@ -101,6 +105,7 @@ impl Icon {
             Self::Iron => "iron",
             Self::Star => "star",
             Self::City => "city",
+            Self::StarHollow => "star_hollow",
         }
     }
 
@@ -124,18 +129,19 @@ impl Icon {
             Self::Iron => include_bytes!("../../assets/icons/iron.a8"),
             Self::Star => include_bytes!("../../assets/icons/star.a8"),
             Self::City => include_bytes!("../../assets/icons/city.a8"),
+            Self::StarHollow => include_bytes!("../../assets/icons/star_hollow.a8"),
         }
     }
 }
 
-/// 18 種のピクトグラムの GPU テクスチャハンドル一式 (`Arc` 共有のため軽量 `Clone`)。
+/// 19 種のピクトグラムの GPU テクスチャハンドル一式 (`Arc` 共有のため軽量 `Clone`)。
 #[derive(Clone)]
 pub struct PictogramAtlas {
-    textures: [TextureHandle; 18],
+    textures: [TextureHandle; 19],
 }
 
 impl PictogramAtlas {
-    /// 全 18 枚の 64×64 `.a8` マスクを白 RGB + α テクスチャとしてアップロードする。
+    /// 全 19 枚の 64×64 `.a8` マスクを白 RGB + α テクスチャとしてアップロードする。
     pub fn load(ctx: &egui::Context) -> Self {
         let textures = Icon::ALL.map(|icon| {
             let pixels: Vec<Color32> = icon
@@ -194,6 +200,17 @@ mod tests {
                 icon.name()
             );
         }
+    }
+
+    #[test]
+    fn hollow_star_is_the_outline_of_the_star() {
+        let (solid, hollow) = (Icon::Star.alpha_mask(), Icon::StarHollow.alpha_mask());
+        let at = |m: &[u8; ICON_BYTES], x: usize, y: usize| m[y * ICON_DIM + x];
+        // 星の中心 (32, 35) は ★ では塗られ、☆ では抜ける。縁の腕の途中 (上の頂点の近く) はどちらも塗られる。
+        assert!(at(solid, 32, 35) > 200 && at(hollow, 32, 35) < 30);
+        assert!(at(solid, 32, 12) > 200 && at(hollow, 32, 9) > 200);
+        let fill = |m: &[u8; ICON_BYTES]| m.iter().filter(|&&a| a >= 128).count();
+        assert!(fill(hollow) < fill(solid) && fill(hollow) * 10 > fill(solid) * 3, "線画としての塗り率");
     }
 
     #[test]

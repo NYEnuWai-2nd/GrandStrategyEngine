@@ -18,7 +18,7 @@ use gsg_core::{
 use super::breakdown::{BreakdownState, BreakdownTarget};
 use super::gfx;
 use super::icons::{self, Icon as Picto, PictogramAtlas};
-use super::landmarks;
+use super::landmarks::{self, LandmarkEntry};
 use super::theme::{
     self, EDGE_CANAL as CANAL_COLOR, EDGE_LAND as LAND_COLOR, EDGE_STRAIT as STRAIT_COLOR, HALO, MARKER_OUTLINE,
     PATH_GOAL as GOAL_COLOR, PATH_LINE as PATH_COLOR, PATH_START as START_COLOR,
@@ -1865,7 +1865,7 @@ fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, provin
     } else {
         // 県パネルの最大高 (要所の行が付くときはその 1 行ぶん)。
         let reserve = if province_below {
-            PROVINCE_RESERVE_H + theme::SPACE_XS + if landmarks::notable_tags(world, c.selected).is_empty() { 0.0 } else { theme::INFO_ROW_H }
+            PROVINCE_RESERVE_H + theme::SPACE_XS + landmarks::panel_extra_rows(world, c.selected) as f32 * theme::INFO_ROW_H
         } else {
             0.0
         };
@@ -2313,13 +2313,20 @@ pub fn terrain_text(world: &World, prov: ProvinceId, kind: ProvinceKind) -> Stri
     }
 }
 
-/// 県パネルの要所の行 (`要所 [★] 首都・大都市`)。`tappable` なら枠付きでタップできる (内訳カードを開く)。タップされたら `true`。
-fn landmark_row(ui: &mut egui::Ui, atlas: &PictogramAtlas, tags: &[String], tappable: bool, active: bool) -> bool {
+/// 県パネルの要所の行 (`要所 [★] 首都・大都市`、臨時首都なら `[☆] 臨時首都`)。`tappable` なら枠付きでタップできる
+/// (内訳カードを開く)。タップされたら `true`。
+fn landmark_row(ui: &mut egui::Ui, atlas: &PictogramAtlas, entries: &[LandmarkEntry], tappable: bool, active: bool) -> bool {
     let rect = widgets::snap_rect(widgets::full_width_rect(ui, theme::INFO_ROW_H));
-    let names = tags.iter().map(|t| landmarks::tag_label(t)).collect::<Vec<_>>().join("・");
+    let names = entries.iter().map(|e| e.label.as_str()).collect::<Vec<_>>().join("・");
     let mut tip = HoiTooltip::new("要所")
         .summary(names.clone(), theme::TEXT_PRIMARY)
         .line("この場所が持つ特別な役割です。支配している陣営の数値に修正値が加わります");
+    if entries.iter().any(|e| e.icon == Some(landmarks::TEMPORARY_CAPITAL_ICON)) {
+        tip = tip.line(super::loc::t(
+            "temporary_capital.rule",
+            "首都を失うと、残った県で最も重要な県（勝利点が最大）が臨時首都になります。本来の首都を取り返すと戻ります",
+        ));
+    }
     let kind = if tappable {
         tip = tip.hint("タップで効果の内訳を開く");
         TouchKind::Action
@@ -2339,12 +2346,10 @@ fn landmark_row(ui: &mut egui::Ui, atlas: &PictogramAtlas, tags: &[String], tapp
     };
     let mut x = rect.left() + theme::SPACE_SM;
     x += widgets::paint_text_left(painter, rect, x, "要所", &theme::body(), label_fg) + theme::SPACE_XS;
-    for tag in tags {
-        if let Some(icon) = landmarks::tag_icon(tag) {
-            let ic = Rect::from_center_size(Pos2::new(x + widgets::GLYPH_PX * 0.5, rect.center().y), Vec2::splat(widgets::GLYPH_PX));
-            icons::paint_icon(painter, atlas, icon, ic, fg);
-            x += widgets::GLYPH_PX + theme::SPACE_XS;
-        }
+    for icon in entries.iter().filter_map(|e| e.icon) {
+        let ic = Rect::from_center_size(Pos2::new(x + widgets::GLYPH_PX * 0.5, rect.center().y), Vec2::splat(widgets::GLYPH_PX));
+        icons::paint_icon(painter, atlas, icon, ic, fg);
+        x += widgets::GLYPH_PX + theme::SPACE_XS;
     }
     let g = widgets::layout_truncated(painter, &names, &theme::body(), fg, (rect.right() - theme::SPACE_SM - x - theme::SPACE_XS).max(20.0));
     let pos = Pos2::new(rect.right() - theme::SPACE_SM - g.size().x, rect.center().y - g.size().y * 0.5);
@@ -2420,7 +2425,9 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                 let holder = p.controller.unwrap_or(owner);
                 let p_act = province_action(world, c.player, p.id);
                 // M5a: 要所 (首都・大都市などの州タグ)。圧縮レイアウトでは行が増えるぶん地形の写真を省く。
-                let tags = if p.kind == ProvinceKind::Land { landmarks::notable_tags(world, p.id) } else { Vec::new() };
+                let tags = if p.kind == ProvinceKind::Land { landmarks::panel_landmarks(world, p.id) } else { Vec::new() };
+                // M5a Step 4: 勝利点のあるシナリオでは、陸地の県に勝利点の行 (0 でも出す。選ぶたびに高さが変わらないように)。
+                let show_vp = p.kind == ProvinceKind::Land && landmarks::has_victory_points(world);
 
                 // 1. 所有国行 (32): 国旗 + 国名 (占領時は（占領）)、交戦中のみ右端に赤バッジ
                 if !p.kind.is_water() && (p.kind == ProvinceKind::Land || holder.0 != 0) {
@@ -2493,6 +2500,17 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                     }
                 }
 
+                // 1c. 勝利点 (M5a Step 4): 臨時首都を選ぶときの重要度。タップ先は無く、値はそのまま見える。
+                if show_vp {
+                    let vp = world.province_victory_points(p.id);
+                    let pl = &world.scenario().labels.province;
+                    let tip = HoiTooltip::new(landmarks::victory_points_label())
+                        .summary(vp.to_string(), theme::TEXT_PRIMARY)
+                        .line(format!("この{pl}の重要度です。首都を失った陣営は、残った{pl}で勝利点が最大のものが臨時首都になります"))
+                        .line("同じ点なら番号の小さい方です");
+                    info_row(ui, "prov_vp", &landmarks::victory_points_label(), &vp.to_string(), theme::TEXT_PRIMARY, TouchKind::Reference, false, false, tip);
+                }
+
                 // 2. 県情報 3 行 (日収・地形・駐留)
                 if p.kind == ProvinceKind::Land && holder.0 != 0 {
                     if let Some(income) = province_income_text(world, p.id) {
@@ -2518,7 +2536,7 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                         }
                     }
                 }
-                if let Some(t) = world.province_terrain(p.id).filter(|_| !(c.compact && !tags.is_empty())) {
+                if let Some(t) = world.province_terrain(p.id).filter(|_| !(c.compact && (!tags.is_empty() || show_vp))) {
                     if let Some(tex) = gfx.terrain(&t.id) {
                         let h = if c.compact { 68.0 } else { 88.0 };
                         let row = widgets::full_width_rect(ui, h + 4.0);

@@ -4,6 +4,10 @@
 //! (首都 ★・大都市の街並み)。どの州が首都かはデータが決め、Rust には州 ID を書かない。表にないタグは
 //! マーカーなし (将来は表に 1 行足してピクトグラムを `tools/gen_pictograms.py` で作る)。
 //!
+//! M5a Step 4: 本来の首都 (`rules.capital_tag` の州タグ) は ★、本来の首都を失った陣営の**臨時首都**
+//! (`World::temporary_capital_of`。動的な状態でタグではない) は中抜きの ☆。本来の首都は占領されても ★ のまま
+//! (赤枠)、☆ は臨時首都がある間だけ出る。どの県かはデータと状態が決め、Rust には州 ID を書かない。
+//!
 //! 見た目はユニットカウンターと同じ規則: 白地 + 黒枠 `1.5 px` + `2×2` のシャープ影、単色ピクトグラムを
 //! `TEXT_PRIMARY` で、下端 `4 px` に実効支配している陣営の色の帯。占領されているとき (支配者が所有国と違う)
 //! は枠とピクトグラムを `DANGER` にする。1 辺は `20 px` を基準に拡大率 (`0.85..=1.35`) で `4 px` 刻み
@@ -13,7 +17,7 @@
 use std::collections::BTreeSet;
 
 use eframe::egui::{self, Color32, CornerRadius, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2};
-use gsg_core::{ProvinceId, RealmId, World};
+use gsg_core::{ProvinceId, ProvinceKind, RealmId, World};
 
 use super::breakdown::BreakdownTarget;
 use super::hud::OverlayView;
@@ -23,6 +27,9 @@ use super::{loc, realm_color, units, widgets};
 
 /// タグ名 → マーカーのピクトグラム (並びが描く順・優先順)。表にないタグはマーカーなし。
 pub const TAG_ICONS: [(&str, Icon); 2] = [("capital", Icon::Star), ("metropolis", Icon::City)];
+
+/// 臨時首都のマーカー (本来の首都の ★ に対する中抜きの星)。
+pub const TEMPORARY_CAPITAL_ICON: Icon = Icon::StarHollow;
 
 /// マーカー 1 つの基準の 1 辺 (論理 pt)。
 const BASE_SIDE: f32 = 18.0;
@@ -48,28 +55,93 @@ pub fn tag_label(tag: &str) -> String {
     loc::t(&format!("province_tag.{tag}"), default)
 }
 
-/// 県のタグのうちマーカーを持つもの (表の順)。
-pub fn province_landmarks(world: &World, province: ProvinceId) -> Vec<(&'static str, Icon)> {
-    let tags: Vec<&str> = world.province_tags(province).collect();
-    TAG_ICONS.iter().filter(|(t, _)| tags.contains(t)).copied().collect()
+/// 「臨時首都」の呼び名 (文言の表 `landmark.temporary_capital`)。
+pub fn temporary_capital_label() -> String {
+    loc::t("landmark.temporary_capital", "臨時首都")
 }
 
-/// 県パネルの「要所」の行に出すタグ: マーカーのあるタグと、修正値に結びついているタグ (`province_tags`)。
-pub fn notable_tags(world: &World, province: ProvinceId) -> Vec<String> {
-    world
+/// 「本来の首都」の呼び名 (文言の表 `landmark.original_capital`)。
+pub fn original_capital_label() -> String {
+    loc::t("landmark.original_capital", "本来の首都")
+}
+
+/// 「勝利点」の呼び名 (文言の表 `label.victory_points`)。
+pub fn victory_points_label() -> String {
+    loc::t("label.victory_points", "勝利点")
+}
+
+/// シナリオに勝利点のある県が 1 つでもあるか (県パネルの勝利点の行を出すかどうか)。
+pub fn has_victory_points(world: &World) -> bool {
+    world.provinces.iter().any(|p| p.id.0 != 0 && world.province_victory_points(p.id) > 0)
+}
+
+/// タグのマーカー: 表のタグか、シナリオが本来の首都のタグと決めたタグ (★)。
+pub fn landmark_icon(world: &World, tag: &str) -> Option<Icon> {
+    tag_icon(tag).or_else(|| (world.capital_tag() == Some(tag)).then_some(Icon::Star))
+}
+
+/// 県のタグから出るマーカー (表の順: ★ → 街並み)。臨時首都の ☆ は含まない ([`marker_icons`])。
+pub fn province_landmarks(world: &World, province: ProvinceId) -> Vec<Icon> {
+    let rank = |icon: &Icon| TAG_ICONS.iter().position(|(_, i)| i == icon).unwrap_or(usize::MAX);
+    let mut icons: Vec<Icon> = world.province_tags(province).filter_map(|t| landmark_icon(world, t)).collect();
+    icons.sort_by_key(rank);
+    icons.dedup();
+    icons
+}
+
+/// 地図に描く県のマーカー全部: タグのもの + 臨時首都なら ☆ (最後)。
+pub fn marker_icons(world: &World, province: ProvinceId) -> Vec<Icon> {
+    let mut icons = province_landmarks(world, province);
+    if world.temporary_capital_of(province).is_some() {
+        icons.push(TEMPORARY_CAPITAL_ICON);
+    }
+    icons
+}
+
+/// 県パネルの「要所」の行の 1 項目。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LandmarkEntry {
+    pub label: String,
+    pub icon: Option<Icon>,
+}
+
+/// 県パネルの「要所」の行に出す項目: マーカーのあるタグ・修正値に結びついているタグ (`province_tags`)・臨時首都。
+/// 本来の首都は、その陣営が臨時首都を持っている間 (= 首都を失っている間) だけ「本来の首都」と呼び分ける。
+pub fn panel_landmarks(world: &World, province: ProvinceId) -> Vec<LandmarkEntry> {
+    let mut out: Vec<LandmarkEntry> = world
         .province_tags(province)
-        .filter(|t| tag_icon(t).is_some() || world.modifiers().province_tags.contains_key(*t))
-        .map(str::to_string)
-        .collect()
+        .filter(|t| landmark_icon(world, t).is_some() || world.modifiers().province_tags.contains_key(*t))
+        .map(|tag| {
+            let original = world.capital_tag() == Some(tag)
+                && world.original_capital_of(province).is_some_and(|r| world.temporary_capital(r).is_some());
+            LandmarkEntry {
+                label: if original { original_capital_label() } else { tag_label(tag) },
+                icon: landmark_icon(world, tag),
+            }
+        })
+        .collect();
+    if world.temporary_capital_of(province).is_some() {
+        out.push(LandmarkEntry { label: temporary_capital_label(), icon: Some(TEMPORARY_CAPITAL_ICON) });
+    }
+    out
+}
+
+/// 県パネルに足される行数 (要所の行 + 勝利点の行)。パネルの高さの見積もり用。
+pub fn panel_extra_rows(world: &World, province: ProvinceId) -> usize {
+    let land = world.province(province).is_some_and(|p| p.kind == ProvinceKind::Land);
+    usize::from(land && !panel_landmarks(world, province).is_empty()) + usize::from(land && has_victory_points(world))
 }
 
 /// 要所の行をタップしたときに開く内訳の対象: 県のタグに結びついた修正値の最初の効果の数値を、支配者 `holder` について。
 pub fn landmark_target(world: &World, province: ProvinceId, holder: RealmId) -> Option<BreakdownTarget> {
     let mods = world.modifiers();
+    // 臨時首都の県は、予約名 `@temporary_capital` に結びついた修正値も内訳の入口にする。
+    let temporary: &[u16] = if world.temporary_capital_of(province).is_some() { &mods.temporary_capital } else { &[] };
     world
         .province_tags(province)
         .filter_map(|tag| mods.province_tags.get(tag))
         .flatten()
+        .chain(temporary)
         .filter_map(|&m| mods.get(m))
         .flat_map(|m| m.effects.iter())
         .map(|e| BreakdownTarget::new(holder, e.target.kind, e.target.resource))
@@ -112,8 +184,8 @@ pub fn marker_rects(m: &LandmarkMarker) -> Vec<Rect> {
 
 /// 画面内に見える要所のマーカーを作る (表にあるタグを持つ県だけ)。
 pub fn build_landmark_markers(view: &OverlayView<'_>, world: &World) -> Vec<LandmarkMarker> {
-    // 表にあるタグがシナリオに 1 つも無ければ、県を調べるまでもない。
-    if !world.tag_names().iter().any(|t| tag_icon(t).is_some()) {
+    // 表にあるタグも臨時首都もシナリオに無ければ、県を調べるまでもない。
+    if world.temporary_capitals().is_empty() && !world.tag_names().iter().any(|t| landmark_icon(world, t).is_some()) {
         return Vec::new();
     }
     let radius = units::marker_radius(view);
@@ -123,7 +195,7 @@ pub fn build_landmark_markers(view: &OverlayView<'_>, world: &World) -> Vec<Land
     let anchors = super::anchors::display_anchors(world);
     let mut out = Vec::new();
     for p in world.provinces.iter().filter(|p| p.id.0 != 0) {
-        let found = province_landmarks(world, p.id);
+        let found = marker_icons(world, p.id);
         if found.is_empty() {
             continue;
         }
@@ -147,7 +219,7 @@ pub fn build_landmark_markers(view: &OverlayView<'_>, world: &World) -> Vec<Land
                 province: p.id,
                 center,
                 side,
-                icons: found.iter().map(|&(_, icon)| icon).collect(),
+                icons: found.clone(),
                 controller: p.controller.unwrap_or(RealmId(0)),
                 occupied: super::is_occupied(world, p),
             });
@@ -247,6 +319,16 @@ mod tests {
         assert_eq!(tag_label("capital"), "首都");
         assert_eq!(tag_label("metropolis"), "大都市");
         assert_eq!(tag_label("port"), "port");
+    }
+
+    #[test]
+    fn capital_labels_have_plain_defaults_and_the_hollow_star_is_not_a_tag_icon() {
+        assert_eq!(temporary_capital_label(), "臨時首都");
+        assert_eq!(original_capital_label(), "本来の首都");
+        assert_eq!(victory_points_label(), "勝利点");
+        // ☆ は州タグではなく状態から出る (表にはない)。★ の表の項目とも別の絵。
+        assert!(TAG_ICONS.iter().all(|&(_, icon)| icon != TEMPORARY_CAPITAL_ICON));
+        assert_ne!(TEMPORARY_CAPITAL_ICON, Icon::Star);
     }
 
     #[test]

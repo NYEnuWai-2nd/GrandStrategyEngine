@@ -1075,9 +1075,9 @@ fn plan_units(
 ) {
     let (day, world, side) = (ctx.day, ctx.world, ctx.realm);
     // 再判断するユニットと、それ以外の自陣営のユニットが押さえている (向かっている) 兵力。
-    let resting = world.reinforce_rate(side) > Fixed::ZERO;
+    // 休むかどうかは部隊の持ち主 (属国を含む) の補充速度で決める (実際の回復と同じ基準)。
     let rest_below = |u: &Unit| {
-        if resting {
+        if world.reinforce_rate(u.owner) > Fixed::ZERO {
             world.catalog.unit_type(u.unit_type).max_strength.div_int(2)
         } else {
             Fixed::ZERO

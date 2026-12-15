@@ -350,6 +350,21 @@ fn event_note(world: &World, e: &gsg_core::WorldEvent, mode: UiMode) -> Option<S
         WorldEvent::ModifierRemoved { realm: r, ref modifier, expired } => {
             modifier_note(world, if expired { "expired" } else { "removed" }, &realm(r), modifier, None, mode)
         }
+        // M5a Step 4: 遷都 (本来の首都を失った陣営の臨時首都ができた・移った) と、本来の首都の奪還 (臨時首都が消えた)。
+        WorldEvent::TemporaryCapitalChanged { realm: r, to, .. } => {
+            let name = realm(r);
+            match to {
+                Some(p) => ui::loc::tf(
+                    "temporary_capital.moved",
+                    "{realm}が{province}へ遷都しました（臨時首都）",
+                    &[("realm", &name), ("province", &place(p))],
+                ),
+                None if temporary_capital_recaptured(world, r) => {
+                    ui::loc::tf("temporary_capital.restored", "{realm}が本来の首都を奪還しました", &[("realm", &name)])
+                }
+                None => ui::loc::tf("temporary_capital.lost", "{realm}は臨時首都を失いました", &[("realm", &name)]),
+            }
+        }
         // AI の不具合の目印 (コアの英日併記のエラー文を含む) なので開発者モードだけ。
         WorldEvent::AiCommandFailed { realm: r, ref reason } => match mode {
             UiMode::Developer => format!("{}の AI のコマンドが拒否されました: {reason}", realm(r)),
@@ -357,6 +372,11 @@ fn event_note(world: &World, e: &gsg_core::WorldEvent, mode: UiMode) -> Option<S
         },
         _ => return None,
     })
+}
+
+/// 臨時首都が消えた理由が本来の首都の奪還か (そうでなければ全土を失った)。
+fn temporary_capital_recaptured(world: &World, realm: RealmId) -> bool {
+    world.original_capital(realm).and_then(|c| world.province(c)).is_some_and(|p| p.controller == Some(realm))
 }
 
 /// 修正値の付与・解除の 1 行通知。`kind` は `added` / `added_forever` / `removed` / `expired`。

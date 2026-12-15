@@ -230,7 +230,7 @@ fn contribution_row(world: &World, kind: ModifierKind, c: &ModifierContribution,
         }
         // M5a Step 4: 臨時首都の修正値 (表示の作り込みは GUI 側の作業)。
         ModifierSource::TemporaryCapital { province } => {
-            Some(format!("{}（臨時首都）", province_display(world, *province, mode)))
+            Some(format!("{}（{}）", province_display(world, *province, mode), super::landmarks::temporary_capital_label()))
         }
         ModifierSource::Active { origin } => {
             let left = match c.remaining_days {

@@ -29,7 +29,7 @@ const fn shot(name: &'static str, setup: Option<usize>, size: (f32, f32)) -> Sho
 }
 
 /// UI Rev3 のレビュー用の場面。主要画面は 1920×1200、メインのプレイ画面は 1280×720 / 844×390 の変種も撮る。
-const SHOTS: [Shot; 29] = [
+const SHOTS: [Shot; 31] = [
     shot("01_nation_select", Some(0), DESKTOP),
     shot("02_play_player_mode", Some(1), DESKTOP),
     shot("02_play_player_mode_1280x720", None, LAPTOP),
@@ -62,6 +62,9 @@ const SHOTS: [Shot; 29] = [
     shot("16_breakdown_income_844x390", Some(16), PHONE),
     shot("17_breakdown_attack_after_fall", Some(17), DESKTOP),
     shot("17_breakdown_attack_after_fall_844x390", Some(17), PHONE),
+    // M5a Step 4: 首都陥落 → 臨時首都 (☆) への遷都のトースト。県パネルは臨時首都 (要所の行と勝利点)。
+    shot("18_temporary_capital", Some(18), DESKTOP),
+    shot("18_temporary_capital_844x390", Some(18), PHONE),
 ];
 
 /// 日本の試作シナリオ以外 (EJP・CJP が無い。例: 架空の大陸) で撮る場面。
@@ -223,13 +226,13 @@ impl Capture {
 /// その場面を撮らないか (前の場面を飛ばしたときの大きさ違いも飛ばす)。
 fn skip_shot(shot: &Shot, app: &GsgApp) -> bool {
     let needs_events = shot.name.starts_with("10_");
-    let needs_landmarks = ["15_", "16_", "17_"].iter().any(|p| shot.name.starts_with(p));
+    let needs_landmarks = ["15_", "16_", "17_", "18_"].iter().any(|p| shot.name.starts_with(p));
     (needs_events && !app.world.scripted().is_present()) || (needs_landmarks && !has_landmarks(app))
 }
 
 /// 絵のある州タグ (首都・大都市) と、それに対応する修正値があるシナリオか。
 fn has_landmarks(app: &GsgApp) -> bool {
-    app.world.modifiers().is_present() && app.world.tag_names().iter().any(|t| crate::ui::landmarks::tag_icon(t).is_some())
+    app.world.modifiers().is_present() && app.world.tag_names().iter().any(|t| crate::ui::landmarks::landmark_icon(&app.world, t).is_some())
 }
 
 /// プレイヤー陣営が支配する首都 (州タグ `capital`)。
@@ -267,6 +270,33 @@ fn stage_capital_fall(app: &mut GsgApp, capital: ProvinceId) -> Result<(), Strin
         .map_err(|e| format!("SetController failed: {e}"))?
         .events;
     app.report_tick_events(&events);
+    Ok(())
+}
+
+/// 首都を敵 (CJP) に奪わせて臨時首都へ遷都させ、遷都のトーストを最後に残す。臨時首都を選び、
+/// 占領された本来の首都 (★ の赤枠) と遷都先 (☆) が両方見えるように地図の中心を合わせる。
+fn stage_relocation(app: &mut GsgApp, capital: ProvinceId) -> Result<(), String> {
+    let cjp = app.find_top_realm("CJP").ok_or_else(|| "CJP がありません".to_string())?;
+    let events = app
+        .apply_sim(SimCommand::SetController { province: capital, realm: cjp })
+        .map_err(|e| format!("SetController failed: {e}"))?
+        .events;
+    app.report_tick_events(&events);
+    let ejp = app.player.ok_or_else(|| "プレイヤー陣営が未設定です".to_string())?;
+    let temp = app
+        .world
+        .temporary_capital(ejp)
+        .ok_or_else(|| "首都を失っても臨時首都ができませんでした (rules.capital_tag が無いデータです)".to_string())?;
+    // 同じ刻に出る首都陥落の修正値のトーストに上書きされないよう、遷都の通知だけをもう一度出す。
+    let moved: Vec<_> = events.iter().filter(|e| matches!(e, gsg_core::WorldEvent::TemporaryCapitalChanged { .. })).cloned().collect();
+    app.toast_pending = None;
+    app.report_tick_events(&moved);
+    app.selected = temp;
+    let (a, b) = (crate::ui::anchors::anchor_uv(&app.world, capital), crate::ui::anchors::anchor_uv(&app.world, temp));
+    if let (Some(a), Some(b)) = (a, b) {
+        app.camera.center_on([(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]);
+        app.camera.zoom = 2.0;
+    }
     Ok(())
 }
 
@@ -537,6 +567,11 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
                 ejp,
                 gsg_core::ModifierKind::UnitAttack,
             )));
+        }
+        // 18. 臨時首都 (☆) への遷都と、そのトースト。
+        18 => {
+            let capital = landmark_scene(app)?;
+            stage_relocation(app, capital)?;
         }
         // 架空の大陸などの開発者モード (内部 ID と隣接線)。
         10 => {

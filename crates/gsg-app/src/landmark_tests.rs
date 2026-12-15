@@ -8,6 +8,7 @@ use super::*;
 use crate::tests::TestTempDir;
 use crate::ui::breakdown::{self, BreakdownState, BreakdownTarget};
 use crate::ui::hud::OverlayView;
+use crate::ui::icons::Icon;
 use crate::ui::landmarks;
 use crate::ui::theme;
 use gsg_core::{Fixed, ModifierKind, ResourceId, WorldEvent};
@@ -18,9 +19,10 @@ const MODIFIERS: &str = r#"{
     { "id": "metropolis", "effects": [ { "target": "resource_income", "mult": 0.5 } ] },
     { "id": "capital_lost", "effects": [
         { "target": "unit_attack", "mult": -0.5 }, { "target": "unit_defense", "mult": -0.5 } ] },
-    { "id": "drill", "effects": [ { "target": "recruit_cost", "mult": -0.5 } ] }
+    { "id": "drill", "effects": [ { "target": "recruit_cost", "mult": -0.5 } ] },
+    { "id": "temporary_capital", "effects": [ { "target": "resource_income", "add": 1 } ] }
   ],
-  "province_tags": { "capital": ["capital"], "metropolis": ["metropolis"] }
+  "province_tags": { "capital": ["capital"], "metropolis": ["metropolis"], "@temporary_capital": ["temporary_capital"] }
 }"#;
 
 /// 首都陥落 → 90 日の戦闘力低下 → 奪還で解除。開始時にはどの陣営にも `drill` (編成費半減) が付く。
@@ -41,6 +43,8 @@ enum Data {
     Plain,
     /// 東日本の首都・大都市・タグだけの港、中日本の首都に州タグがあり、修正値と `on_actions` がある。
     Tagged,
+    /// `Tagged` から勝利点 (`victory_points`) をすべて外したもの (勝利点の行が出ないシナリオ)。
+    TaggedNoVp,
 }
 
 struct Fx {
@@ -103,7 +107,10 @@ fn fixture(name: &str, data: Data) -> Fx {
     for p in list.as_array_mut().unwrap() {
         let id = p["id"].as_u64().unwrap() as u16;
         p.as_object_mut().unwrap().remove("tags");
-        if data == Data::Tagged {
+        if data == Data::TaggedNoVp {
+            p.as_object_mut().unwrap().remove("victory_points");
+        }
+        if data != Data::Plain {
             let tags: Vec<&str> = match id {
                 i if i == cap.0 || i == cjp_cap.0 => vec!["capital"],
                 i if i == metro.0 => vec!["metropolis"],
@@ -127,7 +134,7 @@ fn fixture(name: &str, data: Data) -> Fx {
     let mut events = json(&events_path);
     events.as_object_mut().unwrap().remove("on_actions");
     let _ = std::fs::remove_file(dir.join("data/modifiers.json"));
-    if data == Data::Tagged {
+    if data != Data::Plain {
         std::fs::write(dir.join("data/modifiers.json"), MODIFIERS).unwrap();
         events["on_actions"] = serde_json::from_str(ON_ACTIONS).unwrap();
     }
@@ -555,6 +562,303 @@ fn toast_waits_for_a_closed_modal_and_state_hash_is_untouched_by_ui() {
     }
     assert!(!layer_visible(&ctx, egui::Order::Foreground, hud::toast_id()), "ダイアログの間はトーストを出さない");
     assert_eq!(fx.app.world.state_hash(), hash, "描画だけでは World は変わらない");
+}
+
+// ---- 臨時首都 (M5a Step 4): ☆ のマーカー・県パネル・遷都のトースト ----
+
+fn temp_capital(app: &GsgApp, name: &str) -> Option<ProvinceId> {
+    app.world.temporary_capital(realm(app, name))
+}
+
+/// 地図の上のマーカーのうち、絵 `icon` を含むものの県 (ID 順)。
+fn markers_with(app: &GsgApp, icon: Icon) -> Vec<ProvinceId> {
+    let mut v: Vec<ProvinceId> = view_markers(app).iter().filter(|m| m.icons.contains(&icon)).map(|m| m.province).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+fn settle(ctx: &egui::Context, app: &mut GsgApp, size: egui::Vec2, t: &mut f64) {
+    for _ in 0..2 {
+        *t += 0.05;
+        frame_sized(ctx, app, size, vec![], *t);
+    }
+}
+
+#[test]
+fn hollow_star_marks_only_the_temporary_capital_and_only_while_it_exists() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut fx = fixture("tc_markers", Data::Tagged);
+    let (cap, cjp_cap) = (fx.cap, fx.cjp_cap);
+    fx.app.camera.reset();
+    let mut t = 1.0;
+    settle(&ctx, &mut fx.app, DESKTOP, &mut t);
+    assert!(temp_capital(&fx.app, "EJP").is_none(), "首都が無事なら臨時首都は無い");
+    assert!(markers_with(&fx.app, Icon::StarHollow).is_empty(), "臨時首都が無ければ ☆ は 1 つも出ない");
+    assert_eq!(markers_with(&fx.app, Icon::Star), {
+        let mut v = vec![cap, cjp_cap];
+        v.sort();
+        v
+    });
+
+    // 首都が陥落すると、★ は占領中の首都に残り (赤枠)、☆ は臨時首都に出る。
+    fall_of(&mut fx.app, cap, "CJP");
+    let temp = temp_capital(&fx.app, "EJP").expect("首都を失った陣営には臨時首都ができる");
+    assert_ne!(temp, cap);
+    settle(&ctx, &mut fx.app, DESKTOP, &mut t);
+    assert_eq!(markers_with(&fx.app, Icon::StarHollow), vec![temp], "☆ は臨時首都だけ");
+    assert!(markers_with(&fx.app, Icon::Star).contains(&cap), "★ は占領された本来の首都に残る");
+    let markers = view_markers(&fx.app);
+    let original = markers.iter().find(|m| m.province == cap).expect("本来の首都のマーカー");
+    assert!(original.occupied && original.icons == vec![Icon::Star], "占領中の本来の首都は ★ のまま赤枠: {original:?}");
+    let hollow = markers.iter().find(|m| m.province == temp).expect("臨時首都のマーカー");
+    assert!(!hollow.occupied && hollow.icons.contains(&Icon::StarHollow), "{hollow:?}");
+    // 描画まで通る (デスクトップ・コンパクト)。
+    for size in [DESKTOP, COMPACT] {
+        t += 0.05;
+        frame_sized(&ctx, &mut fx.app, size, vec![], t);
+    }
+
+    // 臨時首都も落ちると ☆ は次の県へ移る (常に 1 つ)。
+    let first = temp;
+    fall_of(&mut fx.app, first, "CJP");
+    let next = temp_capital(&fx.app, "EJP").expect("次の候補");
+    assert_ne!(next, first);
+    settle(&ctx, &mut fx.app, DESKTOP, &mut t);
+    assert_eq!(markers_with(&fx.app, Icon::StarHollow), vec![next]);
+
+    // 本来の首都を奪還すると ☆ は消え、★ は通常の枠に戻る。
+    fall_of(&mut fx.app, cap, "EJP");
+    assert!(temp_capital(&fx.app, "EJP").is_none());
+    settle(&ctx, &mut fx.app, DESKTOP, &mut t);
+    assert!(markers_with(&fx.app, Icon::StarHollow).is_empty(), "奪還すると ☆ は消える");
+    let back = view_markers(&fx.app).into_iter().find(|m| m.province == cap).expect("★ は残る");
+    assert!(!back.occupied && back.icons == vec![Icon::Star]);
+}
+
+#[test]
+fn hollow_star_markers_never_overlap_the_other_markers() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut fx = fixture("tc_overlap", Data::Tagged);
+    fall_of(&mut fx.app, fx.cap, "CJP");
+    fx.app.camera.reset();
+    let mut t = 1.0;
+    settle(&ctx, &mut fx.app, DESKTOP, &mut t);
+    let rects: Vec<Rect> = view_markers(&fx.app)
+        .iter()
+        .flat_map(|m| landmarks::marker_rects(m).into_iter().map(|r| (m.province, r)).collect::<Vec<_>>())
+        .map(|(_, r)| r)
+        .collect();
+    assert!(rects.len() >= 4, "★★ + 街並み + ☆: {}", rects.len());
+    for (i, a) in rects.iter().enumerate() {
+        assert!(rects[i + 1..].iter().all(|b| !a.intersects(*b)), "マーカーが重なっている: {a:?}");
+    }
+}
+
+#[test]
+fn province_panel_names_original_and_temporary_capitals_and_shows_victory_points() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut fx = fixture("tc_panel", Data::Tagged);
+    let (cap, ejp) = (fx.cap, realm(&fx.app, "EJP"));
+    let mut t = 1.0;
+    let texts_of = |fx: &mut Fx, ctx: &egui::Context, t: &mut f64, size| -> Vec<String> {
+        *t += 0.1;
+        frame_sized(ctx, &mut fx.app, size, vec![], *t);
+        *t += 0.1;
+        frame_sized(ctx, &mut fx.app, size, vec![], *t).into_iter().map(|(s, _)| s).collect()
+    };
+    // 無事な首都: 「首都」(「本来の首都」とは呼び分けない)。勝利点の行がある。
+    fx.app.selected = cap;
+    for size in [DESKTOP, COMPACT] {
+        let texts = texts_of(&mut fx, &ctx, &mut t, size);
+        assert!(texts.iter().any(|s| s == "首都"), "{texts:?}");
+        assert!(!texts.iter().any(|s| s.contains("本来の首都") || s.contains("臨時首都")), "{texts:?}");
+        assert!(texts.iter().any(|s| s == "勝利点"), "勝利点の行: {texts:?}");
+        let vp = fx.app.world.province_victory_points(cap).to_string();
+        assert!(texts.contains(&vp), "勝利点の値 {vp}: {texts:?}");
+    }
+
+    // 陥落後: 占領された首都は「本来の首都」、遷都先は「臨時首都」(タップで収入の内訳)。
+    fall_of(&mut fx.app, cap, "CJP");
+    let temp = temp_capital(&fx.app, "EJP").expect("臨時首都");
+    for size in [DESKTOP, COMPACT] {
+        fx.app.selected = cap;
+        let texts = texts_of(&mut fx, &ctx, &mut t, size);
+        assert!(texts.iter().any(|s| s == "本来の首都"), "{texts:?}");
+        fx.app.selected = temp;
+        let texts = texts_of(&mut fx, &ctx, &mut t, size);
+        assert!(texts.iter().any(|s| s.contains("臨時首都")), "{texts:?}");
+        assert!(texts.iter().any(|s| s == "勝利点"), "{texts:?}");
+    }
+    fx.app.breakdown = None;
+    // コンパクトではトーストが県パネルの上に重なるので、消してからタップする。
+    fx.app.toast = None;
+    fx.app.toast_pending = None;
+    let landmark = find_text(&ctx, &mut fx.app, COMPACT, "要所", &mut t);
+    tap(&ctx, &mut fx.app, COMPACT, landmark, &mut t);
+    let s = fx.app.breakdown.expect("臨時首都の要所の行のタップで内訳カード (コンパクトでも)");
+    assert_eq!((s.target.realm, s.target.kind), (ejp, ModifierKind::ResourceIncome));
+    let card = fx.app.world.modifier_breakdown(ejp, s.target.target());
+    assert!(
+        card.contributions.iter().any(|c| matches!(c.source, gsg_core::ModifierSource::TemporaryCapital { province } if province == temp)),
+        "内訳に臨時首都の出典がある"
+    );
+
+    // 奪還すれば元に戻る。
+    fx.app.breakdown = None;
+    fall_of(&mut fx.app, cap, "EJP");
+    fx.app.selected = cap;
+    let texts = texts_of(&mut fx, &ctx, &mut t, DESKTOP);
+    assert!(texts.iter().any(|s| s == "首都") && !texts.iter().any(|s| s.contains("本来の首都")), "{texts:?}");
+}
+
+#[test]
+fn no_victory_point_row_in_scenarios_without_victory_points() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut fx = fixture("tc_no_vp", Data::TaggedNoVp);
+    assert!(!landmarks::has_victory_points(&fx.app.world));
+    let ejp = realm(&fx.app, "EJP");
+    let mut t = 1.0;
+    for size in [DESKTOP, COMPACT] {
+        for province in [fx.cap, fx.metro, fx.port] {
+            fx.app.selected = province;
+            t += 0.1;
+            frame_sized(&ctx, &mut fx.app, size, vec![], t);
+            t += 0.1;
+            let texts = frame_sized(&ctx, &mut fx.app, size, vec![], t);
+            assert!(!texts.iter().any(|(s, _)| s.contains("勝利点")), "勝利点が無いシナリオでは行を出さない");
+        }
+    }
+    // 臨時首都は勝利点が無くても決まる (同点は ID の小さい方) し、要所の行にも出る。
+    fall_of(&mut fx.app, fx.cap, "CJP");
+    let temp = fx.app.world.temporary_capital(ejp).expect("勝利点が無くても臨時首都はできる");
+    fx.app.selected = temp;
+    t += 0.1;
+    frame_sized(&ctx, &mut fx.app, DESKTOP, vec![], t);
+    t += 0.1;
+    let texts = frame_sized(&ctx, &mut fx.app, DESKTOP, vec![], t);
+    assert!(texts.iter().any(|(s, _)| s.contains("臨時首都")));
+    assert!(!texts.iter().any(|(s, _)| s.contains("勝利点")));
+    // 勝利点のあるシナリオでは出る。
+    let with = fixture("tc_with_vp", Data::Tagged);
+    assert!(landmarks::has_victory_points(&with.app.world));
+}
+
+fn notice_with<'a>(app: &'a GsgApp, needle: &str) -> Option<&'a crate::ui::hud::Notice> {
+    app.notices.iter().rev().find(|n| n.text.contains(needle))
+}
+
+fn tc_event(realm: RealmId, from: Option<ProvinceId>, to: Option<ProvinceId>) -> WorldEvent {
+    WorldEvent::TemporaryCapitalChanged { realm, from, to }
+}
+
+#[test]
+fn relocation_and_recapture_notify_the_player_and_enemies_at_war_only() {
+    let mut fx = fixture("tc_toast", Data::Tagged);
+    let (cap, ejp, cjp) = (fx.cap, realm(&fx.app, "EJP"), realm(&fx.app, "CJP"));
+
+    // 自陣営の遷都: 赤いトースト (本来の首都を失った知らせ)。県名と「臨時首都」を含む。
+    let events = fall_of(&mut fx.app, cap, "CJP");
+    let temp = temp_capital(&fx.app, "EJP").expect("臨時首都");
+    assert!(events.contains(&tc_event(ejp, None, Some(temp))), "コアが遷都のイベントを出す: {events:?}");
+    let n = notice_with(&fx.app, "遷都").expect("遷都の通知");
+    let name = crate::ui::province_display(&fx.app.world, temp, UiMode::Player);
+    assert!(n.text.contains("東日本連邦") && n.text.contains(&name) && n.text.contains("臨時首都"), "{}", n.text);
+    assert!(n.error && !n.minor, "自陣営の遷都は赤いトースト: {n:?}");
+    fx.app.toast_pending = None;
+    fx.app.report_tick_events(&[tc_event(ejp, None, Some(temp))]);
+    let (text, error) = fx.app.toast_pending.clone().expect("トーストになる");
+    assert!(error && text.contains("遷都"), "{text}");
+
+    // 奪還: 赤くないトースト。
+    let events = fall_of(&mut fx.app, cap, "EJP");
+    assert!(events.contains(&tc_event(ejp, Some(temp), None)), "{events:?}");
+    let n = notice_with(&fx.app, "奪還").expect("奪還の通知");
+    assert!(n.text.contains("東日本連邦") && n.text.contains("本来の首都を奪還しました"), "{}", n.text);
+    assert!(!n.error && !n.minor, "{n:?}");
+    fx.app.toast_pending = None;
+    fx.app.report_tick_events(&[tc_event(ejp, Some(temp), None)]);
+    let (text, error) = fx.app.toast_pending.clone().expect("奪還もトースト");
+    assert!(!error && text.contains("奪還"), "{text}");
+
+    // 全土を失って臨時首都が消えた (本来の首都は敵のまま) ときは「奪還」と言わない。
+    fall_of(&mut fx.app, cap, "CJP");
+    let before = fx.app.notices.len();
+    fx.app.report_tick_events(&[tc_event(ejp, Some(temp), None)]);
+    assert!(fx.app.notices.len() > before);
+    let n = fx.app.notices.back().unwrap();
+    assert!(n.text.contains("失いました") && !n.text.contains("奪還"), "{}", n.text);
+
+    // 戦争していない他国の遷都は履歴だけ。
+    let other = ProvinceId(fx.cjp_cap.0 + 1);
+    let before = fx.app.notices.len();
+    fx.app.toast_pending = None;
+    fx.app.report_tick_events(&[tc_event(cjp, None, Some(other))]);
+    assert!(fx.app.notices.len() > before, "履歴には残る");
+    assert!(fx.app.notices.back().is_some_and(|n| n.minor && !n.error && n.text.contains("遷都")));
+    assert!(fx.app.toast_pending.is_none(), "関係のない他国の遷都はトーストにしない");
+    // 戦争中の相手の遷都はトースト (赤くはない)。
+    fx.app.run_line("war EJP CJP");
+    fx.app.toast_pending = None;
+    fx.app.report_tick_events(&[tc_event(cjp, None, Some(other))]);
+    let (text, error) = fx.app.toast_pending.clone().expect("交戦相手の遷都はトースト");
+    assert!(!error && text.contains("中日本") || text.contains("遷都"), "{text}");
+    assert!(!error, "相手の遷都は赤くしない");
+    // 相手の奪還も同じ (履歴 + トースト)。
+    fx.app.toast_pending = None;
+    fx.app.report_tick_events(&[tc_event(cjp, Some(other), None)]);
+    assert!(fx.app.toast_pending.is_some());
+}
+
+#[test]
+fn temporary_capital_toast_waits_for_a_closed_modal() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut fx = fixture("tc_toast_modal", Data::Tagged);
+    let (cap, ejp) = (fx.cap, realm(&fx.app, "EJP"));
+    let mut t = 1.0;
+    frame_sized(&ctx, &mut fx.app, DESKTOP, vec![], t);
+    fall_of(&mut fx.app, cap, "CJP");
+    let temp = temp_capital(&fx.app, "EJP").expect("臨時首都");
+    fx.app.toast_pending = None;
+    fx.app.toast = None;
+    fx.app.confirm = Some(Confirm::Quit);
+    fx.app.report_tick_events(&[tc_event(ejp, None, Some(temp))]);
+    for _ in 0..3 {
+        t += 0.1;
+        frame_sized(&ctx, &mut fx.app, DESKTOP, vec![], t);
+    }
+    assert!(!layer_visible(&ctx, egui::Order::Foreground, hud::toast_id()), "ダイアログの間はトーストを出さない");
+    assert!(notice_with(&fx.app, "遷都").is_some(), "履歴には残る");
+    // 閉じると出る。
+    fx.app.confirm = None;
+    for _ in 0..3 {
+        t += 0.1;
+        frame_sized(&ctx, &mut fx.app, DESKTOP, vec![], t);
+    }
+    assert!(layer_visible(&ctx, egui::Order::Foreground, hud::toast_id()), "ダイアログが閉じたらトーストが出る");
+    let rect = ctx.memory(|m| m.area_rect(hud::toast_id())).unwrap();
+    assert!(rect.height() <= theme::MIN_TOUCH + 2.0 * theme::SPACE_XS + 1.0, "トーストは 1 行: {rect:?}");
+}
+
+#[test]
+fn temporary_capital_notes_follow_the_ui_mode() {
+    let fx = fixture("tc_notes", Data::Tagged);
+    let ejp = realm(&fx.app, "EJP");
+    let w = &fx.app.world;
+    let p = fx.metro;
+    let moved = tc_event(ejp, None, Some(p));
+    let player = crate::event_note(w, &moved, UiMode::Player).unwrap();
+    let dev = crate::event_note(w, &moved, UiMode::Developer).unwrap();
+    assert!(player.contains("遷都") && player.contains("臨時首都"), "{player}");
+    assert!(dev.contains(&format!("({})", p.0)) && !player.contains(&format!("({})", p.0)), "開発者モードだけ ID を含む: {dev} / {player}");
+    // 本来の首都をまだ持っている陣営の臨時首都が消えた: 「奪還」。
+    let gone = tc_event(ejp, Some(p), None);
+    assert!(crate::event_note(w, &gone, UiMode::Player).unwrap().contains("奪還しました"));
 }
 
 // ---- 編成費・通知文 ----
