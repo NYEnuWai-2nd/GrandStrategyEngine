@@ -95,6 +95,8 @@ pub const HALO: Color32 = Color32::from_rgba_premultiplied(10, 20, 40, 170);
 pub const MAP_LABEL_INK: Color32 = Color32::from_rgba_unmultiplied_const(0x11, 0x11, 0x11, 210);
 /// M5c: 地図の国名ラベルのハロー (`SURFACE_BG` を α 68%)。
 pub const MAP_LABEL_HALO: Color32 = Color32::from_rgba_unmultiplied_const(0xFF, 0xFF, 0xFF, 174);
+/// M5c cp15: 国名の字と白い縁に、その国の地図の色を混ぜる割合 (2 割透けて見える。HoI4 の画面の測定から)。
+pub const MAP_LABEL_SHOW_THROUGH: f32 = 0.2;
 pub const MARKER_OUTLINE: Color32 = Color32::WHITE;
 /// 範囲選択 (箱選択) の矩形の塗りと 1 px の枠線。
 pub const BOX_SELECT: Color32 = ACCENT;

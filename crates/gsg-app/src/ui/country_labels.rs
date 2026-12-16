@@ -1377,6 +1377,8 @@ pub struct LabelPlacement {
     pub glyphs: Vec<GlyphPlacement>,
     pub px: f32,
     pub opacity: f32,
+    /// その国の地図の色 (字と縁に少し混ぜて、地図が透けて見えるようにする)。
+    pub land: Color32,
 }
 
 /// 画面の 1 ポイントに地図の何テクセルが映るかの逆数 (= 1 テクセルが何 px か)。
@@ -1430,15 +1432,27 @@ pub fn build_label_placements(view: &OverlayView<'_>, world: &World, compact: bo
                         angle: g.angle,
                     })
                     .collect();
-                out.push(LabelPlacement { realm: l.realm, name: l.name.clone(), glyphs, px, opacity });
+                out.push(LabelPlacement { realm: l.realm, name: l.name.clone(), glyphs, px, opacity, land: super::realm_color(world, l.realm) });
             }
         }
     }
     out
 }
 
+/// `color` に地図の色 `land` を `MAP_LABEL_SHOW_THROUGH` だけ混ぜる (α はそのまま)。`land` がなければそのまま。
+pub fn show_through(color: Color32, land: Option<Color32>) -> Color32 {
+    let Some(land) = land else {
+        return color;
+    };
+    let t = theme::MAP_LABEL_SHOW_THROUGH;
+    let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
+    let [r, g, b, a] = color.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(mix(r, land.r()), mix(g, land.g()), mix(b, land.b()), a)
+}
+
 /// `galley` を中心 `center` で `angle` 回して、白いハロー → 太らせた暗いインクの順に描く。`size` は見た目の大きさ。
-fn paint_with_halo(painter: &Painter, galley: Arc<egui::Galley>, size: egui::Vec2, center: Pos2, angle: f32, px: f32, opacity: f32) {
+/// `tone` は (不透明度, 地図の色)。地図の色があれば字と縁にその色を少し混ぜる (地図の上の国名。共有カードは `None`)。
+fn paint_with_halo(painter: &Painter, galley: Arc<egui::Galley>, size: egui::Vec2, center: Pos2, angle: f32, px: f32, (opacity, land): (f32, Option<Color32>)) {
     // 半径 r の円周上に n 個ずらす位置。縁が 2 px を超えると 8 方向では角が欠けて見えるので 16 方向にする。
     let ring = |r: f32| {
         let n = if r > 2.0 { 16 } else { 8 };
@@ -1456,13 +1470,14 @@ fn paint_with_halo(painter: &Painter, galley: Arc<egui::Galley>, size: egui::Vec
     // 回転は左上を軸にするので、中心が `center` に来るよう左上を回して置く。
     let rot = egui::emath::Rot2::from_angle(angle);
     let top_left = center - rot * (size * 0.5);
+    let (halo, ink) = (show_through(theme::MAP_LABEL_HALO, land), show_through(theme::MAP_LABEL_INK, land));
     for (dx, dy) in ring(halo_radius(px)) {
-        painter.add(shape(top_left + egui::vec2(dx, dy), theme::MAP_LABEL_HALO));
+        painter.add(shape(top_left + egui::vec2(dx, dy), halo));
     }
     for (dx, dy) in ring(ink_spread(px)) {
-        painter.add(shape(top_left + egui::vec2(dx, dy), theme::MAP_LABEL_INK));
+        painter.add(shape(top_left + egui::vec2(dx, dy), ink));
     }
-    painter.add(shape(top_left, theme::MAP_LABEL_INK));
+    painter.add(shape(top_left, ink));
 }
 
 /// 字間つきの 1 行の国名の `Galley`。
@@ -1486,21 +1501,21 @@ pub fn paint_label(painter: &Painter, name: &str, center: Pos2, angle: f32, px: 
     let galley = label_galley(painter, name, px);
     // 字間は最後の字の後ろにも付くので、その分だけ見た目の中心を補う。
     let size = galley.rect.size() - egui::vec2(px * TRACKING, 0.0);
-    paint_with_halo(painter, galley, size, center, angle, px, opacity);
+    paint_with_halo(painter, galley, size, center, angle, px, (opacity, None));
 }
 
 /// 字を 1 つ描く (中心回転、白いハロー → 暗いインク)。
-pub fn paint_glyph(painter: &Painter, ch: char, center: Pos2, angle: f32, px: f32, opacity: f32) {
+pub fn paint_glyph(painter: &Painter, ch: char, center: Pos2, angle: f32, px: f32, opacity: f32, land: Option<Color32>) {
     let galley = painter.layout_no_wrap(ch.to_string(), theme::map_label_font(px), theme::MAP_LABEL_INK);
     let size = galley.rect.size();
-    paint_with_halo(painter, galley, size, center, angle, px, opacity);
+    paint_with_halo(painter, galley, size, center, angle, px, (opacity, land));
 }
 
 /// 国名ラベルを描く。描いた数を返す。
 pub fn draw_country_labels(painter: &Painter, placements: &[LabelPlacement]) -> usize {
     for p in placements {
         for g in &p.glyphs {
-            paint_glyph(painter, g.ch, g.center, g.angle, p.px, p.opacity);
+            paint_glyph(painter, g.ch, g.center, g.angle, p.px, p.opacity, Some(p.land));
         }
     }
     placements.len()
@@ -1782,6 +1797,10 @@ mod tests {
         assert_eq!(clamp_px(80.0, MAX_PX), Some(72.0));
         assert_eq!(clamp_px(80.0, MAX_PX_COMPACT), Some(36.0));
         assert_eq!(ink_spread(12.0), 0.5);
+        let blue = Color32::from_rgb(0x44, 0x77, 0xBB);
+        assert_eq!(show_through(theme::MAP_LABEL_INK, None), theme::MAP_LABEL_INK, "共有カードは混ぜない");
+        assert_eq!(show_through(Color32::WHITE, Some(blue)).to_srgba_unmultiplied(), [218, 228, 241, 255], "白い縁に国の色が 2 割透ける");
+        assert_eq!(show_through(theme::MAP_LABEL_HALO, Some(blue)).a(), theme::MAP_LABEL_HALO.a(), "α は変えない");
         assert_eq!(ink_spread(48.0), 0.96);
         let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
         assert!(near(halo_radius(12.0), 2.0), "白い縁は太らせた字の外に 1.5 px");
