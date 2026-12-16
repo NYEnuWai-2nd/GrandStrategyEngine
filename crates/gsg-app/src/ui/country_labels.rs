@@ -78,10 +78,10 @@ pub const TRACKING: f32 = 0.12;
 const MAX_TRACKING: f64 = 1.0;
 /// 画面上の最小の文字の大きさ (px)。これ未満なら出さない。
 pub const MIN_PX: f32 = 12.0;
-/// 通常レイアウトの最大の文字の大きさ (px)。
-pub const MAX_PX: f32 = 48.0;
-/// 圧縮レイアウト (`844×390` など) の最大の文字の大きさ (px)。
-pub const MAX_PX_COMPACT: f32 = 28.0;
+/// 通常レイアウトの最大の文字の大きさ (px)。大国の名を小国よりはっきり大きくする (cp14 で 48 から)。
+pub const MAX_PX: f32 = 72.0;
+/// 圧縮レイアウト (`844×390` など) の最大の文字の大きさ (px)。cp14 で 28 から。
+pub const MAX_PX_COMPACT: f32 = 36.0;
 /// この拡大率までは不透明。
 pub const FADE_START_ZOOM: f32 = 2.2;
 /// この拡大率で消える (以上は描かない)。
@@ -1779,8 +1779,8 @@ mod tests {
         assert_eq!(zoom_opacity(9.0), 0.0);
         assert_eq!(clamp_px(11.9, MAX_PX), None, "12 px 未満は出さない");
         assert_eq!(clamp_px(12.0, MAX_PX), Some(12.0));
-        assert_eq!(clamp_px(80.0, MAX_PX), Some(48.0));
-        assert_eq!(clamp_px(80.0, MAX_PX_COMPACT), Some(28.0));
+        assert_eq!(clamp_px(80.0, MAX_PX), Some(72.0));
+        assert_eq!(clamp_px(80.0, MAX_PX_COMPACT), Some(36.0));
         assert_eq!(ink_spread(12.0), 0.5);
         assert_eq!(ink_spread(48.0), 0.96);
         let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
