@@ -731,7 +731,8 @@ pub fn top_right_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudAct
                     .hint("ショートカット: Space");
                 let t = widgets::touch(ui, r, "tr_pause", tip, TouchKind::Action);
                 let playing = !state.paused;
-                let look = widgets::speed_cell_look(playing, t.hovered || t.pressed);
+                // 再生ボタンは再生中だけ黒反転 (一時停止中は白地 + ▶ で「押すと再生」を示す)。
+                let look = widgets::speed_cell_look(playing, t.hovered || t.pressed, false);
                 ui.painter().rect_filled(r, CornerRadius::ZERO, look.fill);
                 if t.hovered || t.pressed {
                     ui.painter().rect_stroke(r, CornerRadius::ZERO, look.stroke, StrokeKind::Inside);
@@ -763,10 +764,18 @@ pub fn top_right_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudAct
                         ui.allocate_exact_size(Vec2::new(theme::SPEED_BTN, theme::MIN_TOUCH), Sense::hover());
                     let r = widgets::snap_rect(rect);
                     let t = widgets::touch(ui, r, ("tr_speed", s), tip, TouchKind::Action);
-                    let look = widgets::speed_cell_look(on, t.hovered || t.pressed);
+                    // 一時停止中は選択済みの段を黒く点灯させず (SURFACE_SUNK)、いまの速度だけ下線で示す。
+                    let look = widgets::speed_cell_look(on, t.hovered || t.pressed, state.paused);
                     ui.painter().rect_filled(r, CornerRadius::ZERO, look.fill);
                     if t.hovered || t.pressed {
                         ui.painter().rect_stroke(r, CornerRadius::ZERO, look.stroke, StrokeKind::Inside);
+                    }
+                    if state.paused && state.speed == s {
+                        let underline = Rect::from_min_max(
+                            Pos2::new(r.left() + theme::SPACE_SM, r.bottom() - theme::SPACE_SM),
+                            Pos2::new(r.right() - theme::SPACE_SM, r.bottom() - theme::SPACE_SM + 2.0),
+                        );
+                        ui.painter().rect_filled(underline, CornerRadius::ZERO, theme::TEXT_PRIMARY);
                     }
                     if s < 5 {
                         ui.painter().line_segment(
@@ -1247,48 +1256,49 @@ pub fn diplomacy_popup(
                     egui::Frame::NONE.inner_margin(egui::Margin::same(theme::SPACE_XS as i8)).show(ui, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(0.0, theme::SPACE_XS);
                         for r in world.realms.iter().filter(|r| r.id.0 != 0 && r.parent.is_none()) {
+                            // 陣営の行は枠なし + 下端の極薄線 (箱を積まない)。
                             let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::NATION_ROW_H));
-                            widgets::paint_bw_cell(ui.painter(), row, theme::BORDER, 1.0);
+                            widgets::paint_row_divider(ui.painter(), row);
                             let flag_r = Rect::from_center_size(Pos2::new(row.left() + 20.0, row.center().y), Vec2::new(24.0, 16.0));
                             widgets::paint_realm_flag_tex(ui.painter(), flag_r, realm_color(world, r.id), r.id.0, gfx.flag(&r.tag));
                             let name = realm_display(world, r.id, mode);
                             let ratio = super::format_percent1(world.side_land_ratio(r.id));
                             widgets::paint_text_left(ui.painter(), row, flag_r.right() + theme::SPACE_SM, &name, &theme::body(), theme::TEXT_PRIMARY);
+                            // 右端の状態タグ / ボタン。状態タグ (押せない) は高さ `BADGE_H`、ボタンは行いっぱいの高さで区別する。
                             let badge_w = 24.0 * theme::U;
-                            let badge_r = Rect::from_min_max(
-                                Pos2::new(row.right() - badge_w - theme::SPACE_XS, row.top() + 4.0),
-                                Pos2::new(row.right() - theme::SPACE_XS, row.bottom() - 4.0),
+                            let right = row.right() - theme::SPACE_XS;
+                            let button_r = Rect::from_min_max(
+                                Pos2::new(right - badge_w, row.top() + 4.0),
+                                Pos2::new(right, row.bottom() - 4.0),
                             );
-                            widgets::paint_text_right(ui.painter(), row, badge_r.left() - theme::SPACE_SM, &ratio, &theme::mono_small(), theme::TEXT_SECONDARY);
+                            let tag_r = Rect::from_center_size(button_r.center(), Vec2::new(badge_w, theme::BADGE_H));
+                            widgets::paint_text_right(ui.painter(), row, button_r.left() - theme::SPACE_SM, &ratio, &theme::mono_small(), theme::TEXT_SECONDARY);
                             match player {
                                 Some(p) if world.same_top_realm(p, r.id) => {
-                                    widgets::paint_bw_cell(ui.painter(), badge_r, theme::BORDER, 1.0);
-                                    widgets::paint_text_center(ui.painter(), badge_r, "自陣営", &theme::small(), theme::TEXT_PRIMARY);
+                                    widgets::paint_status_tag(ui.painter(), tag_r, "自陣営", theme::TEXT_SECONDARY, Some(theme::SURFACE_SUNK));
                                     let tip = HoiTooltip::new(&name)
                                         .icon(Picto::Crown, theme::TEXT_PRIMARY)
                                         .summary(format!("支配率 {ratio}"), theme::TEXT_PRIMARY)
                                         .line("現在あなたが操作している陣営です");
-                                    widgets::touch(ui, badge_r, ("dip_self", r.id.0), tip, TouchKind::Reference);
+                                    widgets::touch(ui, button_r, ("dip_self", r.id.0), tip, TouchKind::Reference);
                                 }
                                 Some(p) if world.at_war(p, r.id) => {
-                                    widgets::paint_bw_cell(ui.painter(), badge_r, theme::DANGER, 1.5);
-                                    widgets::paint_text_center(ui.painter(), badge_r, "交戦中", &theme::small(), theme::DANGER);
+                                    widgets::paint_status_dot_tag(ui.painter(), tag_r, "交戦中", theme::DANGER);
                                     let tip = HoiTooltip::new(format!("{name}（交戦中）"))
                                         .icon(Picto::Swords, theme::DANGER)
                                         .summary(format!("支配率 {ratio}"), theme::DANGER)
                                         .line("現在この陣営と戦争状態です（部隊を進軍させて占領できます）")
                                         .note("下の「白紙講和」「占領地で講和」で戦争を終えられます");
-                                    widgets::touch(ui, badge_r, ("dip_war_badge", r.id.0), tip, TouchKind::Reference);
+                                    widgets::touch(ui, button_r, ("dip_war_badge", r.id.0), tip, TouchKind::Reference);
                                 }
                                 Some(p) if super::peace::truce_days_left(world, p, r.id).is_some() => {
                                     let days = super::peace::truce_days_left(world, p, r.id).unwrap_or(0);
-                                    widgets::paint_bw_cell(ui.painter(), badge_r, theme::BORDER, 1.0);
-                                    widgets::paint_text_center(ui.painter(), badge_r, &format!("停戦 あと{days}日"), &theme::small(), theme::TEXT_PRIMARY);
+                                    widgets::paint_status_tag(ui.painter(), tag_r, &format!("停戦 あと{days}日"), theme::TEXT_SECONDARY, Some(theme::SURFACE_SUNK));
                                     let tip = HoiTooltip::new(format!("{name}と停戦中"))
                                         .icon(Picto::Swords, theme::TEXT_SECONDARY)
                                         .summary(format!("あと {days} 日"), theme::TEXT_PRIMARY)
                                         .line("講和したあとしばらくは、同じ相手へ宣戦布告できません");
-                                    widgets::touch(ui, badge_r, ("dip_truce", r.id.0), tip, TouchKind::Reference);
+                                    widgets::touch(ui, button_r, ("dip_truce", r.id.0), tip, TouchKind::Reference);
                                 }
                                 Some(_) => {
                                     let tip = HoiTooltip::new(format!("{name}へ宣戦布告"))
@@ -1297,10 +1307,10 @@ pub fn diplomacy_popup(
                                         .line("戦争状態に入り、この陣営の領土へ進軍できるようになります")
                                         .note(format!("戦争は講和で終えられます{}", crate::ui::peace::truce_suffix(world)))
                                         .hint("タップで確認ダイアログを開きます");
-                                    let t = widgets::touch(ui, badge_r, ("dip_war", r.id.0), tip, TouchKind::Action);
+                                    let t = widgets::touch(ui, button_r, ("dip_war", r.id.0), tip, TouchKind::Action);
                                     let look = widgets::cell_look(false, true, t.hovered);
-                                    widgets::paint_cell(ui.painter(), badge_r, look);
-                                    widgets::paint_text_center(ui.painter(), badge_r, "宣戦布告", &theme::small(), theme::DANGER);
+                                    widgets::paint_cell(ui.painter(), button_r, look);
+                                    widgets::paint_text_center(ui.painter(), button_r, "宣戦布告", &theme::small(), theme::DANGER);
                                     if t.fired {
                                         actions.push(InspectorAction::DeclareWar(r.id));
                                     }
@@ -1643,17 +1653,11 @@ pub fn amounts_text(world: &World, amounts: &[Fixed]) -> String {
 
 fn recruit_blocked_text(world: &World, err: gsg_core::CommandError) -> Option<String> {
     use gsg_core::CommandError;
-    let resource = &world.scenario().labels.resource;
     match err {
-        CommandError::InsufficientStockpile { need, have, .. } => {
-            Some(format!("{resource}が足りません (必要 {} / 現在 {})", format_fixed1(need), format_fixed1(have)))
-        }
-        CommandError::InsufficientResource { resource, need, have, .. } => {
-            let name = world.catalog.resource_by_id(&resource).and_then(|r| world.catalog.resource(r)).map_or(resource.clone(), |r| r.name.clone());
-            Some(format!("{name}が足りません (必要 {} / 現在 {})", format_fixed1(need), format_fixed1(have)))
-        }
-        CommandError::BattleInProgress(_) => Some("戦闘中のため編成できません".to_string()),
-        CommandError::ProvinceNotOwned { .. } => Some("占領地では編成できません".to_string()),
+        CommandError::InsufficientStockpile { .. }
+        | CommandError::InsufficientResource { .. }
+        | CommandError::BattleInProgress(_)
+        | CommandError::ProvinceNotOwned { .. } => Some(super::errors::command_error_text(world, &err)),
         _ => Some("ここでは編成できません".to_string()),
     }
 }
@@ -1881,7 +1885,8 @@ fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, provin
     let has_buttons = !c.commandable.is_empty() || !selected.is_empty();
 
     // 軍リストの最大行数: 画面高から県パネル・固定部分を引く (圧縮時は 3 行)。
-    let row_step = theme::DIV_ROW_H + theme::SPACE_XS;
+    // 師団の行は箱を積まず、極薄の区切り線で隙間なく並べる。
+    let row_step = theme::DIV_ROW_H;
     let mut overhead = theme::WIN_HEAD_H + 2.0 * theme::PANEL_BORDER_WIDTH + 2.0 * theme::SPACE_XS;
     if show_sel_bar {
         overhead += theme::MIN_TOUCH + theme::SPACE_XS;
@@ -1898,7 +1903,7 @@ fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, provin
             overhead += theme::SPACE_XS + theme::PICK_HINT_H;
         }
     }
-    let rows_in = |avail: f32| (((avail + theme::SPACE_XS) / row_step).floor() as usize).max(1);
+    let rows_in = |avail: f32| ((avail / row_step).floor() as usize).max(1);
     let max_rows = if c.compact {
         // 圧縮時: 最大 3 行、かつパネル全体が `COMPACT_PANEL_MAX_H` (312) に収まる行数。
         theme::COMPACT_LIST_ROWS.min(rows_in(theme::COMPACT_PANEL_MAX_H - overhead - theme::SPACE_XS))
@@ -1912,7 +1917,7 @@ fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, provin
         rows_in(c.screen.y - theme::LEFT_TOP - reserve - overhead - theme::SPACE_XS)
     };
     let shown_rows = list_units.len().min(max_rows).max(1);
-    let list_h = shown_rows as f32 * row_step - theme::SPACE_XS;
+    let list_h = shown_rows as f32 * row_step;
 
     hud_area(army_panel_id(), egui::Align2::LEFT_TOP, egui::vec2(0.0, theme::LEFT_TOP)).show(ctx, |ui| {
         widgets::bw_panel_frame().show(ui, |ui| {
@@ -1927,7 +1932,7 @@ fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, provin
             // 師団リスト
             egui::Frame::NONE.inner_margin(egui::Margin::same(theme::SPACE_XS as i8)).show(ui, |ui| {
                 egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(0.0, theme::SPACE_XS);
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
                     for &id in list_units.iter() {
                         let Some(u) = world.unit(id) else {
                             continue;
@@ -1937,13 +1942,17 @@ fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, provin
                         let div_name = unit_display_name(world, id, c.mode);
                         let tip = army_row_tip(world, c, id, &div_name);
                         let t = widgets::touch(ui, row, ("army_div", id), tip, TouchKind::Action);
+                        // 選択中: 白地 + 左端の黒バー + 上下の極薄線。それ以外: ホバーで白地 + 下端の極薄線。
                         if is_sel {
                             widgets::paint_selected_row_frame(ui.painter(), row);
                         } else {
-                            widgets::paint_bw_cell(ui.painter(), row, theme::BORDER, if t.hovered { 1.5 } else { 1.0 });
+                            if t.hovered {
+                                widgets::paint_row_hover(ui.painter(), row);
+                            }
+                            widgets::paint_row_divider(ui.painter(), row);
                         }
                         let painter = ui.painter();
-                        let left_x = if is_sel { row.left() + theme::SPACE_SM + 2.0 } else { row.left() + theme::SPACE_SM };
+                        let left_x = row.left() + theme::SPACE_SM;
 
                         // 兵力バー 1 本 (4 px 幅、GAUGE_* で色分け)
                         let sr = battles::strength_ratio(world, u);
@@ -2016,16 +2025,7 @@ fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, provin
                     } else {
                         let r = widgets::snap_rect(all_r);
                         let _ = widgets::touch(ui, r, "army_sel_all", all_tip, TouchKind::Reference);
-                        widgets::paint_cell(
-                            ui.painter(),
-                            r,
-                            widgets::CellLook {
-                                fill: theme::SURFACE_BG,
-                                stroke: theme::DIVIDER_STROKE,
-                                fg: theme::TEXT_SECONDARY,
-                            },
-                        );
-                        widgets::paint_text_center(ui.painter(), r, "全員選択", &theme::body(), theme::TEXT_SECONDARY);
+                        widgets::paint_disabled_cell(ui.painter(), r, "全員選択", &theme::body());
                     }
 
                     let half_enabled = selected.len() >= 2;
@@ -2045,16 +2045,7 @@ fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, provin
                     } else {
                         let r = widgets::snap_rect(half_r);
                         let _ = widgets::touch(ui, r, "army_sel_half", half_tip, TouchKind::Reference);
-                        widgets::paint_cell(
-                            ui.painter(),
-                            r,
-                            widgets::CellLook {
-                                fill: theme::SURFACE_BG,
-                                stroke: theme::DIVIDER_STROKE,
-                                fg: theme::TEXT_SECONDARY,
-                            },
-                        );
-                        widgets::paint_text_center(ui.painter(), r, "半分選択", &theme::body(), theme::TEXT_SECONDARY);
+                        widgets::paint_disabled_cell(ui.painter(), r, "半分選択", &theme::body());
                     }
                     ui.allocate_space(Vec2::new(total, theme::MIN_TOUCH));
                 });
@@ -2126,7 +2117,7 @@ fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, provin
                     ui.allocate_space(Vec2::new(total, theme::ACTION_H));
                     if c.move_pick {
                         let hint = widgets::snap_rect(widgets::full_width_rect(ui, theme::PICK_HINT_H));
-                        widgets::paint_bw_cell(ui.painter(), hint, theme::BORDER, 1.0);
+                        ui.painter().rect_filled(hint, CornerRadius::ZERO, theme::SURFACE_SUNK);
                         widgets::paint_text_center(
                             ui.painter(),
                             hint,
@@ -2139,7 +2130,7 @@ fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, provin
             } else if !selected.is_empty() {
                 egui::Frame::NONE.inner_margin(body_margin).show(ui, |ui| {
                     let note = widgets::snap_rect(widgets::full_width_rect(ui, theme::MIN_TOUCH));
-                    widgets::paint_bw_cell(ui.painter(), note, theme::BORDER, 1.0);
+                    ui.painter().rect_filled(note, CornerRadius::ZERO, theme::SURFACE_SUNK);
                     widgets::paint_text_center(ui.painter(), note, "他国の部隊です（閲覧のみ）", &theme::small(), theme::TEXT_SECONDARY);
                 });
             } else {
@@ -2169,13 +2160,19 @@ fn outlook_row(ui: &mut egui::Ui, world: &World, pv: AttackPreview, actions: &mu
     egui::Frame::NONE.inner_margin(egui::Margin { left: 4, right: 4, top: 0, bottom: 4 }).show(ui, |ui| {
         let rect = widgets::snap_rect(widgets::full_width_rect(ui, theme::INFO_ROW_H));
         let t = widgets::touch(ui, rect, "army_outlook", tip, kind);
-        widgets::paint_cell(ui.painter(), rect, widgets::cell_look(false, false, t.hovered || t.pressed));
+        // 内訳を開ける (修正値のある) シナリオだけ「押せる行」(②): ホバーで白地 + 右端に `›`。それ以外は静かな 1 行。
+        let interactive = kind == TouchKind::Action;
         let painter = ui.painter();
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, theme::SURFACE_SUNK);
+        if interactive && (t.hovered || t.pressed) {
+            widgets::paint_row_hover(painter, rect);
+        }
+        let value_right = paint_row_chevron(painter, rect, interactive, t.hovered || t.pressed);
         let label_w = widgets::paint_text_left(painter, rect, rect.left() + theme::SPACE_SM, "攻撃見通し", &theme::body(), theme::TEXT_SECONDARY);
         let mono = theme::mono();
         let verdict_w = widgets::text_width(painter, verdict, &mono);
-        widgets::paint_text_right(painter, rect, rect.right() - theme::SPACE_SM, verdict, &mono, color);
-        let (x0, x1) = (rect.left() + 2.0 * theme::SPACE_SM + label_w, rect.right() - 2.0 * theme::SPACE_SM - verdict_w);
+        widgets::paint_text_right(painter, rect, value_right, verdict, &mono, color);
+        let (x0, x1) = (rect.left() + 2.0 * theme::SPACE_SM + label_w, value_right - theme::SPACE_SM - verdict_w);
         if x1 - x0 > theme::MIN_TOUCH {
             let g = widgets::layout_truncated(painter, &detail, &theme::small(), theme::TEXT_SECONDARY, x1 - x0);
             let pos = Pos2::new(x1 - g.size().x, rect.center().y - g.size().y * 0.5);
@@ -2318,32 +2315,31 @@ fn recruit_button(
     t.fired
 }
 
-/// 編成できない理由の注記 (折り返して途切れさせない。最小 32 px)。
-fn recruit_blocked_note(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, reason: &str) {
-    let width = ui.available_width();
-    let g = ui.painter().layout(reason.to_string(), theme::small(), theme::DANGER, width - 2.0 * theme::SPACE_SM);
-    let h = widgets::ceil4(g.size().y + 2.0 * theme::SPACE_SM).max(theme::MIN_TOUCH);
-    let note = widgets::snap_rect(widgets::full_width_rect(ui, h));
-    let tip = HoiTooltip::new("編成不可")
-        .icon(Picto::Helmet, theme::DANGER)
-        .colored(reason.to_string(), theme::DANGER)
-        .line("条件を満たすと部隊を編成できます");
-    let t = widgets::touch(ui, note, salt, tip, TouchKind::Reference);
-    widgets::paint_cell(ui.painter(), note, widgets::cell_look(false, true, t.hovered));
-    let pos = Pos2::new(note.left() + theme::SPACE_SM, note.center().y - g.size().y * 0.5);
-    ui.painter().galley(widgets::snap_pos(pos), g, theme::DANGER);
-}
-
-/// 停戦中の相手の県を選んだときの行 (宣戦ボタンの代わり。押せない理由を残り日数つきで常に見せる)。
-fn truce_note(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, text: &str, tip: HoiTooltip) {
+/// 静かな非活性行 (④): `SURFACE_SUNK` 塗り + `TEXT_SECONDARY` 文字。枠は付けない (赤枠・黒枠にしない)。
+/// 折り返して途切れさせず、最小 32 px。
+fn quiet_note(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, text: &str, tip: HoiTooltip) {
     let width = ui.available_width();
     let g = ui.painter().layout(text.to_string(), theme::small(), theme::TEXT_SECONDARY, width - 2.0 * theme::SPACE_SM);
     let h = widgets::ceil4(g.size().y + 2.0 * theme::SPACE_SM).max(theme::MIN_TOUCH);
     let note = widgets::snap_rect(widgets::full_width_rect(ui, h));
-    let t = widgets::touch(ui, note, salt, tip, TouchKind::Reference);
-    widgets::paint_cell(ui.painter(), note, widgets::cell_look(false, false, t.hovered));
+    widgets::touch(ui, note, salt, tip, TouchKind::Reference);
+    ui.painter().rect_filled(note, CornerRadius::ZERO, theme::SURFACE_SUNK);
     let pos = Pos2::new(note.left() + theme::SPACE_SM, note.center().y - g.size().y * 0.5);
     ui.painter().galley(widgets::snap_pos(pos), g, theme::TEXT_SECONDARY);
+}
+
+/// 編成できない理由の注記 (`部隊編成: 物資が足りません (必要 60.0 / 現在 13.2)`)。
+fn recruit_blocked_note(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, reason: &str) {
+    let tip = HoiTooltip::new("編成不可")
+        .icon(Picto::Helmet, theme::TEXT_SECONDARY)
+        .note(reason.to_string())
+        .line("条件を満たすと部隊を編成できます");
+    quiet_note(ui, salt, reason, tip);
+}
+
+/// 停戦中の相手の県を選んだときの行 (宣戦ボタンの代わり。押せない理由を残り日数つきで常に見せる)。
+fn truce_note(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, text: &str, tip: HoiTooltip) {
+    quiet_note(ui, salt, text, tip);
 }
 
 // ---- 3. 左下: 県ビュー (`bottom: 0, left: 0, width: 280`。この県の事実だけ) ----
@@ -2365,7 +2361,31 @@ pub fn terrain_text(world: &World, prov: ProvinceId, kind: ProvinceKind) -> Stri
     }
 }
 
-/// 県パネルの要所の行 (`要所 [★] 首都・大都市`、臨時首都なら `[☆] 臨時首都`)。`tappable` なら枠付きでタップできる
+/// 押せる行 (②) の背景: ホバーで `SURFACE_BG` に浮かせ、極薄の区切り線を引く。
+/// 開いている内訳の行 (`active`) は選択行と同じ左端の黒バー付き。
+fn paint_row_base(painter: &egui::Painter, rect: Rect, interactive: bool, hovered: bool, active: bool) {
+    if interactive && active {
+        widgets::paint_selected_row_frame(painter, rect);
+    } else {
+        if interactive && hovered {
+            widgets::paint_row_hover(painter, rect);
+        }
+        widgets::paint_row_divider(painter, rect);
+    }
+}
+
+/// 押せる行の右端のシェブロン `›` を描き、値を描ける右端 (`right`) を返す。押せない行は右端をそのまま返す。
+fn paint_row_chevron(painter: &egui::Painter, rect: Rect, interactive: bool, hot: bool) -> f32 {
+    let right = rect.right() - theme::SPACE_SM;
+    if !interactive {
+        return right;
+    }
+    let color = if hot { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY };
+    widgets::paint_chevron_right(painter, rect, right, color);
+    right - widgets::CHEVRON_SLOT
+}
+
+/// 県パネルの要所の行 (`要所 [★] 首都・大都市`、臨時首都なら `[☆] 臨時首都`)。`tappable` なら右端に `›` を添えてタップできる
 /// (内訳カードを開く)。タップされたら `true`。
 fn landmark_row(ui: &mut egui::Ui, atlas: &PictogramAtlas, entries: &[LandmarkEntry], tappable: bool, active: bool) -> bool {
     let rect = widgets::snap_rect(widgets::full_width_rect(ui, theme::INFO_ROW_H));
@@ -2387,29 +2407,25 @@ fn landmark_row(ui: &mut egui::Ui, atlas: &PictogramAtlas, entries: &[LandmarkEn
     };
     let t = widgets::touch(ui, rect, "prov_landmark", tip, kind);
     let painter = ui.painter();
-    let (fg, label_fg) = if tappable {
-        let look = widgets::cell_look(active, false, t.hovered || t.pressed);
-        widgets::paint_cell(painter, rect, look);
-        (look.fg, if active { look.fg } else { theme::TEXT_SECONDARY })
-    } else {
-        let y = rect.bottom() - 0.5;
-        painter.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], theme::DIVIDER_STROKE);
-        (theme::TEXT_PRIMARY, theme::TEXT_SECONDARY)
-    };
-    let mut x = rect.left() + theme::SPACE_SM;
-    x += widgets::paint_text_left(painter, rect, x, "要所", &theme::body(), label_fg) + theme::SPACE_XS;
+    let hot = t.hovered || t.pressed || active;
+    paint_row_base(painter, rect, tappable, t.hovered || t.pressed, active);
+    let value_right = paint_row_chevron(painter, rect, tappable, hot);
+    let fg = theme::TEXT_PRIMARY;
+    let mut x = rect.left() + theme::SPACE_SM + if tappable && active { theme::SELECT_BAR_W } else { 0.0 };
+    x += widgets::paint_text_left(painter, rect, x, "要所", &theme::body(), theme::TEXT_SECONDARY) + theme::SPACE_XS;
     for icon in entries.iter().filter_map(|e| e.icon) {
         let ic = Rect::from_center_size(Pos2::new(x + widgets::GLYPH_PX * 0.5, rect.center().y), Vec2::splat(widgets::GLYPH_PX));
         icons::paint_icon(painter, atlas, icon, ic, fg);
         x += widgets::GLYPH_PX + theme::SPACE_XS;
     }
-    let g = widgets::layout_truncated(painter, &names, &theme::body(), fg, (rect.right() - theme::SPACE_SM - x - theme::SPACE_XS).max(20.0));
-    let pos = Pos2::new(rect.right() - theme::SPACE_SM - g.size().x, rect.center().y - g.size().y * 0.5);
+    let g = widgets::layout_truncated(painter, &names, &theme::body(), fg, (value_right - x - theme::SPACE_XS).max(20.0));
+    let pos = Pos2::new(value_right - g.size().x, rect.center().y - g.size().y * 0.5);
     painter.galley(widgets::snap_pos(pos), g, fg);
     t.fired && tappable
 }
 
-// `label … value` の 32 px 行。`boxed` ならタップできる行として枠を付ける。タップされたら `true`。
+/// `label … value` の 32 px 行。`interactive` なら (タップで内訳や選択が動く行) 右端に `›` を添え、
+/// ホバーで `SURFACE_BG` に浮かせる。どの行も区切りは極薄の水平線だけ (黒い箱にしない)。タップされたら `true`。
 #[allow(clippy::too_many_arguments)]
 fn info_row(
     ui: &mut egui::Ui,
@@ -2418,19 +2434,14 @@ fn info_row(
     value: &str,
     value_color: Color32,
     kind: TouchKind,
-    boxed: bool,
-    danger: bool,
+    interactive: bool,
     tip: HoiTooltip,
 ) -> bool {
     let rect = widgets::snap_rect(widgets::full_width_rect(ui, theme::INFO_ROW_H));
     let t = widgets::touch(ui, rect, salt, tip, kind);
     let painter = ui.painter();
-    if boxed {
-        widgets::paint_cell(painter, rect, widgets::cell_look(false, danger, t.hovered || t.pressed));
-    } else {
-        let y = rect.bottom() - 0.5;
-        painter.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], theme::DIVIDER_STROKE);
-    }
+    paint_row_base(painter, rect, interactive, t.hovered || t.pressed, false);
+    let value_right = paint_row_chevron(painter, rect, interactive, t.hovered || t.pressed);
     widgets::paint_text_left(painter, rect, rect.left() + theme::SPACE_SM, label, &theme::body(), theme::TEXT_SECONDARY);
     let used = widgets::text_width(painter, label, &theme::body());
     let g = widgets::layout_truncated(
@@ -2438,9 +2449,9 @@ fn info_row(
         value,
         &theme::mono(),
         value_color,
-        (rect.width() - 3.0 * theme::SPACE_SM - used).max(20.0),
+        (value_right - rect.left() - 2.0 * theme::SPACE_SM - used).max(20.0),
     );
-    let pos = Pos2::new(rect.right() - theme::SPACE_SM - g.size().x, rect.center().y - g.size().y * 0.5);
+    let pos = Pos2::new(value_right - g.size().x, rect.center().y - g.size().y * 0.5);
     painter.galley(widgets::snap_pos(pos), g, value_color);
     t.fired && kind == TouchKind::Action
 }
@@ -2495,8 +2506,7 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                     }
                     widgets::touch(ui, own_r, "prov_owner", own_tip, TouchKind::Reference);
                     let painter = ui.painter();
-                    let line_y = own_r.bottom() - 0.5;
-                    painter.line_segment([Pos2::new(own_r.left(), line_y), Pos2::new(own_r.right(), line_y)], theme::DIVIDER_STROKE);
+                    widgets::paint_row_divider(painter, own_r);
                     let flag_r = Rect::from_center_size(Pos2::new(own_r.left() + theme::SPACE_SM + 12.0, own_r.center().y), Vec2::new(24.0, 16.0));
                     let holder_flag = world.realm(holder).and_then(|r| gfx.flag(&r.tag));
                     widgets::paint_realm_flag_tex(painter, flag_r, realm_color(world, holder), holder.0, holder_flag);
@@ -2523,18 +2533,9 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                             .icon(Picto::Swords, theme::DANGER)
                             .summary(format!("{}と戦争状態", realm_display(world, *with, c.mode)), theme::DANGER)
                             .line("自軍の部隊を進軍させて占領できます");
-                        let t = widgets::touch(ui, badge_r, "prov_atwar", tip, TouchKind::Reference);
-                        let painter = ui.painter();
-                        widgets::paint_cell(painter, badge_r, widgets::cell_look(false, true, t.hovered));
-                        widgets::paint_glyph_label(
-                            painter,
-                            &atlas,
-                            badge_r,
-                            Some((Glyph::Picto(Picto::Swords), theme::DANGER)),
-                            "交戦中",
-                            &theme::small(),
-                            theme::DANGER,
-                        );
+                        widgets::touch(ui, badge_r, "prov_atwar", tip, TouchKind::Reference);
+                        // 押せない状態タグ (③): 枠なし。赤いドット + 赤文字だけ。
+                        widgets::paint_status_dot_tag(ui.painter(), badge_r, "交戦中", theme::DANGER);
                     }
                 }
 
@@ -2560,7 +2561,7 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                         .summary(vp.to_string(), theme::TEXT_PRIMARY)
                         .line(format!("この{pl}の重要度です。首都を失った陣営は、残った{pl}で勝利点が最大のものが臨時首都になります"))
                         .line("同じ点なら番号の小さい方です");
-                    info_row(ui, "prov_vp", &landmarks::victory_points_label(), &vp.to_string(), theme::TEXT_PRIMARY, TouchKind::Reference, false, false, tip);
+                    info_row(ui, "prov_vp", &landmarks::victory_points_label(), &vp.to_string(), theme::TEXT_PRIMARY, TouchKind::Reference, false, tip);
                 }
 
                 // 2. 県情報 3 行 (日収・地形・駐留)
@@ -2581,7 +2582,7 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                         } else {
                             TouchKind::Reference
                         };
-                        if info_row(ui, "prov_income", "日収", &income, theme::POSITIVE, kind, income_state.is_some(), false, income_tip) {
+                        if info_row(ui, "prov_income", "日収", &income, theme::POSITIVE, kind, income_state.is_some(), income_tip) {
                             if let Some(s) = income_state {
                                 actions.push(InspectorAction::OpenBreakdown(s));
                             }
@@ -2608,7 +2609,6 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                     theme::TEXT_PRIMARY,
                     TouchKind::Reference,
                     false,
-                    false,
                     HoiTooltip::new("地形と防御補正")
                         .icon(Picto::MapTer, theme::TEXT_PRIMARY)
                         .summary(terrain.clone(), theme::TEXT_PRIMARY)
@@ -2631,7 +2631,6 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                             &value,
                             theme::DANGER,
                             TouchKind::Action,
-                            true,
                             true,
                             HoiTooltip::new("戦闘の優劣")
                                 .icon(Picto::Swords, theme::DANGER)
@@ -2659,7 +2658,7 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                         } else {
                             TouchKind::Reference
                         };
-                        if info_row(ui, "prov_garrison", "駐留部隊", &value, theme::TEXT_PRIMARY, kind, garrison > 0, false, tip) {
+                        if info_row(ui, "prov_garrison", "駐留部隊", &value, theme::TEXT_PRIMARY, kind, garrison > 0, tip) {
                             actions.push(InspectorAction::SelectProvinceUnits(p.id));
                         }
                     }
@@ -2709,7 +2708,9 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                         }
                     }
                     ProvinceAction::Recruit { blocked: Some(reason), .. } => {
-                        recruit_blocked_note(ui, "prov_blocked", &reason);
+                        // 主語を補う: `部隊編成: 物資が足りません (必要 60.0 / 現在 13.2)` (理由に「編成」が入る文はそのまま)。
+                        let text = if reason.contains("編成") { reason } else { format!("部隊編成: {reason}") };
+                        recruit_blocked_note(ui, "prov_blocked", &text);
                     }
                     ProvinceAction::DeclareWar { target } => {
                         let rect = widgets::snap_rect(widgets::full_width_rect(ui, theme::ACTION_H));

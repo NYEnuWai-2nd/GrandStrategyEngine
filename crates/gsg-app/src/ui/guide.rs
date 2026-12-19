@@ -118,6 +118,8 @@ const SKIP_W: f32 = 21.0 * theme::U;
 const NEXT_W: f32 = 23.0 * theme::U;
 /// `[戻る]` の幅。
 const BACK_W: f32 = 16.0 * theme::U;
+/// 操作説明枠の左端の `ACCENT` バーの幅 (飾りの線なので 4 px 格子の外)。
+pub const OP_BAR_W: f32 = 3.0;
 
 /// カードの幅 (外寸)。
 pub fn card_width(compact: bool) -> f32 {
@@ -191,7 +193,7 @@ pub fn card(ctx: &egui::Context, page: usize, input: InputKind) -> Option<GuideA
                     action = Some(GuideAction::Close);
                 }
 
-                // 進行バー: 済み・現在は ACCENT、未達は白地 + 下端 1 px。
+                // 進行バー: 済み・現在は ACCENT、未達は凹んだ紙色。
                 let bar = widgets::full_width_rect(ui, PROGRESS_H);
                 let seg_w = bar.width() / PAGES as f32;
                 for i in 0..PAGES {
@@ -202,15 +204,13 @@ pub fn card(ctx: &egui::Context, page: usize, input: InputKind) -> Option<GuideA
                     if i <= page {
                         ui.painter().rect_filled(r, CornerRadius::ZERO, theme::ACCENT);
                     } else {
-                        ui.painter().rect_filled(r, CornerRadius::ZERO, theme::SURFACE_BG);
-                        let y = r.bottom() - 0.5;
-                        ui.painter().line_segment([Pos2::new(r.left(), y), Pos2::new(r.right(), y)], theme::DIVIDER_STROKE);
+                        ui.painter().rect_filled(r, CornerRadius::ZERO, theme::SURFACE_SUNK);
                     }
                 }
 
                 // 本文: ルール → 操作枠 → 補足。
                 let text_w = inner_w - 2.0 * theme::SPACE_MD;
-                let op_w = text_w - theme::U - 2.0 * theme::SPACE_SM;
+                let op_w = text_w - OP_BAR_W - 2.0 * theme::SPACE_SM;
                 let rule = ui.painter().layout(c.rule.to_owned(), theme::body(), theme::TEXT_PRIMARY, text_w);
                 let op = ui.painter().layout(c.operation(input).to_owned(), theme::small(), theme::TEXT_PRIMARY, op_w);
                 let note = ui.painter().layout(c.note.to_owned(), theme::small(), theme::TEXT_SECONDARY, text_w);
@@ -224,9 +224,9 @@ pub fn card(ctx: &egui::Context, page: usize, input: InputKind) -> Option<GuideA
                 ui.painter().galley(widgets::snap_pos(Pos2::new(x, y)), rule.clone(), theme::TEXT_PRIMARY);
                 y += rule.size().y + theme::SPACE_SM;
                 let op_rect = widgets::snap_rect(Rect::from_min_size(Pos2::new(x, y), egui::vec2(text_w, op_h)));
-                ui.painter().rect_filled(op_rect, CornerRadius::ZERO, theme::SURFACE_BG);
-                ui.painter().rect_stroke(op_rect, CornerRadius::ZERO, theme::CELL_STROKE, StrokeKind::Inside);
-                let band = Rect::from_min_size(op_rect.min, egui::vec2(theme::U, op_rect.height()));
+                // 操作説明枠: 黒枠を二重にせず、凹んだ紙色の面 + 左端 3 px の ACCENT バーだけ。
+                ui.painter().rect_filled(op_rect, CornerRadius::ZERO, theme::SURFACE_SUNK);
+                let band = Rect::from_min_size(op_rect.min, egui::vec2(OP_BAR_W, op_rect.height()));
                 ui.painter().rect_filled(band, CornerRadius::ZERO, theme::ACCENT);
                 ui.painter().galley(
                     widgets::snap_pos(Pos2::new(band.right() + theme::SPACE_SM, op_rect.top() + (op_h - op.size().y) * 0.5)),
@@ -238,7 +238,7 @@ pub fn card(ctx: &egui::Context, page: usize, input: InputKind) -> Option<GuideA
 
                 // フッター: 左 [スキップ]、右 [次へ]/[始める]、2 枚目以降は中右に [戻る]。
                 let foot = widgets::full_width_rect(ui, FOOTER_H);
-                widgets::paint_edges(ui.painter(), foot, [true, false, false, false], theme::BORDER);
+                widgets::paint_row_top_line(ui.painter(), foot);
                 let btn_h = theme::MODAL_BTN_H;
                 let top = foot.top() + (FOOTER_H - btn_h) * 0.5;
                 let skip = Rect::from_min_size(Pos2::new(foot.left() + theme::SPACE_SM, top), egui::vec2(SKIP_W, btn_h));

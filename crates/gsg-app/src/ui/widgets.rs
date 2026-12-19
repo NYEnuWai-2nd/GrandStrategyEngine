@@ -1,6 +1,10 @@
-//! UI Rev3 基本ウィジェット部品 (純白 `#FFFFFF` + 鋭い黒枠 `#111111` + ピクトグラム / 幾何アイコン)。
+//! UI Rev4 基本ウィジェット部品 (3 段階の紙面トーン + 鋭い黒枠 `#111111` + 極薄ヘアライン + ピクトグラム / 幾何アイコン)。
 //!
-//! 灰色の塗りは使わず、クリック・ホバーの反応は枠の強調 (1.5 px -> 2.0 px) と黒地反転 (`#111111` / `#FFFFFF`) で表現する。
+//! 4 種のシグニファイアを色に頼らず形で分ける:
+//! ① 実行ボタン = `SURFACE_BG` (白) + 1.5 px 黒枠、または黒地反転 (`#111111`)。
+//! ② タップ / ホバーで内訳や選択が動く行 = 枠なし + 極薄区切り線 + 右端のシェブロン `›` (ホバーで白地)。
+//! ③ 押せない状態タグ = 枠なしの小型タグ (`SURFACE_SUNK` 塗り、または文字だけ)。
+//! ④ 条件未達の非活性表示 = `SURFACE_SUNK` + `TEXT_SECONDARY` の静かな 1 行 (理由は主語つき)。
 
 use std::sync::Arc;
 
@@ -31,11 +35,11 @@ pub fn snap_rect(r: Rect) -> Rect {
     Rect::from_min_max(snap_pos(r.min), snap_pos(r.max))
 }
 
-/// UI Rev2 共通パネル枠 (純白 `#FFFFFF` + 2 px `#111111` 外枠 + 3×3 シャドウ)。
+/// UI Rev4 共通パネル枠 (基底面 `SURFACE_BASE` + 2 px `#111111` 外枠 + 3×3 シャドウ)。
 /// `egui` の `Frame` は外枠幅 `stroke.width` (2 px) 自体を `total_margin` に加算するため、既定 `inner_margin` は 0 とする。
 pub fn bw_panel_frame() -> egui::Frame {
     egui::Frame::NONE
-        .fill(theme::SURFACE_BG)
+        .fill(theme::SURFACE_BASE)
         .stroke(theme::PANEL_STROKE)
         .shadow(theme::PANEL_SHADOW)
         .corner_radius(CornerRadius::ZERO)
@@ -204,12 +208,82 @@ pub fn paint_bw_cell(painter: &egui::Painter, rect: Rect, border_color: Color32,
     painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(stroke_w, border_color), StrokeKind::Inside);
 }
 
-/// 選択中の部隊行 (`2 px #111111` 枠 + 左 `5 px #111111` バー)。
+/// 区切りの極薄水平線 (`HAIRLINE_STROKE`)。`rect` の下端の画素に引く。
+pub fn paint_row_divider(painter: &egui::Painter, rect: Rect) {
+    let y = rect.bottom() - 0.5;
+    painter.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], theme::HAIRLINE_STROKE);
+}
+
+/// 行の上端にも極薄水平線を引く (選択中の行を上下から挟む)。
+pub fn paint_row_top_line(painter: &egui::Painter, rect: Rect) {
+    let y = rect.top() + 0.5;
+    painter.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], theme::HAIRLINE_STROKE);
+}
+
+/// 押せる行にホバーしたときの白地ハイライト (`SURFACE_BG`)。
+pub fn paint_row_hover(painter: &egui::Painter, rect: Rect) {
+    painter.rect_filled(snap_rect(rect), CornerRadius::ZERO, theme::SURFACE_BG);
+}
+
+/// 右向きの幾何シェブロン `›` (幅 `CHEVRON_W`・高さ `CHEVRON_H`)。`rect` の縦中央・右端 (`right`) に寄せて描く。
+/// 押せる行 (タップで内訳や選択が動く行) の右端に添える。色は通常 `TEXT_SECONDARY`、ホバー時 `TEXT_PRIMARY`。
+pub fn paint_chevron_right(painter: &egui::Painter, rect: Rect, right: f32, color: Color32) {
+    let cy = snap(rect.center().y);
+    let x1 = snap(right);
+    let x0 = x1 - theme::CHEVRON_W;
+    let half = theme::CHEVRON_H * 0.5;
+    let stroke = Stroke::new(1.5, color);
+    painter.line_segment([Pos2::new(x0, cy - half), Pos2::new(x1, cy)], stroke);
+    painter.line_segment([Pos2::new(x1, cy), Pos2::new(x0, cy + half)], stroke);
+}
+
+/// シェブロンとその左の余白ぶん (`CHEVRON_W + SPACE_SM`)。値の右端をずらすのに使う。
+pub const CHEVRON_SLOT: f32 = theme::CHEVRON_W + theme::SPACE_SM;
+
+/// 選択中の行: `SURFACE_BG` 塗り + 左端 `SELECT_BAR_W` の黒バー + 上下の極薄線。
 pub fn paint_selected_row_frame(painter: &egui::Painter, rect: Rect) {
     let r = snap_rect(rect);
-    paint_bw_cell(painter, r, theme::BORDER, theme::PANEL_BORDER_WIDTH);
-    let bar = Rect::from_min_size(r.min, Vec2::new(5.0, r.height()));
-    painter.rect_filled(bar, CornerRadius::ZERO, theme::BORDER);
+    painter.rect_filled(r, CornerRadius::ZERO, theme::SURFACE_BG);
+    paint_row_top_line(painter, r);
+    paint_row_divider(painter, r);
+    let bar = Rect::from_min_size(r.min, Vec2::new(theme::SELECT_BAR_W, r.height()));
+    painter.rect_filled(bar, CornerRadius::ZERO, theme::HEADER_BG);
+}
+
+/// 押せない状態を示す小型タグ (③): 枠なし。`fill` が `Some` なら `SURFACE_SUNK` などの塗りだけ敷く。
+pub fn paint_status_tag(painter: &egui::Painter, rect: Rect, label: &str, color: Color32, fill: Option<Color32>) {
+    let r = snap_rect(rect);
+    if let Some(f) = fill {
+        painter.rect_filled(r, CornerRadius::ZERO, f);
+    }
+    paint_text_center(painter, r, label, &theme::small(), color);
+}
+
+/// 先頭に小さな丸ドットを添えた状態タグ (`交戦中` など)。枠も塗りも無く、ドットと文字だけ。
+pub fn paint_status_dot_tag(painter: &egui::Painter, rect: Rect, label: &str, color: Color32) {
+    let r = snap_rect(rect);
+    let font = theme::small();
+    let w = text_width(painter, label, &font);
+    let dot_d = theme::SPACE_SM;
+    let total = dot_d + theme::SPACE_XS + w;
+    let x0 = r.center().x - total * 0.5;
+    painter.circle_filled(Pos2::new(snap(x0 + dot_d * 0.5), snap(r.center().y)), dot_d * 0.5, color);
+    paint_text_left(painter, r, x0 + dot_d + theme::SPACE_XS, label, &font, color);
+}
+
+/// 条件未達・無効の非活性セル (④): `SURFACE_SUNK` + `HAIRLINE_STROKE` + `TEXT_SECONDARY`。
+pub fn paint_disabled_cell(painter: &egui::Painter, rect: Rect, label: &str, font: &FontId) {
+    let r = snap_rect(rect);
+    painter.rect_filled(r, CornerRadius::ZERO, theme::SURFACE_SUNK);
+    painter.rect_stroke(r, CornerRadius::ZERO, theme::HAIRLINE_STROKE, StrokeKind::Inside);
+    paint_text_center(painter, r, label, font, theme::TEXT_SECONDARY);
+}
+
+/// 薄い枠の白いカード (`SURFACE_BG` + `HAIRLINE_STROKE`): 一覧の 1 項目 (ボタンではない) に使う。
+pub fn paint_hair_cell(painter: &egui::Painter, rect: Rect) {
+    let r = snap_rect(rect);
+    painter.rect_filled(r, CornerRadius::ZERO, theme::SURFACE_BG);
+    painter.rect_stroke(r, CornerRadius::ZERO, theme::HAIRLINE_STROKE, StrokeKind::Inside);
 }
 
 /// 陣営色の長方形国旗 + 幾何紋章、または読み込んだ旗 PNG を描く。
@@ -511,10 +585,17 @@ pub fn cell_look(active: bool, danger: bool, hovered: bool) -> CellLook {
     }
 }
 
-/// 右上クロノメータ (再生中 / 選択済み速度) 専用の配色。
-/// アクティブは黒枠＋濃い黄緑＋白文字、非アクティブは黒枠＋白地＋黒文字。
-pub fn speed_cell_look(active: bool, hovered: bool) -> CellLook {
-    if active {
+/// 右上クロノメータ (再生ボタン・速度 `1..=5`) の配色。
+/// 選択中 (`active`) で再生中は `#111111` 黒反転 + 白文字、一時停止中 (`paused`) は黒く点灯させず
+/// `SURFACE_SUNK` + 墨文字にミュートする。選択されていないセルはどちらでも白地 + 墨文字。
+pub fn speed_cell_look(active: bool, hovered: bool, paused: bool) -> CellLook {
+    if active && paused {
+        CellLook {
+            fill: theme::SPEED_PAUSED_BG,
+            stroke: if hovered { theme::PANEL_STROKE } else { theme::BTN_STROKE },
+            fg: theme::SPEED_PAUSED_FG,
+        }
+    } else if active {
         CellLook {
             fill: theme::SPEED_ACTIVE_BG,
             stroke: if hovered { theme::PANEL_STROKE } else { theme::BTN_STROKE },
@@ -785,17 +866,36 @@ mod tests {
     }
 
     #[test]
-    fn speed_cell_look_uses_dark_yellow_green_when_active() {
-        let on = speed_cell_look(true, false);
-        assert_eq!(on.fill, theme::SPEED_ACTIVE_BG);
-        assert_eq!(on.fg, theme::SPEED_ACTIVE_FG);
+    fn speed_cell_look_is_black_inverted_while_playing_and_muted_while_paused() {
+        let on = speed_cell_look(true, false, false);
+        assert_eq!(on.fill, theme::HEADER_BG, "再生中は黒反転 (黄緑ではない)");
+        assert_eq!(on.fg, theme::HEADER_FG);
         assert_eq!(on.stroke.color, theme::BORDER);
 
-        let off = speed_cell_look(false, false);
-        assert_eq!(off.fill, theme::SURFACE_BG);
-        assert_eq!(off.fg, theme::TEXT_PRIMARY);
-        assert_eq!(off.stroke.color, theme::BORDER);
+        // 一時停止中の選択済み速度は黒く点灯せず、凹んだ紙色 + 墨文字にミュートされる。
+        let paused = speed_cell_look(true, false, true);
+        assert_eq!(paused.fill, theme::SURFACE_SUNK);
+        assert_eq!(paused.fg, theme::TEXT_PRIMARY);
+        assert_ne!(paused.fill, theme::HEADER_BG);
 
-        assert_eq!(speed_cell_look(true, true).stroke, theme::PANEL_STROKE);
+        // 選択されていないセルは再生・停止にかかわらず白地 + 墨文字。
+        for p in [false, true] {
+            let off = speed_cell_look(false, false, p);
+            assert_eq!(off.fill, theme::SURFACE_BG);
+            assert_eq!(off.fg, theme::TEXT_PRIMARY);
+            assert_eq!(off.stroke.color, theme::BORDER);
+        }
+
+        assert_eq!(speed_cell_look(true, true, false).stroke, theme::PANEL_STROKE);
+    }
+
+    #[test]
+    fn panel_frame_uses_the_base_paper_tone() {
+        assert_eq!(bw_panel_frame().fill, theme::SURFACE_BASE);
+    }
+
+    #[test]
+    fn chevron_slot_is_on_the_four_pixel_grid() {
+        assert_eq!(CHEVRON_SLOT % theme::U, 0.0);
     }
 }

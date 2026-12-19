@@ -5,6 +5,7 @@ pub mod battles;
 pub mod breakdown;
 pub mod console;
 pub mod country_labels;
+pub mod errors;
 pub mod guide;
 pub mod gfx;
 pub mod hud;

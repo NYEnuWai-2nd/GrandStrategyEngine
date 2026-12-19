@@ -1,9 +1,11 @@
-//! UI Rev3 デザイントークン (高コントラスト白黒ミニマル + 機能色) と egui `Style` / `Visuals` 適用。
+//! UI Rev4 デザイントークン (3 段階の紙面トーン + 極薄ヘアライン + 機能色) と egui `Style` / `Visuals` 適用。
 //!
-//! - **純白＋鋭い黒枠**: パネル・セル・非選択ボタンはすべて `#FFFFFF`、枠は `#111111` (外枠 2 px / ボタン 1.5 px / セル 1 px)。
-//!   グレー・パステル塗り (`BAR_BG` / `SUBTLE_BG` / `PAUSE_BG` / `DANGER_SOFT_BG`) は全廃。
+//! - **3 段階の紙面トーン**: 押せるボタン・浮きカードは `SURFACE_BG` (`#FFFFFF`)、パネル・モーダルの基底は
+//!   `SURFACE_BASE` (`#F7F7F7`)、凹み領域・押せない状態タグ・非活性ボタンは `SURFACE_SUNK` (`#EFEFEF`)。
+//!   パネルの内側は 360 度の黒枠 (箱イン箱) ではなく、`HAIRLINE_STROKE` (1 px の極薄線) と余白で区切る。
+//! - **黒枠は「押せる」の印**: 外枠 `#111111` 2 px、ボタン 1.5 px。セル 1 px の黒枠は枠なしのセル用の予備。
 //! - **角は直角**: `CORNER_RADIUS = 0`、ぼかし無し 3×3 オフセット影 (`rgba(17, 17, 17, 0.24)`)。
-//! - **黒地反転階層**: ウィンドウ見出し帯・選択中タブ・一時停止ボタン・選択中マップモードは `#111111` 背景に `#FFFFFF` 文字。
+//! - **黒地反転階層**: ウィンドウ見出し帯・選択中タブ・再生中の速度・選択中マップモードは `#111111` 背景に `#FFFFFF` 文字。
 //! - **機能色 3 種のみ**: 緑 (`POSITIVE` `#187A3E`)・青 (`ACCENT` `#1C569E`)・赤 (`DANGER` `#C42820`)。
 
 use eframe::egui::{
@@ -32,8 +34,22 @@ pub const PANEL_STROKE: Stroke = Stroke { width: PANEL_BORDER_WIDTH, color: BORD
 pub const BTN_STROKE: Stroke = Stroke { width: BTN_BORDER_WIDTH, color: BORDER };
 pub const CELL_STROKE: Stroke = Stroke { width: CELL_BORDER_WIDTH, color: BORDER };
 
-/// すべてのパネル・セル・非選択ボタン・時刻枠の背景 (`#FFFFFF`)。
+/// 3 段階の紙面トーン (1): 押せるボタン・浮きカード・最前面の強調面 (`#FFFFFF`)。
 pub const SURFACE_BG: Color32 = Color32::WHITE;
+/// 3 段階の紙面トーン (2): パネル・モーダルの基底面。黄みのない中立の紙白 (`#F7F7F7`)。
+pub const SURFACE_BASE: Color32 = Color32::from_rgb(0xF7, 0xF7, 0xF7);
+/// 3 段階の紙面トーン (3): 凹み領域・押せない状態タグ・非活性ボタン・一時停止中の速度セル (`#EFEFEF`)。
+pub const SURFACE_SUNK: Color32 = Color32::from_rgb(0xEF, 0xEF, 0xEF);
+/// パネル内の情報行・リスト区切り用の極薄ヘアライン (`#111111` を α 約 14%)。
+pub const HAIRLINE: Color32 = Color32::from_rgba_unmultiplied_const(0x11, 0x11, 0x11, 36);
+/// ヘアラインの太さ (1.0 px)。外枠 `PANEL_STROKE` (2.0 px)・ボタン枠 `BTN_STROKE` (1.5 px) より弱い。
+pub const HAIRLINE_STROKE: Stroke = Stroke { width: 1.0, color: HAIRLINE };
+/// 押せる行の右端に添えるシェブロン `›` の幅 (4 px 格子)。
+pub const CHEVRON_W: f32 = 8.0;
+/// シェブロン `›` の高さ (4 px 格子)。
+pub const CHEVRON_H: f32 = 12.0;
+/// 選択中の行の左端に立てる黒バーの幅 (4 px 格子)。
+pub const SELECT_BAR_W: f32 = 4.0;
 /// 見出し帯・選択中マップモード・選択中ボタンの背景 (`#111111`)。
 pub const HEADER_BG: Color32 = Color32::from_rgb(0x11, 0x11, 0x11);
 /// 黒地反転時の文字・アイコン色 (`#FFFFFF`)。
@@ -53,10 +69,12 @@ pub const ACCENT: Color32 = Color32::from_rgb(0x1C, 0x56, 0x9E);
 /// 機能色: 戦闘・宣戦・停止アイコン・エラー (`#C42820`)。
 pub const DANGER: Color32 = Color32::from_rgb(0xC4, 0x28, 0x20);
 
-/// 右上クロノメータ (再生中 / 選択済み速度) 専用の濃い黄緑 (`#467818`) と白文字。
-/// 白文字コントラスト比 5.30:1 (WCAG AA 準拠)、黒枠 `#111111` との境界も視認可能。
-pub const SPEED_ACTIVE_BG: Color32 = Color32::from_rgb(0x46, 0x78, 0x18);
+/// 右上クロノメータ (再生中の速度・再生ボタン) は他の「選択中」と同じ黒反転 (`#111111` 地 + 白文字)。
+pub const SPEED_ACTIVE_BG: Color32 = HEADER_BG;
 pub const SPEED_ACTIVE_FG: Color32 = HEADER_FG;
+/// 一時停止中の選択済み速度: 凹んだ紙色 + 墨文字 (黒く点灯させない。止まっていることを周辺視野で伝える)。
+pub const SPEED_PAUSED_BG: Color32 = SURFACE_SUNK;
+pub const SPEED_PAUSED_FG: Color32 = TEXT_PRIMARY;
 
 pub const DANGER_BG: Color32 = DANGER;
 pub const DANGER_FG: Color32 = HEADER_FG;
@@ -480,12 +498,47 @@ mod tests {
         assert!(contrast(POSITIVE, SURFACE_BG) >= 4.5);
         assert!(contrast(ACCENT, SURFACE_BG) >= 4.5);
         assert!(contrast(DANGER, SURFACE_BG) >= 4.5);
-        assert!(contrast(SPEED_ACTIVE_FG, SPEED_ACTIVE_BG) >= 4.5);
+        assert!(contrast(SPEED_ACTIVE_FG, SPEED_ACTIVE_BG) >= 7.0);
+        assert!(contrast(SPEED_PAUSED_FG, SPEED_PAUSED_BG) >= 7.0);
+    }
+
+    #[test]
+    fn three_surface_tones_keep_text_readable_and_stay_distinct() {
+        assert_eq!(SURFACE_BG, Color32::from_rgb(0xFF, 0xFF, 0xFF));
+        assert_eq!(SURFACE_BASE, Color32::from_rgb(0xF7, 0xF7, 0xF7));
+        assert_eq!(SURFACE_SUNK, Color32::from_rgb(0xEF, 0xEF, 0xEF));
+        for (name, bg) in [("SURFACE_BG", SURFACE_BG), ("SURFACE_BASE", SURFACE_BASE), ("SURFACE_SUNK", SURFACE_SUNK)] {
+            assert!(contrast(TEXT_PRIMARY, bg) >= 15.0, "{name} 上の TEXT_PRIMARY が 15:1 未満");
+            assert!(contrast(TEXT_SECONDARY, bg) >= 7.0, "{name} 上の TEXT_SECONDARY が 7:1 未満");
+        }
+        // 段差は明るさの順 (白 > 基底 > 凹み)。
+        assert!(relative_luminance(SURFACE_BG) > relative_luminance(SURFACE_BASE));
+        assert!(relative_luminance(SURFACE_BASE) > relative_luminance(SURFACE_SUNK));
+    }
+
+    #[test]
+    fn hairline_is_weaker_than_the_button_and_panel_strokes() {
+        assert_eq!(HAIRLINE_STROKE.width, 1.0);
+        const {
+            assert!(HAIRLINE_STROKE.width < BTN_STROKE.width && BTN_STROKE.width < PANEL_STROKE.width);
+        }
+        assert_eq!(HAIRLINE.a(), 36);
+    }
+
+    #[test]
+    fn the_speed_bar_is_black_inverted_not_olive_green() {
+        assert_eq!(SPEED_ACTIVE_BG, HEADER_BG);
+        assert_eq!(SPEED_ACTIVE_FG, HEADER_FG);
+        assert_ne!(SPEED_ACTIVE_BG, Color32::from_rgb(0x46, 0x78, 0x18));
+        assert_eq!(SPEED_PAUSED_BG, SURFACE_SUNK);
     }
 
     #[test]
     fn every_hud_dimension_is_a_multiple_of_the_four_pixel_grid() {
         for (name, v) in [
+            ("CHEVRON_W", CHEVRON_W),
+            ("CHEVRON_H", CHEVRON_H),
+            ("SELECT_BAR_W", SELECT_BAR_W),
             ("SPACE_XS", SPACE_XS),
             ("SPACE_SM", SPACE_SM),
             ("SPACE_MD", SPACE_MD),
@@ -590,6 +643,10 @@ mod tests {
             ("battles.rs", include_str!("battles.rs")),
             ("icons.rs", include_str!("icons.rs")),
             ("mod.rs", include_str!("mod.rs")),
+            ("peace.rs", include_str!("peace.rs")),
+            ("guide.rs", include_str!("guide.rs")),
+            ("breakdown.rs", include_str!("breakdown.rs")),
+            ("errors.rs", include_str!("errors.rs")),
         ] {
             let body = src.split("#[cfg(test)]").next().unwrap();
             for needle in [micro, micro_fn, cyan] {

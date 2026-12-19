@@ -107,15 +107,21 @@ pub struct TabView {
 /// カードに出す内容 (画面を描くのに必要なものだけ。`World` から毎フレーム作る)。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BreakdownView {
+    /// 見出し左のピクトグラム (数値の種類ごと: 収入 = 物資・攻撃 = 剣・防御 = 盾・速度 = 羅針盤・編成費 / 補充 = 兜)。
+    pub icon: Picto,
     pub title: String,
     pub realm_name: String,
     /// 陣営の切替 (攻め側・守り側。2 つのときだけ)。
     pub realms: Vec<TabView>,
     /// 対象数値の切替 (寄与がある数値だけ。1 つ以下なら空)。
     pub tabs: Vec<TabView>,
+    /// 基礎値 (単位は付けない。単位は `unit_label` で見出し側に出し、数値の桁を縦に揃える)。
     pub base_text: String,
     pub rows: Vec<RowView>,
+    /// 合計 (単位は付けない)。
     pub total_text: String,
+    /// 単位の注記 (`（日次）`。日あたりの数値だけ。無ければ空)。基礎値・合計の見出しに添える。
+    pub unit_label: &'static str,
     /// 合計の補足 (倍率が 0 に張り付く・下限や上限で止まる)。
     pub notes: Vec<String>,
 }
@@ -174,11 +180,22 @@ fn target_label(world: &World, t: ModifierTarget) -> String {
     base
 }
 
-/// 値の単位 (`/日`)。
-fn unit_suffix(kind: ModifierKind) -> &'static str {
+/// 日あたりの数値の注記。`/日` を数値の末尾に付けると行ごとに桁がずれるので、見出し側に 1 度だけ出す。
+fn unit_label(kind: ModifierKind) -> &'static str {
     match kind {
-        ModifierKind::ResourceIncome | ModifierKind::ReinforceRate => "/日",
+        ModifierKind::ResourceIncome | ModifierKind::ReinforceRate => "（日次）",
         _ => "",
+    }
+}
+
+/// 数値の種類を表す単色ピクトグラム (見出し左)。
+pub fn kind_picto(kind: ModifierKind) -> Picto {
+    match kind {
+        ModifierKind::ResourceIncome => Picto::Supply,
+        ModifierKind::UnitAttack => Picto::Swords,
+        ModifierKind::UnitDefense => Picto::Shield,
+        ModifierKind::UnitSpeed => Picto::Compass,
+        ModifierKind::RecruitCost | ModifierKind::ReinforceRate => Picto::Helmet,
     }
 }
 
@@ -311,7 +328,6 @@ fn tabs_for(world: &World, state: BreakdownState) -> Vec<TabView> {
 pub fn build_view(world: &World, state: BreakdownState, mode: UiMode) -> BreakdownView {
     let b = breakdown_of(world, state.target);
     let kind = state.target.kind;
-    let unit = unit_suffix(kind);
     let rows: Vec<RowView> = b.contributions.iter().map(|c| contribution_row(world, kind, c, mode)).collect();
 
     // 合計の補足: 倍率が 0 以下に張り付く / 下限・上限で止まる。
@@ -345,6 +361,7 @@ pub fn build_view(world: &World, state: BreakdownState, mode: UiMode) -> Breakdo
     }
 
     BreakdownView {
+        icon: kind_picto(kind),
         title: if kind == ModifierKind::ResourceIncome {
             format!("{}（陣営全体）", target_label(world, state.target.target()))
         } else {
@@ -353,9 +370,10 @@ pub fn build_view(world: &World, state: BreakdownState, mode: UiMode) -> Breakdo
         realm_name: realm_display(world, state.target.realm, mode),
         realms,
         tabs: tabs_for(world, state),
-        base_text: format!("{}{unit}", num(b.base)),
+        base_text: num(b.base),
         rows,
-        total_text: format!("{}{unit}", num(b.value)),
+        total_text: num(b.value),
+        unit_label: unit_label(kind),
         notes,
     }
 }
@@ -386,8 +404,7 @@ fn paint_row(ui: &mut egui::Ui, row: &RowView) {
     let h = if row.sub.is_some() { ROW_H } else { theme::MIN_TOUCH };
     let rect = widgets::snap_rect(widgets::full_width_rect(ui, h));
     let painter = ui.painter();
-    let y = rect.bottom() - 0.5;
-    painter.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], theme::DIVIDER_STROKE);
+    widgets::paint_row_divider(painter, rect);
     let value_font = theme::mono();
     let vw = widgets::text_width(painter, &row.value, &value_font);
     widgets::paint_text_right(painter, rect, rect.right() - theme::SPACE_SM, &row.value, &value_font, row.tone.color());
@@ -473,7 +490,7 @@ pub fn card(ctx: &egui::Context, view: &BreakdownView, compact: bool) -> Breakdo
                 ui.set_width(width - 2.0 * theme::PANEL_BORDER_WIDTH);
                 ui.set_max_height(screen.height());
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
-                if widgets::window_header(ui, &atlas, Some(Picto::Ledger), &view.title, Some(&view.realm_name), "bd_close", "内訳を閉じる (Esc)") {
+                if widgets::window_header(ui, &atlas, Some(view.icon), &view.title, Some(&view.realm_name), "bd_close", "内訳を閉じる (Esc)") {
                     action = BreakdownAction::Close;
                 }
                 if !view.realms.is_empty() {
@@ -488,7 +505,8 @@ pub fn card(ctx: &egui::Context, view: &BreakdownView, compact: bool) -> Breakdo
                 }
                 egui::Frame::NONE.inner_margin(egui::Margin { left: 4, right: 4, top: 0, bottom: 4 }).show(ui, |ui| {
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
-                    paint_value_row(ui, "基礎値", &view.base_text, theme::TEXT_PRIMARY, false);
+                    let base_label = format!("基礎値{}", view.unit_label);
+                    paint_value_row(ui, &base_label, &view.base_text, theme::TEXT_PRIMARY, false);
                     egui::ScrollArea::vertical().max_height(rows_max).auto_shrink([false, true]).show(ui, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
                         if view.rows.is_empty() {
@@ -506,7 +524,8 @@ pub fn card(ctx: &egui::Context, view: &BreakdownView, compact: bool) -> Breakdo
                             paint_row(ui, row);
                         }
                     });
-                    paint_value_row(ui, "合計", &view.total_text, theme::TEXT_PRIMARY, true);
+                    let total_label = format!("合計{}", view.unit_label);
+                    paint_value_row(ui, &total_label, &view.total_text, theme::TEXT_PRIMARY, true);
                     for note in &view.notes {
                         let rect = widgets::snap_rect(widgets::full_width_rect(ui, NOTE_LINE_H));
                         widgets::paint_text_left(ui.painter(), rect, rect.left() + theme::SPACE_SM, note, &theme::small(), theme::TEXT_SECONDARY);
@@ -548,6 +567,21 @@ mod tests {
         assert_eq!(card_width(844.0, true), 300.0);
         assert!(card_width(320.0, true) <= 320.0 - theme::MODAL_SCREEN_PAD);
         assert_eq!(card_width(844.0, true) % theme::U, 0.0);
+    }
+
+    #[test]
+    fn every_modifier_kind_has_a_distinct_enough_pictogram_and_daily_units_are_in_the_label() {
+        assert_eq!(kind_picto(ModifierKind::ResourceIncome), Picto::Supply);
+        assert_eq!(kind_picto(ModifierKind::UnitAttack), Picto::Swords);
+        assert_eq!(kind_picto(ModifierKind::UnitDefense), Picto::Shield);
+        assert_eq!(kind_picto(ModifierKind::UnitSpeed), Picto::Compass);
+        assert_eq!(kind_picto(ModifierKind::RecruitCost), Picto::Helmet);
+        assert_eq!(kind_picto(ModifierKind::ReinforceRate), Picto::Helmet);
+        for kind in ModifierKind::ALL {
+            assert_ne!(kind_picto(kind), Picto::Ledger, "仮置きの帳簿アイコンは使わない");
+        }
+        assert_eq!(unit_label(ModifierKind::ResourceIncome), "（日次）");
+        assert_eq!(unit_label(ModifierKind::UnitAttack), "");
     }
 
     #[test]

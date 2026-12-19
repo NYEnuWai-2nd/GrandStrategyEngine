@@ -790,6 +790,8 @@ pub fn decisions_popup(ctx: &egui::Context, world: &World, player: Option<RealmI
             ui.spacing_mut().item_spacing = Vec2::new(0.0, theme::SPACE_XS);
             let pending: Vec<_> = world.pending_events().iter().filter(|p| p.realm == player).copied().collect();
             if !pending.is_empty() {
+                // 一覧の最初の見出しだけでなく、前の塊 (政策の行) との間にも余白を取る。
+                ui.add_space(theme::SPACE_SM);
                 wrapped_text(ui, "決めていない出来事", theme::body(), theme::TEXT_PRIMARY);
                 for p in pending {
                     let ev = &data.events[usize::from(p.event)];
@@ -813,7 +815,7 @@ pub fn decisions_popup(ctx: &egui::Context, world: &World, player: Option<RealmI
                 any = true;
                 let check = world.decision_check(player, k);
                 let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::NATION_ROW_H));
-                widgets::paint_bw_cell(ui.painter(), row, theme::BORDER, 1.0);
+                widgets::paint_hair_cell(ui.painter(), row);
                 // 操作 UI のアイコンは単色ピクトグラムのみ (20 px の行にカラー PNG は置かない)。
                 let ic_r = Rect::from_center_size(
                     Pos2::new(row.left() + theme::SPACE_SM + widgets::GLYPH_PX * 0.5, row.center().y),
@@ -832,13 +834,15 @@ pub fn decisions_popup(ctx: &egui::Context, world: &World, player: Option<RealmI
                         }
                     }
                     Err(_) => {
-                        widgets::paint_bw_cell(ui.painter(), b, theme::BORDER, 1.0);
-                        widgets::paint_text_center(ui.painter(), b, "不可", &theme::small(), theme::TEXT_SECONDARY);
+                        // 非活性 (④): 白+濃黒枠の実行ボタンと見分けがつくよう、凹んだ紙色 + 極薄線 + 薄い文字に落とす。
+                        widgets::paint_disabled_cell(ui.painter(), b, "不可", &theme::small());
                     }
                 }
                 wrapped_text(ui, &d.desc, theme::small(), theme::TEXT_SECONDARY);
                 if let Err(reason) = check {
-                    wrapped_text(ui, &format!("実行できない理由: {reason}"), theme::small(), theme::DANGER);
+                    // コアの文言 (`国 1 の資源が足りません ... / insufficient stockpile`) をそのまま出さず、プレイヤー向けに整える。
+                    let text = super::errors::decision_block_text(world, player, &d.cost, &reason);
+                    wrapped_text(ui, &format!("実行できない理由: {text}"), theme::small(), theme::TEXT_SECONDARY);
                 }
             }
             if !any {

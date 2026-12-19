@@ -606,21 +606,12 @@ impl GsgApp {
             }
             Err(e) => {
                 self.console.push(LogKind::Error, ui::error_chain(&e));
-                let text = match e {
-                    CommandError::InsufficientStockpile { .. } => {
-                        format!("{}が足りません", self.world.scenario().labels.resource)
-                    }
-                    CommandError::InsufficientResource { resource, .. } => {
-                        let name = self
-                            .world
-                            .catalog
-                            .resource_by_id(&resource)
-                            .and_then(|r| self.world.catalog.resource(r))
-                            .map_or(resource.clone(), |r| r.name.clone());
-                        format!("{name}が足りません")
-                    }
-                    CommandError::BattleInProgress(_) => "戦闘中のため編成できません".to_string(),
-                    CommandError::ProvinceNotOwned { .. } => "占領地では編成できません".to_string(),
+                // 内部 ID・英語の併記を含むコアの文言は出さず、プレイヤー向けの日本語にする (不足は必要量と現在量つき)。
+                let text = match &e {
+                    CommandError::InsufficientStockpile { .. }
+                    | CommandError::InsufficientResource { .. }
+                    | CommandError::BattleInProgress(_)
+                    | CommandError::ProvinceNotOwned { .. } => ui::errors::command_error_text(&self.world, &e),
                     _ => "編成できませんでした".to_string(),
                 };
                 self.notify(text, true);
@@ -639,11 +630,8 @@ impl GsgApp {
             }
             Err(e) => {
                 self.console.push(LogKind::Error, ui::error_chain(&e));
-                let text = match e {
-                    CommandError::Truce { until_day, .. } => {
-                        let days = until_day.saturating_sub(self.world.clock().day_index());
-                        format!("停戦中のため宣戦布告できません（あと {days} 日）")
-                    }
+                let text = match &e {
+                    CommandError::Truce { .. } => ui::errors::command_error_text(&self.world, &e),
                     _ => "宣戦布告できませんでした".to_string(),
                 };
                 self.notify(text, true);

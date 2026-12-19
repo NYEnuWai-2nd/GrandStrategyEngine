@@ -265,8 +265,10 @@ fn recruit_button_is_shown_on_own_land_and_issues_recruit_unit() {
     // 物資が足りなくなったらボタンは消え、理由が 1 行出る (無効ボタンは出さない)。
     run_frame(&ctx, &mut app, vec![]);
     let text = frame_text(&ctx, &mut app, vec![]);
-    assert!(!text.contains("部隊編成"), "足りないときにボタンは出さない:\n{text}");
+    assert!(!text.lines().any(|l| l == "部隊編成"), "足りないときにボタンは出さない:\n{text}");
     assert!(text.contains("物資が足りません"), "理由が出る:\n{text}");
+    assert!(text.contains("部隊編成: 物資が足りません (必要 60.0 / 現在 "), "主語と必要量・現在量つきの静かな条件行:\n{text}");
+    assert!(!text.contains("insufficient") && !text.contains("国 "), "内部 ID・英語の併記は出ない:\n{text}");
     // それでも命令が来たら (古い画面からの操作など) エンジンが拒否し、通知する。
     let hash = app.world.state_hash();
     app.apply_inspector_actions(vec![InspectorAction::Recruit { owner: mine, province, unit_type: None }]);
@@ -876,7 +878,8 @@ fn multi_selection_inspector_lists_units_and_a_tap_narrows_to_one() {
         + crate::ui::theme::WIN_HEAD_H
         + crate::ui::theme::SPACE_XS
         + crate::ui::theme::DIV_ROW_H * 0.5;
-    let row_step = crate::ui::theme::DIV_ROW_H + crate::ui::theme::SPACE_XS;
+    // 師団の行は隙間なく並ぶ (極薄の区切り線のみ)。
+    let row_step = crate::ui::theme::DIV_ROW_H;
     let row = |k: f32| Pos2::new(area.left() + 80.0, first_row_center + row_step * k);
     click_at(&ctx, &mut app, row(1.0), egui::PointerButton::Primary);
     assert_eq!(app.selection.ids(), [own[1]], "行のタップでその部隊だけに絞る");
@@ -2821,4 +2824,194 @@ fn guide_focus_targets_exist_on_the_hud() {
     assert!(hud::hud_cell_rect(&ctx, "no_such_cell").is_none());
     // 自国の首都がある (2 枚目の ★ の枠)。
     assert!(app.world.original_capital(realm(&app, "EJP")).is_some());
+}
+
+// ---------------------------------------------------------------------------
+// UI Rev4 Step 1: 速度バーのポーズ連動・政策パネルの文言・押せる行 / 押せない状態の見た目
+// ---------------------------------------------------------------------------
+
+/// 1 フレーム回して、塗りのある矩形 (`Rect`, 塗り色) を描いた順に返す。
+fn filled_rects(ctx: &egui::Context, app: &mut GsgApp, size: egui::Vec2, time: f64) -> Vec<(Rect, egui::Color32)> {
+    fn collect(shape: &egui::Shape, out: &mut Vec<(Rect, egui::Color32)>) {
+        match shape {
+            egui::Shape::Rect(r) if r.fill != egui::Color32::TRANSPARENT => out.push((r.rect, r.fill)),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+            _ => {}
+        }
+    }
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+        events: vec![],
+        time: Some(time),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| app.update_frame(ui, std::time::Instant::now()));
+    out.textures_delta.clear();
+    let mut rects = Vec::new();
+    out.shapes.iter().for_each(|cs| collect(&cs.shape, &mut rects));
+    rects
+}
+
+/// 速度セル `s` (1..=5) の背景の塗り色。セルの中心を含む、幅 40 px 以下で最後に描かれた塗り矩形。
+fn speed_cell_fill(ctx: &egui::Context, app: &mut GsgApp, s: u8, t: &mut f64) -> egui::Color32 {
+    let size = egui::vec2(1280.0, 800.0);
+    for _ in 0..3 {
+        *t += 0.05;
+        filled_rects(ctx, app, size, *t);
+    }
+    *t += 0.05;
+    let rects = filled_rects(ctx, app, size, *t);
+    let row = ctx.memory(|m| m.area_rect(hud::tr_row2_id())).expect("右上の速度行");
+    let inner_right = row.right() - crate::ui::theme::PANEL_BORDER_WIDTH;
+    let cx = inner_right - (5.0 - f32::from(s)) * crate::ui::theme::SPEED_BTN - crate::ui::theme::SPEED_BTN * 0.5;
+    let center = Pos2::new(cx, row.center().y);
+    rects
+        .iter()
+        .rev()
+        .find(|(r, _)| r.contains(center) && r.width() <= 40.0 && r.height() <= 40.0)
+        .map(|(_, c)| *c)
+        .unwrap_or_else(|| panic!("速度 {s} のセルの塗りがない"))
+}
+
+#[test]
+fn speed_cells_light_up_black_only_while_playing_and_are_muted_while_paused() {
+    use crate::ui::theme;
+    let ctx = egui::Context::default();
+    theme::apply(&ctx);
+    let mut app = playing_as("speed_pause", "EJP");
+    app.tick_driver.speed = 3;
+    let mut t = 1.0;
+
+    // 起動直後は一時停止中: 選択済みの 1..=3 は黒く点灯せず SURFACE_SUNK、4・5 は白地。
+    assert!(app.tick_driver.paused);
+    for s in 1..=3 {
+        assert_eq!(speed_cell_fill(&ctx, &mut app, s, &mut t), theme::SURFACE_SUNK, "一時停止中の速度 {s} はミュート");
+    }
+    for s in 4..=5 {
+        assert_eq!(speed_cell_fill(&ctx, &mut app, s, &mut t), theme::SURFACE_BG, "未選択の速度 {s} は白地");
+    }
+
+    // 再生中: 1..=3 が黒反転 (#111111。黄緑ではない)。
+    app.tick_driver.paused = false;
+    for s in 1..=3 {
+        let fill = speed_cell_fill(&ctx, &mut app, s, &mut t);
+        assert_eq!(fill, theme::HEADER_BG, "再生中の速度 {s} は黒反転");
+        assert_ne!(fill, egui::Color32::from_rgb(0x46, 0x78, 0x18));
+    }
+    assert_eq!(speed_cell_fill(&ctx, &mut app, 4, &mut t), theme::SURFACE_BG);
+}
+
+#[test]
+fn the_policy_panel_never_shows_internal_ids_or_core_debug_strings() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("policy_text", "EJP");
+    let (ejp, cjp) = (realm(&app, "EJP"), realm(&app, "CJP"));
+    // 戦争中 (総動員令の条件) で、物資を総動員令の費用 (40) 未満まで使い切る。
+    app.world.apply_command(SimCommand::DeclareWar { a: ejp, b: cjp }).unwrap();
+    let province = land_of(&app, "EJP");
+    let cost = app.world.scenario().rules.recruit_cost();
+    while app.world.stockpile(ejp) >= cost {
+        app.world.apply_command(SimCommand::RecruitUnit { owner: ejp, province, unit_type: None }).unwrap();
+    }
+    let have = app.world.stockpile(ejp);
+    assert!(have < gsg_core::Fixed::from_int(40), "総動員令の費用 40 を満たさない: {have}");
+    app.decisions_open = true;
+    let mut t = 1.0;
+    let size = egui::vec2(1280.0, 800.0);
+    let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
+    assert!(screen.contains("総動員令"), "政策の一覧が出る:\n{screen}");
+    assert!(screen.contains("実行できない理由: 物資が足りません (必要 40.0 / 現在 "), "不足した資源と必要量・現在量が日本語で出る:\n{screen}");
+    for banned in ["insufficient", "stockpile", "国 1", "国 2", "国 3", "保有"] {
+        assert!(!screen.contains(banned), "`{banned}` が画面に出ている:\n{screen}");
+    }
+    assert!(screen.contains("不可"), "実行できない政策は [不可]:\n{screen}");
+}
+
+#[test]
+fn the_province_panel_marks_tappable_rows_with_a_chevron_and_does_not_box_them() {
+    use crate::ui::theme;
+    fn collect(shape: &egui::Shape, boxes: &mut Vec<Rect>, lines: &mut Vec<([Pos2; 2], f32)>) {
+        match shape {
+            egui::Shape::Rect(r) if r.stroke.width >= theme::BTN_STROKE.width => boxes.push(r.rect),
+            egui::Shape::LineSegment { points, stroke } => {
+                lines.push((*points, stroke.width));
+            }
+            egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, boxes, lines)),
+            _ => {}
+        }
+    }
+    let ctx = egui::Context::default();
+    theme::apply(&ctx);
+    let mut app = playing_as("province_rows", "EJP");
+    // 部隊が駐留している自領の県を選ぶ (駐留部隊の行がタップできる行になる)。
+    let ejp = realm(&app, "EJP");
+    let with_unit = app.world.units().iter().find(|u| u.owner == ejp).map(|u| u.location).expect("自軍の部隊");
+    app.selected = with_unit;
+    let size = egui::vec2(1280.0, 800.0);
+    let mut shapes = Vec::new();
+    for i in 0..4 {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            time: Some(1.0 + f64::from(i) * 0.05),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.update_frame(ui, std::time::Instant::now()));
+        out.textures_delta.clear();
+        shapes = out.shapes.into_iter().map(|cs| cs.shape).collect();
+    }
+    let panel = ctx.memory(|m| m.area_rect(hud::province_panel_id())).expect("県パネル");
+    let (mut boxes, mut lines) = (Vec::new(), Vec::new());
+    shapes.iter().for_each(|s| collect(s, &mut boxes, &mut lines));
+
+    // 1. 情報行 (高さ 32 px) を 1.5 px 以上の黒枠で囲んだ箱は、県パネルの中に 1 つも無い。
+    let info_boxes = boxes
+        .iter()
+        .filter(|r| panel.contains_rect(**r) && (r.height() - theme::INFO_ROW_H).abs() < 0.6 && r.width() > panel.width() * 0.8)
+        .count();
+    assert_eq!(info_boxes, 0, "県パネルの情報行は箱にしない");
+    // 2. 駐留部隊の行の右端に、幾何シェブロン `›` の 2 本の線分 (幅 CHEVRON_W・太さ 1.5) が描かれる。
+    let chevron_halves = lines
+        .iter()
+        .filter(|(pts, w)| {
+            *w == 1.5
+                && panel.contains(pts[0])
+                && panel.contains(pts[1])
+                && pts[0].x > panel.right() - 40.0
+                && ((pts[0].x - pts[1].x).abs() - theme::CHEVRON_W).abs() < 0.6
+        })
+        .count();
+    assert!(chevron_halves >= 2, "タップできる行の右端に `›` が描かれる: {chevron_halves}");
+    // 3. 行の区切りは極薄ヘアライン (1 px・α 36)。
+    let hair = lines.iter().filter(|(pts, w)| *w == 1.0 && panel.contains(pts[0]) && (pts[0].y - pts[1].y).abs() < 0.1).count();
+    assert!(hair >= 2, "水平の極薄区切り線: {hair}");
+}
+
+#[test]
+fn diplomacy_status_tags_are_not_boxed_like_the_declare_war_button() {
+    use crate::ui::theme;
+    let ctx = egui::Context::default();
+    theme::apply(&ctx);
+    let mut app = playing_as("dip_tags", "EJP");
+    let (ejp, cjp) = (realm(&app, "EJP"), realm(&app, "CJP"));
+    app.world.apply_command(SimCommand::DeclareWar { a: ejp, b: cjp }).unwrap();
+    app.diplomacy_open = true;
+    let mut t = 1.0;
+    let size = egui::vec2(1280.0, 800.0);
+    let texts = settle(&ctx, &mut app, size, &mut t);
+    let screen = all_text(&texts);
+    for want in ["自陣営", "交戦中", "宣戦布告", "白紙講和", "占領地で講和"] {
+        assert!(screen.contains(want), "外交パネルに `{want}`:\n{screen}");
+    }
+    // 状態タグ (自陣営・交戦中) は、ボタン (宣戦布告) より背が低い。
+    let height_of = |needle: &str| texts.iter().find(|(s, _)| s == needle).map(|(_, r)| r.height());
+    assert!(height_of("交戦中").is_some() && height_of("宣戦布告").is_some());
+    // 講和の 2 行は白地のボタン: 文字の下に黒枠 (BTN_STROKE) の矩形があり、右端に `›` が描かれる。
+    let rects = filled_rects(&ctx, &mut app, size, t + 0.05);
+    let (white, sunk) = (
+        rects.iter().filter(|(r, c)| *c == theme::SURFACE_BG && r.height() >= theme::DIV_ROW_H - 1.0 && r.height() <= theme::DIV_ROW_H + 1.0).count(),
+        rects.iter().filter(|(_, c)| *c == theme::SURFACE_SUNK).count(),
+    );
+    assert!(white >= 2, "押せる講和の 2 行は SURFACE_BG の行: {white}");
+    assert!(sunk >= 1, "状態タグ (自陣営) は SURFACE_SUNK: {sunk}");
 }

@@ -3,7 +3,8 @@
 //! 画面 1 行ルール: 「講和すると、占領している県をそのまま自分の領土にできる（講和後しばらくは再び戦えない）」
 //!
 //! - **外交パネル** ([`paint_option_rows`]): 戦争中の相手ごとに「白紙講和」「占領地で講和（N 県）」の 2 行。
-//!   各行は 1 タップで提案し、右に受諾の見込み (`〇` / `×`) と理由 1 行を **常に** 出す (ホバー・長押し不要)。
+//!   各行は 1 タップで提案する白地・黒枠・右端 `›` のボタンで、2 行目に受諾の見込み (`〇` / `×`) と
+//!   「相手は…」で始まる理由 1 行を **常に** 出す (ホバー・長押し不要)。
 //!   見込みも理由もコアの [`gsg_core::peace_acceptance`] の結果をそのまま訳したもの。
 //! - **提案カード** ([`proposal_card`]): 相手 (AI) からの提案を 1 タップで受諾 / 拒否する非モーダルのカード。
 //!   カードの開閉は World の保留中の提案 (`World::peace_proposals_to`) だけで決まるので、提案が出たとき・
@@ -169,12 +170,27 @@ fn option_tip(world: &World, opt: &PeaceOption, foe_name: &str) -> HoiTooltip {
         let who = if ok { "受けそうです" } else { "受けません" };
         tip = tip.colored(format!("{mark} 相手は{who}（{reason}）"), if ok { theme::POSITIVE } else { theme::DANGER });
     }
-    tip.hint("タップで提案します")
+    if opt.enabled {
+        tip.hint("タップで提案します")
+    } else {
+        tip
+    }
 }
 
-/// 外交パネルの戦争中の相手 1 つ分: 講和の 2 行 (全幅・高さ `ACTION_H`)。タップされた条件を返す。
+/// 見込みの行 (`相手は受けそう（条件が有利）` / `相手は受けない（まだ戦える）`)。主語を「相手」にして、
+/// 自分の状態の説明と取り違えないようにする。印の無い行 (押せない理由・返答待ち) はそのまま。
+pub fn outlook_sentence(mark: Option<&str>, reason: &str, ok: bool) -> String {
+    match mark {
+        Some(_) if ok => format!("相手は受けそう（{reason}）"),
+        Some(_) => format!("相手は受けない（{reason}）"),
+        None => reason.to_string(),
+    }
+}
+
+/// 外交パネルの戦争中の相手 1 つ分: 講和の 2 行 (全幅・高さ `DIV_ROW_H`)。タップされた条件を返す。
 ///
-/// 行の左に条件、右に `〇`/`×` と理由 1 行を置く。見込みは常に見える (ホバー不要)。
+/// 押せる行は `SURFACE_BG` + 1.5 px 黒枠 + 右端の `›` のアクションボタン (①)。押せない行 (移る県が無い) は
+/// `SURFACE_SUNK` の静かな非活性行 (④)。1 行目に条件、2 行目に `〇`/`×` と見込みの理由を **常に** 出す (ホバー不要)。
 pub fn paint_option_rows(
     ui: &mut egui::Ui,
     world: &World,
@@ -185,7 +201,7 @@ pub fn paint_option_rows(
     let foe_name = realm_display(world, foe, mode);
     let mut tapped = None;
     for opt in peace_options(world, player, foe) {
-        let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::ACTION_H));
+        let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::DIV_ROW_H));
         let tip = option_tip(world, &opt, &foe_name);
         let kind = if opt.enabled { TouchKind::Action } else { TouchKind::Reference };
         let salt = ("peace_opt", foe.0, opt.terms.console_name());
@@ -193,21 +209,31 @@ pub fn paint_option_rows(
         let look = if opt.enabled {
             widgets::cell_look(false, false, t.hovered)
         } else {
-            CellLook { fill: theme::SURFACE_BG, stroke: theme::CELL_STROKE, fg: theme::TEXT_SECONDARY }
+            CellLook { fill: theme::SURFACE_SUNK, stroke: theme::HAIRLINE_STROKE, fg: theme::TEXT_SECONDARY }
         };
         widgets::paint_cell(ui.painter(), row, look);
         let painter = ui.painter();
-        let label_w = widgets::paint_text_left(painter, row, row.left() + theme::SPACE_SM, &opt.label, &theme::body(), look.fg);
-        // 右側: 印 + 理由 (残りの幅に収める)。
+        let right = if opt.enabled {
+            let edge = row.right() - theme::SPACE_SM;
+            widgets::paint_chevron_right(painter, row, edge, theme::TEXT_PRIMARY);
+            edge - widgets::CHEVRON_SLOT
+        } else {
+            row.right() - theme::SPACE_SM
+        };
+        let x0 = row.left() + theme::SPACE_SM;
+        let title = widgets::layout_truncated(painter, &opt.label, &theme::body(), look.fg, (right - x0).max(1.0));
+        painter.galley(widgets::snap_pos(Pos2::new(x0, row.top() + 4.0)), title, look.fg);
+        // 2 行目: 印 + 見込みの理由 (残りの幅に収める)。
         let (mark, reason, ok) = opt.outlook_line();
-        let mut x = row.left() + theme::SPACE_SM + label_w + theme::SPACE_SM;
+        let line2 = Rect::from_min_size(Pos2::new(row.left(), row.top() + 24.0), Vec2::new(row.width(), 16.0));
+        let mut x = x0;
         if let Some(mark) = mark {
             let color = if ok { theme::POSITIVE } else { theme::DANGER };
-            x += widgets::paint_text_left(painter, row, x, mark, &theme::body(), color) + theme::SPACE_XS;
+            x += widgets::paint_text_left(painter, line2, x, mark, &theme::small(), color) + theme::SPACE_XS;
         }
-        let avail = (row.right() - theme::SPACE_SM - x).max(1.0);
-        let galley = widgets::layout_truncated(painter, &reason, &theme::small(), theme::TEXT_SECONDARY, avail);
-        let pos = Pos2::new(x, row.center().y - galley.size().y * 0.5);
+        let sentence = outlook_sentence(mark, &reason, ok);
+        let galley = widgets::layout_truncated(painter, &sentence, &theme::small(), theme::TEXT_SECONDARY, (right - x).max(1.0));
+        let pos = Pos2::new(x, line2.center().y - galley.size().y * 0.5);
         painter.galley(widgets::snap_pos(pos), galley, theme::TEXT_SECONDARY);
         if t.fired {
             tapped = Some(opt.terms);
