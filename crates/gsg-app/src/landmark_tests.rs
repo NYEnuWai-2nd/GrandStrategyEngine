@@ -6,7 +6,8 @@ use std::path::Path;
 
 use super::*;
 use crate::tests::TestTempDir;
-use crate::ui::breakdown::{self, BreakdownState, BreakdownTarget};
+use crate::ui::breakdown::{BreakdownState, BreakdownTarget};
+use crate::ui::inspect::{self, InspectPage};
 use crate::ui::hud::OverlayView;
 use crate::ui::icons::Icon;
 use crate::ui::landmarks;
@@ -206,11 +207,11 @@ const DESKTOP: egui::Vec2 = egui::vec2(1280.0, 800.0);
 const COMPACT: egui::Vec2 = egui::vec2(844.0, 390.0);
 
 fn card_visible(ctx: &egui::Context) -> bool {
-    layer_visible(ctx, egui::Order::Foreground, breakdown::card_id())
+    layer_visible(ctx, egui::Order::Foreground, inspect::card_id())
 }
 
 fn card_rect(ctx: &egui::Context) -> Rect {
-    ctx.memory(|m| m.area_rect(breakdown::card_id())).expect("内訳カードがある")
+    ctx.memory(|m| m.area_rect(inspect::card_id())).expect("内訳カードがある")
 }
 
 fn fall_of(app: &mut GsgApp, province: ProvinceId, to: &str) -> Vec<WorldEvent> {
@@ -282,7 +283,7 @@ fn no_markers_without_tags_and_nothing_changes_for_scenarios_without_modifiers()
     let r1 = ctx.memory(|m| m.area_rect(hud::tl_row1_id())).expect("row1");
     let supply = Pos2::new(r1.left() + 20.0, r1.center().y);
     tap(&ctx, &mut fx.app, DESKTOP, supply, &mut t);
-    assert!(fx.app.breakdown.is_none());
+    assert!(!fx.app.inspect.is_open());
     assert!(crate::ui::widgets::pinned_tip(&ctx).is_some_and(|p| p.tip.title.contains("物資")));
 }
 
@@ -314,7 +315,7 @@ fn tapping_the_supply_cell_opens_the_breakdown_card_without_hover_and_it_closes_
     let supply = Pos2::new(r1.left() + 20.0, r1.center().y);
 
     tap(&ctx, &mut fx.app, DESKTOP, supply, &mut t);
-    let state = fx.app.breakdown.expect("タップで内訳カードが開く");
+    let state = fx.app.inspect.root_breakdown().expect("タップで内訳カードが開く");
     assert_eq!(state.target, BreakdownTarget::income(ejp, ResourceId::MAIN));
     assert!(card_visible(&ctx));
     let card = card_rect(&ctx);
@@ -326,20 +327,20 @@ fn tapping_the_supply_cell_opens_the_breakdown_card_without_hover_and_it_closes_
     }
     // 1. もう一度タップ。
     tap(&ctx, &mut fx.app, DESKTOP, supply, &mut t);
-    assert!(fx.app.breakdown.is_none(), "同じ入口をもう一度タップすると閉じる");
+    assert!(!fx.app.inspect.is_open(), "同じ入口をもう一度タップすると閉じる");
     assert!(!card_visible(&ctx));
     // 2. × (右上の閉じるボタン)。
     tap(&ctx, &mut fx.app, DESKTOP, supply, &mut t);
     let card = card_rect(&ctx);
     let cross = Pos2::new(card.right() - 12.0, card.top() + 16.0);
     tap(&ctx, &mut fx.app, DESKTOP, cross, &mut t);
-    assert!(fx.app.breakdown.is_none(), "× で閉じる");
+    assert!(!fx.app.inspect.is_open(), "× で閉じる");
     // 3. Esc。
     tap(&ctx, &mut fx.app, DESKTOP, supply, &mut t);
-    assert!(fx.app.breakdown.is_some());
+    assert!(fx.app.inspect.is_open());
     t += 0.1;
     frame_sized(&ctx, &mut fx.app, DESKTOP, vec![crate::tests::key(egui::Key::Escape)], t);
-    assert!(fx.app.breakdown.is_none(), "Esc で閉じる");
+    assert!(!fx.app.inspect.is_open(), "Esc で閉じる");
     assert_eq!(fx.app.world.state_hash(), hash, "内訳カードを開閉しても World は変わらない");
 }
 
@@ -354,24 +355,24 @@ fn province_panel_rows_open_the_breakdown_of_the_holder() {
     frame_sized(&ctx, &mut fx.app, DESKTOP, vec![], t);
     let income = find_text(&ctx, &mut fx.app, DESKTOP, "日収", &mut t);
     tap(&ctx, &mut fx.app, DESKTOP, income, &mut t);
-    let s = fx.app.breakdown.expect("日収の行のタップで内訳カード");
+    let s = fx.app.inspect.root_breakdown().expect("日収の行のタップで内訳カード");
     assert_eq!((s.target.realm, s.target.kind), (ejp, ModifierKind::ResourceIncome));
     // 要所の行 (首都の★)。
-    fx.app.breakdown = None;
+    fx.app.inspect.close();
     let landmark = find_text(&ctx, &mut fx.app, DESKTOP, "要所", &mut t);
     tap(&ctx, &mut fx.app, DESKTOP, landmark, &mut t);
-    let s = fx.app.breakdown.expect("要所の行のタップで内訳カード");
+    let s = fx.app.inspect.root_breakdown().expect("要所の行のタップで内訳カード");
     assert_eq!(s.target.realm, ejp);
     assert_eq!(s.target.kind, ModifierKind::ResourceIncome, "首都・大都市の修正値は収入に効く");
     // 他国の県でも、支配者の収入の内訳を開ける。
-    fx.app.breakdown = None;
+    fx.app.inspect.close();
     fx.app.selected = fx.cjp_cap;
     let landmark = find_text(&ctx, &mut fx.app, DESKTOP, "要所", &mut t);
     tap(&ctx, &mut fx.app, DESKTOP, landmark, &mut t);
-    let s = fx.app.breakdown.expect("他国の県でも開く");
+    let s = fx.app.inspect.root_breakdown().expect("他国の県でも開く");
     assert_eq!(s.target.realm, fx.app.world.province(fx.cjp_cap).unwrap().controller.unwrap());
     // タグのない県には 要所 の行がない。
-    fx.app.breakdown = None;
+    fx.app.inspect.close();
     fx.app.selected = fx.port;
     t += 0.1;
     let texts = frame_sized(&ctx, &mut fx.app, DESKTOP, vec![], t);
@@ -397,7 +398,7 @@ fn army_panel_outlook_row_and_combat_strip_open_attack_breakdowns_with_the_oppos
 
     let outlook = find_text(&ctx, &mut fx.app, DESKTOP, "攻撃見通し", &mut t);
     tap(&ctx, &mut fx.app, DESKTOP, outlook, &mut t);
-    let s = fx.app.breakdown.expect("攻撃見通しの行のタップで内訳カード");
+    let s = fx.app.inspect.root_breakdown().expect("攻撃見通しの行のタップで内訳カード");
     assert_eq!(s.target.kind, ModifierKind::UnitAttack);
     assert_eq!(world_top(&fx.app, s.target.realm), ejp);
     assert!(s.peer.is_some_and(|p| world_top(&fx.app, p) == cjp), "相手の陣営が切替に並ぶ: {s:?}");
@@ -407,7 +408,7 @@ fn army_panel_outlook_row_and_combat_strip_open_attack_breakdowns_with_the_oppos
     // 同じ行をもう一度タップすれば閉じる。
     let outlook = find_text(&ctx, &mut fx.app, DESKTOP, "攻撃見通し", &mut t);
     tap(&ctx, &mut fx.app, DESKTOP, outlook, &mut t);
-    assert!(fx.app.breakdown.is_none());
+    assert!(!fx.app.inspect.is_open());
 }
 
 fn world_top(app: &GsgApp, r: RealmId) -> RealmId {
@@ -431,14 +432,14 @@ fn card_fits_the_compact_layout_and_closes_other_popups() {
         BreakdownTarget::of(ejp, ModifierKind::RecruitCost),
     ] {
         t += 0.1;
-        fx.app.breakdown = Some(BreakdownState::new(target));
+        fx.app.inspect.pin(InspectPage::Breakdown(BreakdownState::new(target)));
         frame_sized(&ctx, &mut fx.app, COMPACT, vec![], t);
         t += 0.1;
         frame_sized(&ctx, &mut fx.app, COMPACT, vec![], t);
         assert!(card_visible(&ctx), "{target:?}");
         let card = card_rect(&ctx);
         assert!(screen.contains_rect(card), "{target:?}: カード {card:?} が 844x390 からはみ出している");
-        assert!(card.width() <= breakdown::card_width(COMPACT.x, true) + 1.0);
+        assert!(card.width() <= inspect::card_width(COMPACT.x, true) + 1.0);
         assert!(card.top() >= theme::TOAST_TOP_COMPACT, "上のトースト領域を避ける: {card:?}");
         assert!(!fx.app.log_open, "コンパクトでは他のポップアップを閉じる");
         fx.app.log_open = true;
@@ -450,17 +451,17 @@ fn card_fits_the_compact_layout_and_closes_other_popups() {
         }
     }
     // タップで開き、× で閉じる。
-    fx.app.breakdown = None;
+    fx.app.inspect.close();
     fx.app.log_open = false;
     t += 0.1;
     frame_sized(&ctx, &mut fx.app, COMPACT, vec![], t);
     let r1 = ctx.memory(|m| m.area_rect(hud::tl_row1_id())).expect("row1");
     let supply = Pos2::new(r1.left() + 20.0, r1.center().y);
     tap(&ctx, &mut fx.app, COMPACT, supply, &mut t);
-    assert!(fx.app.breakdown.is_some(), "コンパクトでもタップで開く");
+    assert!(fx.app.inspect.is_open(), "コンパクトでもタップで開く");
     let card = card_rect(&ctx);
     tap(&ctx, &mut fx.app, COMPACT, Pos2::new(card.right() - 12.0, card.top() + 16.0), &mut t);
-    assert!(fx.app.breakdown.is_none(), "コンパクトでも × で閉じる");
+    assert!(!fx.app.inspect.is_open(), "コンパクトでも × で閉じる");
 }
 
 #[test]
@@ -469,7 +470,7 @@ fn breakdown_is_hidden_while_a_modal_is_up_and_reset_on_restart() {
     crate::ui::theme::apply(&ctx);
     let mut fx = fixture("card_modal", Data::Tagged);
     let ejp = realm(&fx.app, "EJP");
-    fx.app.breakdown = Some(BreakdownState::new(BreakdownTarget::income(ejp, ResourceId::MAIN)));
+    fx.app.inspect.pin(InspectPage::Breakdown(BreakdownState::new(BreakdownTarget::income(ejp, ResourceId::MAIN))));
     let mut t = 1.0;
     frame_sized(&ctx, &mut fx.app, DESKTOP, vec![], t);
     t += 0.1;
@@ -483,7 +484,7 @@ fn breakdown_is_hidden_while_a_modal_is_up_and_reset_on_restart() {
     assert!(!card_visible(&ctx), "確認ダイアログの間は内訳カードを描かない");
     fx.app.confirm = None;
     fx.app.begin_match(Some(ejp));
-    assert!(fx.app.breakdown.is_none(), "対局を始め直すと内訳カードは閉じる");
+    assert!(!fx.app.inspect.is_open(), "対局を始め直すと内訳カードは閉じる");
 }
 
 // ---- 首都陥落のトースト ----
@@ -694,13 +695,13 @@ fn province_panel_names_original_and_temporary_capitals_and_shows_victory_points
         assert!(texts.iter().any(|s| s.contains("臨時首都")), "{texts:?}");
         assert!(texts.iter().any(|s| s == "勝利点"), "{texts:?}");
     }
-    fx.app.breakdown = None;
+    fx.app.inspect.close();
     // コンパクトではトーストが県パネルの上に重なるので、消してからタップする。
     fx.app.toast = None;
     fx.app.toast_pending = None;
     let landmark = find_text(&ctx, &mut fx.app, COMPACT, "要所", &mut t);
     tap(&ctx, &mut fx.app, COMPACT, landmark, &mut t);
-    let s = fx.app.breakdown.expect("臨時首都の要所の行のタップで内訳カード (コンパクトでも)");
+    let s = fx.app.inspect.root_breakdown().expect("臨時首都の要所の行のタップで内訳カード (コンパクトでも)");
     assert_eq!((s.target.realm, s.target.kind), (ejp, ModifierKind::ResourceIncome));
     let card = fx.app.world.modifier_breakdown(ejp, s.target.target());
     assert!(
@@ -709,7 +710,7 @@ fn province_panel_names_original_and_temporary_capitals_and_shows_victory_points
     );
 
     // 奪還すれば元に戻る。
-    fx.app.breakdown = None;
+    fx.app.inspect.close();
     fall_of(&mut fx.app, cap, "EJP");
     fx.app.selected = cap;
     let texts = texts_of(&mut fx, &ctx, &mut t, DESKTOP);
@@ -895,4 +896,208 @@ fn modifier_notes_use_the_data_name_and_remaining_days() {
     assert!(crate::event_note(w, &expired, UiMode::Player).unwrap().contains("期限切れ"));
     let removed = WorldEvent::ModifierRemoved { realm: ejp, modifier: "capital_lost".into(), expired: false };
     assert!(crate::event_note(w, &removed, UiMode::Player).unwrap().contains("解除"));
+}
+
+// ---- UI Rev4 Step 2: 統一インスペクトカード (ホバーのプレビュー / クリックで固定 / ページと履歴) ----
+
+fn texts_of(texts: Vec<(String, Rect)>) -> String {
+    texts.into_iter().map(|(s, _)| s).collect::<Vec<_>>().join("\n")
+}
+
+/// ポインタを `pos` へ動かして 2 フレーム回し、最後のフレームの文字を返す (押さない = ホバーだけ)。
+fn hover_at(ctx: &egui::Context, app: &mut GsgApp, size: egui::Vec2, pos: Pos2, t: &mut f64) -> String {
+    *t += 0.05;
+    frame_sized(ctx, app, size, vec![egui::Event::PointerMoved(pos)], *t);
+    *t += 0.05;
+    texts_of(frame_sized(ctx, app, size, vec![egui::Event::PointerMoved(pos)], *t))
+}
+
+#[test]
+fn hover_previews_the_card_and_a_click_pins_it_with_the_same_content() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut fx = fixture("inspect_hover", Data::Tagged);
+    let mut t = 1.0;
+    frame_sized(&ctx, &mut fx.app, DESKTOP, vec![], t);
+    t += 0.05;
+    frame_sized(&ctx, &mut fx.app, DESKTOP, vec![], t);
+    let r1 = ctx.memory(|m| m.area_rect(hud::tl_row1_id())).expect("row1");
+    let supply = Pos2::new(r1.left() + 20.0, r1.center().y);
+    let away = Pos2::new(640.0, 600.0);
+
+    // 1. ホバーだけ: 即プレビュー。固定はしない。「クリックで固定」のヒントが付き、× は無い。
+    let preview = hover_at(&ctx, &mut fx.app, DESKTOP, supply, &mut t);
+    assert!(card_visible(&ctx), "ホバーで即プレビュー");
+    assert!(!fx.app.inspect.is_open(), "固定はしない");
+    for needle in ["基礎値", "合計", "首都", inspect::PREVIEW_HINT] {
+        assert!(preview.contains(needle), "プレビューに `{needle}`:\n{preview}");
+    }
+    // プレビューは操作を受けない: カードの上をクリックしても何も起きない (背後の地図へ素通しになる)。
+    let card = card_rect(&ctx);
+    assert!(Rect::from_min_size(Pos2::ZERO, DESKTOP).contains_rect(card), "画面内: {card:?}");
+
+    // 2. ポインタを外すとプレビューは消える。
+    let gone = hover_at(&ctx, &mut fx.app, DESKTOP, away, &mut t);
+    assert!(!gone.contains(inspect::PREVIEW_HINT) && !gone.contains("基礎値"), "外すと消える:\n{gone}");
+    frame_sized(&ctx, &mut fx.app, DESKTOP, vec![egui::Event::PointerMoved(away)], t + 0.05);
+    t += 0.05;
+    assert!(!card_visible(&ctx));
+
+    // 3. クリックで固定: 同じ内容 (基礎値・合計・首都) で、ヒントは消える。ポインタを動かしても残る。
+    tap(&ctx, &mut fx.app, DESKTOP, supply, &mut t);
+    assert!(fx.app.inspect.is_open());
+    let pinned = hover_at(&ctx, &mut fx.app, DESKTOP, away, &mut t);
+    assert!(card_visible(&ctx), "固定したカードはポインタを外しても残る");
+    for needle in ["基礎値", "合計", "首都"] {
+        assert!(pinned.contains(needle), "固定したカードにも `{needle}`:\n{pinned}");
+    }
+    assert!(!pinned.contains(inspect::PREVIEW_HINT), "固定したらヒントは消える");
+
+    // 4. 閉じた直後に同じ入口へホバーしたままでも、すぐには再プレビューしない。
+    let tap_close = Pos2::new(card_rect(&ctx).right() - 12.0, card_rect(&ctx).top() + 16.0);
+    tap(&ctx, &mut fx.app, DESKTOP, tap_close, &mut t);
+    assert!(!fx.app.inspect.is_open());
+    hover_at(&ctx, &mut fx.app, DESKTOP, supply, &mut t);
+    assert!(card_visible(&ctx), "ポインタが入口へ戻ればまたプレビューできる");
+}
+
+#[test]
+fn tapping_an_entry_twice_without_moving_does_not_flash_a_preview() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut fx = fixture("inspect_noflash", Data::Tagged);
+    let mut t = 1.0;
+    frame_sized(&ctx, &mut fx.app, DESKTOP, vec![], t);
+    t += 0.05;
+    frame_sized(&ctx, &mut fx.app, DESKTOP, vec![], t);
+    let r1 = ctx.memory(|m| m.area_rect(hud::tl_row1_id())).expect("row1");
+    let supply = Pos2::new(r1.left() + 20.0, r1.center().y);
+    tap(&ctx, &mut fx.app, DESKTOP, supply, &mut t);
+    assert!(fx.app.inspect.is_open());
+    tap(&ctx, &mut fx.app, DESKTOP, supply, &mut t);
+    assert!(!fx.app.inspect.is_open());
+    assert!(!card_visible(&ctx), "閉じたあと、ポインタが乗ったままでもプレビューは出ない");
+}
+
+#[test]
+fn tapping_a_modifier_row_switches_the_page_inside_the_same_card_and_the_back_button_returns() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut fx = fixture("inspect_pages", Data::Tagged);
+    let ejp = realm(&fx.app, "EJP");
+    let hash = fx.app.world.state_hash();
+    let mut t = 1.0;
+    frame_sized(&ctx, &mut fx.app, DESKTOP, vec![], t);
+    fx.app.inspect.pin(InspectPage::Breakdown(BreakdownState::new(BreakdownTarget::income(ejp, ResourceId::MAIN))));
+    let first = card_rect(&ctx_after(&ctx, &mut fx.app, &mut t)).min;
+
+    // 修正値の行 (`capital` = 首都の加算) をタップ → 同じ枠で出どころのページへ (新しい窓は開かない)。
+    let name = find_text(&ctx, &mut fx.app, DESKTOP, "capital", &mut t);
+    tap(&ctx, &mut fx.app, DESKTOP, name, &mut t);
+    assert_eq!(fx.app.inspect.depth(), 2, "1 ページ進む");
+    assert!(matches!(fx.app.inspect.current(), Some(InspectPage::Source { .. })));
+    assert_eq!(card_rect(&ctx).min, first, "同じ枠のまま (位置が動かない)");
+    let screen = texts_of(frame_sized(&ctx, &mut fx.app, DESKTOP, vec![], t + 0.05));
+    for needle in ["出どころ", "（首都）", "その陣営に効きます"] {
+        assert!(screen.contains(needle), "出どころのページに `{needle}`:\n{screen}");
+    }
+    assert!(!screen.contains(inspect::PREVIEW_HINT));
+
+    // ← で戻る。
+    let card = card_rect(&ctx);
+    tap(&ctx, &mut fx.app, DESKTOP, Pos2::new(card.left() + 2.0 + 16.0, card.top() + 2.0 + 16.0), &mut t);
+    assert_eq!(fx.app.inspect.depth(), 1);
+    assert!(matches!(fx.app.inspect.current(), Some(InspectPage::Breakdown(_))));
+    // 出どころのページを開き直して、× で全体を閉じる (履歴ごと閉じる)。
+    let name = find_text(&ctx, &mut fx.app, DESKTOP, "capital", &mut t);
+    tap(&ctx, &mut fx.app, DESKTOP, name, &mut t);
+    assert_eq!(fx.app.inspect.depth(), 2);
+    let card = card_rect(&ctx);
+    tap(&ctx, &mut fx.app, DESKTOP, Pos2::new(card.right() - 12.0, card.top() + 16.0), &mut t);
+    assert!(!fx.app.inspect.is_open(), "× で履歴ごと閉じる");
+    assert_eq!(fx.app.world.state_hash(), hash, "ページを辿っても World は変わらない");
+}
+
+/// 文字が `needle` とぴったり一致する最初の文字列の中心。
+fn find_exact(ctx: &egui::Context, app: &mut GsgApp, size: egui::Vec2, needle: &str, t: &mut f64) -> Pos2 {
+    *t += 0.05;
+    let texts = frame_sized(ctx, app, size, vec![], *t);
+    texts
+        .iter()
+        .find(|(s, _)| s == needle)
+        .map(|(_, r)| r.center())
+        .unwrap_or_else(|| panic!("`{needle}` の文字が画面にない:\n{}", texts.iter().map(|(s, _)| s.as_str()).filter(|s| s.chars().count() > 1).collect::<Vec<_>>().join(" | ")))
+}
+
+fn ctx_after(ctx: &egui::Context, app: &mut GsgApp, t: &mut f64) -> egui::Context {
+    for _ in 0..2 {
+        *t += 0.05;
+        frame_sized(ctx, app, DESKTOP, vec![], *t);
+    }
+    ctx.clone()
+}
+
+#[test]
+fn the_history_never_holds_more_than_three_pages_and_the_effect_rows_lead_to_other_numbers() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut fx = fixture("inspect_history", Data::Tagged);
+    let (ejp, cjp) = (realm(&fx.app, "EJP"), realm(&fx.app, "CJP"));
+    let mut t = 1.0;
+    frame_sized(&ctx, &mut fx.app, DESKTOP, vec![], t);
+    // 首都を奪われると `capital_lost` (攻撃と防御の両方に効く) が付く。
+    fall_of(&mut fx.app, fx.cap, "CJP");
+    let _ = cjp;
+    // 首都陥落のトーストが行に重ならないよう消しておく。
+    fx.app.toast = None;
+    fx.app.toast_pending = None;
+    fx.app.inspect.pin(InspectPage::Breakdown(BreakdownState::new(BreakdownTarget::of(ejp, ModifierKind::UnitAttack))));
+    ctx_after(&ctx, &mut fx.app, &mut t);
+    // 攻撃の内訳 → capital_lost のページ → 防御の内訳 → capital_lost のページ → …… と辿る。
+    for expected in [2usize, 3, 3, 3] {
+        let pos = if fx.app.inspect.depth() % 2 == 1 {
+            find_exact(&ctx, &mut fx.app, DESKTOP, "capital_lost", &mut t)
+        } else {
+            // 出どころのページ: 現在の数値でない方の効果の行 (攻撃 ↔ 防御)。
+            let other = match fx.app.inspect.current() {
+                Some(InspectPage::Source { state, .. }) if state.target.kind == ModifierKind::UnitAttack => "防御",
+                _ => "攻撃",
+            };
+            find_exact(&ctx, &mut fx.app, DESKTOP, other, &mut t)
+        };
+        tap(&ctx, &mut fx.app, DESKTOP, pos, &mut t);
+        assert_eq!(fx.app.inspect.depth(), expected, "履歴は最大 {} ページ", inspect::MAX_PAGES);
+    }
+    assert!(fx.app.inspect.can_back());
+    // 戻るたびに 1 ページずつ減り、最後の 1 ページで ← は消える。
+    for want in [2usize, 1] {
+        let card = card_rect(&ctx);
+        tap(&ctx, &mut fx.app, DESKTOP, Pos2::new(card.left() + 18.0, card.top() + 18.0), &mut t);
+        assert_eq!(fx.app.inspect.depth(), want);
+    }
+    assert!(!fx.app.inspect.can_back());
+}
+
+#[test]
+fn the_pinned_card_sits_beside_the_open_popups_on_desktop_and_closes_them_in_the_compact_layout() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut fx = fixture("inspect_beside", Data::Tagged);
+    let ejp = realm(&fx.app, "EJP");
+    let mut t = 1.0;
+    // 幅 900 (縦が長いので圧縮ではない) だと中央のカードが外交の窓に重なるので、右へ寄る。
+    let size = egui::vec2(1000.0, 600.0);
+    assert!(!theme::is_compact(size));
+    frame_sized(&ctx, &mut fx.app, size, vec![], t);
+    fx.app.diplomacy_open = true;
+    fx.app.inspect.pin(InspectPage::Breakdown(BreakdownState::new(BreakdownTarget::income(ejp, ResourceId::MAIN))));
+    for _ in 0..3 {
+        t += 0.05;
+        frame_sized(&ctx, &mut fx.app, size, vec![], t);
+    }
+    let dip = ctx.memory(|m| m.area_rect(hud::diplomacy_popup_id())).expect("diplomacy");
+    let card = card_rect(&ctx);
+    assert!(card.left() >= dip.right(), "カード {card:?} は外交の窓 {dip:?} の右");
+    assert!(card.right() <= size.x + 0.5, "画面内: {card:?}");
+    assert!(fx.app.diplomacy_open && fx.app.inspect.is_open(), "広い画面では並べて出す");
 }

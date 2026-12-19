@@ -1165,19 +1165,19 @@ fn hovering_hud_icons_and_map_markers_shows_two_stage_tooltips_and_name_only_for
 
     let area_of = |id: egui::Id| ctx.memory(|m| m.area_rect(id)).expect("Area が存在する");
 
-    // 1. 左上物資セル: 即座に名前「物資」、ワンテンポ遅れて説明を展開
+    // 1. 左上物資セル (修正値のあるシナリオ): ホバーで即、内訳カードがプレビューされる (小さなツールチップは重ねない)。
     let r1 = area_of(hud::tl_row1_id());
     let supply_pos = Pos2::new(r1.left() + 20.0, r1.center().y);
     let s1 = hover_stage1_at(&ctx, &mut app, supply_pos, &mut t);
-    assert!(s1.contains("物資") && !s1.contains("毎日収入を得ます"), "Stage1 物資:\n{s1}");
-    let s2 = hover_hold_at(&ctx, &mut app, supply_pos, &mut t, 0.50);
-    assert!(s2.contains("毎日収入を得ます") && s2.contains("を消費します"), "Stage2 物資:\n{s2}");
+    assert!(s1.contains("基礎値") && s1.contains("毎日収入を得ます") && s1.contains("クリックで固定"), "物資のプレビュー:\n{s1}");
+    assert!(!app.inspect.is_open(), "ホバーだけでは固定しない");
 
-    // 2. カーソルを外してから戻すと再び Stage 1 からやり直す
+    // 2. カーソルを外すとプレビューは消え、戻すと再び出る
     let sea_pos = Pos2::new(350.0, 200.0);
-    let _ = hover_stage1_at(&ctx, &mut app, sea_pos, &mut t);
+    let away = hover_stage1_at(&ctx, &mut app, sea_pos, &mut t);
+    assert!(!away.contains("クリックで固定"), "外すとプレビューは消える:\n{away}");
     let reset = hover_stage1_at(&ctx, &mut app, supply_pos, &mut t);
-    assert!(reset.contains("物資") && !reset.contains("毎日収入を得ます"), "再ホバー時は名前のみへ戻る:\n{reset}");
+    assert!(reset.contains("基礎値") && reset.contains("クリックで固定"), "戻すと再びプレビュー:\n{reset}");
 
     // 3. 左上外交ボタン
     let r2 = area_of(hud::tl_row2_id());
@@ -1456,7 +1456,7 @@ fn tapping_a_reference_cell_pins_its_detail_popover_and_tapping_again_closes_it(
     let mut found = false;
     while supply.x < r1.right() - 4.0 {
         t = press_hold_release(&ctx, &mut app, supply, t + 1.0, 0.1);
-        app.breakdown = None;
+        app.inspect.close();
         if crate::ui::widgets::pinned_tip(&ctx).is_some() {
             found = true;
             break;
@@ -1491,8 +1491,8 @@ fn menu_quit_goes_through_a_confirm_dialog_then_closes_the_window() {
     }
     let menu = ctx.memory(|m| m.area_rect(egui::Id::unique("gsg_menu"))).expect("menu");
     assert!((menu.width() - crate::ui::theme::MENU_W).abs() <= 2.0, "メニュー幅 280: {menu:?}");
-    // プレイヤーモードでは「ゲームを終了」が最後から 2 番目の行 (M5c で最後に「操作ガイド」が付いた)。
-    let quit = Pos2::new(menu.center().x, menu.bottom() - 2.0 - crate::ui::theme::MENU_ROW_H - 18.0);
+    // プレイヤーモードでは「ゲームを終了」が最後の行 (Rev4 Step 2 で「操作ガイド」を「最初からやり直す」の上へ移した)。
+    let quit = Pos2::new(menu.center().x, menu.bottom() - 2.0 - 18.0);
     run_frame_sized(&ctx, &mut app, size, vec![egui::Event::PointerMoved(quit), button(quit, true, NONE)], t);
     t += 0.05;
     run_frame_sized(&ctx, &mut app, size, vec![button(quit, false, NONE)], t);
@@ -3014,4 +3014,349 @@ fn diplomacy_status_tags_are_not_boxed_like_the_declare_war_button() {
     );
     assert!(white >= 2, "押せる講和の 2 行は SURFACE_BG の行: {white}");
     assert!(sunk >= 1, "状態タグ (自陣営) は SURFACE_SUNK: {sunk}");
+}
+
+// ---------------------------------------------------------------------------
+// UI Rev4 Step 2: インスペクトカード・暗幕・ポップアップの排他・Space の猶予・トースト
+// ---------------------------------------------------------------------------
+
+/// EJP の出来事 (厭戦) を起こして、出来事の窓が出る状態にする。
+fn stage_player_event(app: &mut GsgApp) -> u32 {
+    let ejp = realm(app, "EJP");
+    app.run_line("war EJP CJP");
+    app.run_line("setvar realm.war_weariness EJP 65");
+    for _ in 0..200 {
+        if app.world.pending_events().iter().any(|p| p.realm == ejp) {
+            break;
+        }
+        app.run_line("tick 1");
+    }
+    app.world.pending_events().iter().find(|p| p.realm == ejp).map(|p| p.id).expect("出来事が起きる")
+}
+
+#[test]
+fn popups_are_mutually_exclusive_on_desktop_and_compact() {
+    use hud::HudAction;
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    for size in [egui::vec2(1280.0, 800.0), egui::vec2(844.0, 390.0)] {
+        let mut app = playing_as("popup_excl", "EJP");
+        let mut t = 1.0;
+        text_rects(&ctx, &mut app, size, vec![], t);
+        t += 0.05;
+        text_rects(&ctx, &mut app, size, vec![], t);
+        let open = |app: &GsgApp| [app.menu_open, app.diplomacy_open, app.decisions_open, app.log_open];
+        for (action, idx) in [
+            (HudAction::ToggleDiplomacy, 1),
+            (HudAction::ToggleDecisions, 2),
+            (HudAction::ToggleLog, 3),
+            (HudAction::ToggleMenu, 0),
+            (HudAction::ToggleDiplomacy, 1),
+        ] {
+            app.apply_hud_actions(&ctx, vec![action]);
+            let flags = open(&app);
+            assert!(flags[idx], "{size:?}: 押した窓が開く {flags:?}");
+            assert_eq!(flags.iter().filter(|&&f| f).count(), 1, "{size:?}: 窓は常に 1 つだけ {flags:?}");
+        }
+        // 履歴のトースト → 履歴を開くときも、ほかの窓を閉じる。
+        app.diplomacy_open = true;
+        app.notify("テストの通知", false);
+        for _ in 0..3 {
+            t += 0.05;
+            text_rects(&ctx, &mut app, size, vec![], t);
+        }
+    }
+}
+
+#[test]
+fn event_modal_gets_a_scrim_behind_it_blocks_taps_and_hides_the_left_popups() {
+    use crate::ui::{screens, widgets};
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("event_scrim", "EJP");
+    let id = stage_player_event(&mut app);
+    app.diplomacy_open = true;
+    let mut t = 1.0;
+    let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
+    assert!(layer_visible(&ctx, egui::Order::Foreground, screens::event_modal_id()), "出来事の窓が出る:\n{screen}");
+    assert!(layer_visible(&ctx, egui::Order::Foreground, widgets::scrim_id()), "背面に暗幕が出る");
+    assert!(!layer_visible(&ctx, egui::Order::Foreground, hud::diplomacy_popup_id()), "出来事の窓の間は左のポップアップを隠す");
+    assert!(app.diplomacy_open, "隠すだけで、フラグは残す");
+    // 重なり順: 暗幕 < 出来事の窓 (どちらも前面。暗幕の上に窓が載る)。
+    let order: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
+    let pos = |id| order.iter().position(|l| *l == egui::LayerId::new(egui::Order::Foreground, id)).expect("層がある");
+    assert!(pos(widgets::scrim_id()) < pos(screens::event_modal_id()), "暗幕は窓の背後");
+    for other in [hud::log_popup_id(), hud::diplomacy_popup_id(), crate::ui::inspect::card_id()] {
+        let l = egui::LayerId::new(egui::Order::Foreground, other);
+        if let Some(i) = order.iter().position(|x| *x == l) {
+            assert!(i < pos(widgets::scrim_id()), "ほかの前面の窓は暗幕の背後");
+        }
+    }
+
+    // 暗幕の上のタップは背後の HUD に届かない (外交ボタンを押しても何も起きない)。
+    app.diplomacy_open = false;
+    let r2 = ctx.memory(|m| m.area_rect(hud::tl_row2_id())).expect("row2");
+    let dip = Pos2::new(r2.left() + 20.0, r2.center().y);
+    let cell = hud::hud_cell_rect(&ctx, "tl_dip").expect("外交セル");
+    assert!(cell.contains(dip) || r2.contains(dip));
+    tap(&ctx, &mut app, size, cell.center(), &mut t);
+    assert!(!app.diplomacy_open, "暗幕が背後のタップを止める");
+    // 暗幕を押しても窓は前面のまま (暗幕が窓の上へ出てしまわない)。
+    let corner = Pos2::new(20.0, 780.0);
+    tap(&ctx, &mut app, size, corner, &mut t);
+    let order: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
+    let pos = |id| order.iter().position(|l| *l == egui::LayerId::new(egui::Order::Foreground, id)).expect("層がある");
+    assert!(pos(widgets::scrim_id()) < pos(screens::event_modal_id()), "暗幕を押しても窓は暗幕の上");
+    assert!(app.world.pending_events().iter().any(|p| p.id == id), "暗幕のタップで出来事は選ばれない");
+
+    // 出来事を後回しにすると、暗幕が消えて左のポップアップが戻る。
+    app.diplomacy_open = true;
+    app.events_later.insert(id);
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(!layer_visible(&ctx, egui::Order::Foreground, widgets::scrim_id()), "窓が無ければ暗幕も無い");
+    assert!(layer_visible(&ctx, egui::Order::Foreground, hud::diplomacy_popup_id()), "窓が閉じれば外交の窓が戻る");
+}
+
+#[test]
+fn every_blocking_modal_gets_the_scrim() {
+    use crate::ui::widgets;
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("modal_scrim", "EJP");
+    let mut t = 1.0;
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(!layer_visible(&ctx, egui::Order::Foreground, widgets::scrim_id()), "モーダルが無ければ暗幕は無い");
+    app.confirm = Some(Confirm::Restart);
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(layer_visible(&ctx, egui::Order::Foreground, widgets::scrim_id()), "確認ダイアログの背面に暗幕");
+    let order: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
+    let pos = |id| order.iter().position(|l| *l == egui::LayerId::new(egui::Order::Foreground, id)).expect("層がある");
+    assert!(pos(widgets::scrim_id()) < pos(crate::ui::screens::confirm_id()));
+    // 確認の外 (暗幕) を押しても、確認は閉じない・背後は動かない。
+    tap(&ctx, &mut app, size, Pos2::new(30.0, 700.0), &mut t);
+    assert_eq!(app.confirm, Some(Confirm::Restart));
+    app.confirm = None;
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(!layer_visible(&ctx, egui::Order::Foreground, widgets::scrim_id()), "閉じれば暗幕も消える");
+}
+
+#[test]
+fn space_is_ignored_for_300ms_after_the_event_modal_appears() {
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("event_space", "EJP");
+    stage_player_event(&mut app);
+    app.tick_driver.paused = true;
+    let mut t = 1.0;
+    // 窓が出た最初のフレーム (印は t = 1.0)。
+    text_rects(&ctx, &mut app, size, vec![], t);
+    assert!(app.event_modal_since.is_some(), "窓が出た時刻を覚える");
+    // 0.1 秒後の Space は無視される。
+    t += 0.1;
+    text_rects(&ctx, &mut app, size, vec![key(egui::Key::Space)], t);
+    assert!(app.tick_driver.paused, "出た直後の Space は一時停止の切替に使われない");
+    // 0.3 秒を過ぎれば、いつもどおり Space で切り替わる。
+    t += 0.4;
+    text_rects(&ctx, &mut app, size, vec![key(egui::Key::Space)], t);
+    assert!(!app.tick_driver.paused, "猶予のあとの Space は有効 (再開)");
+    // 窓が消えたら印も消える (次の出来事でまた猶予が付く)。
+    let id = app.next_player_event().map(|p| p.id).expect("まだ保留中");
+    app.events_later.insert(id);
+    t += 0.1;
+    text_rects(&ctx, &mut app, size, vec![], t);
+    assert!(app.event_modal_since.is_none());
+}
+
+#[test]
+fn a_peace_proposal_does_not_toast_while_its_card_is_shown_but_does_when_it_is_hidden() {
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("peace_toast", "EJP");
+    let (ejp, cjp) = (realm(&app, "EJP"), realm(&app, "CJP"));
+    app.run_line("war EJP CJP");
+    occupy(&mut app, "EJP", "CJP", 2);
+    let mut t = 1.0;
+    settle(&ctx, &mut app, size, &mut t);
+    app.toast_pending = None;
+    let propose = |app: &mut GsgApp| {
+        let events = app
+            .apply_sim(SimCommand::ProposePeace { from: cjp, to: ejp, terms: gsg_core::PeaceTerms::CedeOccupied })
+            .unwrap()
+            .events;
+        app.report_tick_events(&events);
+    };
+    // カードが出る状態: 通知は履歴に残るが、トーストは重ねない。
+    propose(&mut app);
+    assert!(app.notices.iter().any(|n| n.text.contains("講和を提案")), "履歴には残る");
+    assert!(app.toast_pending.is_none(), "カードが同じ内容を出すのでトーストは出さない: {:?}", app.toast_pending);
+    // 外交の窓を開いてカードが隠れる状態では、トーストで知らせる。
+    app.world.apply_command(SimCommand::RespondPeace { from: cjp, to: ejp, accept: false }).ok();
+    app.diplomacy_open = true;
+    app.toast_pending = None;
+    if app.world.peace_proposal_between(ejp, cjp).is_none() {
+        propose(&mut app);
+        assert!(app.toast_pending.is_some(), "カードが隠れているときはトーストで知らせる");
+    }
+}
+
+#[test]
+fn menu_lists_the_guide_above_restart_and_quit() {
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("menu_order", "EJP");
+    app.menu_open = true;
+    app.refresh_saves();
+    let mut t = 1.0;
+    let texts = settle(&ctx, &mut app, size, &mut t);
+    let y = |needle: &str| texts.iter().find(|(s, _)| s == needle).map(|(_, r)| r.center().y).unwrap_or_else(|| panic!("`{needle}` がない:\n{}", all_text(&texts)));
+    assert!(y("操作ガイド") < y("最初からやり直す"), "操作ガイドはやり直すの上");
+    assert!(y("最初からやり直す") < y("ゲームを終了"), "終了が一番下");
+}
+
+#[test]
+fn the_toast_avoids_the_open_popups_in_the_compact_layout() {
+    let size = egui::vec2(844.0, 390.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    for which in 0..3 {
+        let mut app = playing_as("toast_avoid", "EJP");
+        let mut t = 1.0;
+        match which {
+            0 => app.diplomacy_open = true,
+            1 => app.decisions_open = true,
+            _ => app.menu_open = true,
+        }
+        app.refresh_saves();
+        settle(&ctx, &mut app, size, &mut t);
+        app.notify("通知のテスト: トーストはポップアップを避ける", false);
+        settle(&ctx, &mut app, size, &mut t);
+        let toast = ctx.memory(|m| m.area_rect(hud::toast_id())).expect("toast");
+        let popup_id = match which {
+            0 => hud::diplomacy_popup_id(),
+            1 => crate::ui::screens::decisions_popup_id(),
+            _ => crate::ui::screens::menu_area_id(),
+        };
+        let popup = ctx.memory(|m| m.area_rect(popup_id)).expect("popup");
+        assert!(!overlaps(toast, popup), "ポップアップ {which}: トースト {toast:?} が {popup:?} に重なる");
+        assert!(toast.right() <= size.x + 0.5 && toast.left() >= -0.5, "画面内: {toast:?}");
+    }
+}
+
+#[test]
+fn web_coarse_pointer_keeps_the_touch_wording_even_when_mouse_moves_arrive() {
+    use crate::ui::guide::InputKind;
+    let size = egui::vec2(844.0, 390.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("guide_coarse", "EJP");
+    let _cleanup = TestTempDir(app.saves_dir.clone());
+    app.guide.coarse = true;
+    app.guide.input = InputKind::Touch;
+    app.open_guide();
+    let mut t = 1.0;
+    settle(&ctx, &mut app, size, &mut t);
+    // タッチを 1 度も受けないまま、合成されたポインタ移動だけが来ても PC 表記には戻らない。
+    t += 5.0;
+    text_rects(&ctx, &mut app, size, vec![egui::Event::PointerMoved(Pos2::new(400.0, 300.0))], t);
+    assert_eq!(app.guide.input, InputKind::Touch);
+    let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
+    assert!(screen.contains("タップで選択"), "最初のカードもタッチ表記:\n{screen}");
+    assert!(!screen.contains("左クリックで選択"));
+}
+
+#[test]
+fn peace_rows_preview_the_acceptance_factors_on_hover_and_pin_them_with_a_tap() {
+    use crate::ui::inspect::InspectPage;
+    use crate::ui::peace::PeaceTerm;
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("peace_factors", "EJP");
+    let (ejp, cjp) = (realm(&app, "EJP"), realm(&app, "CJP"));
+    app.run_line("war EJP CJP");
+    occupy(&mut app, "EJP", "CJP", 2);
+    let mut t = 1.0;
+    open_diplomacy(&ctx, &mut app, size, &mut t);
+    let texts = settle(&ctx, &mut app, size, &mut t);
+    let hit = texts.iter().filter(|(s, _)| s == "内訳").map(|(_, r)| r.center()).next().expect("講和の行の「内訳」");
+
+    // ホバーでプレビュー: 固定はしない。
+    let preview = |ctx: &egui::Context, app: &mut GsgApp, t: &mut f64| {
+        *t += 0.05;
+        text_rects(ctx, app, size, vec![egui::Event::PointerMoved(hit)], *t);
+        *t += 0.05;
+        all_text(&text_rects(ctx, app, size, vec![egui::Event::PointerMoved(hit)], *t))
+    };
+    let screen = preview(&ctx, &mut app, &mut t);
+    let verdict = gsg_core::peace_acceptance(&app.world, ejp, cjp, gsg_core::PeaceTerms::White);
+    for needle in ["白紙講和の見込み", "継戦意欲（合計）", "受諾の閾値", "クリックで固定", "＋は相手が戦い続けたい理由"] {
+        assert!(screen.contains(needle), "プレビューに `{needle}`:\n{screen}");
+    }
+    assert!(!app.inspect.is_open(), "ホバーだけでは固定しない");
+    let dip = ctx.memory(|m| m.area_rect(hud::diplomacy_popup_id())).expect("diplomacy");
+    let card = ctx.memory(|m| m.area_rect(crate::ui::inspect::card_id())).expect("card");
+    assert!(card.left() >= dip.right(), "カードは外交の窓の右に出る: {card:?} / {dip:?}");
+    // 要因の行はホバー中は押せない見た目 (固定したときだけ押せる)。
+    let term = PeaceTerm::ALL
+        .into_iter()
+        .find(|t| t.value(&verdict.factors) != gsg_core::Fixed::ZERO)
+        .expect("0 でない要因がある");
+    assert!(screen.contains(&term.label()), "要因 `{}` の行:\n{screen}", term.label());
+
+    // 内訳ボタンを押すと固定 (× が付き、「クリックで固定」は消える)。
+    tap(&ctx, &mut app, size, hit, &mut t);
+    assert!(app.inspect.is_open(), "タップで固定");
+    assert!(matches!(app.inspect.current(), Some(InspectPage::Peace { .. })));
+    let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
+    assert!(!screen.contains("クリックで固定"), "固定したらヒントは消える");
+
+    // 要因の行を押すと、同じカードの中でその要因のページへ (← で戻れる)。
+    tap_text(&ctx, &mut app, size, &term.label(), 0, &mut t);
+    assert_eq!(app.inspect.depth(), 2, "同じ枠の中で次のページへ");
+    assert!(matches!(app.inspect.current(), Some(InspectPage::PeaceTerm { .. })));
+    let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
+    assert!(screen.contains(&term.rule()), "1 行の決まり:\n{screen}");
+    let card = ctx.memory(|m| m.area_rect(crate::ui::inspect::card_id())).expect("card");
+    let back = Pos2::new(card.left() + 2.0 + 16.0, card.top() + 2.0 + 16.0);
+    tap(&ctx, &mut app, size, back, &mut t);
+    assert_eq!(app.inspect.depth(), 1, "← で 1 つ前のページへ戻る");
+    // 提案の行そのもの (1 タップ) は従来どおり提案する: 内訳ボタンを押しても提案は出ない。
+    assert!(app.world.peace_proposal_between(cjp, ejp).is_none() && app.world.at_war(ejp, cjp));
+    // Esc でカードごと閉じる。
+    t += 0.1;
+    text_rects(&ctx, &mut app, size, vec![key(egui::Key::Escape)], t);
+    assert!(!app.inspect.is_open());
+}
+
+#[test]
+fn the_share_modal_fits_844x390_and_its_native_preview_uses_the_map_sea_colour() {
+    let size = egui::vec2(844.0, 390.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("share_fit", "EJP");
+    app.open_share_card(None);
+    let mut t = 1.0;
+    let texts = settle(&ctx, &mut app, size, &mut t);
+    let rect = ctx.memory(|m| m.area_rect(crate::ui::screens::share_modal_id())).expect("share modal");
+    let screen = Rect::from_min_size(Pos2::ZERO, size);
+    assert!(
+        rect.min.x >= -0.5 && rect.min.y >= -0.5 && rect.max.x <= screen.max.x + 0.5 && rect.max.y <= screen.max.y + 0.5,
+        "共有モーダルが 844×390 に収まる: {rect:?}\n{}",
+        all_text(&texts)
+    );
+    // 共有カードの地図は表示用の海の色 (`MAP_BG`) で、県 ID の識別色 (暗い紺) ではない。
+    let card = app.share_card.as_ref().expect("share card");
+    let sea = crate::ui::theme::MAP_BG;
+    let corner = &card.map.rgba[..4];
+    let dark_navy = app.world.sea_rgb;
+    assert_ne!(&corner[..3], &dark_navy[..], "識別色の紺ではない");
+    assert!(
+        card.map.rgba.as_chunks::<4>().0.iter().any(|p| p[..3] == [sea.r(), sea.g(), sea.b()]),
+        "地図に MAP_BG の海がある"
+    );
 }

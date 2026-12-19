@@ -10,7 +10,8 @@ use gsg_core::{
     WorldEvent,
 };
 
-use crate::ui::breakdown::{self, BreakdownAction, BreakdownState};
+use crate::ui::breakdown;
+use crate::ui::inspect::{self, CardAction, CardMode, InspectPage};
 use crate::ui::console::LogKind;
 use crate::ui::guide::GuideAction;
 use crate::ui::hud::{
@@ -21,16 +22,19 @@ use crate::ui::screens::{
     self, ConfirmResult, DecisionAction, EndAction, EventAction, MenuAction, MenuCtx, NationAction, WebScenario,
 };
 use crate::ui::{self, theme, widgets, UiMode};
+
+/// 講和の提案のトーストの末尾 (提案カードが出ているかを見て重ねないための目印にも使う)。
+const PEACE_CARD_HINT: &str = "受諾・拒否は画面下のカード";
 use crate::{event_note, saves, AppCommand, GsgApp};
 
-/// 圧縮レイアウトで排他にするポップアップ。
+/// 排他にするポップアップ (メニュー・外交・決定・履歴は常に 1 つだけ。インスペクトカードは圧縮レイアウトでだけ排他)。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Popup {
     Menu,
     Diplomacy,
     Decisions,
     Log,
-    /// M5a: 修正値の内訳カード。
+    /// インスペクトカード (内訳・講和の見込み)。
     Breakdown,
 }
 
@@ -190,7 +194,7 @@ impl GsgApp {
         self.selection.clear();
         self.army_panel_open = false;
         self.diplomacy_open = false;
-        self.breakdown = None;
+        self.inspect.reset();
         self.end_screen = EndScreen::None;
         self.share_card = None;
         // M5c: 初回だけ操作ガイドを出す (観戦・画面キャプチャでは出さない)。
@@ -301,6 +305,35 @@ impl GsgApp {
             || matches!(self.end_screen, EndScreen::Shown | EndScreen::PlayerDefeated | EndScreen::Conquest)
             || self.share_card.is_some()
             || self.confirm.is_some()
+    }
+
+    /// いま答えるべき (後回しにしていない) プレイヤー宛ての出来事。
+    pub(crate) fn next_player_event(&self) -> Option<gsg_core::PendingEvent> {
+        self.player.and_then(|me| {
+            // データの読み直しで消えた出来事は窓を描けないので数えない (暗幕だけ残って操作できなくなるのを防ぐ)。
+            let known = self.world.scripted().events.len();
+            self.world
+                .pending_events()
+                .iter()
+                .find(|p| p.realm == me && !self.events_later.contains(&p.id) && usize::from(p.event) < known)
+                .copied()
+        })
+    }
+
+    /// 出来事の窓を出すか (ほかのモーダルとメニューが無いとき)。
+    fn event_modal_shown(&self, has_event: bool) -> bool {
+        has_event && !self.modal_active() && !self.menu_open
+    }
+
+    /// AI からの講和の提案カードを出さない状態か。モーダル・出来事の窓・外交 / 履歴の窓・操作ガイドの間は出さない。
+    fn peace_card_blocked(&self, event_shown: bool) -> bool {
+        self.modal_active() || event_shown || self.diplomacy_open || self.log_open || self.guide.page.is_some()
+    }
+
+    /// 提案カードがいま出ているか (出ているときは同じ内容のトーストを重ねない)。
+    pub(crate) fn peace_card_visible(&self) -> bool {
+        self.player.is_some()
+            && !self.peace_card_blocked(self.event_modal_shown(self.next_player_event().is_some()))
     }
 
     // ---- 初回操作ガイド (M5c) ----
@@ -432,7 +465,7 @@ impl GsgApp {
         self.army_panel_open = false;
         self.diplomacy_open = false;
         self.decisions_open = false;
-        self.breakdown = None;
+        self.inspect.reset();
         self.share_card = None;
         self.events_later.clear();
         self.phase = Phase::Playing;
@@ -477,7 +510,7 @@ impl GsgApp {
                 self.army_panel_open = false;
                 self.diplomacy_open = false;
                 self.decisions_open = false;
-                self.breakdown = None;
+                self.inspect.reset();
                 self.end_screen = EndScreen::None;
                 self.share_card = None;
                 self.guide.page = None;
@@ -790,8 +823,10 @@ impl GsgApp {
                     self.console.push(LogKind::Info, line);
                     if self.is_player_side(to) {
                         let name = ui::realm_display(&self.world, from, self.ui_mode);
-                        let text = format!("{name}が{}を提案しました（あと {days} 日。受諾・拒否は画面下のカード）", ui::peace::terms_name(terms));
-                        self.push_notice(text, false, false);
+                        let text = format!("{name}が{}を提案しました（あと {days} 日。{PEACE_CARD_HINT}）", ui::peace::terms_name(terms));
+                        // 提案カードが出る状態なら、同じ内容のトーストは重ねず履歴だけに残す。
+                        let card_shown = self.peace_card_visible();
+                        self.push_notice(text, false, card_shown);
                     }
                 }
                 WorldEvent::PeaceAnswered { from, to, terms, accepted, reason } => {
@@ -1052,7 +1087,7 @@ impl GsgApp {
                         // メニューと操作ガイドは重ねない (ガイドはメニューの「操作ガイド」から開き直せる)。
                         self.guide.page = None;
                         self.refresh_saves();
-                        self.close_other_popups_if_compact(ctx, Popup::Menu);
+                        self.close_other_popups(ctx, Popup::Menu);
                     }
                 }
                 HudAction::ToggleArmyPanel => {
@@ -1074,24 +1109,25 @@ impl GsgApp {
                 HudAction::ToggleDiplomacy => {
                     self.diplomacy_open = !self.diplomacy_open;
                     if self.diplomacy_open {
-                        self.close_other_popups_if_compact(ctx, Popup::Diplomacy);
+                        self.close_other_popups(ctx, Popup::Diplomacy);
                     }
                 }
                 HudAction::ToggleDecisions => {
                     self.decisions_open = !self.decisions_open;
                     if self.decisions_open {
-                        self.close_other_popups_if_compact(ctx, Popup::Decisions);
+                        self.close_other_popups(ctx, Popup::Decisions);
                     }
                 }
                 HudAction::ToggleLog => {
                     self.log_open = !self.log_open;
                     if self.log_open {
-                        self.close_other_popups_if_compact(ctx, Popup::Log);
+                        self.close_other_popups(ctx, Popup::Log);
                     }
                 }
                 HudAction::FocusBattle => self.focus_active_battle(),
                 HudAction::FocusCapital => self.focus_player_territory(),
-                HudAction::OpenBreakdown(state) => self.toggle_breakdown(ctx, state),
+                HudAction::Inspect(page) => self.toggle_inspect(ctx, page),
+                HudAction::Hover(page) => self.hover_inspect(page),
             }
         }
     }
@@ -1216,22 +1252,25 @@ impl GsgApp {
                         self.selection.set_many(list);
                     }
                 }
-                InspectorAction::OpenBreakdown(state) => self.toggle_breakdown_state(state),
+                InspectorAction::Inspect(page) => self.inspect.toggle(page),
+                InspectorAction::Hover(page) => self.hover_inspect(page),
             }
         }
     }
 
-    /// 内訳カードを開く (いま開いているものと同じなら閉じる)。圧縮レイアウトでは他のポップアップを閉じる。
-    fn toggle_breakdown(&mut self, ctx: &egui::Context, state: BreakdownState) {
-        self.toggle_breakdown_state(state);
-        if self.breakdown.is_some() {
-            self.close_other_popups_if_compact(ctx, Popup::Breakdown);
+    /// インスペクトカードを固定する (いま開いているものと同じ入口なら閉じる)。圧縮レイアウトでは他のポップアップを閉じる。
+    fn toggle_inspect(&mut self, ctx: &egui::Context, page: InspectPage) {
+        self.inspect.toggle(page);
+        if self.inspect.is_open() {
+            self.close_other_popups(ctx, Popup::Breakdown);
         }
     }
 
-    /// 軍パネル・県パネルから開く場合 (圧縮レイアウトでの他のポップアップとの排他は `show_overlays` が行う)。
-    fn toggle_breakdown_state(&mut self, state: BreakdownState) {
-        self.breakdown = if self.breakdown == Some(state) { None } else { Some(state) };
+    /// 入口へのホバー (PC だけ。タッチ操作中は残るホバーでカードを出さない)。
+    fn hover_inspect(&mut self, page: InspectPage) {
+        if self.guide.input != ui::guide::InputKind::Touch {
+            self.inspect.hover(page);
+        }
     }
 
     pub(crate) fn web_scenario(&self) -> Option<WebScenario> {
@@ -1324,17 +1363,18 @@ impl GsgApp {
         has_army && !(compact && self.left_focus != LeftFocus::Army && self.selected.0 != 0)
     }
 
-    /// 圧縮レイアウトでは、メニュー・外交・履歴のうち今開いた 1 つ以外を閉じる (狭い画面で重ねない)。
-    fn close_other_popups_if_compact(&mut self, ctx: &egui::Context, keep: Popup) {
-        if !theme::is_compact(ctx.content_rect().size()) {
-            return;
+    /// メニュー・外交・決定・履歴は 1 つだけ開く (今開いた `keep` 以外を閉じる)。インスペクトカードは圧縮レイアウトでだけ
+    /// 他のポップアップと排他にし (狭い画面で重ねない)、広い画面では並べて出す (カードが左の枠の右へ寄る)。
+    fn close_other_popups(&mut self, ctx: &egui::Context, keep: Popup) {
+        let compact = theme::is_compact(ctx.content_rect().size());
+        if keep != Popup::Breakdown || compact {
+            self.menu_open &= keep == Popup::Menu;
+            self.diplomacy_open &= keep == Popup::Diplomacy;
+            self.decisions_open &= keep == Popup::Decisions;
+            self.log_open &= keep == Popup::Log;
         }
-        self.menu_open &= keep == Popup::Menu;
-        self.diplomacy_open &= keep == Popup::Diplomacy;
-        self.decisions_open &= keep == Popup::Decisions;
-        self.log_open &= keep == Popup::Log;
-        if keep != Popup::Breakdown {
-            self.breakdown = None;
+        if keep != Popup::Breakdown && compact {
+            self.inspect.close();
         }
     }
 
@@ -1361,6 +1401,11 @@ impl GsgApp {
         let Some(t) = self.toast.clone() else {
             return;
         };
+        // 講和の提案のトーストは、あとから提案カードが出たら重ねない (外交の窓を閉じたときなど)。
+        if t.text.contains(PEACE_CARD_HINT) && self.peace_card_visible() {
+            self.toast = None;
+            return;
+        }
         if now >= t.expires {
             self.toast = None;
             return;
@@ -1371,7 +1416,8 @@ impl GsgApp {
             ToastAction::Dismiss => self.toast = None,
             ToastAction::OpenLog => {
                 self.toast = None;
-                self.breakdown = None;
+                self.inspect.close();
+                self.close_other_popups(ctx, Popup::Log);
                 self.log_open = true;
             }
         }
@@ -1380,6 +1426,8 @@ impl GsgApp {
     /// 5 クラスタ HUD とモーダル画面を描画し、入力された操作を反映する。
     pub(crate) fn show_overlays(&mut self, ctx: &egui::Context) {
         ui::gfx::sync_root(ctx, self.assets_dir.as_deref(), self.gfx_generation);
+        // 入口のホバーは毎フレーム、描くときに書き直す (カードのプレビュー用)。
+        self.inspect.begin_frame();
         let screen = ctx.content_rect().size();
         let compact = theme::is_compact(screen);
         let mut top_state = self.top_bar_state();
@@ -1423,25 +1471,50 @@ impl GsgApp {
         hud_actions.extend(hud::top_right_cluster(ctx, &top_state));
         self.apply_hud_actions(ctx, hud_actions);
 
+        // 出来事の窓が出ているあいだは左のポップアップ (外交・決定・履歴) を隠す (フラグは残るので、窓を閉じればまた出る)。
+        let next_event = self.next_player_event();
+        let event_shown = self.event_modal_shown(next_event.is_some());
+        let now = ctx.input(|i| i.time);
+        match next_event.filter(|_| event_shown) {
+            Some(p) => {
+                if self.event_modal_since.is_none_or(|(id, _)| id != p.id) {
+                    self.event_modal_since = Some((p.id, now));
+                }
+            }
+            None => self.event_modal_since = None,
+        }
+        // 出た直後の 0.3 秒は Space を無視する: 一時停止の切替やボタンの決定が、窓の出た瞬間の連打で誤って働かないように。
+        if let Some((_, since)) = self.event_modal_since {
+            if now - since < theme::EVENT_SPACE_GUARD_SECS {
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space));
+                ctx.request_repaint_after_secs(theme::EVENT_SPACE_GUARD_SECS as f32);
+            }
+        }
+
         let history: Vec<Notice> = {
             let skip = self.notices.len().saturating_sub(hud::LOG_HISTORY_ROWS);
             self.notices.iter().skip(skip).cloned().collect()
         };
         let history_refs: Vec<&Notice> = history.iter().collect();
-        if hud::log_popup(ctx, &history_refs, self.log_open, compact) {
+        if hud::log_popup(ctx, &history_refs, self.log_open && !event_shown, compact) {
             self.log_open = false;
         }
 
-        let (close_dip, dip_actions) =
-            hud::diplomacy_popup(ctx, &self.world, self.player, self.ui_mode, self.diplomacy_open, compact);
+        let (close_dip, dip_actions) = hud::diplomacy_popup(
+            ctx,
+            &self.world,
+            self.player,
+            self.ui_mode,
+            self.diplomacy_open && !event_shown,
+            compact,
+        );
         if close_dip {
             self.diplomacy_open = false;
         }
         self.apply_inspector_actions(dip_actions);
 
-
         // M4b-2: 政策ポップアップと出来事の窓。
-        for a in screens::decisions_popup(ctx, &self.world, self.player, self.decisions_open, compact) {
+        for a in screens::decisions_popup(ctx, &self.world, self.player, self.decisions_open && !event_shown, compact) {
             match a {
                 DecisionAction::Close => self.decisions_open = false,
                 DecisionAction::Execute(id) => self.execute_decision(id),
@@ -1453,23 +1526,25 @@ impl GsgApp {
         // 後回しにしたものは窓を出さない (期限が過ぎて消えたものは忘れる)。
         let live: std::collections::BTreeSet<u32> = self.world.pending_events().iter().map(|p| p.id).collect();
         self.events_later.retain(|id| live.contains(id));
-        let next_event = self.player.and_then(|me| {
-            self.world
-                .pending_events()
-                .iter()
-                .find(|p| p.realm == me && !self.events_later.contains(&p.id))
-                .copied()
-        });
-        let event_shown = next_event.is_some() && !self.modal_active() && !self.menu_open;
         // M5b: AI からの講和の提案カード (非モーダル)。モーダル・出来事の窓・外交/履歴の窓の間は出さない
         // (compact では重なる。提案は状態から作るので、窓を閉じればまた出る)。
-        if let (Some(player), false) =
-            (self.player, self.modal_active() || event_shown || self.diplomacy_open || self.log_open || self.guide.page.is_some())
-        {
+        if let (Some(player), false) = (self.player, self.peace_card_blocked(event_shown)) {
             let actions = ui::peace::proposal_card(ctx, &self.world, player, self.ui_mode);
             self.apply_inspector_actions(actions);
         }
+        // ブロッキングなモーダル (出来事・終局・共有・確認) を描いた順に集める。背面にスクリムを敷いて並べ直すのに使う。
+        let mut modals: Vec<egui::Id> = Vec::new();
+        // 暗幕は最初のモーダルより先に出す (新しく出た領域は最前面へ積まれるので、暗幕 → モーダルの順になる)。
+        let mut scrim_shown = false;
+        let mut ensure_scrim = |ctx: &egui::Context| {
+            if !scrim_shown {
+                widgets::show_scrim(ctx);
+                scrim_shown = true;
+            }
+        };
         if let Some(pending) = next_event.filter(|_| event_shown) {
+            ensure_scrim(ctx);
+            modals.push(screens::event_modal_id());
             match screens::event_modal(ctx, &self.world, pending) {
                 Some(EventAction::Choose { pending, option }) => self.choose_event_option(pending, option),
                 Some(EventAction::Later(id)) => {
@@ -1498,7 +1573,7 @@ impl GsgApp {
                 compact,
                 left_focus: self.left_focus,
                 attack_preview,
-                breakdown: self.breakdown,
+                breakdown: self.inspect.root_breakdown(),
             },
         );
         self.apply_inspector_actions(actions);
@@ -1535,25 +1610,46 @@ impl GsgApp {
             }
         }
 
-        // M5a: 修正値の内訳カード (モーダルの裏には出さない)。
-        if let (Some(state), false) = (self.breakdown, self.modal_active()) {
-            if compact {
-                // 圧縮レイアウトでは、メニュー・外交・政策・履歴のどれかと同時には出さない。
-                self.menu_open = false;
-                self.diplomacy_open = false;
-                self.decisions_open = false;
-                self.log_open = false;
-            }
-            let view = breakdown::build_view(&self.world, state, self.ui_mode);
-            match breakdown::card(ctx, &view, compact) {
-                BreakdownAction::None => {}
-                BreakdownAction::Close => self.breakdown = None,
-                BreakdownAction::Select(next) => self.breakdown = Some(next),
+        // UI Rev4 Step 2: インスペクトカード。固定したカードがあればそれ、無ければホバーのプレビュー (同じ内容を同じ関数で作る)。
+        // モーダルの裏には出さない。
+        if !self.modal_active() {
+            // 戦争が終わったら、その講和の見込みのページは古いので閉じる。
+            let world = &self.world;
+            self.inspect.retain(|p| match p {
+                InspectPage::Peace { proposer, target, .. } | InspectPage::PeaceTerm { proposer, target, .. } => {
+                    world.at_war(world.top_realm(*proposer), world.top_realm(*target))
+                }
+                _ => true,
+            });
+            if self.inspect.is_open() {
+                if compact {
+                    // 圧縮レイアウトでは、メニュー・外交・政策・履歴のどれかと同時には出さない。
+                    self.menu_open = false;
+                    self.diplomacy_open = false;
+                    self.decisions_open = false;
+                    self.log_open = false;
+                }
+                if let Some(page) = self.inspect.current().cloned() {
+                    let view = inspect::build(&self.world, &page, self.ui_mode);
+                    let mode = CardMode::Pinned { can_back: self.inspect.can_back() };
+                    match inspect::card(ctx, &view, compact, mode) {
+                        CardAction::None => {}
+                        CardAction::Close => self.inspect.close(),
+                        CardAction::Back => self.inspect.back(),
+                        CardAction::Select(next) => self.inspect.select(next),
+                        CardAction::Go(next) => self.inspect.push(next),
+                    }
+                }
+            } else if let Some(page) = self.inspect.preview() {
+                let view = inspect::build(&self.world, &page, self.ui_mode);
+                inspect::card(ctx, &view, compact, CardMode::Preview);
             }
         }
 
         if self.end_screen == EndScreen::Shown {
             if let Some(outcome) = self.world.match_outcome().copied() {
+                ensure_scrim(ctx);
+                modals.push(screens::end_screen_id());
                 let actions = screens::end_screen(ctx, &self.world, &outcome, self.player, self.territory());
                 // 確認・共有ダイアログが開いている間は、背後の終局画面の操作を受け付けない。
                 if self.confirm.is_none() && self.share_card.is_none() {
@@ -1569,6 +1665,8 @@ impl GsgApp {
         } else if self.end_screen == EndScreen::Conquest {
             // 決着のあとに全土を制圧した祝い。決着そのものは World の match_outcome のまま。
             if let Some(side) = ui::outcome::total_conqueror(&self.world) {
+                ensure_scrim(ctx);
+                modals.push(screens::end_screen_id());
                 let shown = gsg_core::MatchOutcome {
                     winner: Some(side),
                     reason: gsg_core::MatchEndReason::LandControl,
@@ -1588,6 +1686,8 @@ impl GsgApp {
                 self.end_screen = EndScreen::ConquestDismissed;
             }
         } else if self.end_screen == EndScreen::PlayerDefeated {
+            ensure_scrim(ctx);
+            modals.push(screens::end_screen_id());
             let actions = screens::defeat_screen(ctx, &self.world, self.player, self.territory());
             if self.confirm.is_none() && self.share_card.is_none() {
                 for a in actions {
@@ -1600,9 +1700,15 @@ impl GsgApp {
             }
         }
 
+        if self.share_card.is_some() {
+            ensure_scrim(ctx);
+            modals.push(screens::share_modal_id());
+        }
         self.show_share_modal(ctx);
 
         if let Some(confirm) = self.confirm {
+            ensure_scrim(ctx);
+            modals.push(screens::confirm_id());
             let (title, message, yes, danger) = match confirm {
                 Confirm::DeclareWar(target) => (
                     "宣戦布告".to_string(),
@@ -1639,7 +1745,19 @@ impl GsgApp {
         if !self.modal_active() {
             self.show_toast(ctx, compact);
         }
-        widgets::show_pinned_tip(ctx);
+        // 暗幕をモーダルの背後へ: 暗幕 → 描いた順のモーダル、の順に毎フレーム最前面へ並べ直す
+        // (暗幕を押すと egui が暗幕を前へ出してしまうので、モーダルをその上へ戻す)。
+        let any_modal = !modals.is_empty();
+        if any_modal {
+            widgets::raise_layer(ctx, widgets::scrim_id());
+            for id in modals {
+                widgets::raise_layer(ctx, id);
+            }
+        }
+        // 長押しで固定した小さなツールチップは、モーダルの上には出さない (暗幕の意味が無くなる)。
+        if !any_modal {
+            widgets::show_pinned_tip(ctx);
+        }
     }
 
     pub(crate) fn resolve_confirm(&mut self, yes: bool) {
@@ -1865,7 +1983,7 @@ impl GsgApp {
             log_open: self.log_open,
             total_battles: self.world.battles().len(),
             compact: false,
-            breakdown: self.breakdown,
+            breakdown: self.inspect.root_breakdown(),
             dev: DevBar {
                 console_open: self.console.open,
                 show_adjacency: self.show_adjacency_overlay,

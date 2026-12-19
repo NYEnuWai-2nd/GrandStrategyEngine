@@ -29,7 +29,7 @@ const fn shot(name: &'static str, setup: Option<usize>, size: (f32, f32)) -> Sho
 }
 
 /// UI Rev3 のレビュー用の場面。主要画面は 1920×1200、メインのプレイ画面は 1280×720 / 844×390 の変種も撮る。
-const SHOTS: [Shot; 52] = [
+const SHOTS: [Shot; 58] = [
     shot("01_nation_select", Some(0), DESKTOP),
     shot("02_play_player_mode", Some(1), DESKTOP),
     shot("02_play_player_mode_1280x720", None, LAPTOP),
@@ -90,6 +90,13 @@ const SHOTS: [Shot; 52] = [
     shot("29_country_labels_start_1280x720", None, LAPTOP),
     shot("29_country_labels_start_844x390", None, PHONE),
     shot("30_country_labels_start_844x390_zoom2", Some(30), PHONE),
+    // UI Rev4 Step 2: 統一インスペクトカード (講和の受諾要因 / 履歴 3 ページと ← 戻る) と、モーダル背面の暗幕。
+    shot("31_inspect_peace_factors", Some(31), DESKTOP),
+    shot("31_inspect_peace_factors_844x390", Some(31), PHONE),
+    shot("32_inspect_back_stack", Some(32), DESKTOP),
+    shot("32_inspect_back_stack_844x390", Some(32), PHONE),
+    shot("33_scrim_confirm", Some(33), DESKTOP),
+    shot("33_scrim_confirm_844x390", Some(33), PHONE),
 ];
 
 /// 日本の試作シナリオ以外 (EJP・CJP が無い。例: 架空の大陸) で撮る場面。
@@ -220,6 +227,11 @@ impl Capture {
                 self.frames = 0;
                 return false;
             }
+            // 圧縮レイアウトの途中のフレーム (ウィンドウの大きさ合わせの間) は、固定カードが外交パネルを閉じてしまう。
+            // 広い画面の場面では、大きさが合ってから開き直して「カードが外交パネルの右に並ぶ」ところを撮る。
+            if shot.name.starts_with("31_") && !crate::ui::theme::is_compact(egui::vec2(shot.size.0, shot.size.1)) {
+                app.diplomacy_open = true;
+            }
             self.frames += 1;
             if self.frames > SETTLE_FRAMES {
                 let slot = self.shot.clone();
@@ -251,8 +263,8 @@ impl Capture {
 /// その場面を撮らないか (前の場面を飛ばしたときの大きさ違いも飛ばす)。
 fn skip_shot(shot: &Shot, app: &GsgApp) -> bool {
     let needs_events = shot.name.starts_with("10_");
-    let needs_landmarks = ["15_", "16_", "17_", "18_"].iter().any(|p| shot.name.starts_with(p));
-    let needs_peace = ["19_", "20_", "21_", "22_"].iter().any(|p| shot.name.starts_with(p));
+    let needs_landmarks = ["15_", "16_", "17_", "18_", "32_"].iter().any(|p| shot.name.starts_with(p));
+    let needs_peace = ["19_", "20_", "21_", "22_", "31_", "33_"].iter().any(|p| shot.name.starts_with(p));
     (needs_events && !app.world.scripted().is_present())
         || (needs_landmarks && !has_landmarks(app))
         || (needs_peace && !(app.world.scenario().rules.truce_days.is_some() && app.find_top_realm("CJP").is_some()))
@@ -616,9 +628,8 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
         16 => {
             landmark_scene(app)?;
             let ejp = app.player.ok_or_else(|| "プレイヤー陣営が未設定です".to_string())?;
-            app.breakdown = Some(crate::ui::breakdown::BreakdownState::new(crate::ui::breakdown::BreakdownTarget::income(
-                ejp,
-                gsg_core::ResourceId::MAIN,
+            app.inspect.pin(crate::ui::inspect::InspectPage::Breakdown(crate::ui::breakdown::BreakdownState::new(
+                crate::ui::breakdown::BreakdownTarget::income(ejp, gsg_core::ResourceId::MAIN),
             )));
         }
         // 17. 首都陥落の後の攻撃の内訳 (期限つきの修正値の「残り N 日」)。
@@ -627,9 +638,8 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
             stage_capital_fall(app, capital)?;
             let ejp = app.player.ok_or_else(|| "プレイヤー陣営が未設定です".to_string())?;
             app.toast_pending = None;
-            app.breakdown = Some(crate::ui::breakdown::BreakdownState::new(crate::ui::breakdown::BreakdownTarget::of(
-                ejp,
-                gsg_core::ModifierKind::UnitAttack,
+            app.inspect.pin(crate::ui::inspect::InspectPage::Breakdown(crate::ui::breakdown::BreakdownState::new(
+                crate::ui::breakdown::BreakdownTarget::of(ejp, gsg_core::ModifierKind::UnitAttack),
             )));
         }
         // 18. 臨時首都 (☆) への遷都と、そのトースト。
@@ -748,6 +758,50 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
             app.camera.reset();
             app.camera.zoom = 2.0;
             app.camera.center_on([0.5, 0.5]);
+        }
+        // 31. 講和の受諾要因をカードに固定 (外交パネルの右に出る。要因ごとの値と合計・閾値)。
+        31 => {
+            peace_scene(app, 3)?;
+            let (ejp, cjp) = (
+                app.player.ok_or_else(|| "プレイヤー陣営が未設定です".to_string())?,
+                app.find_top_realm("CJP").ok_or_else(|| "CJP がありません".to_string())?,
+            );
+            let units: Vec<_> = app.world.units().iter().filter(|u| u.owner == cjp).map(|u| u.id).collect();
+            for unit in units {
+                app.apply_sim(SimCommand::DisbandUnit { unit }).map_err(|e| format!("DisbandUnit failed: {e}"))?;
+            }
+            app.toast = None;
+            app.toast_pending = None;
+            app.diplomacy_open = true;
+            app.inspect.pin(crate::ui::inspect::InspectPage::Peace {
+                proposer: ejp,
+                target: cjp,
+                terms: gsg_core::PeaceTerms::CedeOccupied,
+            });
+        }
+        // 32. 履歴 3 ページ: 攻撃の内訳 → 「首都陥落」の出どころ → 防御の内訳 (見出し左に ← 戻る)。
+        32 => {
+            let capital = landmark_scene(app)?;
+            stage_capital_fall(app, capital)?;
+            let ejp = app.player.ok_or_else(|| "プレイヤー陣営が未設定です".to_string())?;
+            app.toast = None;
+            app.toast_pending = None;
+            use crate::ui::breakdown::{BreakdownState, BreakdownTarget};
+            use crate::ui::inspect::InspectPage;
+            let attack = BreakdownState::new(BreakdownTarget::of(ejp, gsg_core::ModifierKind::UnitAttack));
+            let b = app.world.modifier_breakdown(ejp, attack.target.target());
+            let c = b.contributions.first().ok_or_else(|| "首都陥落の修正値が付いていません".to_string())?;
+            app.inspect.pin(InspectPage::Breakdown(attack));
+            app.inspect.push(InspectPage::Source { state: attack, modifier: c.modifier.clone(), source: c.source.clone() });
+            app.inspect.push(InspectPage::Breakdown(BreakdownState::new(BreakdownTarget::of(ejp, gsg_core::ModifierKind::UnitDefense))));
+        }
+        // 33. 確認ダイアログの背面の暗幕 (戦争中の外交パネルを開いたまま)。
+        33 => {
+            peace_scene(app, 3)?;
+            app.toast = None;
+            app.toast_pending = None;
+            app.diplomacy_open = true;
+            app.confirm = Some(crate::session::Confirm::Restart);
         }
         // 架空の大陸などの開発者モード (内部 ID と隣接線)。
         10 => {

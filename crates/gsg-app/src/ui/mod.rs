@@ -10,6 +10,7 @@ pub mod guide;
 pub mod gfx;
 pub mod hud;
 pub mod icons;
+pub mod inspect;
 pub mod landmarks;
 pub mod loc;
 pub mod outcome;

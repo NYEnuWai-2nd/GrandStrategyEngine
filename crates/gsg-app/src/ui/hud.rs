@@ -16,6 +16,7 @@ use gsg_core::{
 };
 
 use super::breakdown::{BreakdownState, BreakdownTarget};
+use super::inspect::InspectPage;
 use super::gfx;
 use super::icons::{self, Icon as Picto, PictogramAtlas};
 use super::landmarks::{self, LandmarkEntry};
@@ -32,7 +33,7 @@ use crate::camera::Camera2D;
 use crate::render::GpuStats;
 
 /// HUD クラスタおよび開発者帯から要求された操作。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HudAction {
     SetMapMode(MapMode),
     ToggleConsole,
@@ -50,8 +51,10 @@ pub enum HudAction {
     ToggleLog,
     FocusBattle,
     FocusCapital,
-    /// M5a: 修正値の内訳カードを開く (開いているものと同じなら閉じる)。
-    OpenBreakdown(BreakdownState),
+    /// UI Rev4 Step 2: インスペクトカードを固定する (開いているものと同じ入口なら閉じる)。
+    Inspect(InspectPage),
+    /// UI Rev4 Step 2: 入口にホバーしている (PC では即プレビュー)。
+    Hover(InspectPage),
 }
 
 // ---------------------------------------------------------------------------
@@ -337,6 +340,11 @@ pub fn hud_cell_rect(ctx: &egui::Context, salt: &str) -> Option<Rect> {
 }
 
 fn status_cell(ui: &mut egui::Ui, atlas: &PictogramAtlas, salt: &str, c: StatusCell) -> bool {
+    status_cell_touch(ui, atlas, salt, c).fired
+}
+
+/// [`status_cell`] の、ホバーなども返す版 (インスペクトカードの入口が使う)。
+fn status_cell_touch(ui: &mut egui::Ui, atlas: &PictogramAtlas, salt: &str, c: StatusCell) -> widgets::Touch {
     let w = c
         .fixed_w
         .unwrap_or_else(|| widgets::ceil4(cell_content_width(ui.painter(), &c)).max(theme::MIN_TOUCH));
@@ -396,7 +404,16 @@ fn status_cell(ui: &mut egui::Ui, atlas: &PictogramAtlas, salt: &str, c: StatusC
             theme::DIVIDER_STROKE,
         );
     }
-    t.fired
+    t
+}
+
+/// 入口のタッチの結果をアクションにする (タップ = 固定、ホバー = プレビュー)。
+fn push_inspect(actions: &mut Vec<HudAction>, t: &widgets::Touch, page: InspectPage) {
+    if t.fired {
+        actions.push(HudAction::Inspect(page));
+    } else if t.hovered && !t.pressed {
+        actions.push(HudAction::Hover(page));
+    }
 }
 
 fn enemy_chip_text(enemies: &[String]) -> String {
@@ -541,7 +558,7 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                         let income = BreakdownState::new(BreakdownTarget::income(p.realm, ResourceId::MAIN));
                         let kind = if res.breakdown {
                             tip = tip.hint("タップで収入・編成費などの内訳を開く");
-                            TouchKind::Action
+                            TouchKind::Inspect
                         } else {
                             TouchKind::Reference
                         };
@@ -550,8 +567,9 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                             .seg(Seg::new(&res.stockpile, body.clone(), theme::TEXT_PRIMARY))
                             .seg(Seg::new(&res.income, small_mono.clone(), theme::POSITIVE));
                         cell.active = res.breakdown && state.breakdown.is_some_and(|b| b.target == income.target);
-                        if status_cell(ui, &atlas, "tl_supply", cell) {
-                            actions.push(HudAction::OpenBreakdown(income));
+                        let t = status_cell_touch(ui, &atlas, "tl_supply", cell);
+                        if res.breakdown {
+                            push_inspect(&mut actions, &t, InspectPage::Breakdown(income));
                         }
                         for (i, ex) in res.extras.iter().enumerate() {
                             let picto = extra_resource_picto(&ex.id);
@@ -562,7 +580,7 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                             let ex_income = BreakdownState::new(BreakdownTarget::income(p.realm, ex.resource));
                             let kind = if res.breakdown {
                                 tip = tip.hint("タップで収入の内訳を開く");
-                                TouchKind::Action
+                                TouchKind::Inspect
                             } else {
                                 TouchKind::Reference
                             };
@@ -572,8 +590,9 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                                 .seg(Seg::new(&ex.stockpile, body.clone(), theme::TEXT_PRIMARY))
                                 .seg(Seg::new(&ex.income, small_mono.clone(), theme::POSITIVE));
                             cell.active = res.breakdown && state.breakdown.is_some_and(|b| b.target == ex_income.target);
-                            if status_cell(ui, &atlas, &format!("tl_res_{i}"), cell) {
-                                actions.push(HudAction::OpenBreakdown(ex_income));
+                            let t = status_cell_touch(ui, &atlas, &format!("tl_res_{i}"), cell);
+                            if res.breakdown {
+                                push_inspect(&mut actions, &t, InspectPage::Breakdown(ex_income));
                             }
                         }
                     }
@@ -1017,22 +1036,32 @@ pub fn toast(ctx: &egui::Context, view: &ToastView<'_>, compact: bool) -> ToastA
     };
     let mut w = widgets::ceil4(max_w.min(screen.width() - theme::MODAL_SCREEN_PAD));
     // 上部バーの左右クラスタ (と圧縮時の左パネル) を避ける: 中央寄せで重なるときだけ右へずらし、足りなければ幅を縮める。
-    let rect_of = |id: egui::Id| {
-        let visible = ctx.memory(|m| m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, id)));
-        visible.then(|| ctx.memory(|m| m.area_rect(id))).flatten()
-    };
+    let rect_of = |id: egui::Id| widgets::visible_rect(ctx, egui::Order::Middle, id);
     let gap = theme::SPACE_XS;
-    let left_limit = if compact {
+    let mut left_limit = if compact {
         // 左パネルが出ているときだけ、その右へ寄せる (出ていなければ中央のまま)。
         [army_panel_id(), province_panel_id()].into_iter().filter_map(rect_of).map(|r| r.right() + gap).fold(0.0, f32::max)
     } else {
         [tl_row1_id(), tl_row2_id()].into_iter().filter_map(rect_of).map(|r| r.right() + gap).fold(0.0, f32::max)
     };
-    let right_limit = if compact {
+    let mut right_limit = if compact {
         screen.width() - gap
     } else {
         [tr_row1_id(), tr_row2_id()].into_iter().filter_map(rect_of).map(|r| r.left() - gap).fold(screen.width() - gap, f32::min)
     };
+    // UI Rev4 Step 2: 開いているポップアップ (外交・決定・メニュー・履歴) も避ける。トーストの帯と縦に重なるものだけ、
+    // 画面の左半分にあれば右へ寄せ、右半分にあれば右端を縮める。
+    let band = Rect::from_min_size(Pos2::new(0.0, top), Vec2::new(screen.width(), theme::MIN_TOUCH + 2.0 * theme::PANEL_BORDER_WIDTH));
+    for id in [diplomacy_popup_id(), super::screens::decisions_popup_id(), super::screens::menu_area_id(), log_popup_id()] {
+        let Some(r) = widgets::visible_rect(ctx, egui::Order::Foreground, id).filter(|r| r.intersects(band)) else {
+            continue;
+        };
+        if r.center().x < screen.center().x {
+            left_limit = left_limit.max(r.right() + gap);
+        } else {
+            right_limit = right_limit.min(r.left() - gap);
+        }
+    }
     let left = ((screen.width() - w) * 0.5).max(left_limit);
     w = widgets::ceil4(w.min(right_limit - left)).max(theme::MIN_TOUCH * 4.0);
     let (anchor, offset) = (egui::Align2::LEFT_TOP, egui::vec2(widgets::snap(left), top));
@@ -1319,9 +1348,7 @@ pub fn diplomacy_popup(
                             }
                             // M5b: 戦争中の相手には講和の 2 択 (見込みと理由は常に見える)。
                             if let Some(p) = player.filter(|&p| world.at_war(p, r.id)) {
-                                if let Some(terms) = super::peace::paint_option_rows(ui, world, p, r.id, mode) {
-                                    actions.push(InspectorAction::ProposePeace { target: r.id, terms });
-                                }
+                                super::peace::paint_option_rows(ui, world, p, r.id, mode, &mut actions);
                             }
                         }
                     });
@@ -1761,8 +1788,10 @@ pub enum InspectorAction {
     SelectHalf,
     ToggleUnit(UnitId),
     SelectProvinceUnits(ProvinceId),
-    /// M5a: 修正値の内訳カードを開く (開いているものと同じなら閉じる)。
-    OpenBreakdown(BreakdownState),
+    /// UI Rev4 Step 2: インスペクトカードを固定する (開いているものと同じ入口なら閉じる)。
+    Inspect(InspectPage),
+    /// UI Rev4 Step 2: 入口にホバーしている (PC では即プレビュー)。
+    Hover(InspectPage),
 }
 
 /// 軍パネルに出す内容 (一覧のユニットと見出し)。
@@ -2142,6 +2171,15 @@ fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, provin
     actions
 }
 
+/// 入口のタッチの結果をパネルのアクションにする (タップ = 固定、ホバー = プレビュー)。
+fn push_inspector_inspect(actions: &mut Vec<InspectorAction>, t: &widgets::Touch, page: InspectPage) {
+    if t.fired {
+        actions.push(InspectorAction::Inspect(page));
+    } else if t.hovered && !t.pressed {
+        actions.push(InspectorAction::Hover(page));
+    }
+}
+
 /// 軍パネルの攻撃見通し 1 行 (`攻撃見通し … 必要 55.0 / 自軍 100.0 有利`)。修正値のあるシナリオではタップで内訳カード。
 fn outlook_row(ui: &mut egui::Ui, world: &World, pv: AttackPreview, actions: &mut Vec<InspectorAction>) {
     let (verdict, color, pct) = attack_preview_parts(pv);
@@ -2153,7 +2191,7 @@ fn outlook_row(ui: &mut egui::Ui, world: &World, pv: AttackPreview, actions: &mu
         .note("必要兵力は乱数の振れ幅を 0 とみなした、攻め勝つのに要る兵力です");
     let kind = if world.modifiers().is_present() {
         tip = tip.hint("タップで攻撃・防御の修正値の内訳を開く");
-        TouchKind::Action
+        TouchKind::Inspect
     } else {
         TouchKind::Reference
     };
@@ -2161,7 +2199,7 @@ fn outlook_row(ui: &mut egui::Ui, world: &World, pv: AttackPreview, actions: &mu
         let rect = widgets::snap_rect(widgets::full_width_rect(ui, theme::INFO_ROW_H));
         let t = widgets::touch(ui, rect, "army_outlook", tip, kind);
         // 内訳を開ける (修正値のある) シナリオだけ「押せる行」(②): ホバーで白地 + 右端に `›`。それ以外は静かな 1 行。
-        let interactive = kind == TouchKind::Action;
+        let interactive = kind == TouchKind::Inspect;
         let painter = ui.painter();
         ui.painter().rect_filled(rect, CornerRadius::ZERO, theme::SURFACE_SUNK);
         if interactive && (t.hovered || t.pressed) {
@@ -2178,8 +2216,9 @@ fn outlook_row(ui: &mut egui::Ui, world: &World, pv: AttackPreview, actions: &mu
             let pos = Pos2::new(x1 - g.size().x, rect.center().y - g.size().y * 0.5);
             painter.galley(widgets::snap_pos(pos), g, theme::TEXT_SECONDARY);
         }
-        if t.fired {
-            actions.push(InspectorAction::OpenBreakdown(super::breakdown::outlook_state(world, pv.attacker, pv.defender)));
+        if interactive {
+            let page = InspectPage::Breakdown(super::breakdown::outlook_state(world, pv.attacker, pv.defender));
+            push_inspector_inspect(actions, &t, page);
         }
     });
 }
@@ -2243,20 +2282,19 @@ fn paint_combat_strip(
         // M5a: 修正値のあるシナリオでは、攻撃側・防御側の欄をタップして攻防の内訳カードを開ける。
         let owner_of = |ids: &[UnitId]| ids.first().and_then(|&id| world.unit(id)).map(|u| u.owner);
         let (atk_realm, def_realm) = (owner_of(&battle.attackers), owner_of(&battle.defenders));
-        let breakdown_kind = |realm: Option<RealmId>| if world.modifiers().is_present() && realm.is_some() { TouchKind::Action } else { TouchKind::Reference };
+        let breakdown_kind = |realm: Option<RealmId>| if world.modifiers().is_present() && realm.is_some() { TouchKind::Inspect } else { TouchKind::Reference };
         let mut atk_tip = HoiTooltip::new("攻撃側総戦力")
             .icon(Picto::Swords, theme::ACCENT)
             .summary(format!("{}（{} 部隊）", format_fixed1(atk), battle.attackers.len()), theme::ACCENT)
             .line("この戦場に突入している攻撃側部隊の合計兵力です");
         let atk_kind = breakdown_kind(atk_realm);
-        if atk_kind == TouchKind::Action {
+        if atk_kind == TouchKind::Inspect {
             atk_tip = atk_tip.hint("タップで攻撃・防御の修正値の内訳を開く");
         }
-        if widgets::touch(ui, z_atk, "cstrip_atk", atk_tip, atk_kind).fired {
-            if let Some(r) = atk_realm {
-                let state = BreakdownState::new(BreakdownTarget::of(r, gsg_core::ModifierKind::UnitAttack)).with_peer(def_realm);
-                actions.push(InspectorAction::OpenBreakdown(state));
-            }
+        let t_atk = widgets::touch(ui, z_atk, "cstrip_atk", atk_tip, atk_kind);
+        if let (Some(r), true) = (atk_realm, atk_kind == TouchKind::Inspect) {
+            let state = BreakdownState::new(BreakdownTarget::of(r, gsg_core::ModifierKind::UnitAttack)).with_peer(def_realm);
+            push_inspector_inspect(actions, &t_atk, InspectPage::Breakdown(state));
         }
         widgets::touch(
             ui,
@@ -2274,14 +2312,13 @@ fn paint_combat_strip(
             .summary(format!("{}（{} 部隊）", format_fixed1(def), battle.defenders.len()), theme::DANGER)
             .line(format!("この{pl}を守っている防御側部隊の合計兵力です（地形防御補正が適用されます）", pl = world.scenario().labels.province));
         let def_kind = breakdown_kind(def_realm);
-        if def_kind == TouchKind::Action {
+        if def_kind == TouchKind::Inspect {
             def_tip = def_tip.hint("タップで攻撃・防御の修正値の内訳を開く");
         }
-        if widgets::touch(ui, z_def, "cstrip_def", def_tip, def_kind).fired {
-            if let Some(r) = def_realm {
-                let state = BreakdownState::new(BreakdownTarget::of(r, gsg_core::ModifierKind::UnitDefense)).with_peer(atk_realm);
-                actions.push(InspectorAction::OpenBreakdown(state));
-            }
+        let t_def = widgets::touch(ui, z_def, "cstrip_def", def_tip, def_kind);
+        if let (Some(r), true) = (def_realm, def_kind == TouchKind::Inspect) {
+            let state = BreakdownState::new(BreakdownTarget::of(r, gsg_core::ModifierKind::UnitDefense)).with_peer(atk_realm);
+            push_inspector_inspect(actions, &t_def, InspectPage::Breakdown(state));
         }
     });
 }
@@ -2386,8 +2423,8 @@ fn paint_row_chevron(painter: &egui::Painter, rect: Rect, interactive: bool, hot
 }
 
 /// 県パネルの要所の行 (`要所 [★] 首都・大都市`、臨時首都なら `[☆] 臨時首都`)。`tappable` なら右端に `›` を添えてタップできる
-/// (内訳カードを開く)。タップされたら `true`。
-fn landmark_row(ui: &mut egui::Ui, atlas: &PictogramAtlas, entries: &[LandmarkEntry], tappable: bool, active: bool) -> bool {
+/// (内訳カードを開く / ホバーでプレビュー)。
+fn landmark_row(ui: &mut egui::Ui, atlas: &PictogramAtlas, entries: &[LandmarkEntry], tappable: bool, active: bool) -> widgets::Touch {
     let rect = widgets::snap_rect(widgets::full_width_rect(ui, theme::INFO_ROW_H));
     let names = entries.iter().map(|e| e.label.as_str()).collect::<Vec<_>>().join("・");
     let mut tip = HoiTooltip::new("要所")
@@ -2401,7 +2438,7 @@ fn landmark_row(ui: &mut egui::Ui, atlas: &PictogramAtlas, entries: &[LandmarkEn
     }
     let kind = if tappable {
         tip = tip.hint("タップで効果の内訳を開く");
-        TouchKind::Action
+        TouchKind::Inspect
     } else {
         TouchKind::Reference
     };
@@ -2421,7 +2458,7 @@ fn landmark_row(ui: &mut egui::Ui, atlas: &PictogramAtlas, entries: &[LandmarkEn
     let g = widgets::layout_truncated(painter, &names, &theme::body(), fg, (value_right - x - theme::SPACE_XS).max(20.0));
     let pos = Pos2::new(value_right - g.size().x, rect.center().y - g.size().y * 0.5);
     painter.galley(widgets::snap_pos(pos), g, fg);
-    t.fired && tappable
+    t
 }
 
 /// `label … value` の 32 px 行。`interactive` なら (タップで内訳や選択が動く行) 右端に `›` を添え、
@@ -2437,6 +2474,22 @@ fn info_row(
     interactive: bool,
     tip: HoiTooltip,
 ) -> bool {
+    let t = info_row_touch(ui, salt, label, value, value_color, kind, interactive, tip);
+    t.fired && kind == TouchKind::Action
+}
+
+/// [`info_row`] の、タップ・ホバーの結果をそのまま返す版 (インスペクトカードの入口が使う)。
+#[allow(clippy::too_many_arguments)]
+fn info_row_touch(
+    ui: &mut egui::Ui,
+    salt: &str,
+    label: &str,
+    value: &str,
+    value_color: Color32,
+    kind: TouchKind,
+    interactive: bool,
+    tip: HoiTooltip,
+) -> widgets::Touch {
     let rect = widgets::snap_rect(widgets::full_width_rect(ui, theme::INFO_ROW_H));
     let t = widgets::touch(ui, rect, salt, tip, kind);
     let painter = ui.painter();
@@ -2453,7 +2506,7 @@ fn info_row(
     );
     let pos = Pos2::new(value_right - g.size().x, rect.center().y - g.size().y * 0.5);
     painter.galley(widgets::snap_pos(pos), g, value_color);
-    t.fired && kind == TouchKind::Action
+    t
 }
 
 pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<InspectorAction> {
@@ -2546,10 +2599,9 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                         .flatten()
                         .map(BreakdownState::new);
                     let active = state.is_some_and(|s| c.breakdown.is_some_and(|b| b.target == s.target));
-                    if landmark_row(ui, &atlas, &tags, state.is_some(), active) {
-                        if let Some(s) = state {
-                            actions.push(InspectorAction::OpenBreakdown(s));
-                        }
+                    let t = landmark_row(ui, &atlas, &tags, state.is_some(), active);
+                    if let Some(s) = state {
+                        push_inspector_inspect(&mut actions, &t, InspectPage::Breakdown(s));
                     }
                 }
 
@@ -2578,14 +2630,13 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                             .line(format!("この{pl} 1 つが生み出す 1 日あたりの資源収入です", pl = world.scenario().labels.province));
                         let kind = if income_state.is_some() {
                             income_tip = income_tip.hint("タップで支配国の収入の内訳を開く");
-                            TouchKind::Action
+                            TouchKind::Inspect
                         } else {
                             TouchKind::Reference
                         };
-                        if info_row(ui, "prov_income", "日収", &income, theme::POSITIVE, kind, income_state.is_some(), income_tip) {
-                            if let Some(s) = income_state {
-                                actions.push(InspectorAction::OpenBreakdown(s));
-                            }
+                        let t = info_row_touch(ui, "prov_income", "日収", &income, theme::POSITIVE, kind, income_state.is_some(), income_tip);
+                        if let Some(s) = income_state {
+                            push_inspector_inspect(&mut actions, &t, InspectPage::Breakdown(s));
                         }
                     }
                 }

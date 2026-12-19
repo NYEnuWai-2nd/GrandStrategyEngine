@@ -40,6 +40,33 @@ fn panel(
         });
 }
 
+/// メニューの領域 ID (トーストなどが避けるために使う)。
+pub fn menu_area_id() -> egui::Id {
+    egui::Id::unique("gsg_menu")
+}
+
+/// 「決定」ポップアップの領域 ID。
+pub fn decisions_popup_id() -> egui::Id {
+    egui::Id::unique("gsg_decisions_popup")
+}
+
+/// ブロッキングなモーダルの領域 ID (背面のスクリムの上へ毎フレーム並べ直すために使う)。
+pub fn event_modal_id() -> egui::Id {
+    egui::Id::unique("gsg_event_modal")
+}
+
+pub fn end_screen_id() -> egui::Id {
+    egui::Id::unique("gsg_end_screen")
+}
+
+pub fn share_modal_id() -> egui::Id {
+    egui::Id::unique("gsg_share_modal")
+}
+
+pub fn confirm_id() -> egui::Id {
+    egui::Id::unique("gsg_confirm")
+}
+
 /// 中央モーダルの幅: 画面幅 − 左右 16 px を上限に `max` まで。
 fn modal_width(ctx: &egui::Context, max: f32) -> f32 {
     (ctx.content_rect().width() - 2.0 * theme::MODAL_SCREEN_PAD).clamp(200.0, max)
@@ -621,14 +648,15 @@ pub fn menu(ctx: &egui::Context, c: &MenuCtx<'_>) -> Vec<MenuAction> {
                 if menu_row(ui, "auto_pause", "重要イベントで自動一時停止", ap_hint, true, false) {
                     actions.push(MenuAction::ToggleAutoPause);
                 }
+                // 操作ガイドは「最初からやり直す」「ゲームを終了」の上 (危険な操作を一番下に離す)。
+                if menu_row(ui, "guide", "操作ガイド", "", true, false) {
+                    actions.push(MenuAction::OpenGuide);
+                }
                 if menu_row(ui, "restart", "最初からやり直す", "", true, false) {
                     actions.push(MenuAction::Restart);
                 }
                 if c.web_scenario.is_none() && menu_row(ui, "quit", "ゲームを終了", "", true, false) {
                     actions.push(MenuAction::Quit);
-                }
-                if menu_row(ui, "guide", "操作ガイド", "", true, false) {
-                    actions.push(MenuAction::OpenGuide);
                 }
                 if let Some(current) = c.web_scenario {
                     menu_section(ui, "シナリオ");
@@ -934,7 +962,7 @@ fn paint_share_map(
     let map_h = (col_w * 0.68).clamp(136.0, 232.0);
     let (map_r, _) = ui.allocate_exact_size(egui::vec2(col_w, map_h), Sense::hover());
     let map_r = widgets::snap_rect(map_r);
-    ui.painter().rect_filled(map_r, CornerRadius::ZERO, Color32::from_rgb(142, 164, 184));
+    ui.painter().rect_filled(map_r, CornerRadius::ZERO, theme::MAP_BG);
     if let Some(tex) = map_tex {
         let inner = map_r.shrink(2.0);
         gfx::paint_contain(ui.painter(), tex, inner);

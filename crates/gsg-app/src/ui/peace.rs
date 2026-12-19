@@ -6,16 +6,20 @@
 //!   各行は 1 タップで提案する白地・黒枠・右端 `›` のボタンで、2 行目に受諾の見込み (`〇` / `×`) と
 //!   「相手は…」で始まる理由 1 行を **常に** 出す (ホバー・長押し不要)。
 //!   見込みも理由もコアの [`gsg_core::peace_acceptance`] の結果をそのまま訳したもの。
+//!   AI の相手の行は右端に `内訳` の小ボタンを持ち、ホバーで受諾の見込みの内訳 (要因ごとの値) をカードにプレビュー、
+//!   押すと固定する (UI Rev4 Step 2。カードは [`super::inspect`]、内容は [`build_view`] / [`term_view`])。
 //! - **提案カード** ([`proposal_card`]): 相手 (AI) からの提案を 1 タップで受諾 / 拒否する非モーダルのカード。
 //!   カードの開閉は World の保留中の提案 (`World::peace_proposals_to`) だけで決まるので、提案が出たとき・
 //!   答えたとき・期限が切れたとき・戦争が終わったときにそのまま開閉し、セーブ・ロードをまたいでも崩れない。
 //! - 通知の文言 ([`terms_text`] ほか) はここに置き、`session.rs` が使う。
 
 use eframe::egui::{self, Pos2, Rect, Vec2};
-use gsg_core::{peace_acceptance, PeaceProposal, PeaceReason, PeaceTerms, RealmId, World};
+use gsg_core::{peace_acceptance, Fixed, PeaceFactors, PeaceProposal, PeaceReason, PeaceTerms, RealmId, World};
 
+use super::breakdown::{num, signed};
 use super::hud::InspectorAction;
 use super::icons::{self, Icon as Picto, PictogramAtlas};
+use super::inspect::{CardView, InspectPage, Line, RowView, Tone};
 use super::theme;
 use super::widgets::{self, CellLook, Glyph, HoiTooltip, TouchKind};
 use super::{loc, realm_display, UiMode};
@@ -187,39 +191,78 @@ pub fn outlook_sentence(mark: Option<&str>, reason: &str, ok: bool) -> String {
     }
 }
 
-/// 外交パネルの戦争中の相手 1 つ分: 講和の 2 行 (全幅・高さ `DIV_ROW_H`)。タップされた条件を返す。
+/// 右端の `内訳` ボタンの幅。
+const INSPECT_STRIP_W: f32 = 12.0 * theme::U;
+
+/// 外交パネルの戦争中の相手 1 つ分: 講和の 2 行 (全幅・高さ `DIV_ROW_H`)。タップされた条件は `ProposePeace`、
+/// 内訳の入口は `Inspect` / `Hover` を `actions` に積む。
 ///
 /// 押せる行は `SURFACE_BG` + 1.5 px 黒枠 + 右端の `›` のアクションボタン (①)。押せない行 (移る県が無い) は
 /// `SURFACE_SUNK` の静かな非活性行 (④)。1 行目に条件、2 行目に `〇`/`×` と見込みの理由を **常に** 出す (ホバー不要)。
+/// 相手が AI の押せる行は、右に `内訳` の分割ボタンを付ける (行のどこかへのホバーでも内訳をプレビューする)。
 pub fn paint_option_rows(
     ui: &mut egui::Ui,
     world: &World,
     player: RealmId,
     foe: RealmId,
     mode: UiMode,
-) -> Option<PeaceTerms> {
+    actions: &mut Vec<InspectorAction>,
+) {
     let foe_name = realm_display(world, foe, mode);
-    let mut tapped = None;
     for opt in peace_options(world, player, foe) {
         let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::DIV_ROW_H));
+        let inspectable = opt.enabled && opt.outlook.is_some();
+        let strip = Rect::from_min_max(Pos2::new(row.right() - INSPECT_STRIP_W, row.top()), row.max);
+        let body = if inspectable { Rect::from_min_max(row.min, Pos2::new(strip.left(), row.bottom())) } else { row };
+        let page = InspectPage::Peace { proposer: player, target: foe, terms: opt.terms };
         let tip = option_tip(world, &opt, &foe_name);
         let kind = if opt.enabled { TouchKind::Action } else { TouchKind::Reference };
         let salt = ("peace_opt", foe.0, opt.terms.console_name());
-        let t = widgets::touch(ui, row, salt, tip, kind);
+        let t = widgets::touch(ui, body, salt, tip, kind);
         let look = if opt.enabled {
             widgets::cell_look(false, false, t.hovered)
         } else {
             CellLook { fill: theme::SURFACE_SUNK, stroke: theme::HAIRLINE_STROKE, fg: theme::TEXT_SECONDARY }
         };
         widgets::paint_cell(ui.painter(), row, look);
+        let mut strip_hot = false;
+        if inspectable {
+            let st = widgets::touch(
+                ui,
+                strip,
+                ("peace_insp", foe.0, opt.terms.console_name()),
+                HoiTooltip::new("受諾の見込みの内訳"),
+                TouchKind::Inspect,
+            );
+            strip_hot = st.hovered || st.pressed;
+            if st.fired {
+                actions.push(InspectorAction::Inspect(page.clone()));
+            }
+            // 行の本体のホバーは「提案する」のツールチップだけ。カードのプレビューは「内訳」の部分だけで出す (重ねない)。
+            if strip_hot && !st.pressed {
+                actions.push(InspectorAction::Hover(page));
+            }
+        }
         let painter = ui.painter();
         let right = if opt.enabled {
-            let edge = row.right() - theme::SPACE_SM;
+            let edge = body.right() - theme::SPACE_SM;
             widgets::paint_chevron_right(painter, row, edge, theme::TEXT_PRIMARY);
             edge - widgets::CHEVRON_SLOT
         } else {
             row.right() - theme::SPACE_SM
         };
+        if inspectable {
+            // 分割ボタンの境目と `内訳` の文字。
+            let fill = if strip_hot { theme::SURFACE_BG } else { theme::SURFACE_SUNK };
+            let inner = Rect::from_min_max(
+                Pos2::new(strip.left() + 1.0, strip.top() + 1.5),
+                Pos2::new(strip.right() - 1.5, strip.bottom() - 1.5),
+            );
+            painter.rect_filled(inner, egui::CornerRadius::ZERO, fill);
+            let x = widgets::snap(strip.left()) + 0.5;
+            painter.line_segment([Pos2::new(x, strip.top() + 1.5), Pos2::new(x, strip.bottom() - 1.5)], theme::HAIRLINE_STROKE);
+            widgets::paint_text_center(painter, inner, "内訳", &theme::small(), theme::TEXT_PRIMARY);
+        }
         let x0 = row.left() + theme::SPACE_SM;
         let title = widgets::layout_truncated(painter, &opt.label, &theme::body(), look.fg, (right - x0).max(1.0));
         painter.galley(widgets::snap_pos(Pos2::new(x0, row.top() + 4.0)), title, look.fg);
@@ -236,10 +279,186 @@ pub fn paint_option_rows(
         let pos = Pos2::new(x, line2.center().y - galley.size().y * 0.5);
         painter.galley(widgets::snap_pos(pos), galley, theme::TEXT_SECONDARY);
         if t.fired {
-            tapped = Some(opt.terms);
+            actions.push(InspectorAction::ProposePeace { target: foe, terms: opt.terms });
         }
     }
-    tapped
+}
+
+// ---------------------------------------------------------------------------
+// 受諾の見込みの内訳 (インスペクトカードのページ)
+// ---------------------------------------------------------------------------
+
+/// 受諾の見込みの 1 要因 (コアの [`PeaceFactors`] の項。正 = 相手が戦い続けたい)。
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PeaceTerm {
+    Strength,
+    Occupation,
+    Capital,
+    Duration,
+    Stalemate,
+    Weariness,
+    Cession,
+}
+
+impl PeaceTerm {
+    pub const ALL: [PeaceTerm; 7] = [
+        PeaceTerm::Strength,
+        PeaceTerm::Occupation,
+        PeaceTerm::Capital,
+        PeaceTerm::Duration,
+        PeaceTerm::Stalemate,
+        PeaceTerm::Weariness,
+        PeaceTerm::Cession,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            PeaceTerm::Strength => "strength",
+            PeaceTerm::Occupation => "occupation",
+            PeaceTerm::Capital => "capital",
+            PeaceTerm::Duration => "duration",
+            PeaceTerm::Stalemate => "stalemate",
+            PeaceTerm::Weariness => "weariness",
+            PeaceTerm::Cession => "cession",
+        }
+    }
+
+    /// 要因の名前 (文言の表 `peace.factor.<名前>`)。
+    pub fn label(self) -> String {
+        let default = match self {
+            PeaceTerm::Strength => "兵力の差",
+            PeaceTerm::Occupation => "占領している土地",
+            PeaceTerm::Capital => "首都の占領",
+            PeaceTerm::Duration => "戦争の長さ",
+            PeaceTerm::Stalemate => "戦線の膠着",
+            PeaceTerm::Weariness => "厭戦",
+            PeaceTerm::Cession => "割譲の大きさ",
+        };
+        loc::t(&format!("peace.factor.{}", self.key()), default)
+    }
+
+    /// 要因の 1 行の決まり (文言の表 `peace.factor.<名前>.rule`)。
+    pub fn rule(self) -> String {
+        let default = match self {
+            PeaceTerm::Strength => "相手の兵力があなたより多いほど、相手は戦い続けたがります。少ないほど和平に傾きます。",
+            PeaceTerm::Occupation => {
+                "あなたが相手の土地を多く占領しているほど、相手は和平に傾きます。逆に相手があなたの土地を占領していると強気になります。"
+            }
+            PeaceTerm::Capital => "相手の首都をあなたが占領していると、相手は和平に傾きます。あなたの首都を占領されていると強気になります。",
+            PeaceTerm::Duration => "戦争が長引くほど、相手は和平に傾きます（最大で 10 年分）。",
+            PeaceTerm::Stalemate => "戦線が動かない日が続くほど、相手は和平に傾きます。",
+            PeaceTerm::Weariness => "相手の国内の厭戦が高いほど、相手は和平に傾きます。",
+            PeaceTerm::Cession => "占領地の割譲で相手が失う土地が大きいほど、受け入れにくくなります。相手が得る土地があれば受け入れやすくなります。",
+        };
+        loc::t(&format!("peace.factor.{}.rule", self.key()), default)
+    }
+
+    /// 要因の値 (正 = 相手が戦い続けたい)。
+    pub fn value(self, f: &PeaceFactors) -> Fixed {
+        match self {
+            PeaceTerm::Strength => f.strength,
+            PeaceTerm::Occupation => f.occupation,
+            PeaceTerm::Capital => f.capital,
+            PeaceTerm::Duration => f.duration,
+            PeaceTerm::Stalemate => f.stalemate,
+            PeaceTerm::Weariness => f.weariness,
+            PeaceTerm::Cession => f.cession,
+        }
+    }
+}
+
+/// 値の符号の損得 (正 = 相手が戦い続けたい = 講和には不利)。
+fn factor_tone(v: Fixed) -> Tone {
+    match v.cmp(&Fixed::ZERO) {
+        std::cmp::Ordering::Greater => Tone::Bad,
+        std::cmp::Ordering::Less => Tone::Good,
+        std::cmp::Ordering::Equal => Tone::Neutral,
+    }
+}
+
+/// 要因の符号の読み方 (内訳のページ・要因のページに添える)。
+const SIGN_NOTE: &str = "＋は相手が戦い続けたい理由、－は和平に傾く理由です";
+
+fn totals(f: &PeaceFactors) -> Vec<Line> {
+    vec![
+        Line::value("継戦意欲（合計）", signed(f.score), factor_tone(f.score), false),
+        Line::value("受諾の閾値（未満で受諾）", num(f.threshold), Tone::Neutral, true),
+    ]
+}
+
+/// 受諾の見込みの内訳のページ: 見込みの 1 行・要因ごとの値 (押すとその要因のページ)・合計と閾値。
+pub fn build_view(world: &World, proposer: RealmId, target: RealmId, terms: PeaceTerms, mode: UiMode) -> CardView {
+    let v = peace_acceptance(world, proposer, target, terms);
+    let f = v.factors;
+    let mark = if v.accept { MARK_OK } else { MARK_NG };
+    let sentence = outlook_sentence(Some(mark), &reason_text(v.reason), v.accept);
+    let mut body = vec![
+        Line::Text { text: format!("{mark} {sentence}"), tone: if v.accept { Tone::Good } else { Tone::Bad }, emphasis: true },
+        Line::text(SIGN_NOTE),
+    ];
+    for term in PeaceTerm::ALL {
+        if term == PeaceTerm::Cession && terms == PeaceTerms::White {
+            continue;
+        }
+        let value = term.value(&f);
+        if value == Fixed::ZERO {
+            continue;
+        }
+        let sub = match term {
+            PeaceTerm::Duration => Some(format!("開戦から {} 日", f.days)),
+            PeaceTerm::Stalemate => Some(format!("戦線が動かない日 {} 日", f.stalled_days)),
+            _ => None,
+        };
+        body.push(Line::Row(RowView {
+            name: term.label(),
+            sub,
+            value: signed(value),
+            tone: factor_tone(value),
+            remaining_days: None,
+            go: Some(InspectPage::PeaceTerm { proposer, target, terms, term }),
+        }));
+    }
+    CardView {
+        icon: Picto::Flag,
+        title: format!("{}の見込み", terms_name(terms)),
+        subtitle: Some(realm_display(world, target, mode)),
+        switchers: Vec::new(),
+        head: Vec::new(),
+        body,
+        foot: totals(&f),
+    }
+}
+
+/// 受諾の見込みの 1 要因のページ: 値・(日数)・1 行の決まり。
+pub fn term_view(
+    world: &World,
+    proposer: RealmId,
+    target: RealmId,
+    terms: PeaceTerms,
+    term: PeaceTerm,
+    mode: UiMode,
+) -> CardView {
+    let f = peace_acceptance(world, proposer, target, terms).factors;
+    let value = term.value(&f);
+    let mut body = vec![Line::value("この要因の値", signed(value), factor_tone(value), false)];
+    match term {
+        PeaceTerm::Duration => body.push(Line::value("開戦からの日数", format!("{} 日", f.days), Tone::Neutral, false)),
+        PeaceTerm::Stalemate => {
+            body.push(Line::value("戦線が動かない日数", format!("{} 日", f.stalled_days), Tone::Neutral, false));
+        }
+        _ => {}
+    }
+    body.push(Line::Text { text: term.rule(), tone: Tone::Neutral, emphasis: true });
+    body.push(Line::text(SIGN_NOTE));
+    CardView {
+        icon: Picto::Flag,
+        title: term.label(),
+        subtitle: Some(realm_display(world, target, mode)),
+        switchers: Vec::new(),
+        head: Vec::new(),
+        body,
+        foot: totals(&f),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -319,10 +538,7 @@ pub fn proposal_views(world: &World, player: RealmId) -> Vec<ProposalView> {
 /// 戻り値は `(左端, 幅, 下からの余白)`。
 fn card_slot(ctx: &egui::Context) -> (f32, f32, f32) {
     let screen = ctx.content_rect();
-    let rect_of = |id: egui::Id| {
-        let visible = ctx.memory(|m| m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, id)));
-        visible.then(|| ctx.memory(|m| m.area_rect(id))).flatten()
-    };
+    let rect_of = |id: egui::Id| widgets::visible_rect(ctx, egui::Order::Middle, id);
     let gap = theme::SPACE_XS;
     let left_limit = [super::hud::army_panel_id(), super::hud::province_panel_id()]
         .into_iter()

@@ -422,6 +422,10 @@ pub enum TouchKind {
     Action,
     /// 参照専用セル (物資・勝利進捗・戦闘数値): タップ / 長押しで詳細ポップオーバーを固定表示。
     Reference,
+    /// UI Rev4 Step 2: 統一インスペクトカードの入口 (収入・要所・見通し・講和の見込み)。PC ではホバーでカードを
+    /// 即プレビューし (この部品は名前のツールチップを出さない)、クリック / 1 タップで固定する (`fired`)。
+    /// 長押しの詳細ポップオーバーは使わない (タップで同じ内容のカードが開く)。
+    Inspect,
 }
 
 /// 固定表示中の詳細ポップオーバー。
@@ -475,7 +479,7 @@ pub fn touch(ui: &mut egui::Ui, rect: Rect, salt: impl std::hash::Hash + std::fm
     let down = resp.is_pointer_button_down_on();
     let mut fired = false;
 
-    if down {
+    if down && kind != TouchKind::Inspect {
         let (now, start, origin, latest) =
             ctx.input(|i| (i.time, i.pointer.press_start_time(), i.pointer.press_origin(), i.pointer.latest_pos()));
         if let (Some(start), Some(origin), Some(latest)) = (start, origin, latest) {
@@ -497,7 +501,7 @@ pub fn touch(ui: &mut egui::Ui, rect: Rect, salt: impl std::hash::Hash + std::fm
             ctx.data_mut(|d| d.remove::<egui::Id>(long_fired_key()));
         } else if resp.clicked() {
             match kind {
-                TouchKind::Action => fired = true,
+                TouchKind::Action | TouchKind::Inspect => fired = true,
                 TouchKind::Reference => {
                     if pinned_tip(&ctx).is_some_and(|p| p.id == id) {
                         set_pinned(&ctx, None);
@@ -510,8 +514,66 @@ pub fn touch(ui: &mut egui::Ui, rect: Rect, salt: impl std::hash::Hash + std::fm
     }
     let hovered = resp.hovered();
     let pressed = down;
-    attach_hoi_tooltip(resp.on_hover_cursor(egui::CursorIcon::PointingHand), tip);
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    // `Inspect` はカードのプレビューが名前と内訳を見せるので、重ねて小さなツールチップは出さない。
+    if kind != TouchKind::Inspect {
+        attach_hoi_tooltip(resp, tip);
+    }
     Touch { fired, hovered, pressed }
+}
+
+// ---------------------------------------------------------------------------
+// UI Rev4 Step 2: モーダル背面のスクリム (暗幕)
+// ---------------------------------------------------------------------------
+
+pub fn scrim_id() -> egui::Id {
+    egui::Id::unique("gsg_modal_scrim")
+}
+
+/// ブロッキングなモーダル (出来事・終局・結果共有・確認) の背面に敷く半透明の暗幕 (`theme::SCRIM`)。
+/// 画面全体を覆ってクリック・ドラッグを受けるので、背後の HUD や地図への誤タップが届かない。
+/// モーダルより先に描く (新しく現れた層は最前面へ上がるので、後から描くモーダルがこの上に載る)。
+pub fn show_scrim(ctx: &egui::Context) {
+    let screen = ctx.content_rect();
+    egui::Area::new(scrim_id())
+        .fade_in(false)
+        .movable(false)
+        .interactable(true)
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, _resp) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
+            ui.painter().rect_filled(rect, CornerRadius::ZERO, theme::SCRIM);
+        });
+}
+
+/// `Foreground` 層の領域 `id` を最前面へ上げる (すでに描いた領域だけ)。
+pub fn raise_layer(ctx: &egui::Context, id: egui::Id) {
+    ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground, id));
+}
+
+/// 直近のフレームで表示していた `order` 層の領域 `id` の矩形 (出ていなければ `None`)。
+/// 他の部品を避けて置くとき (トースト・カード・提案カード) に使う。
+pub fn visible_rect(ctx: &egui::Context, order: egui::Order, id: egui::Id) -> Option<Rect> {
+    let visible = ctx.memory(|m| m.areas().visible_last_frame(&egui::LayerId::new(order, id)));
+    visible.then(|| ctx.memory(|m| m.area_rect(id))).flatten()
+}
+
+/// 左向き矢印 `[←]` (カードの「戻る」)。
+pub fn paint_arrow_left_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = snap_pos(rect.center());
+    let s = (rect.width().min(rect.height()) * 0.36).max(4.0);
+    let shaft = Rect::from_min_max(
+        Pos2::new(c.x - s * 0.15, c.y - s * 0.28),
+        Pos2::new(c.x + s, c.y + s * 0.28),
+    );
+    painter.rect_filled(shaft, CornerRadius::ZERO, color);
+    let head = vec![
+        Pos2::new(c.x - s, c.y),
+        Pos2::new(c.x - s * 0.05, c.y - s * 0.72),
+        Pos2::new(c.x - s * 0.05, c.y + s * 0.72),
+    ];
+    painter.add(Shape::convex_polygon(head, color, Stroke::NONE));
 }
 
 /// 固定表示の詳細ポップオーバーを描く (HUD の最後に 1 回呼ぶ)。枠外タップで閉じる。

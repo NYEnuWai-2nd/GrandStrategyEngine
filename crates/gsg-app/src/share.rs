@@ -483,7 +483,11 @@ impl MapSnapshot {
         let primary_lut = world.build_primary_lut(MapMode::Country);
         let secondary_lut = world.build_secondary_lut();
         let hierarchy_lut = world.build_hierarchy_lut();
-        let sea_rgb = world.sea_rgb;
+        // 海の色は表示用の `MAP_BG` (`world.sea_rgb` は県 ID の識別色で、暗い紺になるので使わない)。
+        let sea_rgb = {
+            let c = crate::ui::theme::MAP_BG;
+            [c.r(), c.g(), c.b()]
+        };
 
         let mut out_pids = vec![0u16; ow * oh];
         let mut rgba = vec![0u8; ow * oh * 4];
@@ -902,7 +906,8 @@ mod tests {
         let mut has_border = false;
         for &[r, g, b, _] in snap.rgba.as_chunks::<4>().0 {
             let rgb = [r, g, b];
-            if rgb == [10, 20, 30] {
+            let sea = crate::ui::theme::MAP_BG;
+            if rgb == [sea.r(), sea.g(), sea.b()] {
                 has_sea = true;
             } else if rgb == [40, 100, 200] {
                 has_ejp = true;

@@ -76,6 +76,9 @@ pub struct GuideState {
     pub input: InputKind,
     /// 直近にタッチ入力を受けた時刻 (`InputState::time`)。タッチ由来のポインタ移動で PC 表記へ戻さないために使う。
     pub last_touch: Option<f64>,
+    /// 主な入力がタッチの端末 (web の `pointer: coarse`)。この端末ではマウスらしいポインタ移動が混ざっても PC 表記へ戻さない
+    /// (ブラウザがタッチからポインタ移動を合成するので、最初のカードが PC 表記になってしまうのを防ぐ)。
+    pub coarse: bool,
 }
 
 impl GuideState {
@@ -93,7 +96,7 @@ impl GuideState {
         if touched {
             self.input = InputKind::Touch;
             self.last_touch = Some(now);
-        } else if pointer && self.last_touch.is_none_or(|t| now - t > 1.0) {
+        } else if pointer && !self.coarse && self.last_touch.is_none_or(|t| now - t > 1.0) {
             self.input = InputKind::Pointer;
         }
     }

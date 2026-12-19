@@ -106,6 +106,8 @@ pub const PANEL_SHADOW: Shadow = Shadow {
 
 /// マップ描画前 / 非表示領域の海背景 (`#9AB2C6`、白パネルと高コントラスト)。
 pub const MAP_BG: Color32 = Color32::from_rgb(0x9A, 0xB2, 0xC6);
+/// UI Rev4 Step 2: ブロッキングなモーダル (出来事・終局・結果共有・確認) の背面の暗幕 (`rgba(14,16,22,115)`)。
+pub const SCRIM: Color32 = Color32::from_rgba_unmultiplied_const(14, 16, 22, 115);
 /// 線・経路の暗色ハロー。
 pub const HALO: Color32 = Color32::from_rgba_premultiplied(10, 20, 40, 170);
 /// マーカー上の白い縁取り・文字。
@@ -214,6 +216,9 @@ pub const TOAST_TOP: f32 = U;
 pub const TOAST_W_COMPACT: f32 = 100.0 * U;
 pub const TOAST_TOP_COMPACT: f32 = LEFT_TOP;
 pub const TOAST_SECS: f64 = 4.0;
+/// UI Rev4 Step 2: 出来事モーダルが現れてからこの秒数のあいだ、Space (一時停止の切替) を無視する
+/// (表示の瞬間の連打・押しっぱなしが、モーダルを即座に閉じたり再開させたりしないように)。
+pub const EVENT_SPACE_GUARD_SECS: f64 = 0.3;
 pub const TOAST_ERROR_SECS: f64 = 6.0;
 
 // ---- メニュー・モーダル ----
@@ -646,6 +651,7 @@ mod tests {
             ("peace.rs", include_str!("peace.rs")),
             ("guide.rs", include_str!("guide.rs")),
             ("breakdown.rs", include_str!("breakdown.rs")),
+            ("inspect.rs", include_str!("inspect.rs")),
             ("errors.rs", include_str!("errors.rs")),
         ] {
             let body = src.split("#[cfg(test)]").next().unwrap();
@@ -656,6 +662,13 @@ mod tests {
             let literal = concat!("FontId", "::new(");
             assert!(!body.contains(literal), "{name} に直書きの {literal} が残っている");
         }
+    }
+
+    #[test]
+    fn scrim_is_the_spec_colour_and_the_space_guard_is_300ms() {
+        assert_eq!(SCRIM, Color32::from_rgba_unmultiplied(14, 16, 22, 115));
+        assert_eq!(SCRIM.a(), 115);
+        assert_eq!(EVENT_SPACE_GUARD_SECS, 0.3);
     }
 
     #[test]

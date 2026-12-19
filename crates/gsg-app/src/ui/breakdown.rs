@@ -1,24 +1,23 @@
-//! M5a Step 2: 修正値の内訳カード (基礎値・出典ごとの寄与・残り日数・合計)。
+//! M5a Step 2: 修正値の内訳 (基礎値・出典ごとの寄与・残り日数・合計) のページの内容。
 //!
-//! 上部バーの収入・県パネル・軍パネルの攻撃見通しや戦闘の攻防の数値を **タップ** すると開く小さなカード。
-//! ホバーには依存しない (閉じるのも `×` / もう一度タップ / `Esc`)。値は [`World::modifier_breakdown_with_base`]
-//! (コアが合成式で計算したもの) をそのまま並べ、GUI で式を再計算しない。内容は毎フレーム `World` から作るので、
-//! 残り日数は時間が進むと減る。表示だけの状態で `World` にもセーブにも入らない。
+//! UI Rev4 Step 2 からカードの描画は [`super::inspect`] に統一した (ホバーのプレビューも固定したカードも同じ内容)。
+//! ここは **何を見せるか** だけを作る: [`build_view`] が数値の内訳のページ、[`source_view`] が内訳の中の 1 つの
+//! 修正値 (出どころ・期限・効果・1 行の決まり) のページを返す。値は [`World::modifier_breakdown`] (コアが合成式で計算
+//! したもの) をそのまま並べ、GUI で式を再計算しない。内容は毎フレーム `World` から作るので、残り日数は時間が進むと減る。
 //!
-//! 構成 (上から): 見出し帯 (`×` 付き) → [陣営の切替 (見通しの攻め側・守り側。2 陣営のときだけ)] →
-//! [対象数値の切替 (寄与がある数値だけ。2 つ以上のとき)] → 基礎値 → 寄与の行 (名前・出どころと残り日数・値) → 合計。
-//! 圧縮レイアウト (`844×390`) では上部バーの下ではなく画面下中央に出し、左パネルと右下のマップモード帯を避ける。
+//! 構成 (上から): 見出し帯 → [陣営の切替 (見通しの攻め側・守り側。2 陣営のときだけ)] →
+//! [対象数値の切替 (寄与がある数値だけ。2 つ以上のとき)] → 基礎値 → 寄与の行 (名前・出どころと残り日数・値。押すと
+//! その修正値のページ) → 合計。
 
-use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use gsg_core::{
     compose_modifier, Fixed, ModifierBreakdown, ModifierContribution, ModifierKind, ModifierSource, ModifierTarget, RealmId,
     ResourceId, World,
 };
 
-use super::icons::{self, Icon as Picto};
+use super::icons::Icon as Picto;
+use super::inspect::{CardView, InspectPage, Line, RowView, TabView};
+pub use super::inspect::Tone;
 use super::landmarks::tag_label;
-use super::theme;
-use super::widgets::{self, HoiTooltip};
 use super::{loc, province_display, realm_display, UiMode};
 
 /// 内訳の対象: 陣営と数値 (`resource` は資源を取る数値だけ意味を持つ)。
@@ -69,63 +68,6 @@ impl BreakdownState {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tone {
-    Good,
-    Bad,
-    Neutral,
-}
-
-impl Tone {
-    fn color(self) -> Color32 {
-        match self {
-            Tone::Good => theme::POSITIVE,
-            Tone::Bad => theme::DANGER,
-            Tone::Neutral => theme::TEXT_PRIMARY,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RowView {
-    pub name: String,
-    /// 出どころ・残り日数 (`東京（首都） / 残り 83 日`)。
-    pub sub: Option<String>,
-    pub value: String,
-    pub tone: Tone,
-    /// 期限つきの動的な修正値の残り日数 (テスト・表示の判断用)。
-    pub remaining_days: Option<u64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TabView {
-    pub state: BreakdownState,
-    pub label: String,
-    pub active: bool,
-}
-
-/// カードに出す内容 (画面を描くのに必要なものだけ。`World` から毎フレーム作る)。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BreakdownView {
-    /// 見出し左のピクトグラム (数値の種類ごと: 収入 = 物資・攻撃 = 剣・防御 = 盾・速度 = 羅針盤・編成費 / 補充 = 兜)。
-    pub icon: Picto,
-    pub title: String,
-    pub realm_name: String,
-    /// 陣営の切替 (攻め側・守り側。2 つのときだけ)。
-    pub realms: Vec<TabView>,
-    /// 対象数値の切替 (寄与がある数値だけ。1 つ以下なら空)。
-    pub tabs: Vec<TabView>,
-    /// 基礎値 (単位は付けない。単位は `unit_label` で見出し側に出し、数値の桁を縦に揃える)。
-    pub base_text: String,
-    pub rows: Vec<RowView>,
-    /// 合計 (単位は付けない)。
-    pub total_text: String,
-    /// 単位の注記 (`（日次）`。日あたりの数値だけ。無ければ空)。基礎値・合計の見出しに添える。
-    pub unit_label: &'static str,
-    /// 合計の補足 (倍率が 0 に張り付く・下限や上限で止まる)。
-    pub notes: Vec<String>,
-}
-
 /// 数値の表示 (`Fixed` の 10 進表記。整数は `.0` を付けて `14.0`、小数は 3 桁まで)。
 pub fn num(v: Fixed) -> String {
     let s = v.to_string();
@@ -137,7 +79,7 @@ pub fn num(v: Fixed) -> String {
 }
 
 /// 符号つきの数値 (`+2.0` / `-0.5`)。
-fn signed(v: Fixed) -> String {
+pub(super) fn signed(v: Fixed) -> String {
     if v >= Fixed::ZERO {
         format!("+{}", num(v))
     } else {
@@ -146,7 +88,7 @@ fn signed(v: Fixed) -> String {
 }
 
 /// 倍率の表示 (`+10%` / `-25%`)。
-fn percent(mult: Fixed) -> String {
+pub(super) fn percent(mult: Fixed) -> String {
     let p = mult * Fixed::from_int(100);
     let s = p.to_string();
     if p >= Fixed::ZERO {
@@ -240,15 +182,33 @@ pub fn modifier_name(world: &World, id: &str) -> String {
     loc::t(&key, id)
 }
 
-fn contribution_row(world: &World, kind: ModifierKind, c: &ModifierContribution, mode: UiMode) -> RowView {
-    let sub = match &c.source {
+/// 修正値 1 つ分の値の表示 (`+2.0` / `+10%` / `+2.0 +10%`)。
+fn effect_value(add: Fixed, mult: Fixed) -> String {
+    match (add != Fixed::ZERO, mult != Fixed::ZERO) {
+        (true, true) => format!("{} {}", signed(add), percent(mult)),
+        (true, false) => signed(add),
+        (false, true) => percent(mult),
+        (false, false) => "±0".to_string(),
+    }
+}
+
+/// 寄与の出どころの 1 行 (`東京（首都）`)。付与された修正値 (`Active`) は期限だけを返す。
+fn source_text(world: &World, source: &ModifierSource, mode: UiMode) -> String {
+    match source {
         ModifierSource::ProvinceTag { province, tag } => {
-            Some(format!("{}（{}）", province_display(world, *province, mode), tag_label(tag)))
+            format!("{}（{}）", province_display(world, *province, mode), tag_label(tag))
         }
-        // M5a Step 4: 臨時首都の修正値 (表示の作り込みは GUI 側の作業)。
+        // M5a Step 4: 臨時首都の修正値。
         ModifierSource::TemporaryCapital { province } => {
-            Some(format!("{}（{}）", province_display(world, *province, mode), super::landmarks::temporary_capital_label()))
+            format!("{}（{}）", province_display(world, *province, mode), super::landmarks::temporary_capital_label())
         }
+        ModifierSource::Active { .. } => loc::t("modifier.source.active", "出来事・決定の効果"),
+    }
+}
+
+fn contribution_row(world: &World, state: BreakdownState, c: &ModifierContribution, mode: UiMode) -> RowView {
+    let kind = state.target.kind;
+    let sub = match &c.source {
         ModifierSource::Active { origin } => {
             let left = match c.remaining_days {
                 Some(d) => format!("残り {d} 日"),
@@ -256,19 +216,15 @@ fn contribution_row(world: &World, kind: ModifierKind, c: &ModifierContribution,
             };
             Some(if mode.is_developer() { format!("{left} ・ {origin}") } else { left })
         }
-    };
-    let value = match (c.add != Fixed::ZERO, c.mult != Fixed::ZERO) {
-        (true, true) => format!("{} {}", signed(c.add), percent(c.mult)),
-        (true, false) => signed(c.add),
-        (false, true) => percent(c.mult),
-        (false, false) => "±0".to_string(),
+        other => Some(source_text(world, other, mode)),
     };
     RowView {
         name: modifier_name(world, &c.modifier),
         sub,
-        value,
+        value: effect_value(c.add, c.mult),
         tone: tone_of(kind, c.add, c.mult),
         remaining_days: c.remaining_days,
+        go: Some(InspectPage::Source { state, modifier: c.modifier.clone(), source: c.source.clone() }),
     }
 }
 
@@ -311,7 +267,7 @@ fn tabs_for(world: &World, state: BreakdownState) -> Vec<TabView> {
             let active = target == state.target;
             if active || !breakdown_of(world, target).contributions.is_empty() {
                 out.push(TabView {
-                    state: BreakdownState { target, peer: state.peer },
+                    page: InspectPage::Breakdown(BreakdownState { target, peer: state.peer }),
                     label: target_label(world, target.target()),
                     active,
                 });
@@ -324,11 +280,11 @@ fn tabs_for(world: &World, state: BreakdownState) -> Vec<TabView> {
     out
 }
 
-/// カードの内容を作る。
-pub fn build_view(world: &World, state: BreakdownState, mode: UiMode) -> BreakdownView {
+/// 数値の内訳のページを作る。
+pub fn build_view(world: &World, state: BreakdownState, mode: UiMode) -> CardView {
     let b = breakdown_of(world, state.target);
     let kind = state.target.kind;
-    let rows: Vec<RowView> = b.contributions.iter().map(|c| contribution_row(world, kind, c, mode)).collect();
+    let unit = unit_label(kind);
 
     // 合計の補足: 倍率が 0 以下に張り付く / 下限・上限で止まる。
     let mut notes = Vec::new();
@@ -346,194 +302,124 @@ pub fn build_view(world: &World, state: BreakdownState, mode: UiMode) -> Breakdo
     }
 
     // 陣営の切替 (見通しの攻め側・守り側)。切り替えても並びが入れ替わらないよう ID 順に並べる。
-    let mut realms = Vec::new();
+    let mut switchers = Vec::new();
     if let Some(peer) = state.peer {
         let mut pair = [state.target.realm, peer];
         pair.sort();
-        for realm in pair {
-            let other = if realm == pair[0] { pair[1] } else { pair[0] };
-            realms.push(TabView {
-                state: BreakdownState { target: BreakdownTarget { realm, ..state.target }, peer: Some(other) },
-                label: realm_display(world, realm, mode),
-                active: realm == state.target.realm,
-            });
-        }
+        let realms: Vec<TabView> = pair
+            .into_iter()
+            .map(|realm| {
+                let other = if realm == pair[0] { pair[1] } else { pair[0] };
+                TabView {
+                    page: InspectPage::Breakdown(BreakdownState {
+                        target: BreakdownTarget { realm, ..state.target },
+                        peer: Some(other),
+                    }),
+                    label: realm_display(world, realm, mode),
+                    active: realm == state.target.realm,
+                }
+            })
+            .collect();
+        switchers.push(realms);
+    }
+    let tabs = tabs_for(world, state);
+    if !tabs.is_empty() {
+        switchers.push(tabs);
     }
 
-    BreakdownView {
+    let mut body: Vec<Line> =
+        b.contributions.iter().map(|c| Line::Row(contribution_row(world, state, c, mode))).collect();
+    if body.is_empty() {
+        body.push(Line::text("いま効いている修正値はありません"));
+    }
+    if kind == ModifierKind::ResourceIncome {
+        // 収入のセルのツールチップにあった説明を、カードの中に移した (ホバーでしか見えない情報を作らない)。
+        body.insert(0, Line::text(loc::t("breakdown.income.rule", "支配中の陸地から毎日収入を得ます")));
+    }
+    let mut foot = vec![Line::value(format!("合計{unit}"), num(b.value), Tone::Neutral, true)];
+    foot.extend(notes.into_iter().map(Line::text));
+
+    CardView {
         icon: kind_picto(kind),
         title: if kind == ModifierKind::ResourceIncome {
             format!("{}（陣営全体）", target_label(world, state.target.target()))
         } else {
             target_label(world, state.target.target())
         },
-        realm_name: realm_display(world, state.target.realm, mode),
-        realms,
-        tabs: tabs_for(world, state),
-        base_text: num(b.base),
-        rows,
-        total_text: num(b.value),
-        unit_label: unit_label(kind),
-        notes,
+        subtitle: Some(realm_display(world, state.target.realm, mode)),
+        switchers,
+        head: vec![Line::value(format!("基礎値{unit}"), num(b.base), Tone::Neutral, false)],
+        body,
+        foot,
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BreakdownAction {
-    None,
-    Close,
-    /// 別の数値・陣営に切り替える。
-    Select(BreakdownState),
-}
-
-pub fn card_id() -> egui::Id {
-    egui::Id::unique("gsg_breakdown_card")
-}
-
-/// カードの幅 (通常 `320`・圧縮 `300`。画面が狭ければ `画面幅 − 16`)。
-pub fn card_width(screen_w: f32, compact: bool) -> f32 {
-    let base = if compact { 75.0 * theme::U } else { 80.0 * theme::U };
-    widgets::ceil4((screen_w - theme::MODAL_SCREEN_PAD).min(base)).max(theme::MIN_TOUCH * 8.0)
-}
-
-const ROW_H: f32 = 10.0 * theme::U;
-const NOTE_LINE_H: f32 = 4.0 * theme::U;
-
-/// 2 行の行 (名前 + 出どころ・残り日数、右端に値)。参照専用なので操作はない。
-fn paint_row(ui: &mut egui::Ui, row: &RowView) {
-    let h = if row.sub.is_some() { ROW_H } else { theme::MIN_TOUCH };
-    let rect = widgets::snap_rect(widgets::full_width_rect(ui, h));
-    let painter = ui.painter();
-    widgets::paint_row_divider(painter, rect);
-    let value_font = theme::mono();
-    let vw = widgets::text_width(painter, &row.value, &value_font);
-    widgets::paint_text_right(painter, rect, rect.right() - theme::SPACE_SM, &row.value, &value_font, row.tone.color());
-    let max_w = (rect.width() - 3.0 * theme::SPACE_SM - vw).max(20.0);
-    let name = widgets::layout_truncated(painter, &row.name, &theme::body(), theme::TEXT_PRIMARY, max_w);
-    match &row.sub {
-        Some(sub) => {
-            painter.galley(widgets::snap_pos(Pos2::new(rect.left() + theme::SPACE_SM, rect.top() + 3.0)), name, theme::TEXT_PRIMARY);
-            let g = widgets::layout_truncated(painter, sub, &theme::small(), theme::TEXT_SECONDARY, max_w);
-            painter.galley(widgets::snap_pos(Pos2::new(rect.left() + theme::SPACE_SM, rect.top() + 22.0)), g, theme::TEXT_SECONDARY);
+/// 修正値の出どころごとの 1 行の決まり (文言の表 `modifier.rule.<種類>`)。
+fn source_rule(world: &World, source: &ModifierSource, mode: UiMode) -> String {
+    match source {
+        ModifierSource::Active { .. } => {
+            loc::t("modifier.rule.active", "出来事や決定の効果で付いた修正値です。期限が来ると消えます。")
         }
-        None => {
-            let pos = Pos2::new(rect.left() + theme::SPACE_SM, rect.center().y - name.size().y * 0.5);
-            painter.galley(widgets::snap_pos(pos), name, theme::TEXT_PRIMARY);
+        ModifierSource::ProvinceTag { province, tag } => loc::tf(
+            "modifier.rule.province_tag",
+            "{province}の「{tag}」を支配している間、その陣営に効きます。",
+            &[("province", &province_display(world, *province, mode)), ("tag", &tag_label(tag))],
+        ),
+        ModifierSource::TemporaryCapital { .. } => loc::t(
+            "temporary_capital.rule",
+            "首都を失うと、残った県で最も重要な県（勝利点が最大）が臨時首都になります。本来の首都を取り返すと戻ります",
+        ),
+    }
+}
+
+/// 内訳の中の 1 つの修正値のページ: 出どころ・期限・1 行の決まり・効果 (押すとその数値の内訳へ)。
+pub fn source_view(world: &World, state: BreakdownState, modifier: &str, source: &ModifierSource, mode: UiMode) -> CardView {
+    let b = breakdown_of(world, state.target);
+    let found = b.contributions.iter().find(|c| c.modifier == modifier && &c.source == source);
+    let mut body = vec![Line::value("出どころ", source_text(world, source, mode), Tone::Neutral, false)];
+    if let ModifierSource::Active { origin } = source {
+        let left = match found.and_then(|c| c.remaining_days) {
+            Some(d) => format!("残り {d} 日"),
+            None => "期限なし".to_string(),
+        };
+        body.push(Line::value("期限", left, Tone::Neutral, false));
+        if mode.is_developer() {
+            body.push(Line::value("付与元", origin.clone(), Tone::Neutral, false));
         }
     }
-}
-
-/// `label … value` の 32 px 行。`strong` は合計行 (太い上線)。
-fn paint_value_row(ui: &mut egui::Ui, label: &str, value: &str, color: Color32, strong: bool) {
-    let rect = widgets::snap_rect(widgets::full_width_rect(ui, theme::INFO_ROW_H));
-    let painter = ui.painter();
-    if strong {
-        painter.line_segment([rect.left_top(), rect.right_top()], theme::PANEL_STROKE);
-    }
-    widgets::paint_text_left(painter, rect, rect.left() + theme::SPACE_SM, label, &theme::body(), theme::TEXT_SECONDARY);
-    widgets::paint_text_right(painter, rect, rect.right() - theme::SPACE_SM, value, &theme::mono(), color);
-}
-
-/// 切替の 1 行 (均等割りのボタン。いま開いているものは黒反転)。押されたものを返す。
-fn tab_row(ui: &mut egui::Ui, atlas: &icons::PictogramAtlas, salt: &str, tabs: &[TabView]) -> Option<BreakdownState> {
-    let total = ui.available_width();
-    let n = tabs.len().max(1) as f32;
-    let each = (total / n).floor();
-    let (y, x0) = (ui.cursor().top(), ui.cursor().left());
-    let mut picked = None;
-    for (i, tab) in tabs.iter().enumerate() {
-        let w = if i + 1 == tabs.len() { total - each * (n - 1.0) } else { each };
-        let r = Rect::from_min_size(Pos2::new(x0 + each * i as f32, y), Vec2::new(w, theme::MIN_TOUCH));
-        let tip = HoiTooltip::new(tab.label.clone()).hint("タップで切り替え");
-        if widgets::label_button(ui, (salt, i), atlas, r, None, &tab.label, tab.active, false, tip) && !tab.active {
-            picked = Some(tab.state);
-        }
-    }
-    ui.allocate_space(Vec2::new(total, theme::MIN_TOUCH));
-    picked
-}
-
-/// 内訳カードを描く (`compact` なら画面下中央、そうでなければ上部バーの下の中央)。
-pub fn card(ctx: &egui::Context, view: &BreakdownView, compact: bool) -> BreakdownAction {
-    let atlas = icons::atlas(ctx);
-    let screen = ctx.content_rect();
-    let width = card_width(screen.width(), compact);
-    let (anchor, offset, max_h) = if compact {
-        // 上のトースト (`y = 76`・高さ 36) の下に収める。
-        let top_limit = theme::TOAST_TOP_COMPACT + theme::MIN_TOUCH + 2.0 * theme::SPACE_XS;
-        (egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, 0.0), (screen.height() - top_limit).max(theme::MIN_TOUCH * 6.0))
-    } else {
-        (
-            egui::Align2::CENTER_TOP,
-            egui::vec2(0.0, theme::LEFT_TOP),
-            (screen.height() - theme::LEFT_TOP - theme::SPACE_MD).max(theme::MIN_TOUCH * 6.0),
-        )
-    };
-    // 寄与の行を除いた固定部分の高さ (見出し・切替・基礎値・合計・補足・枠)。
-    let fixed = theme::WIN_HEAD_H
-        + if view.realms.is_empty() { 0.0 } else { theme::MIN_TOUCH }
-        + if view.tabs.is_empty() { 0.0 } else { theme::MIN_TOUCH }
-        + 2.0 * theme::INFO_ROW_H
-        + NOTE_LINE_H * view.notes.len() as f32
-        + 2.0 * theme::PANEL_BORDER_WIDTH
-        + theme::SPACE_SM;
-    let rows_max = (max_h - fixed).max(ROW_H);
-
-    let mut action = BreakdownAction::None;
-    egui::Area::new(card_id())
-        .fade_in(false)
-        .movable(false)
-        .order(egui::Order::Foreground)
-        .anchor(anchor, offset)
-        .show(ctx, |ui| {
-            widgets::bw_panel_frame().show(ui, |ui| {
-                ui.set_width(width - 2.0 * theme::PANEL_BORDER_WIDTH);
-                ui.set_max_height(screen.height());
-                ui.spacing_mut().item_spacing = Vec2::ZERO;
-                if widgets::window_header(ui, &atlas, Some(view.icon), &view.title, Some(&view.realm_name), "bd_close", "内訳を閉じる (Esc)") {
-                    action = BreakdownAction::Close;
-                }
-                if !view.realms.is_empty() {
-                    if let Some(s) = tab_row(ui, &atlas, "bd_realm", &view.realms) {
-                        action = BreakdownAction::Select(s);
-                    }
-                }
-                if !view.tabs.is_empty() {
-                    if let Some(s) = tab_row(ui, &atlas, "bd_tab", &view.tabs) {
-                        action = BreakdownAction::Select(s);
-                    }
-                }
-                egui::Frame::NONE.inner_margin(egui::Margin { left: 4, right: 4, top: 0, bottom: 4 }).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = Vec2::ZERO;
-                    let base_label = format!("基礎値{}", view.unit_label);
-                    paint_value_row(ui, &base_label, &view.base_text, theme::TEXT_PRIMARY, false);
-                    egui::ScrollArea::vertical().max_height(rows_max).auto_shrink([false, true]).show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = Vec2::ZERO;
-                        if view.rows.is_empty() {
-                            let rect = widgets::snap_rect(widgets::full_width_rect(ui, theme::INFO_ROW_H));
-                            widgets::paint_text_left(
-                                ui.painter(),
-                                rect,
-                                rect.left() + theme::SPACE_SM,
-                                "いま効いている修正値はありません",
-                                &theme::small(),
-                                theme::TEXT_SECONDARY,
-                            );
-                        }
-                        for row in &view.rows {
-                            paint_row(ui, row);
-                        }
-                    });
-                    let total_label = format!("合計{}", view.unit_label);
-                    paint_value_row(ui, &total_label, &view.total_text, theme::TEXT_PRIMARY, true);
-                    for note in &view.notes {
-                        let rect = widgets::snap_rect(widgets::full_width_rect(ui, NOTE_LINE_H));
-                        widgets::paint_text_left(ui.painter(), rect, rect.left() + theme::SPACE_SM, note, &theme::small(), theme::TEXT_SECONDARY);
-                    }
-                });
-            });
+    if found.is_none() {
+        body.push(Line::Text {
+            text: "いまは効いていません（期限が切れたか、条件を満たさなくなりました）".to_string(),
+            tone: Tone::Bad,
+            emphasis: false,
         });
-    action
+    }
+    body.push(Line::Text { text: source_rule(world, source, mode), tone: Tone::Neutral, emphasis: true });
+    if let Some(m) = world.modifiers().index(modifier).and_then(|i| world.modifiers().get(i)) {
+        for e in &m.effects {
+            if e.add == Fixed::ZERO && e.mult == Fixed::ZERO {
+                continue;
+            }
+            let target = BreakdownTarget::new(state.target.realm, e.target.kind, e.target.resource);
+            body.push(Line::Row(RowView {
+                name: target_label(world, e.target),
+                sub: None,
+                value: effect_value(e.add, e.mult),
+                tone: tone_of(e.target.kind, e.add, e.mult),
+                remaining_days: None,
+                go: (target != state.target).then_some(InspectPage::Breakdown(BreakdownState { target, peer: state.peer })),
+            }));
+        }
+    }
+    CardView {
+        icon: kind_picto(state.target.kind),
+        title: modifier_name(world, modifier),
+        subtitle: Some(realm_display(world, state.target.realm, mode)),
+        switchers: Vec::new(),
+        head: Vec::new(),
+        body,
+        foot: Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -559,14 +445,6 @@ mod tests {
         assert_eq!(tone_of(ModifierKind::RecruitCost, z, -up), Tone::Good);
         assert_eq!(tone_of(ModifierKind::UnitAttack, z, -up), Tone::Bad);
         assert_eq!(tone_of(ModifierKind::UnitAttack, z, z), Tone::Neutral);
-    }
-
-    #[test]
-    fn card_widths_fit_the_phone_and_never_exceed_the_design_width() {
-        assert_eq!(card_width(1280.0, false), 320.0);
-        assert_eq!(card_width(844.0, true), 300.0);
-        assert!(card_width(320.0, true) <= 320.0 - theme::MODAL_SCREEN_PAD);
-        assert_eq!(card_width(844.0, true) % theme::U, 0.0);
     }
 
     #[test]

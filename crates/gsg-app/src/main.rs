@@ -523,8 +523,10 @@ struct GsgApp {
     quit_requested: bool,
     /// 終局・敗北時の「結果を共有」モーダル状態。
     share_card: Option<share::ShareCardState>,
-    /// M5a: 開いている修正値の内訳カード (表示状態。セーブには入れない)。
-    breakdown: Option<ui::breakdown::BreakdownState>,
+    /// UI Rev4 Step 2: 統一インスペクトカード (固定したページの履歴とホバーのプレビュー。表示状態でセーブには入れない)。
+    inspect: ui::inspect::Inspect,
+    /// 出来事の窓が出た時刻 `(出来事の ID, 時刻)`。出た直後の Space を無視する間 (`theme::EVENT_SPACE_GUARD_SECS`) の判定に使う。
+    event_modal_since: Option<(u32, f64)>,
     /// M5c: 初回操作ガイド (表示状態と既読。既読は `prefs` に残し、セーブには入れない)。
     guide: ui::guide::GuideState,
 }
@@ -635,11 +637,12 @@ impl GsgApp {
         // 陣営が 1 つも読めなかった (データ不備) ときは国選択を出さず、開発者モードの空の地図で起動する。
         let has_realms = world.realms.iter().any(|r| r.id.0 != 0 && r.parent.is_none());
         let guide_seen = prefs::guide_seen(&startup.saves_dir);
+        // web で `pointer: coarse` (タッチが主な端末) なら、最初のカードからタッチ表記で、PC 表記へは戻さない。
         #[cfg(target_arch = "wasm32")]
-        let initial_input =
-            if crate::web::is_touch_device() { ui::guide::InputKind::Touch } else { ui::guide::InputKind::Pointer };
+        let coarse = crate::web::is_touch_device();
         #[cfg(not(target_arch = "wasm32"))]
-        let initial_input = ui::guide::InputKind::Pointer;
+        let coarse = false;
+        let initial_input = if coarse { ui::guide::InputKind::Touch } else { ui::guide::InputKind::Pointer };
         let mut app = Self {
             world,
             assets_dir,
@@ -688,8 +691,9 @@ impl GsgApp {
             auto_pause: true,
             quit_requested: false,
             share_card: None,
-            breakdown: None,
-            guide: ui::guide::GuideState { seen: guide_seen, input: initial_input, ..Default::default() },
+            inspect: ui::inspect::Inspect::default(),
+            event_modal_since: None,
+            guide: ui::guide::GuideState { seen: guide_seen, input: initial_input, coarse, ..Default::default() },
         };
         app.nation_choice = app.top_realms().first().copied();
         if let Some(tag) = startup.player_tag {
@@ -1071,7 +1075,7 @@ impl GsgApp {
         if f9 {
             self.quick_load();
         }
-        // Esc: 固定ポップオーバー → 確認 → 内訳カード → 操作ガイド → メニュー → 外交 → 履歴 → 移動先の選択 → 範囲選択 → ユニット選択 → 部隊パネル → プロヴィンス選択。
+        // Esc: 固定ポップオーバー → 確認 → インスペクトカード → 操作ガイド → メニュー → 外交 → 履歴 → 移動先の選択 → 範囲選択 → ユニット選択 → 部隊パネル → プロヴィンス選択。
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             if ui::widgets::pinned_tip(ctx).is_some() {
                 ui::widgets::close_pinned(ctx);
@@ -1079,8 +1083,8 @@ impl GsgApp {
                 self.confirm = None;
             } else if self.share_card.is_some() {
                 self.share_card = None;
-            } else if self.breakdown.is_some() {
-                self.breakdown = None;
+            } else if self.inspect.is_open() {
+                self.inspect.close();
             } else if self.guide.page.is_some() {
                 self.close_guide();
             } else if self.menu_open {
@@ -1734,7 +1738,8 @@ pub(crate) mod tests {
             auto_pause: true,
             quit_requested: false,
             share_card: None,
-            breakdown: None,
+            inspect: ui::inspect::Inspect::default(),
+            event_modal_since: None,
             // 既存のテストの邪魔をしないよう既読で始める (ガイドのテストは明示的に未読へ戻す)。
             guide: ui::guide::GuideState { seen: true, ..Default::default() },
         }
