@@ -1204,9 +1204,10 @@ impl GsgApp {
         let frame = egui::Frame::NONE.fill(theme::MAP_BG);
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             let mut rect = ui.max_rect();
-            // 陣営選択のあいだは、地図全体をランチャー (左) の右側に収めて見せる。
+            // 陣営選択のあいだは、地図全体をランチャー (左 + 安全領域) の右側に収めて見せる。
             if self.phase == Phase::NationSelect {
-                let inset = ui::screens::launcher_inset(rect.size()).min(rect.width() * 0.7);
+                let safe = theme::safe_insets(ui.ctx());
+                let inset = (safe.left + ui::screens::launcher_inset(rect.size())).min(rect.width() * 0.7);
                 rect.min.x += inset;
             }
             self.last_map_rect = rect;
@@ -1411,8 +1412,7 @@ impl GsgApp {
         hud::draw_strait_links(painter, &view, &self.world);
         // M5c: 国名ラベル (国家モードだけ。海峡線の上・要所のマーカーやユニットの下の背景層。操作は受けない)。
         if self.map_mode == MapMode::Country {
-            let compact = theme::is_compact(painter.ctx().content_rect().size());
-            let labels = ui::country_labels::build_label_placements(&view, &self.world, compact);
+            let labels = ui::country_labels::build_label_placements(&view, &self.world);
             ui::country_labels::draw_country_labels(painter, &labels);
         }
         // 隣接線は開発用の表示 (プレイヤーモードでは出さない)。
@@ -1465,6 +1465,8 @@ impl GsgApp {
             ctx.set_zoom_factor(self.ui_scale.factor());
             self.applied_ui_scale = Some(self.ui_scale);
         }
+        #[cfg(target_arch = "wasm32")]
+        theme::set_safe_insets(&ctx, crate::web::safe_insets(self.ui_scale.factor()));
         if self.quit_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }

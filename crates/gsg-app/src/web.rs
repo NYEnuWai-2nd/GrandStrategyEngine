@@ -197,6 +197,9 @@ extern "C" {
     #[wasm_bindgen(js_namespace = ["window", "__gsgDisplay"], js_name = isTouchDevice)]
     fn js_is_touch_device() -> bool;
 
+    #[wasm_bindgen(js_namespace = ["window", "__gsgDisplay"], js_name = safeInsets)]
+    fn js_safe_insets() -> js_sys::Array;
+
     #[wasm_bindgen(js_namespace = ["window", "__gsgDisplay"], js_name = toggleFullscreen)]
     fn js_toggle_fullscreen() -> js_sys::Promise;
 
@@ -206,6 +209,15 @@ extern "C" {
 
 pub fn is_fullscreen() -> bool {
     js_is_fullscreen()
+}
+
+/// ブラウザの安全領域余白 (`env(safe-area-inset-*)`) を UI 倍率で割って返す。
+/// タッチ端末では丸角の潰れ防止の最低余白も自動で乗る。
+pub fn safe_insets(ui_scale: f32) -> crate::ui::theme::SafeInsets {
+    let arr = js_safe_insets();
+    let inv = 1.0 / ui_scale.max(0.5);
+    let get = |i: u32| arr.get(i).as_f64().unwrap_or(0.0) as f32 * inv;
+    crate::ui::theme::SafeInsets::for_mobile(get(0), get(1), get(2), get(3), js_is_touch_device())
 }
 
 pub fn toggle_fullscreen(ctx: &eframe::egui::Context) {

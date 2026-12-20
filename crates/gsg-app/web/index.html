@@ -27,7 +27,8 @@
 :root{--gse-paper:#FFFFFF;--gse-ink:#111111;--gse-orange:#FF5426;--gse-muted:#4a5263}
 html,body{margin:0;width:100%;height:100%;height:100dvh;overflow:hidden;background:var(--gse-paper);font:15px/1.5 system-ui,sans-serif;color:#1d2330;overscroll-behavior:none;touch-action:none;-webkit-user-select:none;user-select:none}
 #gsg_canvas{position:fixed;inset:0;width:100%;height:100%;display:block;outline:none;touch-action:none}
-#gsg_loading{position:absolute;inset:0;display:grid;place-content:center;justify-items:center;gap:12px;text-align:center;padding:24px;background:var(--gse-paper)}
+#gsg_safe_probe{position:fixed;visibility:hidden;pointer-events:none;width:0;height:0;padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)}
+#gsg_loading{position:absolute;inset:0;display:grid;place-content:center;justify-items:center;gap:12px;text-align:center;box-sizing:border-box;padding:max(24px,env(safe-area-inset-top,0px)) max(24px,env(safe-area-inset-right,0px)) max(24px,env(safe-area-inset-bottom,0px)) max(24px,env(safe-area-inset-left,0px));background:var(--gse-paper)}
 #gsg_loading p{margin:0}
 .gse-lockup{display:block;width:min(420px,64vw);max-height:34vh;height:auto}
 #gsg_progress{box-sizing:border-box;width:min(320px,72vw);height:16px;border:2px solid var(--gse-ink);background:var(--gse-paper)}
@@ -35,7 +36,7 @@ html,body{margin:0;width:100%;height:100%;height:100dvh;overflow:hidden;backgrou
 @media (prefers-reduced-motion: reduce){#gsg_progress_fill{transition:none}}
 #gsg_loading nav a{margin:0 8px;color:#1f4fa0}
 #gsg_status{color:var(--gse-muted);min-height:1.5em;font-size:13px}
-@media (max-height:480px){#gsg_loading{gap:8px;padding:12px}.gse-lockup{max-height:30vh}#gsg_loading .gsg-note{display:none}}
+@media (max-height:480px){#gsg_loading{gap:8px;padding:max(12px,env(safe-area-inset-top,0px)) max(12px,env(safe-area-inset-right,0px)) max(12px,env(safe-area-inset-bottom,0px)) max(12px,env(safe-area-inset-left,0px))}.gse-lockup{max-height:30vh}#gsg_loading .gsg-note{display:none}}
 #gsg_rotate_prompt{display:none;position:fixed;inset:0;z-index:20;background:rgba(17,17,17,0.72);place-items:center;padding:20px}
 @media (pointer: coarse) and (orientation: portrait){
   body:not(.gsg-portrait-ok) #gsg_rotate_prompt{display:grid}
@@ -51,6 +52,7 @@ html,body{margin:0;width:100%;height:100%;height:100dvh;overflow:hidden;backgrou
 </style>
 </head>
 <body>
+<div id="gsg_safe_probe" aria-hidden="true"></div>
 <canvas id="gsg_canvas"></canvas>
 <div id="gsg_loading">
 <!-- brand:lockup:start -->
@@ -281,8 +283,9 @@ async function renderCardBlob(cardJson, mapW, mapH, mapRgbaCopy, flagBytesCopy) 
   ctx.fillText("GRAND STRATEGY", 84, 604);
   ctx.fillStyle = "#FF5426";
   ctx.fillText("ENGINE", 84 + gsW, 604);
+  const engW = ctx.measureText("ENGINE").width;
   if ("letterSpacing" in ctx) ctx.letterSpacing = "0px";
-  const logoEnd = 84 + gsW + ctx.measureText("ENGINE").width + 18;
+  const logoEnd = 84 + gsW + engW + 18;
   ctx.fillStyle = "#4a5263";
   ctx.font = `500 15px monospace, ${FONT_STACK}`;
   ctx.fillText(data.demo_url || "", logoEnd + 12, 604, Math.max(120, 960 - logoEnd - 12));
@@ -372,12 +375,28 @@ window.__gsgShare = {
   },
 };
 
+let cachedSafeInsets = [0, 0, 0, 0];
+function refreshSafeInsets() {
+  const probe = document.getElementById("gsg_safe_probe");
+  if (!probe || !window.getComputedStyle) return;
+  const cs = getComputedStyle(probe);
+  const px = (v) => {
+    const n = parseFloat(v);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  cachedSafeInsets = [px(cs.paddingTop), px(cs.paddingRight), px(cs.paddingBottom), px(cs.paddingLeft)];
+}
+refreshSafeInsets();
+
 window.__gsgDisplay = {
   isFullscreen() {
     return Boolean(document.fullscreenElement || document.webkitFullscreenElement);
   },
   isTouchDevice() {
     return Boolean(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
+  },
+  safeInsets() {
+    return cachedSafeInsets;
   },
   async enterFullscreenLandscape() {
     const el = document.documentElement;
@@ -431,8 +450,13 @@ window.__gsgDisplay = {
 };
 
 const syncCanvasResize = () => {
-  setTimeout(() => window.dispatchEvent(new Event("resize")), 50);
+  refreshSafeInsets();
+  setTimeout(() => {
+    refreshSafeInsets();
+    window.dispatchEvent(new Event("resize"));
+  }, 50);
 };
+addEventListener("resize", refreshSafeInsets);
 addEventListener("fullscreenchange", syncCanvasResize);
 addEventListener("webkitfullscreenchange", syncCanvasResize);
 addEventListener("orientationchange", syncCanvasResize);

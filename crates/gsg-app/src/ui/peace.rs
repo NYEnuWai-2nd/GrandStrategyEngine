@@ -589,11 +589,12 @@ pub fn proposal_card(ctx: &egui::Context, world: &World, player: RealmId, mode: 
     let more = if views.len() > 1 { format!("（ほか {} 件）", views.len() - 1) } else { String::new() };
     let title = format!("{from_name}が講和を提案{more}");
     let right = format!("あと {} 日", view.days_left);
+    let safe = theme::safe_insets(ctx);
     egui::Area::new(proposal_card_id())
         .fade_in(false)
         .movable(false)
         .order(egui::Order::Foreground)
-        .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(left, -bottom))
+        .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(left + safe.left, -(bottom + safe.bottom)))
         .show(ctx, |ui| {
             widgets::bw_panel_frame().show(ui, |ui| {
                 ui.set_width(w - 2.0 * theme::PANEL_BORDER_WIDTH);

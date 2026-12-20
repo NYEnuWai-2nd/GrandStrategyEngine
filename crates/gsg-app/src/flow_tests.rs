@@ -3545,3 +3545,140 @@ fn launcher_has_no_orange_bar_uses_square_mark_and_focuses_selected_realm() {
     app.phase = Phase::Playing;
     assert_eq!(app.focused_realm_id(), 0, "対局中は二重輪郭の強調を解除する");
 }
+
+#[test]
+fn launcher_standings_do_not_overlap_on_narrow_portrait() {
+    use crate::ui::screens::launcher_width;
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = proto_app("launcher_portrait");
+    let mut t = 1.0;
+    let size = egui::vec2(390.0, 844.0);
+    let panel_left = crate::ui::theme::MODAL_SCREEN_PAD;
+    let panel_right = panel_left + launcher_width(size);
+    let texts = settle(&ctx, &mut app, size, &mut t);
+    let panel_rect = ctx
+        .memory(|m| m.area_rect(egui::Id::unique("gsg_nation_select")))
+        .expect("launcher area rect");
+    let panel_texts: Vec<&(String, Rect)> = texts
+        .iter()
+        .filter(|(s, r)| {
+            !s.trim().is_empty()
+                && r.center().y >= panel_rect.top() - 1.0
+                && r.center().y <= panel_rect.bottom() + 1.0
+                && r.center().x <= panel_rect.right() + 16.0
+        })
+        .collect();
+    for name in ["東日本連邦", "西日本連合", "中日本同盟", "九州連合"] {
+        assert!(panel_texts.iter().any(|(s, _)| s == name), "陣営名 {name} が表示される: {panel_texts:?}");
+    }
+    assert!(panel_texts.iter().any(|(s, _)| s.contains("で開始")), "開始ボタンが表示される");
+    for (s, r) in &panel_texts {
+        assert!(
+            r.left() >= panel_left - 1.0 && r.right() <= panel_right + 1.0,
+            "パネル幅 [{panel_left}, {panel_right}] 内に収まる: {s:?} {r:?}"
+        );
+    }
+    for i in 0..panel_texts.len() {
+        for j in (i + 1)..panel_texts.len() {
+            let (sa, a) = panel_texts[i];
+            let (sb, b) = panel_texts[j];
+            let same_band = a.top() < b.bottom() - 1.0 && b.top() < a.bottom() - 1.0;
+            if same_band {
+                assert!(
+                    a.right() <= b.left() + 1.0 || b.right() <= a.left() + 1.0,
+                    "同じ行で文字が重ならない: {sa:?} {a:?} vs {sb:?} {b:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn no_colored_vertical_edge_bars_in_guide_or_paused_clock() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("no_colored_edge_bars", "EJP");
+    app.tick_driver.paused = true;
+    app.guide.seen = false;
+    app.guide.page = Some(0);
+    let mut t = 1.0;
+    let size = egui::vec2(844.0, 390.0);
+    settle(&ctx, &mut app, size, &mut t);
+    let fills = filled_rects(&ctx, &mut app, size, t + 0.05);
+    let clock_r = ctx
+        .memory(|m| m.area_rect(crate::ui::hud::tr_row1_id()))
+        .expect("tr_row1 rect");
+    let guide_r = ctx
+        .memory(|m| m.area_rect(crate::ui::guide::area_id()))
+        .expect("guide rect");
+    let banned = [
+        crate::ui::theme::BRAND_ORANGE,
+        crate::ui::theme::ACCENT,
+        crate::ui::theme::DANGER,
+    ];
+    for (r, c) in fills {
+        let is_thin_vertical = r.width() <= 6.0 && r.height() >= 16.0;
+        let in_target = clock_r.expand(1.0).contains(r.center()) || guide_r.expand(1.0).contains(r.center());
+        if is_thin_vertical && in_target {
+            assert!(
+                !banned.contains(&c),
+                "色付きの縦装飾バーを描かない (UI ブラックリスト): rect={r:?} color={c:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mobile_safe_insets_keep_hud_and_launcher_clear_of_corners() {
+    use crate::ui::theme::SafeInsets;
+    let size = egui::vec2(844.0, 390.0);
+    let cases = [
+        ("iphone_notch", SafeInsets::for_mobile(0.0, 47.0, 21.0, 47.0, true)),
+        ("android_rounded", SafeInsets::for_mobile(0.0, 0.0, 0.0, 0.0, true)),
+    ];
+    for (label, safe) in cases {
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        crate::ui::theme::set_safe_insets(&ctx, safe);
+        let mut app = proto_app(&format!("safe_launch_{label}"));
+        let mut t = 1.0;
+        settle(&ctx, &mut app, size, &mut t);
+        let launcher_r = ctx
+            .memory(|m| m.area_rect(egui::Id::unique("gsg_nation_select")))
+            .expect("launcher rect");
+        assert!(
+            launcher_r.left() >= safe.left - 1.0
+                && launcher_r.right() <= size.x - safe.right + 1.0
+                && launcher_r.top() >= safe.top - 1.0
+                && launcher_r.bottom() <= size.y - safe.bottom + 1.0,
+            "{label}: ランチャーが安全領域内 {launcher_r:?} vs {safe:?}"
+        );
+
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        crate::ui::theme::set_safe_insets(&ctx, safe);
+        let mut app = playing_as(&format!("safe_hud_{label}"), "EJP");
+        app.guide.seen = false;
+        app.guide.page = Some(0);
+        let mut t = 1.0;
+        settle(&ctx, &mut app, size, &mut t);
+        for (name, id) in [
+            ("tl_row1", crate::ui::hud::tl_row1_id()),
+            ("tl_row2", crate::ui::hud::tl_row2_id()),
+            ("tr_row1", crate::ui::hud::tr_row1_id()),
+            ("tr_row2", crate::ui::hud::tr_row2_id()),
+            ("map_mode_strip", crate::ui::hud::map_mode_strip_id()),
+            ("guide", crate::ui::guide::area_id()),
+        ] {
+            let r = ctx.memory(|m| m.area_rect(id)).unwrap_or_else(|| panic!("{label}: {name} rect"));
+            assert!(
+                r.left() >= safe.left - 1.0
+                    && r.right() <= size.x - safe.right + 1.0
+                    && r.top() >= safe.top - 1.0
+                    && r.bottom() <= size.y - safe.bottom + 1.0,
+                "{label} {name}: 安全領域外 {r:?} vs {safe:?}"
+            );
+        }
+    }
+}

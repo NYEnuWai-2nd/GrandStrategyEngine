@@ -8,7 +8,7 @@ alpha cut in the rasters), never a background-coloured stroke.
 
 Outputs (all paths are relative to the repository root):
   crates/gsg-app/assets/brand/   gse_mark_{light,dark,small}.svg, gse_lockup_{light,dark}.svg,
-                                 gse_mark_light_192.png, gse_lockup_light_256.png, ogp.png
+                                 gse_mark_light_192.png, ogp.png
   crates/gsg-app/assets/         app_icon.png, app_icon.ico
   crates/gsg-app/web/            favicon.png, apple-touch-icon.png, icon-192.png, icon-512.png,
                                  icon-maskable-512.png, and the inlined lockup / mark inside index.html

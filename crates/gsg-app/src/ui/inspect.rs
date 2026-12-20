@@ -570,12 +570,13 @@ pub fn card(ctx: &egui::Context, view: &CardView, compact: bool, mode: CardMode)
         .movable(false)
         .interactable(interactive)
         .order(egui::Order::Foreground);
+    let safe = theme::safe_insets(ctx);
     let area = if compact {
-        area.anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, 0.0))
+        area.anchor(egui::Align2::CENTER_BOTTOM, safe.offset_for(egui::Align2::CENTER_BOTTOM))
     } else {
         let centered = ((screen.width() - width) * 0.5).floor();
-        let x = centered.max(left_limit(ctx)).min(screen.width() - width - theme::SPACE_XS).max(0.0);
-        area.pivot(egui::Align2::LEFT_TOP).fixed_pos(Pos2::new(widgets::snap(x), theme::LEFT_TOP))
+        let x = centered.max(left_limit(ctx)).min(screen.width() - safe.right - width - theme::SPACE_XS).max(safe.left);
+        area.pivot(egui::Align2::LEFT_TOP).fixed_pos(Pos2::new(widgets::snap(x), safe.top + theme::LEFT_TOP))
     };
     area.show(ctx, |ui| {
         widgets::bw_panel_frame().show(ui, |ui| {

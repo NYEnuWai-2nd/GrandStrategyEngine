@@ -241,13 +241,13 @@ pub fn persistent_area_ids() -> [(&'static str, egui::Id); 8] {
     ]
 }
 
-/// 恒常クラスタ共通: 隙間ゼロで張り付く `Area` (`Order::Middle`)。
-fn hud_area(id: egui::Id, anchor: egui::Align2, offset: Vec2) -> egui::Area {
+/// 恒常クラスタ共通: 隙間ゼロ (スマホ安全領域分だけ内側) に張り付く `Area` (`Order::Middle`)。
+fn hud_area(ctx: &egui::Context, id: egui::Id, anchor: egui::Align2, offset: Vec2) -> egui::Area {
     egui::Area::new(id)
         .fade_in(false)
         .movable(false)
         .order(egui::Order::Middle)
-        .anchor(anchor, offset)
+        .anchor(anchor, offset + theme::safe_insets(ctx).offset_for(anchor))
 }
 
 /// 行クラスタの枠: 外枠 `2 px` + 内寸 `32 px` = `36 px`。
@@ -436,7 +436,7 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
     let small_mono = theme::mono_small();
 
     // Row 2: 国名 + 交戦チップ + [外交] [履歴]
-    hud_area(tl_row2_id(), egui::Align2::LEFT_TOP, egui::vec2(left, theme::TL_ROW2_TOP)).show(ctx, |ui| {
+    hud_area(ctx, tl_row2_id(), egui::Align2::LEFT_TOP, egui::vec2(left, theme::TL_ROW2_TOP)).show(ctx, |ui| {
         row_frame().show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             ui.set_height(theme::MIN_TOUCH);
@@ -542,7 +542,7 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
     });
 
     // Row 1: 物資 / 勝利進捗 / 部隊 / 戦闘
-    hud_area(tl_row1_id(), egui::Align2::LEFT_TOP, egui::vec2(left, theme::TL_ROW1_TOP)).show(ctx, |ui| {
+    hud_area(ctx, tl_row1_id(), egui::Align2::LEFT_TOP, egui::vec2(left, theme::TL_ROW1_TOP)).show(ctx, |ui| {
         row_frame().show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             ui.set_height(theme::MIN_TOUCH);
@@ -687,7 +687,7 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
 
     // 国旗枠 (72×72。圧縮レイアウトでは出さない)
     if !compact {
-        hud_area(tl_flag_id(), egui::Align2::LEFT_TOP, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
+        hud_area(ctx, tl_flag_id(), egui::Align2::LEFT_TOP, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
             widgets::bw_panel_frame().inner_margin(egui::Margin::same(2)).show(ui, |ui| {
                 let size = theme::FLAG_BOX - 8.0;
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
@@ -728,7 +728,7 @@ pub fn top_right_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudAct
     let inner_w = theme::TR_W - 2.0 * theme::PANEL_BORDER_WIDTH;
 
     // Row 2: [再生 / 一時停止] + 速度 1..5
-    hud_area(tr_row2_id(), egui::Align2::RIGHT_TOP, egui::vec2(0.0, theme::TR_ROW2_TOP)).show(ctx, |ui| {
+    hud_area(ctx, tr_row2_id(), egui::Align2::RIGHT_TOP, egui::vec2(0.0, theme::TR_ROW2_TOP)).show(ctx, |ui| {
         row_frame().show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             ui.set_width(inner_w);
@@ -812,7 +812,7 @@ pub fn top_right_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudAct
     });
 
     // Row 1: [日時] [☰]
-    hud_area(tr_row1_id(), egui::Align2::RIGHT_TOP, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
+    hud_area(ctx, tr_row1_id(), egui::Align2::RIGHT_TOP, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
         row_frame().show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             ui.set_width(inner_w);
@@ -846,9 +846,8 @@ pub fn top_right_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudAct
                 };
                 ui.painter().rect_filled(r, CornerRadius::ZERO, look.fill);
                 if state.paused {
-                    let strip = Rect::from_min_size(r.min, Vec2::new(3.0, r.height()));
-                    ui.painter().rect_filled(strip, CornerRadius::ZERO, theme::DANGER);
-                    let icon_r = Rect::from_min_size(Pos2::new(r.left() + 5.0, r.top()), Vec2::new(18.0, r.height()));
+                    // 一時停止中は黒反転＋⏸アイコンのみで示す（左端の色付き縦装飾バーは UI ブラックリスト）。
+                    let icon_r = Rect::from_min_size(Pos2::new(r.left() + theme::SPACE_XS, r.top()), Vec2::new(18.0, r.height()));
                     theme::paint_icon(ui.painter(), icon_r, theme::Icon::Pause, theme::HEADER_FG);
                 }
                 if t.hovered {
@@ -918,7 +917,7 @@ pub fn map_mode_strip(ctx: &egui::Context, state: &MapStripState) -> Vec<HudActi
     ];
     let tile_w = labels.iter().map(|l| measure(l)).fold(theme::MM_TILE_W, f32::max);
 
-    hud_area(map_mode_strip_id(), egui::Align2::RIGHT_BOTTOM, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
+    hud_area(ctx, map_mode_strip_id(), egui::Align2::RIGHT_BOTTOM, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
         widgets::bw_panel_frame()
             .inner_margin(egui::Margin::symmetric(theme::SPACE_XS as i8, 2))
             .show(ui, |ui| {
@@ -1029,25 +1028,27 @@ pub enum ToastAction {
 pub fn toast(ctx: &egui::Context, view: &ToastView<'_>, compact: bool) -> ToastAction {
     let mut action = ToastAction::None;
     let screen = ctx.content_rect();
-    let (max_w, top) = if compact {
+    let safe = theme::safe_insets(ctx);
+    let (max_w, base_top) = if compact {
         (theme::TOAST_W_COMPACT, theme::TOAST_TOP_COMPACT)
     } else {
         (theme::TOAST_W, theme::TOAST_TOP)
     };
-    let mut w = widgets::ceil4(max_w.min(screen.width() - theme::MODAL_SCREEN_PAD));
+    let top = base_top + safe.top;
+    let mut w = widgets::ceil4(max_w.min(screen.width() - safe.left - safe.right - theme::MODAL_SCREEN_PAD));
     // 上部バーの左右クラスタ (と圧縮時の左パネル) を避ける: 中央寄せで重なるときだけ右へずらし、足りなければ幅を縮める。
     let rect_of = |id: egui::Id| widgets::visible_rect(ctx, egui::Order::Middle, id);
     let gap = theme::SPACE_XS;
     let mut left_limit = if compact {
         // 左パネルが出ているときだけ、その右へ寄せる (出ていなければ中央のまま)。
-        [army_panel_id(), province_panel_id()].into_iter().filter_map(rect_of).map(|r| r.right() + gap).fold(0.0, f32::max)
+        [army_panel_id(), province_panel_id()].into_iter().filter_map(rect_of).map(|r| r.right() + gap).fold(safe.left + gap, f32::max)
     } else {
-        [tl_row1_id(), tl_row2_id()].into_iter().filter_map(rect_of).map(|r| r.right() + gap).fold(0.0, f32::max)
+        [tl_row1_id(), tl_row2_id()].into_iter().filter_map(rect_of).map(|r| r.right() + gap).fold(safe.left + gap, f32::max)
     };
     let mut right_limit = if compact {
-        screen.width() - gap
+        screen.width() - safe.right - gap
     } else {
-        [tr_row1_id(), tr_row2_id()].into_iter().filter_map(rect_of).map(|r| r.left() - gap).fold(screen.width() - gap, f32::min)
+        [tr_row1_id(), tr_row2_id()].into_iter().filter_map(rect_of).map(|r| r.left() - gap).fold(screen.width() - safe.right - gap, f32::min)
     };
     // UI Rev4 Step 2: 開いているポップアップ (外交・決定・メニュー・履歴) も避ける。トーストの帯と縦に重なるものだけ、
     // 画面の左半分にあれば右へ寄せ、右半分にあれば右端を縮める。
@@ -1124,7 +1125,7 @@ pub fn dev_strip(ctx: &egui::Context, state: &TopBarState) -> Vec<HudAction> {
         .fade_in(false)
         .movable(false)
         .order(egui::Order::Middle)
-        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, 0.0))
+        .anchor(egui::Align2::CENTER_BOTTOM, theme::safe_insets(ctx).offset_for(egui::Align2::CENTER_BOTTOM))
         .show(ctx, |ui| {
             widgets::bw_panel_frame().inner_margin(egui::Margin::same(2)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(theme::SPACE_XS, 0.0);
@@ -1178,8 +1179,9 @@ pub fn log_popup(ctx: &egui::Context, history: &[&Notice], open: bool, compact: 
     }
     let atlas = icons::atlas(ctx);
     let screen = ctx.content_rect();
+    let safe = theme::safe_insets(ctx);
     let mut close = false;
-    let width = widgets::ceil4((screen.width() - theme::MODAL_SCREEN_PAD).min(96.0 * theme::U));
+    let width = widgets::ceil4((screen.width() - safe.left - safe.right - theme::MODAL_SCREEN_PAD).min(96.0 * theme::U));
     let (anchor, offset) = if compact {
         // 圧縮レイアウトでは右下クラスタの上に出す。
         (
@@ -1192,12 +1194,12 @@ pub fn log_popup(ctx: &egui::Context, history: &[&Notice], open: bool, compact: 
             egui::vec2(-(map_strip_width(theme::MM_TILE_W) + theme::SPACE_XS), 0.0),
         )
     };
-    let max_h = (screen.height() - theme::WIN_HEAD_H - 2.0 * theme::SPACE_LG).max(theme::STRIP_H * 3.0);
+    let max_h = (screen.height() - safe.top - safe.bottom - theme::WIN_HEAD_H - 2.0 * theme::SPACE_LG).max(theme::STRIP_H * 3.0);
     egui::Area::new(log_popup_id())
         .fade_in(false)
         .movable(false)
         .order(egui::Order::Foreground)
-        .anchor(anchor, offset)
+        .anchor(anchor, offset + safe.offset_for(anchor))
         .show(ctx, |ui| {
             widgets::bw_panel_frame().show(ui, |ui| {
                 ui.set_width(width - 2.0 * theme::PANEL_BORDER_WIDTH);
@@ -1263,14 +1265,15 @@ pub fn diplomacy_popup(
     let atlas = icons::atlas(ctx);
     let gfx = gfx::current(ctx);
     let screen = ctx.content_rect();
+    let safe = theme::safe_insets(ctx);
     let left = if compact { theme::TL_ROW_LEFT_COMPACT } else { theme::TL_ROW_LEFT };
-    let width = widgets::ceil4((screen.width() - theme::MODAL_SCREEN_PAD).min(76.0 * theme::U));
-    let max_h = (screen.height() - theme::TOP_BAR_H - theme::WIN_HEAD_H - theme::SPACE_LG).max(theme::NATION_ROW_H * 2.0);
+    let width = widgets::ceil4((screen.width() - safe.left - safe.right - theme::MODAL_SCREEN_PAD).min(76.0 * theme::U));
+    let max_h = (screen.height() - safe.top - safe.bottom - theme::TOP_BAR_H - theme::WIN_HEAD_H - theme::SPACE_LG).max(theme::NATION_ROW_H * 2.0);
     egui::Area::new(diplomacy_popup_id())
         .fade_in(false)
         .movable(false)
         .order(egui::Order::Foreground)
-        .anchor(egui::Align2::LEFT_TOP, egui::vec2(left, theme::LEFT_TOP))
+        .anchor(egui::Align2::LEFT_TOP, egui::vec2(left, theme::LEFT_TOP) + safe.offset_for(egui::Align2::LEFT_TOP))
         .show(ctx, |ui| {
             widgets::bw_panel_frame().show(ui, |ui| {
                 ui.set_width(width - 2.0 * theme::PANEL_BORDER_WIDTH);
@@ -1932,10 +1935,12 @@ fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, provin
             overhead += theme::SPACE_XS + theme::PICK_HINT_H;
         }
     }
+    let safe = theme::safe_insets(ctx);
     let rows_in = |avail: f32| ((avail / row_step).floor() as usize).max(1);
     let max_rows = if c.compact {
-        // 圧縮時: 最大 3 行、かつパネル全体が `COMPACT_PANEL_MAX_H` (312) に収まる行数。
-        theme::COMPACT_LIST_ROWS.min(rows_in(theme::COMPACT_PANEL_MAX_H - overhead - theme::SPACE_XS))
+        // 圧縮時: 最大 3 行、かつパネル全体が安全領域内と `COMPACT_PANEL_MAX_H` (312) に収まる行数。
+        let compact_max_h = (c.screen.y - safe.top - safe.bottom - theme::LEFT_TOP - theme::SPACE_XS).min(theme::COMPACT_PANEL_MAX_H);
+        theme::COMPACT_LIST_ROWS.min(rows_in(compact_max_h - overhead - theme::SPACE_XS))
     } else {
         // 県パネルの最大高 (要所の行が付くときはその 1 行ぶん)。
         let reserve = if province_below {
@@ -1943,12 +1948,12 @@ fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, provin
         } else {
             0.0
         };
-        rows_in(c.screen.y - theme::LEFT_TOP - reserve - overhead - theme::SPACE_XS)
+        rows_in(c.screen.y - safe.top - safe.bottom - theme::LEFT_TOP - reserve - overhead - theme::SPACE_XS)
     };
     let shown_rows = list_units.len().min(max_rows).max(1);
     let list_h = shown_rows as f32 * row_step;
 
-    hud_area(army_panel_id(), egui::Align2::LEFT_TOP, egui::vec2(0.0, theme::LEFT_TOP)).show(ctx, |ui| {
+    hud_area(ctx, army_panel_id(), egui::Align2::LEFT_TOP, egui::vec2(0.0, theme::LEFT_TOP)).show(ctx, |ui| {
         widgets::bw_panel_frame().show(ui, |ui| {
             ui.set_width(panel_w - 2.0 * theme::PANEL_BORDER_WIDTH);
             // Area は前フレームの大きさを引き継ぐので、窓を広げ直したときも高さを制限しない。
@@ -2528,7 +2533,7 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
         (egui::Align2::LEFT_BOTTOM, egui::vec2(0.0, 0.0))
     };
 
-    hud_area(province_panel_id(), anchor, offset).show(ctx, |ui| {
+    hud_area(ctx, province_panel_id(), anchor, offset).show(ctx, |ui| {
         widgets::bw_panel_frame().show(ui, |ui| {
             ui.set_width(panel_w - 2.0 * theme::PANEL_BORDER_WIDTH);
             ui.spacing_mut().item_spacing = Vec2::ZERO;

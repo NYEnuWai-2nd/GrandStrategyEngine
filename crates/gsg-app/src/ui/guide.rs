@@ -121,8 +121,6 @@ const SKIP_W: f32 = 21.0 * theme::U;
 const NEXT_W: f32 = 23.0 * theme::U;
 /// `[戻る]` の幅。
 const BACK_W: f32 = 16.0 * theme::U;
-/// 操作説明枠の左端の `ACCENT` バーの幅 (飾りの線なので 4 px 格子の外)。
-pub const OP_BAR_W: f32 = 3.0;
 
 /// カードの幅 (外寸)。
 pub fn card_width(compact: bool) -> f32 {
@@ -163,7 +161,7 @@ pub fn card(ctx: &egui::Context, page: usize, input: InputKind) -> Option<GuideA
         .fade_in(false)
         .movable(false)
         .order(egui::Order::Foreground)
-        .anchor(Align2::RIGHT_TOP, card_offset(compact))
+        .anchor(Align2::RIGHT_TOP, card_offset(compact) + theme::safe_insets(ctx).offset_for(Align2::RIGHT_TOP))
         .show(ctx, |ui| {
             widgets::bw_panel_frame().show(ui, |ui| {
                 let inner_w = width - 2.0 * theme::PANEL_BORDER_WIDTH;
@@ -213,7 +211,7 @@ pub fn card(ctx: &egui::Context, page: usize, input: InputKind) -> Option<GuideA
 
                 // 本文: ルール → 操作枠 → 補足。
                 let text_w = inner_w - 2.0 * theme::SPACE_MD;
-                let op_w = text_w - OP_BAR_W - 2.0 * theme::SPACE_SM;
+                let op_w = text_w - 2.0 * theme::SPACE_SM;
                 let rule = ui.painter().layout(c.rule.to_owned(), theme::body(), theme::TEXT_PRIMARY, text_w);
                 let op = ui.painter().layout(c.operation(input).to_owned(), theme::small(), theme::TEXT_PRIMARY, op_w);
                 let note = ui.painter().layout(c.note.to_owned(), theme::small(), theme::TEXT_SECONDARY, text_w);
@@ -227,12 +225,11 @@ pub fn card(ctx: &egui::Context, page: usize, input: InputKind) -> Option<GuideA
                 ui.painter().galley(widgets::snap_pos(Pos2::new(x, y)), rule.clone(), theme::TEXT_PRIMARY);
                 y += rule.size().y + theme::SPACE_SM;
                 let op_rect = widgets::snap_rect(Rect::from_min_size(Pos2::new(x, y), egui::vec2(text_w, op_h)));
-                // 操作説明枠: 黒枠を二重にせず、凹んだ紙色の面 + 左端 3 px の ACCENT バーだけ。
+                // 操作説明枠: 左端の色付き縦装飾バーは使わず (UI ブラックリスト)、無彩色グレー面 + 極薄線のみ。
                 ui.painter().rect_filled(op_rect, CornerRadius::ZERO, theme::SURFACE_SUNK);
-                let band = Rect::from_min_size(op_rect.min, egui::vec2(OP_BAR_W, op_rect.height()));
-                ui.painter().rect_filled(band, CornerRadius::ZERO, theme::ACCENT);
+                ui.painter().rect_stroke(op_rect, CornerRadius::ZERO, theme::HAIRLINE_STROKE, StrokeKind::Inside);
                 ui.painter().galley(
-                    widgets::snap_pos(Pos2::new(band.right() + theme::SPACE_SM, op_rect.top() + (op_h - op.size().y) * 0.5)),
+                    widgets::snap_pos(Pos2::new(op_rect.left() + theme::SPACE_SM, op_rect.top() + (op_h - op.size().y) * 0.5)),
                     op,
                     theme::TEXT_PRIMARY,
                 );

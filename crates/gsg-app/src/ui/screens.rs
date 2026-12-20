@@ -30,7 +30,7 @@ fn panel(
     egui::Area::new(egui::Id::unique(id))
         .fade_in(false)
         .order(order)
-        .anchor(anchor, offset)
+        .anchor(anchor, offset + theme::safe_insets(ctx).offset_for(anchor))
         .show(ctx, |ui| {
             widgets::bw_panel_frame().show(ui, |ui| {
                 // `width` は枠 (2 px × 2) を含む外寸。
@@ -137,11 +137,15 @@ pub fn standings(world: &World) -> Vec<Standing> {
 const COL_UNITS_W: f32 = 16.0 * theme::U;
 const COL_LAND_W: f32 = 32.0 * theme::U;
 const COL_RES_W: f32 = 20.0 * theme::U;
+const COL_LAND_COMPACT_W: f32 = 18.0 * theme::U;
+/// 旗 (24 px) + 隙間 (8 px) + 陣営名の最小幅。`844×390` (幅 400 px) では全列を残し、縦持ち等の狭幅でのみ列を畳む。
+const MIN_NAME_AREA_W: f32 = 22.0 * theme::U;
 
 /// 勢力表を縦スクロールに収める (狭い画面・勢力の多いシナリオでモーダルが画面からはみ出さないように)。
 /// 見出し・ボタンなど表以外の分として、画面高から `MODAL_TABLE_RESERVE` を差し引いた高さまで使う。
 fn scrolled_standings<R>(ui: &mut egui::Ui, reserve: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let screen_h = ui.ctx().content_rect().height();
+    let safe = theme::safe_insets(ui.ctx());
+    let screen_h = ui.ctx().content_rect().height() - safe.top - safe.bottom;
     let max_h = (screen_h - reserve).max(theme::MIN_TOUCH * 2.0);
     egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, add).inner
 }
@@ -159,15 +163,24 @@ fn standings_table(
 ) -> Option<RealmId> {
     let gfx = gfx::current(ui.ctx());
     let labels = &world.scenario().labels;
-    let show_resource = world.resources_enabled();
     let head = widgets::full_width_rect(ui, theme::STRIP_H);
+    let inner_w = head.width() - 2.0 * theme::SPACE_MD;
+    let show_resource = world.resources_enabled() && inner_w >= MIN_NAME_AREA_W + COL_UNITS_W + COL_LAND_W + COL_RES_W;
+    let show_units = inner_w >= MIN_NAME_AREA_W + COL_UNITS_W + COL_LAND_W;
+    let compact_land = inner_w < MIN_NAME_AREA_W + COL_LAND_W;
+    let land_w = if compact_land { COL_LAND_COMPACT_W } else { COL_LAND_W };
+    let cols_w = (if show_units { COL_UNITS_W } else { 0.0 }) + land_w + (if show_resource { COL_RES_W } else { 0.0 });
     let p = ui.painter();
     let mut right = head.right() - theme::SPACE_MD;
     let resource_label = labels.resource.clone();
-    let land_label = format!("支配{}", labels.province);
+    let land_label = if compact_land {
+        "支配率".to_string()
+    } else {
+        format!("支配{}", labels.province)
+    };
     let heads: Vec<(&str, bool, f32)> = vec![
-        ("ユニット", true, COL_UNITS_W),
-        (land_label.as_str(), true, COL_LAND_W),
+        ("ユニット", show_units, COL_UNITS_W),
+        (land_label.as_str(), true, land_w),
         (resource_label.as_str(), show_resource, COL_RES_W),
     ];
     for (text, on, width) in heads {
@@ -210,13 +223,21 @@ fn standings_table(
         let flag = world.realm(s.realm).and_then(|r| gfx.flag(&r.tag));
         widgets::paint_realm_flag_tex(p, flag_r, s.color, s.realm.0, flag);
         x = flag_r.right() + theme::SPACE_SM;
-        widgets::paint_text_left(p, rect, x, &s.name, &theme::body(), fg);
+        let name_max_w = (rect.right() - theme::SPACE_MD - cols_w - theme::SPACE_XS - x).max(16.0);
+        let galley = widgets::layout_truncated(p, &s.name, &theme::body(), fg, name_max_w);
+        p.galley(widgets::snap_pos(Pos2::new(x, rect.center().y - galley.size().y / 2.0)), galley, fg);
         let mut right = rect.right() - theme::SPACE_MD;
-        widgets::paint_text_right(p, rect, right, &s.units.to_string(), &theme::mono(), fg);
-        right -= COL_UNITS_W;
-        let land = format!("{} ({})", s.land, format_percent1(s.ratio));
+        if show_units {
+            widgets::paint_text_right(p, rect, right, &s.units.to_string(), &theme::mono(), fg);
+            right -= COL_UNITS_W;
+        }
+        let land = if compact_land {
+            format_percent1(s.ratio)
+        } else {
+            format!("{} ({})", s.land, format_percent1(s.ratio))
+        };
         widgets::paint_text_right(p, rect, right, &land, &theme::mono(), fg);
-        right -= COL_LAND_W;
+        right -= land_w;
         if show_resource {
             widgets::paint_text_right(p, rect, right, &format_fixed1(s.stockpile), &theme::mono(), fg);
         }
@@ -347,14 +368,16 @@ pub fn nation_select(
             let head = widgets::snap_rect(widgets::full_width_rect(ui, theme::WIN_HEAD_H));
             ui.painter().rect_filled(head, CornerRadius::ZERO, theme::HEADER_BG);
             widgets::paint_text_left(ui.painter(), head, head.left() + theme::SPACE_MD, "陣営を選択", &theme::large(), theme::HEADER_FG);
-            widgets::paint_text_right(
-                ui.painter(),
-                head,
-                head.right() - theme::SPACE_MD,
-                "ほかの陣営は AI が担当",
-                &theme::small(),
-                theme::HEADER_MUTED,
-            );
+            if head.width() >= 80.0 * theme::U {
+                widgets::paint_text_right(
+                    ui.painter(),
+                    head,
+                    head.right() - theme::SPACE_MD,
+                    "ほかの陣営は AI が担当",
+                    &theme::small(),
+                    theme::HEADER_MUTED,
+                );
+            }
             if let Some(current) = web_scenario {
                 let bar = widgets::full_width_rect(ui, theme::MIN_TOUCH + 2.0 * theme::SPACE_XS);
                 ui.painter().rect_filled(bar, CornerRadius::ZERO, theme::SURFACE_BG);
@@ -368,8 +391,9 @@ pub fn nation_select(
                     theme::TEXT_SECONDARY,
                 );
                 let inner = bar.shrink2(egui::vec2(theme::SPACE_MD, theme::SPACE_XS));
-                let bw = 28.0 * theme::U;
                 let gap = theme::SPACE_XS;
+                let max_bw = ((inner.width() - 14.0 * theme::U - gap) * 0.5).max(16.0);
+                let bw = (28.0 * theme::U).min(max_bw);
                 let proto_r = Rect::from_min_size(
                     Pos2::new(inner.right() - 2.0 * bw - gap, inner.top()),
                     egui::vec2(bw, inner.height()),
@@ -410,7 +434,23 @@ pub fn nation_select(
             ui.painter().rect_filled(foot, CornerRadius::ZERO, theme::SURFACE_BG);
             widgets::paint_edges(ui.painter(), foot, [true, false, false, false], theme::BORDER);
             let inner = foot.shrink2(egui::vec2(theme::SPACE_MD, theme::SPACE_SM));
-            let start_w = 40.0 * theme::U;
+            let base_start_w = (40.0 * theme::U).min(inner.width());
+            let sec_base_w = if mode.is_developer() {
+                Some(("nation_spectate", "観戦 (全陣営 AI)", 36.0 * theme::U))
+            } else if web_scenario.is_some() {
+                Some(("nation_fullscreen", if web_fullscreen { "全画面を終了" } else { "全画面表示" }, 32.0 * theme::U))
+            } else {
+                None
+            };
+            let (start_w, sec_w) = match sec_base_w {
+                Some((_, _, sw)) if base_start_w + sw + theme::SPACE_SM > inner.width() => {
+                    let avail = (inner.width() - theme::SPACE_SM).max(0.0);
+                    let w2 = (avail * 0.44).floor();
+                    (avail - w2, Some(w2))
+                }
+                Some((_, _, sw)) => (base_start_w, Some(sw)),
+                None => (base_start_w, None),
+            };
             let label = match choice.and_then(|c| world.realm(c)) {
                 Some(r) => format!("{}で開始", r.name),
                 None => "開始".to_string(),
@@ -422,16 +462,14 @@ pub fn nation_select(
                     actions.push(NationAction::Start(c));
                 }
             }
-            if mode.is_developer() {
-                let spec = Rect::from_min_size(inner.min, egui::vec2(36.0 * theme::U, inner.height()));
-                if widgets::button(ui, spec, "nation_spectate", "観戦 (全陣営 AI)", ButtonStyle::NORMAL).clicked() {
-                    actions.push(NationAction::Spectate);
-                }
-            } else if web_scenario.is_some() {
-                let fs_label = if web_fullscreen { "全画面を終了" } else { "全画面表示" };
-                let fs_r = Rect::from_min_size(inner.min, egui::vec2(32.0 * theme::U, inner.height()));
-                if widgets::button(ui, fs_r, "nation_fullscreen", fs_label, ButtonStyle::NORMAL).clicked() {
-                    actions.push(NationAction::ToggleFullscreen);
+            if let (Some((id, text, _)), Some(sw)) = (sec_base_w, sec_w) {
+                let r = Rect::from_min_size(inner.min, egui::vec2(sw, inner.height()));
+                if widgets::button(ui, r, id, text, ButtonStyle::NORMAL).clicked() {
+                    actions.push(if id == "nation_spectate" {
+                        NationAction::Spectate
+                    } else {
+                        NationAction::ToggleFullscreen
+                    });
                 }
             }
         },
@@ -645,11 +683,12 @@ pub const MENU_SAVE_ROWS: usize = 5;
 pub fn menu(ctx: &egui::Context, c: &MenuCtx<'_>) -> Vec<MenuAction> {
     let mut actions = Vec::new();
     let screen = ctx.content_rect().size();
-    let width = (screen.x - 2.0 * theme::MODAL_SCREEN_PAD).clamp(200.0, theme::MENU_W);
+    let safe = theme::safe_insets(ctx);
+    let width = (screen.x - safe.left - safe.right - 2.0 * theme::MODAL_SCREEN_PAD).clamp(200.0, theme::MENU_W);
     // 圧縮レイアウトでは右下のマップモード帯に重ならないよう、その高さぶん下端を空ける。
     let bottom_reserve = if theme::is_compact(screen) { theme::MM_TILE_H + 2.0 * theme::U + 4.0 } else { 0.0 };
     let max_h =
-        (screen.y - c.top_offset - theme::MODAL_SCREEN_PAD - theme::WIN_HEAD_H - 8.0 - bottom_reserve).max(96.0);
+        (screen.y - safe.top - safe.bottom - c.top_offset - theme::MODAL_SCREEN_PAD - theme::WIN_HEAD_H - 8.0 - bottom_reserve).max(96.0);
     panel(
         ctx,
         "gsg_menu",
@@ -866,8 +905,9 @@ pub fn decisions_popup(ctx: &egui::Context, world: &World, player: Option<RealmI
     }
     let left = if compact { theme::TL_ROW_LEFT_COMPACT } else { theme::TL_ROW_LEFT };
     let screen = ctx.content_rect();
-    let width = widgets::ceil4((screen.width() - theme::MODAL_SCREEN_PAD).min(96.0 * theme::U));
-    let max_h = (screen.height() - theme::TOP_BAR_H - theme::WIN_HEAD_H - theme::SPACE_LG).max(theme::NATION_ROW_H * 2.0);
+    let safe = theme::safe_insets(ctx);
+    let width = widgets::ceil4((screen.width() - safe.left - safe.right - theme::MODAL_SCREEN_PAD).min(96.0 * theme::U));
+    let max_h = (screen.height() - safe.top - safe.bottom - theme::TOP_BAR_H - theme::WIN_HEAD_H - theme::SPACE_LG).max(theme::NATION_ROW_H * 2.0);
     panel(ctx, "gsg_decisions_popup", egui::Order::Foreground, egui::Align2::LEFT_TOP, egui::vec2(left, theme::LEFT_TOP), width, |ui| {
         if header(ui, theme::HEADER_BG, theme::HEADER_FG, "政策と出来事", true) {
             actions.push(DecisionAction::Close);

@@ -276,6 +276,65 @@ pub fn is_compact(screen: egui::Vec2) -> bool {
     screen.x < COMPACT_W || screen.y < COMPACT_H
 }
 
+// ---- スマートフォンの丸角・ノッチ安全領域 ----
+
+/// 画面四辺の安全領域余白 (論理 pt、4 px 格子に切り上げ)。地図は全画面のまま、HUD と窓だけを内側へ寄せる。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SafeInsets {
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub left: f32,
+}
+
+impl SafeInsets {
+    pub const ZERO: Self = Self { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 };
+
+    /// ブラウザが報告した `env(safe-area-inset-*)` を 4 px 格子に切り上げる。
+    /// タッチ端末 (`coarse == true`) では、丸角が 0 と報告される Android/iOS でも隅の UI が
+    /// 潰れないよう最低余白 (上下 12 px・左右 20 px) を確保する。
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn for_mobile(top: f32, right: f32, bottom: f32, left: f32, coarse: bool) -> Self {
+        let round4 = |v: f32| {
+            let v = if v.is_finite() { v.max(0.0) } else { 0.0 };
+            (v / U).ceil() * U
+        };
+        let (min_tb, min_lr) = if coarse { (3.0 * U, 5.0 * U) } else { (0.0, 0.0) };
+        Self {
+            top: round4(top).max(min_tb),
+            right: round4(right).max(min_lr),
+            bottom: round4(bottom).max(min_tb),
+            left: round4(left).max(min_lr),
+        }
+    }
+
+    /// `anchor` に張り付く `Area` の offset に足す安全領域のずらし量。
+    pub fn offset_for(self, anchor: egui::Align2) -> egui::Vec2 {
+        let dx = match anchor.x() {
+            egui::Align::Min => self.left,
+            egui::Align::Max => -self.right,
+            egui::Align::Center => (self.left - self.right) * 0.5,
+        };
+        let dy = match anchor.y() {
+            egui::Align::Min => self.top,
+            egui::Align::Max => -self.bottom,
+            egui::Align::Center => (self.top - self.bottom) * 0.5,
+        };
+        egui::vec2(dx, dy)
+    }
+}
+
+const SAFE_INSETS_KEY: &str = "gsg_safe_insets";
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn set_safe_insets(ctx: &egui::Context, insets: SafeInsets) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(SAFE_INSETS_KEY), insets));
+}
+
+pub fn safe_insets(ctx: &egui::Context) -> SafeInsets {
+    ctx.data(|d| d.get_temp::<SafeInsets>(egui::Id::unique(SAFE_INSETS_KEY))).unwrap_or(SafeInsets::ZERO)
+}
+
 // ---------------------------------------------------------------------------
 // 文字サイズ (4 段階。行高はいずれも U の倍数)
 // ---------------------------------------------------------------------------
@@ -683,11 +742,12 @@ mod tests {
         let micro_fn = concat!("micro", "()");
         let cyan = concat!("UNIT_PATH", "_SELECTED");
         let brand_bar = concat!("BRAND_BAR", "_W");
+        let op_bar = concat!("OP_BAR", "_W");
         let white_sq = concat!("draw_nation", "_focus");
         let theme_src = include_str!("theme.rs");
         // 検索語そのものを含むこのテスト自身を除いて確認する。
         let non_test = theme_src.split("#[cfg(test)]").next().unwrap();
-        for needle in [micro, micro_fn, cyan, brand_bar, white_sq] {
+        for needle in [micro, micro_fn, cyan, brand_bar, op_bar, white_sq] {
             assert!(!non_test.contains(needle), "theme.rs に `{needle}` が残っている");
         }
         for (name, src) in [
@@ -706,7 +766,7 @@ mod tests {
             ("brand.rs", include_str!("brand.rs")),
         ] {
             let body = src.split("#[cfg(test)]").next().unwrap();
-            for needle in [micro, micro_fn, cyan, brand_bar, white_sq] {
+            for needle in [micro, micro_fn, cyan, brand_bar, op_bar, white_sq] {
                 assert!(!body.contains(needle), "{name} に `{needle}` が残っている");
             }
             // フォントは 4 段階トークン (theme::small / body / large ...) だけを使い、直書きしない。
@@ -720,6 +780,20 @@ mod tests {
         assert_eq!(SCRIM, Color32::from_rgba_unmultiplied(14, 16, 22, 115));
         assert_eq!(SCRIM.a(), 115);
         assert_eq!(EVENT_SPACE_GUARD_SECS, 0.3);
+    }
+
+    #[test]
+    fn safe_insets_round_to_grid_and_reserve_mobile_corner_clearance() {
+        assert_eq!(SafeInsets::for_mobile(0.0, 0.0, 0.0, 0.0, false), SafeInsets::ZERO);
+        assert_eq!(
+            SafeInsets::for_mobile(0.0, 0.0, 0.0, 0.0, true),
+            SafeInsets { top: 12.0, right: 20.0, bottom: 12.0, left: 20.0 }
+        );
+        let iphone = SafeInsets::for_mobile(0.0, 47.0, 21.0, 47.0, true);
+        assert_eq!(iphone, SafeInsets { top: 12.0, right: 48.0, bottom: 24.0, left: 48.0 });
+        assert_eq!(iphone.offset_for(egui::Align2::LEFT_TOP), egui::vec2(48.0, 12.0));
+        assert_eq!(iphone.offset_for(egui::Align2::RIGHT_BOTTOM), egui::vec2(-48.0, -24.0));
+        assert_eq!(iphone.offset_for(egui::Align2::CENTER_BOTTOM), egui::vec2(0.0, -24.0));
     }
 
     #[test]

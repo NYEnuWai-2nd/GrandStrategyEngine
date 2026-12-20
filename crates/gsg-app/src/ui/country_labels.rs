@@ -30,7 +30,7 @@ use eframe::egui::{self, Color32, Painter, Pos2, Rect};
 use gsg_core::{ProvinceKind, RealmId, World};
 
 use super::hud::OverlayView;
-use super::{anchors, landmarks, theme, units};
+use super::theme;
 
 /// 縮小格子の長辺の上限 (セル)。
 const GRID_MAX: usize = 256;
@@ -46,8 +46,6 @@ const STRAIGHT_ELONGATION: f64 = 1.25;
 const MAX_HORIZONTAL_DEG: f64 = 90.0;
 /// 背骨の曲がりの上限 (サジッタ / 弦)。
 const MAX_SAGITTA: f64 = 0.12;
-/// 字 1 つがマーカー (部隊・要所) に隠れてよい割合の上限。マーカーは国名の上に描く。
-const MAX_COVER: f32 = 0.45;
 /// 横書きの傾き 90° あたりの減点 (水平に近いほど良い)。
 const TILT_HANDICAP: f64 = 0.3;
 /// 陸の中心線から直交方向にずれる減点 (ずれ = 陸の幅に対する割合)。
@@ -66,22 +64,20 @@ const CORNER: f64 = 0.42;
 const SIZE_STEP: f64 = 0.9;
 /// 字の箱の周りに空けるすき間 (px。ハローの分)。
 const GLYPH_PAD: f32 = 3.0;
-/// 障害物の箱の周りに空けるすき間 (px)。
-const OBSTACLE_PAD: f32 = 2.0;
-/// カウンターのシャープ影の大きさ (px)。
-const SHADOW: f32 = 2.0;
-/// 拡大率の段の比。
-const BUCKET_RATIO: f32 = 1.12;
 /// 字間の最小 (文字の大きさに対する割合)。1 行描き ([`paint_label`]) もこの字間。
 pub const TRACKING: f32 = 0.12;
 /// 字間の最大 (文字の大きさに対する割合)。
 const MAX_TRACKING: f64 = 1.0;
-/// 画面上の最小の文字の大きさ (px)。これ未満なら出さない。
+/// 基準配置 (`canonical_scale`) で許容する最小の文字の高さ。小国も 1 箇所に固定し、遠景ではフェードで隠す。
+const MIN_LAYOUT_PX: f64 = 5.0;
+/// 画面上で完全に不透明になる最小の文字の大きさ (px)。
 pub const MIN_PX: f32 = 12.0;
-/// 通常レイアウトの最大の文字の大きさ (px)。大国の名を小国よりはっきり大きくする (cp14 で 48 から)。
+/// 画面上でこれ以下になると完全に透明になる文字の大きさ (px)。`MIN_FADE_PX..=MIN_PX` で滑らかにフェードする。
+pub const MIN_FADE_PX: f32 = 8.0;
+/// 基準配置 (`1920×1200`) の最大の文字の大きさ (px)。
 pub const MAX_PX: f32 = 72.0;
-/// 圧縮レイアウト (`844×390` など) の最大の文字の大きさ (px)。cp14 で 28 から。
-pub const MAX_PX_COMPACT: f32 = 36.0;
+/// 拡大時に描画する文字の大きさの上限 (px)。位置は変えず大きさだけ抑える。
+const MAX_RENDER_PX: f32 = 144.0;
 /// この拡大率までは不透明。
 pub const FADE_START_ZOOM: f32 = 2.2;
 /// この拡大率で消える (以上は描かない)。
@@ -762,7 +758,6 @@ struct Env<'a> {
     cell_px: f64,
     /// 地図の大きさ (px)。
     map_px: (f64, f64),
-    obstacles: &'a [Rect],
     placed: Vec<Obb>,
 }
 
@@ -783,22 +778,6 @@ impl Env<'_> {
             let moved = Obb { c: o.c + (t.center() - r.center()), ..o };
             self.placed.iter().any(|p| p.aabb().intersects(t) && p.overlaps(&moved))
         })
-    }
-
-    /// 字 (すき間を含まない箱) が部隊のカウンターと要所のマーカー (影を含み、すき間を含まない) に隠れる割合
-    /// (0〜1。重なりの面積の和を箱の面積で割る)。
-    fn cover(&self, r: Rect) -> f32 {
-        let area = r.area().max(1e-3);
-        let mut sum = 0.0;
-        for t in self.shifted(r) {
-            for o in self.obstacles {
-                let i = o.shrink(OBSTACLE_PAD).intersect(t);
-                if i.is_positive() {
-                    sum += i.area();
-                }
-            }
-        }
-        (sum / area).min(1.0)
     }
 
     /// 周期のある軸では、地図 1 周分ずらした写しも返す。
@@ -857,26 +836,17 @@ impl Obb {
     }
 }
 
-/// 字の箱 (回した字の軸平行の外接箱 + すき間)。
-fn glyph_box(g: &PlacedGlyph, h: f32) -> Rect {
-    let (s, c) = g.angle.sin_cos();
-    let hx = 0.5 * (g.w * c.abs() + h * s.abs()) + GLYPH_PAD;
-    let hy = 0.5 * (g.w * s.abs() + h * c.abs()) + GLYPH_PAD;
-    Rect::from_center_size(Pos2::new(g.pos[0], g.pos[1]), egui::vec2(2.0 * hx, 2.0 * hy))
-}
-
 /// 陸に置く字 1 つの見立て。
 #[derive(Clone, Copy, Debug, Default)]
 struct GlyphEval {
     /// 字の中心が自国の陸の上か (そうでなければ自国の海)。
     land: bool,
-    /// 字の箱が部隊・要所のマーカーに隠れる割合。
-    cover: f32,
     /// 字の四隅のうち、自国の陸にないものの数。
     corners_out: u8,
 }
 
-/// 陸に置く字 1 つを調べる。他国の陸にかかる字、先に置いた国名に重なる字、マーカーに半分より多く隠れる字は `None`。
+/// 陸に置く字 1 つを調べる。他国の陸にかかる字、先に置いた国名に重なる字は `None`。
+/// 部隊カウンターや要所マーカーは国名の上に描くため障害物にせず、ズームや部隊移動で国名を揺らさない。
 fn glyph_eval(env: &Env<'_>, realm: u16, g: &PlacedGlyph, h: f32) -> Option<GlyphEval> {
     let (x, y) = (f64::from(g.pos[0]), f64::from(g.pos[1]));
     let center = env.holder(x, y);
@@ -905,12 +875,7 @@ fn glyph_eval(env: &Env<'_>, realm: u16, g: &PlacedGlyph, h: f32) -> Option<Glyp
     if env.hits_placed(g, h) {
         return None;
     }
-    let b = glyph_box(g, h).shrink(GLYPH_PAD);
-    let cover = env.cover(b);
-    if cover > MAX_COVER {
-        return None;
-    }
-    Some(GlyphEval { land, cover, corners_out })
+    Some(GlyphEval { land, corners_out })
 }
 
 /// 陸に置く国名の、陸の上にあるべき字の数 (2 字までは全部、それより長ければ半分以上)。
@@ -959,7 +924,7 @@ fn try_place(env: &Env<'_>, shape: &RealmShape, spine: &Spine, h: f64, (k, t, sh
     let total = glyphs_len + gap * n.saturating_sub(1) as f64;
     let free = span_arc - total;
     // 背骨より長い国名は置かない。ただし最小の大きさでも入りきらない小さな国だけは、両端が自国の海へはみ出してよい。
-    if free < -0.05 * total && h > f64::from(MIN_PX) + 1e-6 {
+    if free < -0.05 * total && h > MIN_LAYOUT_PX + 1e-6 {
         return None;
     }
     let mid = 0.5 * (spine.s_at(k, spine.u0) + spine.s_at(k, spine.u1)) * cell + shift * free.max(0.0);
@@ -970,7 +935,7 @@ fn try_place(env: &Env<'_>, shape: &RealmShape, spine: &Spine, h: f64, (k, t, sh
     let mut s = mid - 0.5 * total;
     let mut glyphs = Vec::with_capacity(n);
     let h32 = h as f32;
-    let (mut water, mut cover, mut corners_out) = (0usize, 0.0f64, 0usize);
+    let (mut water, mut corners_out) = (0usize, 0usize);
     for (i, &ch) in shape.chars.iter().enumerate() {
         let sc = s + 0.5 * adv[i];
         s += adv[i] + gap;
@@ -991,26 +956,24 @@ fn try_place(env: &Env<'_>, shape: &RealmShape, spine: &Spine, h: f64, (k, t, sh
                 return None;
             }
         }
-        cover += f64::from(e.cover);
         corners_out += usize::from(e.corners_out);
         glyphs.push(g);
     }
     let nf = n.max(1) as f64;
-    let stats = PlaceStats { cover: cover / nf, water: water as f64 / nf, outside: corners_out as f64 / (4.0 * nf) };
+    let stats = PlaceStats { water: water as f64 / nf, outside: corners_out as f64 / (4.0 * nf) };
     Some((glyphs, stats))
 }
 
-/// 候補 1 つの、隠れ方・海に出た字・陸の外の隅の割合。
+/// 候補 1 つの、海に出た字・陸の外の隅の割合。
 #[derive(Clone, Copy, Debug)]
 struct PlaceStats {
-    cover: f64,
     water: f64,
     outside: f64,
 }
 
-/// 大きさの候補 (`start` から 0.9 倍ずつ、最後は必ず最小の大きさ)。
+/// 大きさの候補 (`start` から 0.9 倍ずつ、最後は必ず `MIN_LAYOUT_PX`)。
 fn sizes_from(start: f64) -> Vec<f64> {
-    let min = f64::from(MIN_PX);
+    let min = MIN_LAYOUT_PX;
     let mut v = Vec::new();
     let mut h = start;
     while h >= min {
@@ -1053,7 +1016,7 @@ fn shape_bounds(shape: &RealmShape, cell_px: f64, opts: Options) -> Rect {
         y1 = y1.max(y);
     }
     // 最小の大きさで両端が海へはみ出す国名の長さまで広げる。
-    let length = shape.chars.len() as f64 * f64::from(MIN_PX) * (1.0 + f64::from(TRACKING));
+    let length = shape.chars.len() as f64 * MIN_LAYOUT_PX * (1.0 + f64::from(TRACKING));
     let m = 2.0 * opts.max_px + length;
     Rect::from_min_max(
         Pos2::new(((x0 + 0.5) * cell_px - m) as f32, ((y0 + 0.5) * cell_px - m) as f32),
@@ -1061,13 +1024,12 @@ fn shape_bounds(shape: &RealmShape, cell_px: f64, opts: Options) -> Rect {
     )
 }
 
-/// 候補の良さ: 大きいほど・中心に近いほど良く、マーカーに隠れるほど・海に出るほど・陸からはみ出るほど・傾きが大きいほど悪い。
-/// マーカーは国名の上に描くので、隠れる減点は中心からのずれの減点より軽くする。
+/// 候補の良さ: 大きいほど・中心に近いほど良く、海に出るほど・陸からはみ出るほど・傾きが大きいほど悪い。
 fn quality(h: f64, st: PlaceStats, spine: &Spine, cand: (usize, usize, f64, f64)) -> f64 {
-    upper_quality(h, spine, cand) * (1.0 - st.cover) * (1.0 - st.water) * (1.0 - 0.4 * st.outside)
+    upper_quality(h, spine, cand) * (1.0 - st.water) * (1.0 - 0.4 * st.outside)
 }
 
-/// 良さの上限 (部隊に隠れず、海にも出ないとき)。これ以下の候補は試すまでもない。
+/// 良さの上限 (海にも出ず、隅も陸に収まるとき)。これ以下の候補は試すまでもない。
 fn upper_quality(h: f64, spine: &Spine, cand: (usize, usize, f64, f64)) -> f64 {
     h * cand_factor(cand) * spine_family(spine)
 }
@@ -1086,7 +1048,7 @@ fn search_part(env: &Env<'_>, shape: &RealmShape, part: &Part, em_min: f64, opts
         .spines
         .iter()
         .map(|s| {
-            (HEIGHT_OF_WIDTH * s.max_width * cell).min(LENGTH_OF_SPAN * (s.u1 - s.u0) * cell / em_min).min(opts.max_px).max(f64::from(MIN_PX))
+            (HEIGHT_OF_WIDTH * s.max_width * cell).min(LENGTH_OF_SPAN * (s.u1 - s.u0) * cell / em_min).min(opts.max_px).max(MIN_LAYOUT_PX)
         })
         .collect();
     // 背骨ごとに、置ける最大の大きさを二分探索で探し (小さいほど置きやすい)、その大きさと 2 段下までの全候補から選ぶ。
@@ -1142,27 +1104,14 @@ fn finish(shape: &RealmShape, h: f64, glyphs: Vec<PlacedGlyph>) -> PlacedLabel {
     }
 }
 
-/// 前の配置が、いまの障害物と先に置いた国名に対しても置ける条件を満たすか。
-fn still_fits(env: &Env<'_>, l: &PlacedLabel) -> bool {
-    let mut land = 0;
-    for g in &l.glyphs {
-        match glyph_eval(env, l.realm.0, g, l.px) {
-            Some(e) => land += usize::from(e.land),
-            None => return false,
-        }
-    }
-    land >= land_needed(l.glyphs.len())
-}
-
-/// ある段の配置を求める。`prev` は同じ領土・同じ段の前の配置 (障害物だけ変わったときに動かさないため)。
-fn compute_layout(world: &World, territory: &Territory, scale: f64, obstacles: &[Rect], prev: Option<&Layout>, opts: Options) -> Layout {
+/// 領土だけから決まる基準配置を求める (障害物・ズーム・画面サイズに依存させない)。
+fn compute_layout(world: &World, territory: &Territory, scale: f64, opts: Options) -> Layout {
     let grid = &territory.grid;
     let cell_px = grid.step as f64 * scale;
     let mut env = Env {
         grid,
         cell_px,
         map_px: (f64::from(world.map_width) * scale, f64::from(world.map_height) * scale),
-        obstacles,
         placed: Vec::new(),
     };
     let order = candidate_order();
@@ -1171,21 +1120,16 @@ fn compute_layout(world: &World, territory: &Territory, scale: f64, obstacles: &
     let mut shapes: Vec<&RealmShape> = territory.shapes.iter().collect();
     shapes.sort_by_key(|s| (s.parts.iter().map(|p| p.area).sum::<usize>(), s.realm));
     for shape in shapes {
-        // この陣営の近くの障害物と国名だけを見る (周期のある地図では全部)。
+        // この陣営の近くの既置国名だけを見る (周期のある地図では全部)。
         let near = shape_bounds(shape, cell_px, opts);
         let keep = |r: &Rect| grid.wrap_x || grid.wrap_y || near.intersects(*r);
-        let local_obstacles: Vec<Rect> = obstacles.iter().filter(|r| keep(r)).copied().collect();
         let local = Env {
             grid,
             cell_px,
             map_px: env.map_px,
-            obstacles: &local_obstacles,
             placed: env.placed.iter().filter(|o| keep(&o.aabb())).copied().collect(),
         };
-        let prev_label = prev.and_then(|p| p.labels.iter().find(|l| l.realm == shape.realm && l.name == shape.name)).filter(|l| still_fits(&local, l));
-        // 前の配置が置ける条件を満たすなら動かさない。陸に置けない国名は出さない (近づくと出る)。
-        let chosen = prev_label.cloned().or_else(|| search_land(&local, shape, opts, &order));
-        if let Some(label) = chosen {
+        if let Some(label) = search_land(&local, shape, opts, &order) {
             env.placed.extend(label.glyphs.iter().map(|g| Obb::of(g, label.px)));
             labels.push(label);
         }
@@ -1195,76 +1139,18 @@ fn compute_layout(world: &World, territory: &Territory, scale: f64, obstacles: &
 }
 
 // ---------------------------------------------------------------------------
-// 障害物とキャッシュ
+// 基準配置のキャッシュ (領土が変わったときだけ作り直す)
 // ---------------------------------------------------------------------------
 
-/// 拡大率 (地図の 1 テクセルが何 px か) の段と、その段の下端の値。
-pub fn scale_bucket(points_per_texel: f32) -> (i32, f32) {
-    let s = points_per_texel.max(1e-4);
-    let b = (s.ln() / BUCKET_RATIO.ln()).floor() as i32;
-    (b, BUCKET_RATIO.powi(b))
+/// 地図全体が `1920×1200` に収まる基準スケール。全ズーム・全解像度でこの配置をそのまま拡縮して描く。
+fn canonical_scale(world: &World) -> f64 {
+    (1920.0 / f64::from(world.map_width.max(1))).min(1200.0 / f64::from(world.map_height.max(1)))
 }
-
-/// 段 `scale` で国名に避けさせる箱 (px): いま部隊がいる県のカウンターと、要所 (★・大都市) のマーカー。
-/// 画面の外も含めた地図全体で、パンしても変わらない。段の中でいちばん大きく描かれる大きさで見積もる。
-pub fn obstacles_at(world: &World, scale: f32) -> Vec<Rect> {
-    let radius = units::radius_for_scale(scale * BUCKET_RATIO);
-    let (w, h) = (world.map_width as f32 * scale, world.map_height as f32 * scale);
-    let project = |uv: [f32; 2]| Pos2::new(uv[0] * w, uv[1] * h);
-    let with_shadow = |r: Rect| Rect::from_min_max(r.min, r.max + egui::vec2(SHADOW, SHADOW)).expand(OBSTACLE_PAD);
-    let mut counts: BTreeMap<gsg_core::ProvinceId, usize> = BTreeMap::new();
-    for u in world.units() {
-        *counts.entry(u.location).or_default() += 1;
-    }
-    let mut out = Vec::new();
-    for (province, n) in counts {
-        if let Some(uv) = anchors::anchor_uv(world, province) {
-            let (cw, ch) = units::symbol_size(radius, n > 1);
-            out.push(with_shadow(Rect::from_center_size(project(uv), egui::vec2(cw, ch))));
-        }
-    }
-    // 画面に描くときは、見えているマーカーだけを左右へずらす。どちらに転んでも避けられるよう、段の両端の大きさで
-    // ずらした位置とずらす前の位置をすべて避ける。
-    let mut seen: Vec<Rect> = Vec::new();
-    for r in [units::radius_for_scale(scale), radius] {
-        for separate in [true, false] {
-            for m in landmarks::landmark_markers_with(world, r, |uv| vec![project(uv)], None, separate) {
-                let b = with_shadow(landmarks::group_rect(&m));
-                if !seen.iter().any(|o| o.contains_rect(b)) {
-                    seen.push(b);
-                }
-            }
-        }
-    }
-    out.extend(seen);
-    out
-}
-
-fn obstacles_key(obstacles: &[Rect]) -> u64 {
-    let mut h = FNV_START;
-    for r in obstacles {
-        for v in [r.min.x, r.min.y, r.max.x, r.max.y] {
-            fnv(&mut h, &((v * 2.0).round() as i32).to_le_bytes());
-        }
-    }
-    h
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct LayoutKey {
-    territory: u64,
-    bucket: i32,
-    compact: bool,
-    obstacles: u64,
-}
-
-/// 覚えておく配置の数 (拡大・縮小を行き来しても計算し直さないため)。
-const LAYOUT_CACHE: usize = 8;
 
 #[derive(Default)]
 struct Cache {
     territory: Option<(u64, Option<Arc<Territory>>)>,
-    layouts: Vec<(LayoutKey, Arc<Layout>)>,
+    layout: Option<(u64, Arc<Layout>)>,
 }
 
 thread_local! {
@@ -1285,49 +1171,65 @@ fn territory(world: &World) -> (u64, Option<Arc<Territory>>) {
         let t = build_territory(world, &table).map(Arc::new);
         let mut c = c.borrow_mut();
         c.territory = Some((key, t.clone()));
-        c.layouts.clear();
+        c.layout = None;
         (key, t)
     })
 }
 
-/// 画面の拡大率 (`points_per_texel`) での配置。領土・拡大率の段・画面の種類・障害物が同じなら計算し直さない。
-pub fn layout_for(world: &World, points_per_texel: f32, compact: bool) -> Option<Arc<Layout>> {
+/// 領土だけから決まる基準配置。ズーム・パン・画面サイズ・部隊の移動では一切再計算せず、位置が動かない。
+pub fn canonical_layout(world: &World) -> Option<Arc<Layout>> {
     let (tkey, terr) = territory(world);
     let terr = terr?;
-    let (bucket, scale) = scale_bucket(points_per_texel);
-    let obstacles = obstacles_at(world, scale);
-    let key = LayoutKey { territory: tkey, bucket, compact, obstacles: obstacles_key(&obstacles) };
     CACHE.with(|c| {
-        if let Some((_, l)) = c.borrow().layouts.iter().find(|(k, _)| *k == key) {
-            return Some(l.clone());
+        if let Some((k, l)) = c.borrow().layout.as_ref() {
+            if *k == tkey {
+                return Some(l.clone());
+            }
         }
-        let prev = c
-            .borrow()
-            .layouts
-            .iter()
-            .rev()
-            .find(|(k, _)| k.territory == tkey && k.bucket == bucket && k.compact == compact)
-            .map(|(_, l)| l.clone());
-        let opts = Options { max_px: f64::from(if compact { MAX_PX_COMPACT } else { MAX_PX }) };
-        let layout = Arc::new(compute_layout(world, &terr, f64::from(scale), &obstacles, prev.as_deref(), opts));
-        let mut c = c.borrow_mut();
-        c.layouts.push((key, layout.clone()));
-        if c.layouts.len() > LAYOUT_CACHE {
-            c.layouts.remove(0);
-        }
+        let scale = canonical_scale(world);
+        let opts = Options { max_px: f64::from(MAX_PX) };
+        let layout = Arc::new(compute_layout(world, &terr, scale, opts));
+        c.borrow_mut().layout = Some((tkey, layout.clone()));
         Some(layout)
     })
 }
 
 // ---------------------------------------------------------------------------
-// 共有カード (最終勢力図。部隊は描かないので障害物なし)
+// 共有カード (最終勢力図。基準配置をそのまま拡縮する)
 // ---------------------------------------------------------------------------
 
-/// 地図を 1 テクセル `scale` px で描く画像 (共有カードの最終勢力図) に置く国名。座標は配置の段の px。
+/// 地図を 1 テクセル `scale` px で描く画像 (共有カードの最終勢力図) に置く国名。座標は `scale` 基準の px。
 pub fn labels_at_scale(world: &World, scale: f32, max_px: f32) -> Vec<PlacedLabel> {
-    let (_, terr) = territory(world);
-    let opts = Options { max_px: f64::from(max_px) };
-    terr.map(|t| compute_layout(world, &t, f64::from(scale), &[], None, opts).labels).unwrap_or_default()
+    let Some(layout) = canonical_layout(world) else {
+        return Vec::new();
+    };
+    let k = scale / layout.scale;
+    layout
+        .labels
+        .iter()
+        .filter_map(|l| {
+            let scaled_px = l.px * k;
+            if scaled_px < MIN_PX - 1e-3 {
+                return None;
+            }
+            Some(PlacedLabel {
+                realm: l.realm,
+                name: l.name.clone(),
+                px: scaled_px.min(max_px),
+                anchor: [l.anchor[0] * k, l.anchor[1] * k],
+                glyphs: l
+                    .glyphs
+                    .iter()
+                    .map(|g| PlacedGlyph {
+                        ch: g.ch,
+                        pos: [g.pos[0] * k, g.pos[1] * k],
+                        angle: g.angle,
+                        w: g.w * k,
+                    })
+                    .collect(),
+            })
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1345,7 +1247,19 @@ pub fn zoom_opacity(zoom: f32) -> f32 {
     }
 }
 
+/// 画面上の文字の大きさに対する不透明度 (`MIN_FADE_PX` 以下は 0、`MIN_PX` 以上は 1、その間は滑らかに補間)。
+pub fn size_opacity(raw_px: f32) -> f32 {
+    if raw_px <= MIN_FADE_PX {
+        0.0
+    } else if raw_px >= MIN_PX {
+        1.0
+    } else {
+        (raw_px - MIN_FADE_PX) / (MIN_PX - MIN_FADE_PX)
+    }
+}
+
 /// 生の文字の大きさ (px) を画面の上限で切る。最小 (`12 px`) 未満なら出さない (`None`)。
+#[cfg(test)]
 pub fn clamp_px(raw_px: f32, max_px: f32) -> Option<f32> {
     (raw_px >= MIN_PX - 1e-3).then(|| raw_px.min(max_px))
 }
@@ -1388,25 +1302,29 @@ pub fn points_per_texel(view: &OverlayView<'_>) -> f32 {
 }
 
 /// 画面に描く国名の一覧 (国家モードでのみ呼ぶ)。拡大しすぎのときは空。
-pub fn build_label_placements(view: &OverlayView<'_>, world: &World, compact: bool) -> Vec<LabelPlacement> {
-    let opacity = zoom_opacity(view.camera.zoom);
-    if opacity <= 0.0 {
+/// 基準配置の UV・角度を全ズーム・全画面で固定し、拡縮と滑らかなフェードだけで描画する。
+pub fn build_label_placements(view: &OverlayView<'_>, world: &World) -> Vec<LabelPlacement> {
+    let zoom_op = zoom_opacity(view.camera.zoom);
+    if zoom_op <= 0.0 {
         return Vec::new();
     }
-    let s = points_per_texel(view);
-    let Some(layout) = layout_for(world, s, compact) else {
+    let Some(layout) = canonical_layout(world) else {
         return Vec::new();
     };
+    let s = points_per_texel(view);
     let f = s / layout.scale;
-    let max_px = if compact { MAX_PX_COMPACT } else { MAX_PX };
     let uvpp = view.camera.uv_per_point(view.rect.size(), view.map_size);
     let (mw, mh) = (world.map_width as f32 * layout.scale, world.map_height as f32 * layout.scale);
     let ks = |wrap: bool| if wrap { -2..=2 } else { 0..=0 };
     let mut out = Vec::new();
     for l in &layout.labels {
-        let Some(px) = clamp_px(l.px * f, max_px) else {
+        let raw_px = l.px * f;
+        let s_op = size_opacity(raw_px);
+        if s_op <= 0.0 {
             continue;
-        };
+        }
+        let px = raw_px.min(MAX_RENDER_PX);
+        let opacity = zoom_op * s_op;
         let fold = |v: f32, size: f32, wrap: bool| if wrap { (v / size).rem_euclid(1.0) } else { v / size };
         let uv = [fold(l.anchor[0], mw, view.camera.wrap_x), fold(l.anchor[1], mh, view.camera.wrap_y)];
         let base = view.camera.uv_to_screen(uv, view.rect, view.map_size);
@@ -1505,8 +1423,9 @@ pub fn paint_label(painter: &Painter, name: &str, center: Pos2, angle: f32, px: 
 }
 
 /// 字を 1 つ描く (中心回転、白いハロー → 暗いインク)。
+/// ピンチズーム時のフォントアトラス肥大化を防ぐため、フォントサイズだけ整数に丸める (中心座標は連続)。
 pub fn paint_glyph(painter: &Painter, ch: char, center: Pos2, angle: f32, px: f32, opacity: f32, land: Option<Color32>) {
-    let galley = painter.layout_no_wrap(ch.to_string(), theme::map_label_font(px), theme::MAP_LABEL_INK);
+    let galley = painter.layout_no_wrap(ch.to_string(), theme::map_label_font(px.round().max(1.0)), theme::MAP_LABEL_INK);
     let size = galley.rect.size();
     paint_with_halo(painter, galley, size, center, angle, px, (opacity, land));
 }
@@ -1535,23 +1454,12 @@ mod tests {
         world.realms.iter().find(|r| r.tag == tag).unwrap_or_else(|| panic!("{tag} があること")).id
     }
 
-    /// 画面の大きさと、そこで使う最大の文字 (通常・圧縮)。
-    const SCREENS: [((f32, f32), bool); 3] = [((1920.0, 1200.0), false), ((1280.0, 720.0), false), ((844.0, 390.0), true)];
+    /// 画面の大きさ (検査用)。
+    const SCREENS: [(f32, f32); 3] = [(1920.0, 1200.0), (1280.0, 720.0), (844.0, 390.0)];
 
     /// 拡大率 1 で地図全体が収まるときの、1 テクセルの px。
     fn fit_scale(world: &World, (w, h): (f32, f32)) -> f32 {
         (w / world.map_width as f32).min(h / world.map_height as f32)
-    }
-
-    fn opts(compact: bool) -> Options {
-        Options { max_px: f64::from(if compact { MAX_PX_COMPACT } else { MAX_PX }) }
-    }
-
-    fn layout_at(world: &World, screen: (f32, f32), compact: bool, zoom: f32) -> (Layout, Vec<Rect>) {
-        let terr = build_territory(world, &holder_table(world)).expect("領土");
-        let (_, scale) = scale_bucket(fit_scale(world, screen) * zoom);
-        let obstacles = obstacles_at(world, scale);
-        (compute_layout(world, &terr, f64::from(scale), &obstacles, None, opts(compact)), obstacles)
     }
 
     fn holder_px(world: &World, layout: &Layout, p: [f32; 2]) -> RealmId {
@@ -1561,18 +1469,14 @@ mod tests {
         holder_table(world).get(usize::from(pid.0)).copied().unwrap_or(RealmId(0))
     }
 
-    /// 置いた国名の検査: 部隊・要所・他の国名と重ならない、陸の上の字は自国の陸、海の字は他国の陸にない。
-    fn check(world: &World, layout: &Layout, obstacles: &[Rect], what: &str) {
+    /// 置いた国名の検査: 他の国名と重ならない、陸の上の字は自国の陸、海の字は他国の陸にない。
+    fn check(world: &World, layout: &Layout, what: &str) {
         let mut placed: Vec<(RealmId, Obb)> = Vec::new();
         for l in &layout.labels {
-            assert!(l.px >= MIN_PX - 1e-3, "{what} {}: {} px", l.name, l.px);
+            assert!(l.px >= MIN_LAYOUT_PX as f32 - 1e-3, "{what} {}: {} px", l.name, l.px);
             assert_eq!(l.glyphs.len(), l.name.chars().count(), "{what} {}: 1 字ずつ", l.name);
             let mut on_land = 0;
             for g in &l.glyphs {
-                // 字 (すき間を除いた箱) がマーカーに隠れるのは半分ほどまで。
-                let b = glyph_box(g, l.px).shrink(GLYPH_PAD);
-                let hidden: f32 = obstacles.iter().map(|o| o.shrink(OBSTACLE_PAD).intersect(b)).filter(|i| i.is_positive()).map(|i| i.area()).sum();
-                assert!(hidden / b.area() <= MAX_COVER + 1e-3, "{what} {}: 「{}」がマーカーに {:.0}% 隠れる", l.name, g.ch, 100.0 * hidden / b.area());
                 let o = Obb::of(g, l.px);
                 for (r, other) in &placed {
                     assert!(*r == l.realm || !other.overlaps(&o), "{what} {}: 「{}」が他の国名と重なる", l.name, g.ch);
@@ -1594,8 +1498,9 @@ mod tests {
     fn every_realm_gets_one_label_on_its_own_land_on_a_desktop_screen() {
         for dir in ["assets/prototype", "assets", "assets/examples/fictional_continent"] {
             let world = load(dir);
-            let (layout, obstacles) = layout_at(&world, (1920.0, 1200.0), false, 1.0);
-            check(&world, &layout, &obstacles, dir);
+            let terr = build_territory(&world, &holder_table(&world)).expect("領土");
+            let layout = compute_layout(&world, &terr, canonical_scale(&world), Options { max_px: f64::from(MAX_PX) });
+            check(&world, &layout, dir);
             let mut realms: Vec<RealmId> = layout.labels.iter().map(|l| l.realm).collect();
             realms.dedup();
             assert_eq!(realms.len(), layout.labels.len(), "{dir}: 1 陣営 1 ラベル");
@@ -1629,28 +1534,61 @@ mod tests {
     }
 
     #[test]
-    fn labels_sit_on_own_land_under_markers_and_apart_on_every_screen_at_start_and_after_occupation() {
+    fn labels_sit_on_own_land_and_apart_on_every_screen_at_start_and_after_occupation() {
         for (state, world) in [("初期", load("assets/prototype")), ("占領後", occupied_prototype())] {
             let realms = realms_with_land(&world);
-            for (screen, compact) in SCREENS {
-                for zoom in [1.0, 2.0] {
-                    let what = format!("{state} {}x{} 拡大 {zoom}", screen.0, screen.1);
-                    let (layout, obstacles) = layout_at(&world, screen, compact, zoom);
-                    assert!(!obstacles.is_empty(), "{what}: 部隊と要所がある");
-                    check(&world, &layout, &obstacles, &what);
-                    let placed: Vec<RealmId> = layout.labels.iter().map(|l| l.realm).collect();
-                    // 全体表示では、陸に入りきらない小さな国の国名は出さない (近づくと出る)。広い画面の初期配置と、
-                    // 2 倍に近づいたときは全部出る。
-                    if zoom >= 2.0 || (state == "初期" && !compact) {
-                        for r in &realms {
-                            assert!(placed.contains(r), "{what}: {:?} の国名がある ({:?})", world.realm(*r).map(|x| &x.name), layout.labels.iter().map(|l| &l.name).collect::<Vec<_>>());
-                        }
-                    } else {
-                        assert!(!placed.is_empty(), "{what}: 1 つは出る");
-                    }
-                    eprintln!(
-                        "{what}: {}",
-                        layout.labels.iter().map(|l| format!("{} {:.0}px", l.name, l.px)).collect::<Vec<_>>().join(", ")
+            let terr = build_territory(&world, &holder_table(&world)).expect("領土");
+            let layout = compute_layout(&world, &terr, canonical_scale(&world), Options { max_px: f64::from(MAX_PX) });
+            check(&world, &layout, state);
+            for r in &realms {
+                assert!(
+                    layout.labels.iter().any(|l| l.realm == *r),
+                    "{state}: {:?} の国名がある",
+                    world.realm(*r).map(|x| &x.name)
+                );
+            }
+            for screen in SCREENS {
+                let s = fit_scale(&world, screen);
+                let labels = labels_at_scale(&world, s * 2.0, MAX_PX);
+                assert!(!labels.is_empty(), "{state} {}x{}: 2 倍では国名が出る", screen.0, screen.1);
+            }
+        }
+    }
+
+    #[test]
+    fn label_uvs_and_angles_are_invariant_across_zoom_and_screens() {
+        let world = load("assets/prototype");
+        let map_size = (world.map_width, world.map_height);
+        let baseline = |screen: (f32, f32), zoom: f32| -> BTreeMap<RealmId, Vec<([u32; 2], u32)>> {
+            let mut cam = crate::camera::Camera2D { zoom, ..Default::default() };
+            cam.center_on([0.5, 0.5]);
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(screen.0, screen.1));
+            let view = OverlayView { camera: &cam, rect, map_size };
+            let mut out = BTreeMap::new();
+            for l in build_label_placements(&view, &world) {
+                let pts = l
+                    .glyphs
+                    .iter()
+                    .map(|g| {
+                        let uv = cam.screen_to_uv(g.center, rect, map_size);
+                        // 浮動小数の丸め誤差 (`1e-5`) を除いた UV と角度が完全に不変であること。
+                        ([(uv[0] * 10_000.0).round() as u32, (uv[1] * 10_000.0).round() as u32], (g.angle * 10_000.0).round() as u32)
+                    })
+                    .collect();
+                out.insert(l.realm, pts);
+            }
+            out
+        };
+        let ref_map = baseline((1920.0, 1200.0), 2.0);
+        assert_eq!(ref_map.len(), realms_with_land(&world).len(), "基準で 4 国とも出る");
+        for screen in SCREENS {
+            for zoom in [1.0, 1.25, 1.5, 2.0, 3.0] {
+                let cur = baseline(screen, zoom);
+                for (realm, pts) in &cur {
+                    assert_eq!(
+                        Some(pts),
+                        ref_map.get(realm),
+                        "{screen:?} zoom={zoom} realm={realm:?}: ズームや画面サイズで字の位置・傾きが変わらない"
                     );
                 }
             }
@@ -1661,10 +1599,9 @@ mod tests {
     fn a_label_prefers_the_middle_of_its_land_over_dodging_a_marker() {
         let order = candidate_order();
         assert_eq!(order[0], (0, 0, 0.0, 0.0), "まず中心にまっすぐ置く");
-        // 中心で字が平均 10% マーカーに隠れる候補は、隠れない縁 (幅の 25%・33% ずれ) の候補より良い。
-        let middle_under_marker = cand_factor((0, 0, 0.0, 0.0)) * (1.0 - 0.1);
+        // 中心の良さは縁 (幅の 25%・33% ずれ) より良い。
         for perp in [0.25, -0.25, 0.33, -0.33] {
-            assert!(middle_under_marker > cand_factor((0, 0, 0.0, perp)), "直交方向に {perp} ずれた候補に負けない");
+            assert!(cand_factor((0, 0, 0.0, 0.0)) > cand_factor((0, 0, 0.0, perp)));
         }
         // 背骨に沿う小さなずれは、直交方向の同じずれより軽い。
         assert!(cand_factor((0, 0, 0.25, 0.0)) > cand_factor((0, 0, 0.0, 0.25)));
@@ -1674,7 +1611,8 @@ mod tests {
     fn a_split_realm_is_labelled_once_and_a_realm_without_land_gets_none() {
         let mut world = occupied_prototype();
         let kyu = realm_by_tag(&world, "KYU");
-        let (layout, _) = layout_at(&world, (1920.0, 1200.0), false, 1.0);
+        let terr = build_territory(&world, &holder_table(&world)).expect("領土");
+        let layout = compute_layout(&world, &terr, canonical_scale(&world), Options { max_px: f64::from(MAX_PX) });
         assert_eq!(layout.labels.iter().filter(|l| l.realm == kyu).count(), 1, "九州の陣営は 1 ラベル");
         let ejp = realm_by_tag(&world, "EJP");
         for p in world.provinces.iter_mut() {
@@ -1682,32 +1620,24 @@ mod tests {
                 p.controller = Some(ejp);
             }
         }
-        let (layout, _) = layout_at(&world, (1920.0, 1200.0), false, 1.0);
+        let terr = build_territory(&world, &holder_table(&world)).expect("領土");
+        let layout = compute_layout(&world, &terr, canonical_scale(&world), Options { max_px: f64::from(MAX_PX) });
         assert!(layout.labels.iter().all(|l| l.realm != kyu), "支配地の無い陣営は出ない");
     }
 
     #[test]
-    fn layouts_are_deterministic_cached_and_stay_put_when_far_away_units_move() {
+    fn layouts_are_deterministic_cached_and_ignore_unit_movement() {
         let mut world = load("assets/prototype");
-        assert_eq!(layout_at(&world, (1280.0, 720.0), false, 1.0).0, layout_at(&world, (1280.0, 720.0), false, 1.0).0);
-        let s = fit_scale(&world, (1280.0, 720.0));
-        let a = layout_for(&world, s, false).expect("配置");
-        let b = layout_for(&world, s * 1.01, false).expect("配置");
-        assert!(Arc::ptr_eq(&a, &b), "同じ段・同じ領土なら計算し直さない");
+        let a = canonical_layout(&world).expect("配置");
+        let b = canonical_layout(&world).expect("配置");
+        assert!(Arc::ptr_eq(&a, &b), "同じ領土なら計算し直さない");
 
-        // 前の配置があれば、関係のない障害物が増えても動かない。障害物が字にかかった国名だけ動く。
-        let terr = build_territory(&world, &holder_table(&world)).expect("領土");
-        let (_, scale) = scale_bucket(s);
-        let mut obstacles = obstacles_at(&world, scale);
-        let first = compute_layout(&world, &terr, f64::from(scale), &obstacles, None, opts(false));
-        obstacles.push(Rect::from_min_size(Pos2::new(1.0, 1.0), egui::vec2(4.0, 4.0)));
-        let second = compute_layout(&world, &terr, f64::from(scale), &obstacles, Some(&first), opts(false));
-        assert_eq!(first, second);
-        let g = first.labels[0].glyphs[0];
-        obstacles.push(glyph_box(&g, first.labels[0].px).expand(OBSTACLE_PAD));
-        let third = compute_layout(&world, &terr, f64::from(scale), &obstacles, Some(&first), opts(false));
-        assert_ne!(first.labels[0], third.labels[0], "字に障害物がかかった国名は動く");
-        check(&world, &third, &obstacles, "障害物を足した後");
+        // 部隊が消えたり動いたりしても基準配置は一切変わらない (同じ Arc)。
+        if let Some(unit) = world.units().first().map(|u| u.id) {
+            world.apply_command(gsg_core::SimCommand::DisbandUnit { unit }).expect("disband");
+            let moved = canonical_layout(&world).expect("配置");
+            assert!(Arc::ptr_eq(&a, &moved), "部隊の増減・移動では国名を動かさない");
+        }
 
         let kyu = realm_by_tag(&world, "KYU");
         let i = world
@@ -1716,7 +1646,7 @@ mod tests {
             .position(|p| p.kind == ProvinceKind::Land && p.id.0 != 0 && p.controller.is_some_and(|c| c != kyu))
             .expect("九州以外の県");
         world.provinces[i].controller = Some(kyu);
-        let c = layout_for(&world, s, false).expect("配置");
+        let c = canonical_layout(&world).expect("配置");
         assert!(!Arc::ptr_eq(&a, &c), "支配が変わったら計算し直す");
     }
 
@@ -1752,7 +1682,7 @@ mod tests {
     #[test]
     fn a_label_fills_its_spine_with_wide_letter_spacing() {
         let world = load("assets/prototype");
-        let (layout, _) = layout_at(&world, (1920.0, 1200.0), false, 1.0);
+        let layout = canonical_layout(&world).expect("配置");
         let big = layout.labels.iter().max_by(|a, b| a.px.total_cmp(&b.px)).expect("ラベル");
         let gaps: Vec<f32> = big
             .glyphs
@@ -1766,36 +1696,32 @@ mod tests {
     fn computation_is_fast_on_the_bundled_maps() {
         for dir in ["assets/prototype", "assets"] {
             let world = load(dir);
-            let _ = anchors::display_anchors(&world);
             let t = std::time::Instant::now();
             let terr = build_territory(&world, &holder_table(&world)).expect("領土");
             let t_terr = t.elapsed().as_secs_f64() * 1e3;
-            let mut worst: f64 = 0.0;
-            for (screen, compact) in SCREENS {
-                let (_, scale) = scale_bucket(fit_scale(&world, screen));
-                let obstacles = obstacles_at(&world, scale);
-                let t = std::time::Instant::now();
-                let _ = compute_layout(&world, &terr, f64::from(scale), &obstacles, None, opts(compact));
-                let ms = t.elapsed().as_secs_f64() * 1e3;
-                eprintln!("{dir} {screen:?}: 配置 {ms:.1} ms");
-                worst = worst.max(ms);
-            }
-            eprintln!("{dir}: 領土 {t_terr:.1} ms, 配置 最悪 {worst:.1} ms");
-            assert!(t_terr < 2000.0 && worst < 2000.0, "{dir}: {t_terr} ms / {worst} ms");
+            let t = std::time::Instant::now();
+            let _ = compute_layout(&world, &terr, canonical_scale(&world), Options { max_px: f64::from(MAX_PX) });
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            eprintln!("{dir}: 領土 {t_terr:.1} ms, 基準配置 {ms:.1} ms");
+            assert!(t_terr < 2000.0 && ms < 2000.0, "{dir}: {t_terr} ms / {ms} ms");
         }
     }
 
     #[test]
-    fn size_fade_halo_and_bucket_rules() {
+    fn size_fade_halo_and_canonical_scale_rules() {
         assert_eq!(zoom_opacity(1.0), 1.0);
         assert_eq!(zoom_opacity(2.2), 1.0);
         assert!((zoom_opacity(3.2) - 0.5).abs() < 1e-6);
         assert_eq!(zoom_opacity(4.2), 0.0);
         assert_eq!(zoom_opacity(9.0), 0.0);
+        assert_eq!(size_opacity(0.0), 0.0);
+        assert_eq!(size_opacity(MIN_FADE_PX), 0.0);
+        assert!((size_opacity(10.0) - 0.5).abs() < 1e-6);
+        assert_eq!(size_opacity(MIN_PX), 1.0);
+        assert_eq!(size_opacity(48.0), 1.0);
         assert_eq!(clamp_px(11.9, MAX_PX), None, "12 px 未満は出さない");
         assert_eq!(clamp_px(12.0, MAX_PX), Some(12.0));
         assert_eq!(clamp_px(80.0, MAX_PX), Some(72.0));
-        assert_eq!(clamp_px(80.0, MAX_PX_COMPACT), Some(36.0));
         assert_eq!(ink_spread(12.0), 0.5);
         let blue = Color32::from_rgb(0x44, 0x77, 0xBB);
         assert_eq!(show_through(theme::MAP_LABEL_INK, None), theme::MAP_LABEL_INK, "共有カードは混ぜない");
@@ -1811,10 +1737,10 @@ mod tests {
         let sizes = sizes_from(48.0);
         assert_eq!(sizes[0], 48.0);
         let last = *sizes.last().expect("最小");
-        assert!((12.0..12.0 / SIZE_STEP).contains(&last), "最小 {last}");
+        assert!((MIN_LAYOUT_PX..MIN_LAYOUT_PX / SIZE_STEP).contains(&last), "最小 {last}");
         assert!(sizes.windows(2).all(|w| w[1] < w[0]));
-        let (b, s) = scale_bucket(0.586);
-        assert!(s <= 0.586 && 0.586 < s * BUCKET_RATIO, "段 {b}: {s}");
-        assert_eq!(scale_bucket(0.586).0, scale_bucket(0.586 * 1.0001).0);
+        let world = load("assets/prototype");
+        let s = canonical_scale(&world);
+        assert!(s > 0.0 && s <= 1920.0 / f64::from(world.map_width));
     }
 }
