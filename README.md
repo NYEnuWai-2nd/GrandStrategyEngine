@@ -213,7 +213,7 @@ M5 では、コアの簡潔さと決定論を保ったまま、試作シナリ�
 
 - [docs/architecture.md](docs/architecture.md): 全体アーキテクチャ・開発ロードマップ・将来の方針（計画の正本）
 - [docs/handoff.md](docs/handoff.md): 最新の引継書（現在地・確認待ち・次の作業・守ること）
-- [docs/release_notes_v0.2.md](docs/release_notes_v0.2.md): v0.2 のリリースノート（下書き）
+- [docs/release_notes_v0.2.md](docs/release_notes_v0.2.md): v0.2.0 のリリースノート
 - [docs/mockups/m5c/m5c_design_spec.md](docs/mockups/m5c/m5c_design_spec.md): 国名ラベルと初回操作ガイドの画面仕様
 - [docs/m4b1_reference.md](docs/m4b1_reference.md) / [docs/m4d_reference.md](docs/m4d_reference.md) / [docs/m4b2_reference.md](docs/m4b2_reference.md): M4b-1・M4d・M4b-2 のデータ形式の手引き
 - [docs/roadmap_proposal.md](docs/roadmap_proposal.md): ロードマップの改訂提案（改訂の経緯と各段階の範囲・DoD の詳細。改訂 2.1 まで）

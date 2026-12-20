@@ -552,6 +552,11 @@ pub fn show_scrim(ctx: &egui::Context) {
 /// `egui::Context::move_to_top` は同一フレームの複数層間の相対順を変えない (真偽値の安定ソート) ため、
 /// 過去に閉じたモーダルを再表示すると暗幕の裏へ取り残される。`set_sublayer` は親 (`scrim`) の直後へ
 /// 無条件に差し込むため、再表示・重ね表示・暗幕クリックのいずれでもモーダルが必ず前面に出る。
+///
+/// `set_sublayer` はフレーム末 (`end_pass`) に適用されるため、ここの `settled` 判定は前フレーム末の
+/// 順序を参照し、即時反映ではなく次フレームで確定させるための再描画を要求する。
+/// 万一将来 `raise_scrim_with_modal` の後に別の `Foreground` 層が増えても恒常リペイントに陥らないよう、
+/// 同一 `modal_id` での未収束リトライは最大 2 回に制限する。
 pub fn raise_scrim_with_modal(ctx: &egui::Context, modal_id: egui::Id) {
     let scrim = egui::LayerId::new(egui::Order::Foreground, scrim_id());
     let modal = egui::LayerId::new(egui::Order::Foreground, modal_id);
@@ -564,8 +569,20 @@ pub fn raise_scrim_with_modal(ctx: &egui::Context, modal_id: egui::Id) {
             .collect();
         fg.len() >= 2 && fg[fg.len() - 2] == scrim && fg[fg.len() - 1] == modal
     });
-    if !settled {
-        ctx.request_repaint();
+    let key = egui::Id::unique("gsg_scrim_settle_retries");
+    let (prev_modal, retries) = ctx
+        .data(|d| d.get_temp::<(Option<egui::Id>, u8)>(key))
+        .unwrap_or((None, 0));
+    if settled {
+        if prev_modal.is_some() || retries != 0 {
+            ctx.data_mut(|d| d.remove_temp::<(Option<egui::Id>, u8)>(key));
+        }
+    } else {
+        let next = if prev_modal == Some(modal_id) { retries.saturating_add(1) } else { 1 };
+        ctx.data_mut(|d| d.insert_temp(key, (Some(modal_id), next)));
+        if next <= 2 {
+            ctx.request_repaint();
+        }
     }
 }
 

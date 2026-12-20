@@ -3684,11 +3684,16 @@ fn mobile_safe_insets_keep_hud_and_launcher_clear_of_corners() {
 }
 
 fn foreground_pos(ctx: &egui::Context, id: egui::Id) -> usize {
-    let order: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
-    order
+    let target = egui::LayerId::new(egui::Order::Foreground, id);
+    let visible: Vec<egui::LayerId> = ctx.memory(|m| {
+        m.layer_ids()
+            .filter(|l| l.order == egui::Order::Foreground && m.areas().is_visible(l))
+            .collect()
+    });
+    visible
         .iter()
-        .position(|l| *l == egui::LayerId::new(egui::Order::Foreground, id))
-        .unwrap_or_else(|| panic!("Foreground 層 {id:?} が見つかりません: {order:?}"))
+        .position(|l| *l == target)
+        .unwrap_or_else(|| panic!("可視の Foreground 層 {id:?} が見つかりません: {visible:?}"))
 }
 
 #[test]
@@ -3816,24 +3821,79 @@ fn reopened_confirm_after_event_modal_stays_above_scrim_and_clickable() {
 }
 
 #[test]
+fn share_modal_over_end_screen_stays_above_scrim_and_restores_end_screen_on_close() {
+    use crate::ui::{screens, widgets};
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("share_over_end_scrim", "EJP");
+    win_with_all_but_one_state(&mut app, "EJP", "WJP");
+    let mut t = 1.0;
+
+    settle(&ctx, &mut app, size, &mut t);
+    assert_eq!(app.end_screen, EndScreen::Shown);
+    tap_text(&ctx, &mut app, size, "結果を共有", 0, &mut t);
+    assert!(app.share_card.is_some());
+    let p_end = foreground_pos(&ctx, screens::end_screen_id());
+    let p_scrim = foreground_pos(&ctx, widgets::scrim_id());
+    let p_share = foreground_pos(&ctx, screens::share_modal_id());
+    assert!(p_end < p_scrim && p_scrim < p_share, "end({p_end}) < scrim({p_scrim}) < share({p_share})");
+
+    let share_rect = ctx.memory(|m| m.area_rect(screens::share_modal_id())).expect("share modal rect");
+    let close_pos = Pos2::new(share_rect.right() - 2.0 - 16.0, share_rect.top() + 2.0 + 16.0);
+    tap(&ctx, &mut app, size, close_pos, &mut t);
+    assert!(app.share_card.is_none());
+    assert_eq!(app.end_screen, EndScreen::Shown);
+    assert!(foreground_pos(&ctx, widgets::scrim_id()) < foreground_pos(&ctx, screens::end_screen_id()));
+
+    tap_text(&ctx, &mut app, size, "観戦を続ける", 0, &mut t);
+    assert_eq!(app.end_screen, EndScreen::Dismissed);
+    assert!(!layer_visible(&ctx, egui::Order::Foreground, widgets::scrim_id()));
+}
+
+#[test]
 fn end_screen_transition_requests_repaint_even_when_paused() {
     let size = egui::vec2(1280.0, 800.0);
     let ctx = egui::Context::default();
     crate::ui::theme::apply(&ctx);
     let mut app = playing_as("end_repaint", "EJP");
+    app.tick_driver.paused = true;
+    let mut t = 1.0;
+
+    let run_once = |ctx: &egui::Context, app: &mut GsgApp, time: &mut f64| -> bool {
+        *time += 0.05;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            time: Some(*time),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.update_frame(ui, std::time::Instant::now()));
+        out.textures_delta.clear();
+        // `ctx.has_requested_repaint()` はトースト消去などの遅延タイマー (`repaint_delay < Duration::MAX`)
+        // でも true になるため、即時再描画 (`repaint_delay.is_zero()`) のみを見る。
+        out.viewport_output.values().any(|v| v.repaint_delay.is_zero())
+    };
+
+    // 1. まず通常画面を落ち着かせ、一時停止中は即時再描画要求が無いことを確認する。
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(
+        !run_once(&ctx, &mut app, &mut t),
+        "一時停止アイドル時は即時再描画を要求しない: {:?}",
+        ctx.repaint_causes()
+    );
+
+    // 2. 決着状態にした直後の 1 フレーム目で終局遷移による即時再描画が要求されること。
     win_with_all_but_one_state(&mut app, "EJP", "WJP");
     assert_eq!(app.end_screen, EndScreen::None);
-
-    let raw = egui::RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
-        time: Some(1.0),
-        ..Default::default()
-    };
-    let mut out = ctx.run_ui(raw, |ui| app.update_frame(ui, std::time::Instant::now()));
-    out.textures_delta.clear();
+    assert!(run_once(&ctx, &mut app, &mut t), "終局状態へ遷移したフレームでは即時再描画を要求する");
     assert_eq!(app.end_screen, EndScreen::Shown);
     assert!(app.tick_driver.paused);
-    let repaint_now =
-        ctx.has_requested_repaint() || out.viewport_output.values().any(|v| v.repaint_delay.is_zero());
-    assert!(repaint_now, "終局状態へ遷移したフレームでは即時再描画を要求する");
+
+    // 3. 暗幕＋終局モーダル表示のまま数フレーム回した後は、恒常リペイントせずアイドルへ収束すること。
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(
+        !run_once(&ctx, &mut app, &mut t),
+        "モーダル収束後は即時再描画を要求しない: {:?}",
+        ctx.repaint_causes()
+    );
 }

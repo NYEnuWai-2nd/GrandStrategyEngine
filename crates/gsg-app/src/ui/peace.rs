@@ -377,7 +377,7 @@ fn factor_tone(v: Fixed) -> Tone {
 }
 
 /// 要因の符号の読み方 (内訳のページ・要因のページに添える)。
-const SIGN_NOTE: &str = "＋は相手が戦い続けたい理由、－は和平に傾く理由です";
+const SIGN_NOTE: &str = "＋は相手が戦い続けたい理由、－は和平に傾く理由";
 
 fn totals(f: &PeaceFactors) -> Vec<Line> {
     vec![
