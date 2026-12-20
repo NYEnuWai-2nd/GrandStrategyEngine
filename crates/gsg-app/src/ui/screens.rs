@@ -95,7 +95,7 @@ fn header(ui: &mut egui::Ui, fill: Color32, fg: Color32, title: &str, close: boo
         theme::paint_icon(ui.painter(), r, theme::Icon::Close, icon);
         clicked = resp
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("閉じる")
+            .on_hover_text(loc::t("common.close", "閉じる"))
             .clicked();
     }
     clicked
@@ -176,12 +176,13 @@ fn standings_table(
     let mut right = head.right() - theme::SPACE_MD;
     let resource_label = labels.resource.clone();
     let land_label = if compact_land {
-        "支配率".to_string()
+        loc::t("nation.col.land_compact", "支配率")
     } else {
-        format!("支配{}", labels.province)
+        loc::tf("nation.col.land", "支配{province}", &[("province", &labels.province)])
     };
+    let units_label = loc::t("nation.col.units", "ユニット");
     let heads: Vec<(&str, bool, f32)> = vec![
-        ("ユニット", show_units, COL_UNITS_W),
+        (units_label.as_str(), show_units, COL_UNITS_W),
         (land_label.as_str(), true, land_w),
         (resource_label.as_str(), show_resource, COL_RES_W),
     ];
@@ -319,6 +320,7 @@ pub enum NationAction {
     Spectate,
     SwitchScenario(WebScenario),
     ToggleFullscreen,
+    SetLang(LangPref),
 }
 
 /// 起動ランチャー (陣営選択) の左パネルの幅。地図を右に残すため、画面幅の 62% までに収める。
@@ -338,38 +340,122 @@ pub fn launcher_inset(screen: Vec2) -> f32 {
 pub struct LauncherInfo<'a> {
     /// シナリオの表示名 (`outcome::scenario_name`)。
     pub scenario_name: &'a str,
+    /// 現在の表示言語 (右上 JA/EN トグルの選択表示に使う)。
+    pub lang: Lang,
 }
 
 /// ブランド帯: 純白の地に左から六角形マークのみ、右にシナリオ名と勝利条件 (シナリオのルールから)。
+/// 右上の半段に 1 タップの一体型 `[日本語|EN]` セグメントトグルを置き、押されたら `Some(LangPref)` を返す。
 /// 左端のオレンジ色等の縦装飾バーは付けない (UI ブラックリスト)。
-fn launcher_band(ui: &mut egui::Ui, world: &World, info: &LauncherInfo<'_>, compact: bool) {
+fn launcher_band(ui: &mut egui::Ui, world: &World, info: &LauncherInfo<'_>, compact: bool) -> Option<LangPref> {
     let band_h = if compact { theme::LAUNCHER_BAND_H_COMPACT } else { theme::LAUNCHER_BAND_H };
     let logo_h = if compact { theme::LAUNCHER_LOGO_H_COMPACT } else { theme::LAUNCHER_LOGO_H };
     let band = widgets::full_width_rect(ui, band_h);
-    let p = ui.painter();
-    p.rect_filled(band, CornerRadius::ZERO, theme::BRAND_PAPER);
-    widgets::paint_edges(p, band, [false, false, true, false], theme::BORDER);
-    let mut text_x = band.left() + theme::SPACE_MD;
-    if let Some(tex) = brand::textures(ui.ctx()) {
-        let r = Rect::from_min_size(Pos2::new(text_x, band.center().y - logo_h / 2.0), Vec2::splat(logo_h));
-        brand::paint_mark(ui.painter(), &tex, r);
-        text_x = r.right() + theme::SPACE_MD;
-    }
-    let p = ui.painter();
-    let top = Rect::from_min_max(band.min, Pos2::new(band.right(), band.center().y));
-    let bottom = Rect::from_min_max(Pos2::new(band.left(), band.center().y), band.max);
     let max_right = band.right() - theme::SPACE_MD;
-    // パネルの外へはみ出さないよう、入りきらない文字は末尾を「…」で省く。
-    let left_truncated = |rect: Rect, x: f32, text: &str, font: &egui::FontId, color: Color32| -> f32 {
-        let galley = widgets::layout_truncated(p, text, font, color, max_right - x);
-        let w = galley.size().x;
-        let h = galley.size().y;
-        p.galley(widgets::snap_pos(Pos2::new(x, rect.center().y - h / 2.0)), galley, color);
-        w
-    };
-    left_truncated(top.translate(Vec2::new(0.0, theme::SPACE_XS)), text_x, info.scenario_name, &theme::large(), theme::TEXT_PRIMARY);
-    let w = left_truncated(bottom, text_x, "勝利条件", &theme::small(), theme::TEXT_SECONDARY);
-    left_truncated(bottom, text_x + w + theme::SPACE_SM, &outcome::victory_condition(world), &theme::small(), theme::TEXT_PRIMARY);
+    let btn_h = if compact { 6.0 * theme::U } else { 7.0 * theme::U };
+    let ja_w = 14.0 * theme::U;
+    let en_w = 10.0 * theme::U;
+    let toggle_w = ja_w + en_w; // gap = 0px (一体型セグメント)
+    let top_y = widgets::snap(band.top() + (band.height() * 0.5 - btn_h) * 0.5).max(band.top() + 2.0);
+    let toggle_r = widgets::snap_rect(Rect::from_min_size(
+        Pos2::new(max_right - toggle_w, top_y),
+        Vec2::new(toggle_w, btn_h),
+    ));
+    let split_x = widgets::snap(toggle_r.left() + ja_w);
+    let ja_r = Rect::from_min_max(toggle_r.min, Pos2::new(split_x, toggle_r.bottom()));
+    let en_r = Rect::from_min_max(Pos2::new(split_x, toggle_r.top()), toggle_r.max);
+
+    let mut text_x = band.left() + theme::SPACE_MD;
+    let brand_tex = brand::textures(ui.ctx());
+    if brand_tex.is_some() {
+        text_x += logo_h + theme::SPACE_MD;
+    }
+    let toggle_shown = toggle_r.left() > text_x + 12.0 * theme::U;
+    let top_max_right = if toggle_shown { toggle_r.left() - theme::SPACE_SM } else { max_right };
+
+    {
+        let p = ui.painter();
+        p.rect_filled(band, CornerRadius::ZERO, theme::BRAND_PAPER);
+        widgets::paint_edges(p, band, [false, false, true, false], theme::BORDER);
+        if let Some(tex) = brand_tex {
+            let r = Rect::from_min_size(
+                Pos2::new(band.left() + theme::SPACE_MD, band.center().y - logo_h / 2.0),
+                Vec2::splat(logo_h),
+            );
+            brand::paint_mark(p, &tex, r);
+        }
+        let top = Rect::from_min_max(band.min, Pos2::new(band.right(), band.center().y));
+        let bottom = Rect::from_min_max(Pos2::new(band.left(), band.center().y), band.max);
+        // パネルの外や右上の言語切替へはみ出さないよう、入りきらない文字は末尾を「…」で省く。
+        let left_truncated = |rect: Rect, x: f32, right_limit: f32, text: &str, font: &egui::FontId, color: Color32| -> f32 {
+            let galley = widgets::layout_truncated(p, text, font, color, (right_limit - x).max(0.0));
+            let w = galley.size().x;
+            let h = galley.size().y;
+            p.galley(widgets::snap_pos(Pos2::new(x, rect.center().y - h / 2.0)), galley, color);
+            w
+        };
+        left_truncated(
+            top.translate(Vec2::new(0.0, theme::SPACE_XS)),
+            text_x,
+            top_max_right,
+            info.scenario_name,
+            &theme::large(),
+            theme::TEXT_PRIMARY,
+        );
+        let w = left_truncated(bottom, text_x, max_right, &loc::t("nation.victory", "勝利条件"), &theme::small(), theme::TEXT_SECONDARY);
+        left_truncated(
+            bottom,
+            text_x + w + theme::SPACE_SM,
+            max_right,
+            &outcome::victory_condition(world),
+            &theme::small(),
+            theme::TEXT_PRIMARY,
+        );
+    }
+
+    let mut picked = None;
+    if toggle_shown {
+        let ja_resp = ui.interact(ja_r, ui.scope_id().with("nation_lang_ja"), Sense::click());
+        ja_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "日本語"));
+        let en_resp = ui.interact(en_r, ui.scope_id().with("nation_lang_en"), Sense::click());
+        en_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "EN"));
+
+        {
+            let p = ui.painter();
+            for (r, active, resp, label) in [
+                (ja_r, info.lang == Lang::Ja, &ja_resp, "日本語"),
+                (en_r, info.lang == Lang::En, &en_resp, "EN"),
+            ] {
+                let (fill, fg) = if active {
+                    (theme::HEADER_BG, theme::HEADER_FG)
+                } else if resp.hovered() || resp.is_pointer_button_down_on() {
+                    (theme::SURFACE_BG, theme::TEXT_PRIMARY)
+                } else {
+                    (theme::SURFACE_SUNK, theme::TEXT_SECONDARY)
+                };
+                p.rect_filled(r, CornerRadius::ZERO, fill);
+                widgets::paint_text_center(p, r, label, &theme::body(), fg);
+            }
+            p.line_segment(
+                [Pos2::new(split_x - 0.5, toggle_r.top()), Pos2::new(split_x - 0.5, toggle_r.bottom())],
+                theme::DIVIDER_STROKE,
+            );
+            let outer_stroke = if ja_resp.hovered() || en_resp.hovered() {
+                theme::PANEL_STROKE
+            } else {
+                theme::BTN_STROKE
+            };
+            p.rect_stroke(toggle_r, CornerRadius::ZERO, outer_stroke, StrokeKind::Inside);
+        }
+
+        if ja_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            picked = Some(LangPref::Ja);
+        }
+        if en_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            picked = Some(LangPref::En);
+        }
+    }
+    picked
 }
 
 /// 陣営選択のランチャー。地図を隠さないよう左に寄せ、上部にブランド・シナリオ名・勝利条件を出す。
@@ -401,16 +487,18 @@ pub fn nation_select(
         Vec2::new(theme::MODAL_SCREEN_PAD, 0.0),
         width,
         |ui| {
-            launcher_band(ui, world, info, compact);
+            if let Some(pref) = launcher_band(ui, world, info, compact) {
+                actions.push(NationAction::SetLang(pref));
+            }
             let head = widgets::snap_rect(widgets::full_width_rect(ui, theme::WIN_HEAD_H));
             ui.painter().rect_filled(head, CornerRadius::ZERO, theme::HEADER_BG);
-            widgets::paint_text_left(ui.painter(), head, head.left() + theme::SPACE_MD, "陣営を選択", &theme::large(), theme::HEADER_FG);
+            widgets::paint_text_left(ui.painter(), head, head.left() + theme::SPACE_MD, &loc::t("nation.title", "陣営を選択"), &theme::large(), theme::HEADER_FG);
             if head.width() >= 80.0 * theme::U {
                 widgets::paint_text_right(
                     ui.painter(),
                     head,
                     head.right() - theme::SPACE_MD,
-                    "ほかの陣営は AI が担当",
+                    &loc::t("nation.ai_note", "ほかの陣営は AI が担当"),
                     &theme::small(),
                     theme::HEADER_MUTED,
                 );
@@ -423,7 +511,7 @@ pub fn nation_select(
                     ui.painter(),
                     bar,
                     bar.left() + theme::SPACE_MD,
-                    "シナリオ",
+                    &loc::t("nation.scenario", "シナリオ"),
                     &theme::small(),
                     theme::TEXT_SECONDARY,
                 );
@@ -449,12 +537,12 @@ pub fn nation_select(
                 } else {
                     ButtonStyle::NORMAL
                 };
-                if widgets::button(ui, proto_r, "nation_scen_proto", "試作シナリオ", proto_style).clicked()
+                if widgets::button(ui, proto_r, "nation_scen_proto", &loc::t("nation.scenario.prototype", "試作シナリオ"), proto_style).clicked()
                     && current != WebScenario::Prototype
                 {
                     actions.push(NationAction::SwitchScenario(WebScenario::Prototype));
                 }
-                if widgets::button(ui, fict_r, "nation_scen_fictional", "架空の大陸", fict_style).clicked()
+                if widgets::button(ui, fict_r, "nation_scen_fictional", &loc::t("nation.scenario.fictional", "架空の大陸"), fict_style).clicked()
                     && current != WebScenario::Fictional
                 {
                     actions.push(NationAction::SwitchScenario(WebScenario::Fictional));
@@ -462,7 +550,7 @@ pub fn nation_select(
             }
             if rows.is_empty() {
                 let r = widgets::full_width_rect(ui, theme::BAR_H);
-                widgets::paint_text_left(ui.painter(), r, r.left() + theme::SPACE_MD, "選べる陣営がありません", &theme::body(), theme::TEXT_SECONDARY);
+                widgets::paint_text_left(ui.painter(), r, r.left() + theme::SPACE_MD, &loc::t("nation.none", "選べる陣営がありません"), &theme::body(), theme::TEXT_SECONDARY);
             }
             if let Some(r) = scrolled_standings(ui, reserve, |ui| standings_table(ui, world, &rows, choice, true, row_h)) {
                 actions.push(NationAction::Choose(r));
@@ -473,9 +561,17 @@ pub fn nation_select(
             let inner = foot.shrink2(egui::vec2(theme::SPACE_MD, theme::SPACE_SM));
             let base_start_w = (40.0 * theme::U).min(inner.width());
             let sec_base_w = if mode.is_developer() {
-                Some(("nation_spectate", "観戦 (全陣営 AI)", 36.0 * theme::U))
+                Some(("nation_spectate", loc::t("menu.spectate", "観戦 (全陣営 AI)"), 36.0 * theme::U))
             } else if web_scenario.is_some() {
-                Some(("nation_fullscreen", if web_fullscreen { "全画面を終了" } else { "全画面表示" }, 32.0 * theme::U))
+                Some((
+                    "nation_fullscreen",
+                    if web_fullscreen {
+                        loc::t("nation.fullscreen_exit", "全画面を終了")
+                    } else {
+                        loc::t("nation.fullscreen", "全画面表示")
+                    },
+                    32.0 * theme::U,
+                ))
             } else {
                 None
             };
@@ -489,8 +585,8 @@ pub fn nation_select(
                 None => (base_start_w, None),
             };
             let label = match choice.and_then(|c| world.realm(c)) {
-                Some(r) => format!("{}で開始", r.name),
-                None => "開始".to_string(),
+                Some(r) => loc::tf("nation.start_as", "{realm}で開始", &[("realm", &r.name)]),
+                None => loc::t("nation.start", "開始"),
             };
             let style = if choice.is_some() { ButtonStyle::PRIMARY } else { ButtonStyle::SUBTLE };
             let start = Rect::from_min_size(Pos2::new(inner.right() - start_w, inner.top()), egui::vec2(start_w, inner.height()));
@@ -501,7 +597,7 @@ pub fn nation_select(
             }
             if let (Some((id, text, _)), Some(sw)) = (sec_base_w, sec_w) {
                 let r = Rect::from_min_size(inner.min, egui::vec2(sw, inner.height()));
-                if widgets::button(ui, r, id, text, ButtonStyle::NORMAL).clicked() {
+                if widgets::button(ui, r, id, &text, ButtonStyle::NORMAL).clicked() {
                     actions.push(if id == "nation_spectate" {
                         NationAction::Spectate
                     } else {
@@ -528,7 +624,7 @@ pub enum EndAction {
 fn render_end_modal(ctx: &egui::Context, world: &World, report: &EndReport) -> Vec<EndAction> {
     let mut actions = Vec::new();
     let (fill, fg) = report.colors();
-    let (headline, subtitle) = (report.headline, report.subtitle.as_str());
+    let (headline, subtitle) = (report.headline.as_str(), report.subtitle.as_str());
     let rows = standings(world);
     panel(
         ctx,
@@ -556,7 +652,7 @@ fn render_end_modal(ctx: &egui::Context, world: &World, report: &EndReport) -> V
             let info = widgets::full_width_rect(ui, theme::BAR_H);
             ui.painter().rect_filled(info, CornerRadius::ZERO, theme::SURFACE_BG);
             widgets::paint_edges(ui.painter(), info, [false, false, true, false], theme::BORDER);
-            widgets::paint_text_left(ui.painter(), info, info.left() + theme::SPACE_MD, "結果", &theme::small(), theme::TEXT_SECONDARY);
+            widgets::paint_text_left(ui.painter(), info, info.left() + theme::SPACE_MD, &loc::t("end.result", "結果"), &theme::small(), theme::TEXT_SECONDARY);
             widgets::paint_text_right(ui.painter(), info, info.right() - theme::SPACE_MD, &report.result_label, &theme::mono(), theme::TEXT_PRIMARY);
             scrolled_standings(ui, MODAL_TABLE_RESERVE, |ui| standings_table(ui, world, &rows, None, false, theme::BAR_H));
             let inner_w = ui.available_width() - 2.0 * theme::SPACE_MD;
@@ -568,8 +664,8 @@ fn render_end_modal(ctx: &egui::Context, world: &World, report: &EndReport) -> V
                 ui.painter().rect_filled(row, CornerRadius::ZERO, theme::SURFACE_BG);
                 widgets::paint_edges(ui.painter(), row, [true, false, false, false], theme::BORDER);
                 let b = row.shrink2(egui::vec2(theme::SPACE_MD, theme::SPACE_XS));
-                if widgets::button(ui, b, "end_share", "結果を共有", ButtonStyle::NORMAL)
-                    .on_hover_text("戦果カードの確認・X 投稿・画像保存を開きます")
+                if widgets::button(ui, b, "end_share", &loc::t("end.share", "結果を共有"), ButtonStyle::NORMAL)
+                    .on_hover_text(loc::t("end.share.hint", "戦果カードの確認・X 投稿・画像保存を開きます"))
                     .clicked()
                 {
                     actions.push(EndAction::Share);
@@ -585,7 +681,7 @@ fn render_end_modal(ctx: &egui::Context, world: &World, report: &EndReport) -> V
                 Pos2::new(inner.right() - cont_w, inner.top()),
                 egui::vec2(cont_w, inner.height()),
             );
-            if widgets::button(ui, restart, "end_restart", "最初からやり直す", ButtonStyle::NORMAL).clicked() {
+            if widgets::button(ui, restart, "end_restart", &loc::t("menu.restart", "最初からやり直す"), ButtonStyle::NORMAL).clicked() {
                 actions.push(EndAction::Restart);
             }
             if inline_share {
@@ -593,14 +689,14 @@ fn render_end_modal(ctx: &egui::Context, world: &World, report: &EndReport) -> V
                     Pos2::new((restart.right() + cont.left()) * 0.5, inner.center().y),
                     egui::vec2(share_space, inner.height()),
                 );
-                if widgets::button(ui, share_r, "end_share", "結果を共有", ButtonStyle::NORMAL)
-                    .on_hover_text("戦果カードの確認・X 投稿・画像保存を開きます")
+                if widgets::button(ui, share_r, "end_share", &loc::t("end.share", "結果を共有"), ButtonStyle::NORMAL)
+                    .on_hover_text(loc::t("end.share.hint", "戦果カードの確認・X 投稿・画像保存を開きます"))
                     .clicked()
                 {
                     actions.push(EndAction::Share);
                 }
             }
-            if widgets::button(ui, cont, "end_continue", "観戦を続ける", ButtonStyle::PRIMARY).clicked() {
+            if widgets::button(ui, cont, "end_continue", &loc::t("end.continue", "観戦を続ける"), ButtonStyle::PRIMARY).clicked() {
                 actions.push(EndAction::Continue);
             }
         },
@@ -949,7 +1045,7 @@ pub fn confirm_dialog(ctx: &egui::Context, title: &str, message: &str, yes_label
         if widgets::button(ui, yes, "confirm_yes", yes_label, style).clicked() {
             result = Some(ConfirmResult::Yes);
         }
-        if widgets::button(ui, no, "confirm_no", "やめる", ButtonStyle::NORMAL).clicked() {
+        if widgets::button(ui, no, "confirm_no", &loc::t("confirm.cancel", "やめる"), ButtonStyle::NORMAL).clicked() {
             result = Some(ConfirmResult::No);
         }
     });
@@ -1004,9 +1100,9 @@ pub fn cost_text(world: &World, cost: &[Fixed]) -> String {
         })
         .collect();
     if parts.is_empty() {
-        "無料".to_string()
+        loc::t("cost.free", "無料")
     } else {
-        parts.join("・")
+        parts.join(&loc::t("cost.sep", "・"))
     }
 }
 
@@ -1022,11 +1118,11 @@ pub fn decisions_popup(ctx: &egui::Context, world: &World, player: Option<RealmI
     let width = widgets::ceil4((screen.width() - safe.left - safe.right - theme::MODAL_SCREEN_PAD).min(96.0 * theme::U));
     let max_h = (screen.height() - safe.top - safe.bottom - theme::TOP_BAR_H - theme::WIN_HEAD_H - theme::SPACE_LG).max(theme::NATION_ROW_H * 2.0);
     panel(ctx, "gsg_decisions_popup", egui::Order::Foreground, egui::Align2::LEFT_TOP, egui::vec2(left, theme::LEFT_TOP), width, |ui| {
-        if header(ui, theme::HEADER_BG, theme::HEADER_FG, "政策と出来事", true) {
+        if header(ui, theme::HEADER_BG, theme::HEADER_FG, &loc::t("decisions.title", "政策と出来事"), true) {
             actions.push(DecisionAction::Close);
         }
         let Some(player) = player else {
-            wrapped_text(ui, "観戦中は政策を実行できません。", theme::body(), theme::TEXT_SECONDARY);
+            wrapped_text(ui, &loc::t("decisions.spectating", "観戦中は政策を実行できません。"), theme::body(), theme::TEXT_SECONDARY);
             return;
         };
         let data = world.scripted();
@@ -1037,17 +1133,17 @@ pub fn decisions_popup(ctx: &egui::Context, world: &World, player: Option<RealmI
             if !pending.is_empty() {
                 // 一覧の最初の見出しだけでなく、前の塊 (政策の行) との間にも余白を取る。
                 ui.add_space(theme::SPACE_SM);
-                wrapped_text(ui, "決めていない出来事", theme::body(), theme::TEXT_PRIMARY);
+                wrapped_text(ui, &loc::t("decisions.pending", "決めていない出来事"), theme::body(), theme::TEXT_PRIMARY);
                 for p in pending {
                     let ev = &data.events[usize::from(p.event)];
                     let left_days = (p.day + u64::from(ev.timeout_days)).saturating_sub(world.clock().day_index());
                     let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::NATION_ROW_H));
                     widgets::paint_bw_cell(ui.painter(), row, theme::DANGER, 1.5);
-                    let label = format!("{} (あと {left_days} 日)", ev.title);
+                    let label = loc::tf("decisions.pending.left", "{title} (あと {days} 日)", &[("title", &ev.title), ("days", &left_days.to_string())]);
                     widgets::paint_text_left(ui.painter(), row, row.left() + theme::SPACE_MD, &label, &theme::body(), theme::TEXT_PRIMARY);
                     let bw = 20.0 * theme::U;
                     let b = Rect::from_min_max(Pos2::new(row.right() - bw - theme::SPACE_XS, row.top() + 4.0), Pos2::new(row.right() - theme::SPACE_XS, row.bottom() - 4.0));
-                    if widgets::button(ui, b, ("dec_open_event", p.id), "開く", ButtonStyle::PRIMARY).clicked() {
+                    if widgets::button(ui, b, ("dec_open_event", p.id), &loc::t("decisions.open", "開く"), ButtonStyle::PRIMARY).clicked() {
                         actions.push(DecisionAction::OpenEvent(p.id));
                     }
                 }
@@ -1074,24 +1170,24 @@ pub fn decisions_popup(ctx: &egui::Context, world: &World, player: Option<RealmI
                 widgets::paint_text_right(ui.painter(), row, b.left() - theme::SPACE_SM, &cost_text(world, &d.cost), &theme::mono_small(), theme::TEXT_SECONDARY);
                 match &check {
                     Ok(()) => {
-                        if widgets::button(ui, b, ("dec_exec", k), "実行", ButtonStyle::PRIMARY).clicked() {
+                        if widgets::button(ui, b, ("dec_exec", k), &loc::t("decisions.execute", "実行"), ButtonStyle::PRIMARY).clicked() {
                             actions.push(DecisionAction::Execute(d.id.clone()));
                         }
                     }
                     Err(_) => {
                         // 非活性 (④): 白+濃黒枠の実行ボタンと見分けがつくよう、凹んだ紙色 + 極薄線 + 薄い文字に落とす。
-                        widgets::paint_disabled_cell(ui.painter(), b, "不可", &theme::small());
+                        widgets::paint_disabled_cell(ui.painter(), b, &loc::t("decisions.unavailable", "不可"), &theme::small());
                     }
                 }
                 wrapped_text(ui, &d.desc, theme::small(), theme::TEXT_SECONDARY);
                 if let Err(reason) = check {
                     // コアの文言 (`国 1 の資源が足りません ... / insufficient stockpile`) をそのまま出さず、プレイヤー向けに整える。
                     let text = super::errors::decision_block_text(world, player, &d.cost, &reason);
-                    wrapped_text(ui, &format!("実行できない理由: {text}"), theme::small(), theme::TEXT_SECONDARY);
+                    wrapped_text(ui, &loc::tf("decisions.blocked", "実行できない理由: {reason}", &[("reason", &text)]), theme::small(), theme::TEXT_SECONDARY);
                 }
             }
             if !any {
-                wrapped_text(ui, "いま実行できる政策はありません。", theme::body(), theme::TEXT_SECONDARY);
+                wrapped_text(ui, &loc::t("decisions.none", "いま実行できる政策はありません。"), theme::body(), theme::TEXT_SECONDARY);
             }
         });
     });
@@ -1127,7 +1223,7 @@ pub fn event_modal(ctx: &egui::Context, world: &World, pending: gsg_core::Pendin
         let first = ev.options.first().map_or("", |o| o.name.as_str());
         wrapped_text(
             ui,
-            &format!("あと {left_days} 日で期限です。期限までに決めないと「{first}」になります。"),
+            &loc::tf("event.deadline", "あと {days} 日で期限です。期限までに決めないと「{option}」になります。", &[("days", &left_days.to_string()), ("option", first)]),
             theme::small(),
             theme::TEXT_SECONDARY,
         );
@@ -1144,7 +1240,7 @@ pub fn event_modal(ctx: &egui::Context, world: &World, pending: gsg_core::Pendin
         let inner = foot.shrink2(egui::vec2(theme::SPACE_MD, theme::SPACE_SM));
         let bw = 32.0 * theme::U;
         let later = Rect::from_min_size(Pos2::new(inner.right() - bw, inner.top()), egui::vec2(bw, inner.height()));
-        if widgets::button(ui, later, ("event_later", pending.id), "あとで決める", ButtonStyle::SUBTLE).clicked() {
+        if widgets::button(ui, later, ("event_later", pending.id), &loc::t("event.later", "あとで決める"), ButtonStyle::SUBTLE).clicked() {
             result = Some(EventAction::Later(pending.id));
         }
     });
@@ -1397,7 +1493,7 @@ pub fn share_modal(
         Vec2::ZERO,
         width,
         |ui| {
-            if header(ui, theme::HEADER_BG, theme::HEADER_FG, "結果を共有", true) {
+            if header(ui, theme::HEADER_BG, theme::HEADER_FG, &loc::t("end.share", "結果を共有"), true) {
                 actions.push(ShareAction::Close);
             }
             egui::ScrollArea::vertical()
@@ -1437,15 +1533,15 @@ pub fn share_modal(
                 });
 
             let mut buttons = vec![
-                ("X で投稿", ShareAction::OpenX, ButtonStyle::PRIMARY, "share_open_x"),
-                ("文をコピー", ShareAction::CopyText, ButtonStyle::NORMAL, "share_copy_text"),
+                (loc::t("share.btn.post_x", "X で投稿"), ShareAction::OpenX, ButtonStyle::PRIMARY, "share_open_x"),
+                (loc::t("share.btn.copy_text", "文をコピー"), ShareAction::CopyText, ButtonStyle::NORMAL, "share_copy_text"),
             ];
             if is_web {
-                buttons.push(("画像をコピー", ShareAction::CopyImage, ButtonStyle::NORMAL, "share_copy_img"));
+                buttons.push((loc::t("share.btn.copy_image", "画像をコピー"), ShareAction::CopyImage, ButtonStyle::NORMAL, "share_copy_img"));
             }
-            buttons.push(("画像を保存", ShareAction::SaveImage, ButtonStyle::NORMAL, "share_save_img"));
+            buttons.push((loc::t("share.btn.save_image", "画像を保存"), ShareAction::SaveImage, ButtonStyle::NORMAL, "share_save_img"));
             if is_web && can_native_share {
-                buttons.push(("画像ごと共有", ShareAction::NativeShare, ButtonStyle::NORMAL, "share_native"));
+                buttons.push((loc::t("share.btn.share_image", "画像ごと共有"), ShareAction::NativeShare, ButtonStyle::NORMAL, "share_native"));
             }
 
             let cols = if ui.available_width() >= 440.0 { 3 } else { 2 };
@@ -1463,7 +1559,7 @@ pub fn share_modal(
                         Pos2::new(inner.left() + i as f32 * (bw + gap), inner.top()),
                         egui::vec2(bw, inner.height()),
                     );
-                    if widgets::button(ui, r, key, label, *style).clicked() {
+                    if widgets::button(ui, r, key, label.as_str(), *style).clicked() {
                         actions.push(*act);
                     }
                 }
@@ -1660,7 +1756,15 @@ mod tests {
             let ctx = egui::Context::default();
             theme::apply(&ctx);
             render_texts(&ctx, |c| {
-                let _ = nation_select(c, &world, None, UiMode::Player, web_scenario, false, &LauncherInfo { scenario_name: "試作シナリオ" });
+                let _ = nation_select(
+                    c,
+                    &world,
+                    None,
+                    UiMode::Player,
+                    web_scenario,
+                    false,
+                    &LauncherInfo { scenario_name: "試作シナリオ", lang: Lang::Ja },
+                );
             })
         };
 
@@ -1673,6 +1777,107 @@ mod tests {
         let native_text = run_select(None);
         assert!(!native_text.contains("架空の大陸"), "{native_text}");
         assert!(!native_text.contains("全画面表示"), "{native_text}");
+    }
+
+    #[test]
+    fn nation_select_lang_toggle_fits_without_overlapping_title_or_victory_row() {
+        fn collect_texts_and_rects(shape: &egui::Shape, texts: &mut Vec<(String, Rect)>, rects: &mut Vec<(Rect, f32)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    texts.push((t.galley.text().to_string(), Rect::from_min_size(t.pos, t.galley.size())));
+                }
+                egui::Shape::Rect(r) => rects.push((r.rect, r.stroke.width)),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect_texts_and_rects(s, texts, rects)),
+                _ => {}
+            }
+        }
+        let approx_eq_rect = |a: Rect, b: Rect| {
+            (a.left() - b.left()).abs() <= 0.5
+                && (a.right() - b.right()).abs() <= 0.5
+                && (a.top() - b.top()).abs() <= 0.5
+                && (a.bottom() - b.bottom()).abs() <= 0.5
+        };
+        let world = World::empty([0, 0, 0]);
+        let long_name = "とても長い架空の大陸シナリオ名称テスト";
+        let victory = outcome::victory_condition(&world);
+        for screen in [egui::vec2(1280.0, 720.0), egui::vec2(844.0, 390.0)] {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            let raw = || egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
+                ..Default::default()
+            };
+            let mut first = ctx.run_ui(raw(), |ui| {
+                let _ = nation_select(
+                    ui.ctx(),
+                    &world,
+                    None,
+                    UiMode::Player,
+                    None,
+                    false,
+                    &LauncherInfo { scenario_name: long_name, lang: Lang::Ja },
+                );
+            });
+            first.textures_delta.clear();
+            let mut out = ctx.run_ui(raw(), |ui| {
+                let _ = nation_select(
+                    ui.ctx(),
+                    &world,
+                    None,
+                    UiMode::Player,
+                    None,
+                    false,
+                    &LauncherInfo { scenario_name: long_name, lang: Lang::Ja },
+                );
+            });
+            out.textures_delta.clear();
+
+            let mut texts = Vec::new();
+            let mut rects = Vec::new();
+            out.shapes.iter().for_each(|cs| collect_texts_and_rects(&cs.shape, &mut texts, &mut rects));
+
+            let find_text = |pred: &dyn Fn(&str) -> bool| -> Rect {
+                texts.iter().find(|(s, _)| pred(s)).map(|(_, r)| *r).unwrap_or_else(|| panic!("missing text on {screen:?}: {texts:?}"))
+            };
+            let ja_text = find_text(&|s| s == "日本語");
+            let en_text = find_text(&|s| s == "EN");
+            let title_rect = find_text(&|s| s.starts_with("とても長い"));
+            let victory_label_rect = find_text(&|s| s == "勝利条件");
+            let victory_val_rect = find_text(&|s| s.starts_with(&victory.chars().take(4).collect::<String>()));
+
+            // 各セルの塗り矩形 (テキストを含む最小の矩形) を取得し、隙間の無い一体型かつ内側が重ならないことを確認する。
+            let cell_rect = |inner: Rect| -> Rect {
+                rects
+                    .iter()
+                    .copied()
+                    .filter(|(r, _)| r.contains_rect(inner) && r.height() <= 32.0)
+                    .min_by(|(a, _), (b, _)| (a.width() * a.height()).total_cmp(&(b.width() * b.height())))
+                    .map(|(r, _)| r)
+                    .unwrap_or(inner)
+            };
+            let ja_rect = cell_rect(ja_text);
+            let en_rect = cell_rect(en_text);
+            assert!((ja_rect.right() - en_rect.left()).abs() <= 0.5, "{screen:?}: ja={ja_rect:?} en={en_rect:?}");
+            assert!((ja_rect.top() - en_rect.top()).abs() <= 0.5, "{screen:?}: ja={ja_rect:?} en={en_rect:?}");
+            assert!((ja_rect.bottom() - en_rect.bottom()).abs() <= 0.5, "{screen:?}: ja={ja_rect:?} en={en_rect:?}");
+            assert!(!ja_rect.shrink(1.0).intersects(en_rect.shrink(1.0)), "{screen:?}: ja={ja_rect:?} en={en_rect:?}");
+
+            let toggle_rect = ja_rect.union(en_rect);
+            let has_shared_outer_border = rects.iter().any(|&(r, sw)| {
+                sw > 0.0 && (approx_eq_rect(r, toggle_rect) || approx_eq_rect(r.expand(sw * 0.5), toggle_rect))
+            });
+            assert!(has_shared_outer_border, "{screen:?}: missing shared outer border for {toggle_rect:?} in {rects:?}");
+
+            assert!(!toggle_rect.intersects(title_rect), "{screen:?}: toggle {toggle_rect:?} overlaps title {title_rect:?}");
+            assert!(
+                !toggle_rect.intersects(victory_label_rect),
+                "{screen:?}: toggle {toggle_rect:?} overlaps victory label {victory_label_rect:?}"
+            );
+            assert!(
+                !toggle_rect.intersects(victory_val_rect),
+                "{screen:?}: toggle {toggle_rect:?} overlaps victory val {victory_val_rect:?}"
+            );
+        }
     }
 
     #[test]

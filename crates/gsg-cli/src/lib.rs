@@ -2,3 +2,4 @@
 //! I/O を含まないモジュールだけを公開する。
 
 pub mod observe;
+pub mod validate;

@@ -7,19 +7,19 @@
 
 use gsg_core::{CommandError, Fixed, ProvinceId, RealmId, ResourceId, World};
 
-use super::format_fixed1;
+use super::{format_fixed1, loc};
 
 /// 資源の表示名 (添字 0 はシナリオの `labels.resource`、それ以外はカタログの名前)。
 pub fn resource_name(world: &World, index: usize) -> String {
     if index == 0 {
         return world.scenario().labels.resource.clone();
     }
-    world.catalog.resource(ResourceId(index as u16)).map_or_else(|| "資源".to_string(), |r| r.name.clone())
+    world.catalog.resource(ResourceId(index as u16)).map_or_else(|| loc::t("error.resource", "資源"), |r| r.name.clone())
 }
 
 /// `物資が足りません (必要 60.0 / 現在 13.2)`。
 pub fn shortage_text(name: &str, need: Fixed, have: Fixed) -> String {
-    format!("{name}が足りません (必要 {} / 現在 {})", format_fixed1(need), format_fixed1(have))
+    loc::tf("error.shortage", "{name}が足りません (必要 {need} / 現在 {have})", &[("name", name), ("need", &format_fixed1(need)), ("have", &format_fixed1(have))])
 }
 
 /// `CommandError` をプレイヤー向けの 1 行にする。内部 ID (`国 1`・`プロヴィンス 3`) と英語の併記は出さない。
@@ -31,19 +31,19 @@ pub fn command_error_text(world: &World, e: &CommandError) -> String {
                 .catalog
                 .resource_by_id(resource)
                 .and_then(|r| world.catalog.resource(r))
-                .map_or_else(|| "資源".to_string(), |r| r.name.clone());
+                .map_or_else(|| loc::t("error.resource", "資源"), |r| r.name.clone());
             shortage_text(&name, *need, *have)
         }
-        CommandError::BattleInProgress(_) => "戦闘中のため編成できません".to_string(),
-        CommandError::ProvinceNotOwned { .. } => "占領地では編成できません".to_string(),
-        CommandError::RecruitDisabled => "このシナリオでは部隊を編成できません".to_string(),
+        CommandError::BattleInProgress(_) => loc::t("error.battle_recruit", "戦闘中のため編成できません"),
+        CommandError::ProvinceNotOwned { .. } => loc::t("error.occupied_recruit", "占領地では編成できません"),
+        CommandError::RecruitDisabled => loc::t("error.recruit_disabled", "このシナリオでは部隊を編成できません"),
         CommandError::Truce { until_day, .. } => {
             let days = until_day.saturating_sub(world.clock().day_index());
-            format!("停戦中のため宣戦布告できません（あと {days} 日）")
+            loc::tf("error.truce", "停戦中のため宣戦布告できません（あと {days} 日）", &[("days", &days.to_string())])
         }
-        CommandError::PeaceProposalPending { .. } => "すでに講和を提案しています".to_string(),
-        CommandError::NotAtWar { .. } => "戦争中ではありません".to_string(),
-        CommandError::NoPeaceProposal { .. } => "講和の提案はありません（期限切れかもしれません）".to_string(),
+        CommandError::PeaceProposalPending { .. } => loc::t("error.peace_pending", "すでに講和を提案しています"),
+        CommandError::NotAtWar { .. } => loc::t("error.not_at_war", "戦争中ではありません"),
+        CommandError::NoPeaceProposal { .. } => loc::t("error.no_peace_proposal", "講和の提案はありません（期限切れかもしれません）"),
         CommandError::DecisionUnavailable { reason, .. } => scrub_debug(world, reason),
         other => scrub_debug(world, &other.to_string()),
     }
@@ -62,11 +62,23 @@ pub fn scrub_debug(world: &World, text: &str) -> String {
             break;
         }
     }
+    // 英語の表示では、コアの文言の英語の併記 (`unknown unit` など) をそのまま使う。
+    if loc::active_lang() == loc::Lang::En {
+        if cut < text.len() {
+            let tail = text[cut + 3..].trim();
+            let mut chars = tail.chars();
+            if let Some(first) = chars.next() {
+                return first.to_uppercase().chain(chars).collect();
+            }
+        } else if let Some(translated) = translate_decision_reason(text.trim()) {
+            return translated;
+        }
+    }
     let text = replace_ids(&text[..cut], "国 ", |n| {
-        world.realm(RealmId(n)).map_or_else(|| "その陣営".to_string(), |r| r.name.clone())
+        world.realm(RealmId(n)).map_or_else(|| loc::t("error.that_realm", "その陣営"), |r| r.name.clone())
     });
     let text = replace_ids(&text, "プロヴィンス ", |n| {
-        world.province(ProvinceId(n)).map_or_else(|| "その地点".to_string(), |p| p.name.clone())
+        world.province(ProvinceId(n)).map_or_else(|| loc::t("error.that_place", "その地点"), |p| p.name.clone())
     });
     text.replace("保有 ", "現在 ").trim().to_string()
 }
@@ -96,6 +108,26 @@ fn replace_ids(text: &str, prefix: &str, name: impl Fn(u16) -> String) -> String
     }
     out.push_str(rest);
     out
+}
+
+/// `gsg-core::World::decision_check` が返す日本語のみの理由を英語表示向けに `loc` キーへ写像する。
+fn translate_decision_reason(reason: &str) -> Option<String> {
+    if let Some(days) = reason.strip_prefix("あと ").and_then(|s| s.strip_suffix(" 日は実行できません")) {
+        if !days.is_empty() && days.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(loc::tf("error.decision.cooldown", "あと {days} 日は実行できません", &[("days", days)]));
+        }
+    }
+    match reason {
+        "決定がありません" => Some(loc::t("error.decision.not_found", "決定がありません")),
+        "陣営がありません" => Some(loc::t("error.decision.no_realm", "陣営がありません")),
+        "宗主のいる陣営は決定を実行できません" => Some(loc::t("error.decision.subject_forbidden", "宗主のいる陣営は決定を実行できません")),
+        "決着がついています" => Some(loc::t("error.decision.match_ended", "決着がついています")),
+        "脱落しています" => Some(loc::t("error.decision.eliminated", "脱落しています")),
+        "条件を満たしていません (表示されない)" => Some(loc::t("error.decision.hidden", "条件を満たしていません (表示されない)")),
+        "実行済みです (1 回だけ)" => Some(loc::t("error.decision.already_used", "実行済みです (1 回だけ)")),
+        "条件を満たしていません" => Some(loc::t("error.decision.condition_not_met", "条件を満たしていません")),
+        _ => None,
+    }
 }
 
 /// 政策 (決定) を実行できない理由の 1 行。資源不足なら不足した資源を名指しして必要量と現在量を添え、
@@ -146,6 +178,60 @@ mod tests {
         let need: Fixed = "60".parse().unwrap();
         let have: Fixed = "13.2".parse().unwrap();
         assert_eq!(shortage_text("物資", need, have), "物資が足りません (必要 60.0 / 現在 13.2)");
+    }
+
+    #[test]
+    fn english_error_texts_use_the_english_tail_and_the_english_templates() {
+        use crate::ui::loc::{set_active, Lang};
+        set_active(Lang::En, &std::sync::Arc::default());
+        let world = prototype();
+        let need: Fixed = "60".parse().unwrap();
+        let have: Fixed = "13.2".parse().unwrap();
+        assert_eq!(shortage_text("Supplies", need, have), "Not enough Supplies (need 60.0 / have 13.2)");
+        let e = CommandError::InsufficientStockpile { realm: RealmId(1), need, have };
+        let text = command_error_text(&world, &e);
+        assert!(text.starts_with("Not enough ") && text.ends_with("(need 60.0 / have 13.2)"), "{text}");
+        assert!(!text.contains("国 1") && !text.contains("保有"), "{text}");
+        let raw = "国 1 の資源が足りません (必要 40 / 保有 4.4) / insufficient stockpile";
+        let s = scrub_debug(&world, raw);
+        assert!(!s.contains("国 1") && !s.chars().any(|c| ('\u{3040}'..='\u{30ff}').contains(&c)), "{s}");
+        set_active(Lang::Ja, &std::sync::Arc::default());
+    }
+
+    #[test]
+    fn english_decision_reasons_have_no_japanese_leak() {
+        use crate::ui::loc::{set_active, Lang};
+        struct ResetLang;
+        impl Drop for ResetLang {
+            fn drop(&mut self) {
+                set_active(Lang::Ja, &std::sync::Arc::default());
+            }
+        }
+        set_active(Lang::En, &std::sync::Arc::default());
+        let _reset = ResetLang;
+        let world = prototype();
+        let reasons = [
+            "決定がありません",
+            "陣営がありません",
+            "宗主のいる陣営は決定を実行できません",
+            "決着がついています",
+            "脱落しています",
+            "条件を満たしていません (表示されない)",
+            "実行済みです (1 回だけ)",
+            "あと 12 日は実行できません",
+            "条件を満たしていません",
+        ];
+        for raw in reasons {
+            let blocked = decision_block_text(&world, RealmId(1), &[], raw);
+            let err = command_error_text(&world, &CommandError::DecisionUnavailable { decision: "d".into(), reason: raw.into() });
+            for out in [blocked, err] {
+                assert!(
+                    !out.chars().any(|c| ('\u{3040}'..='\u{30ff}').contains(&c) || ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                    "`{raw}` -> `{out}`"
+                );
+            }
+        }
+        assert_eq!(decision_block_text(&world, RealmId(1), &[], "あと 12 日は実行できません"), "Available in 12 days");
     }
 
     #[test]

@@ -2,14 +2,12 @@
 
 mod args;
 mod runner;
-mod validate;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use args::{find_assets_dir, parse_cli, usage_text, CliCommand};
-use runner::{exit_code, execute_observe, execute_replay, execute_run, CliOutput};
-use validate::execute_validate;
+use runner::{exit_code, execute_observe, execute_replay, execute_run, execute_validate, CliOutput};
 
 fn run_with_args(raw_args: &[String]) -> CliOutput {
     let cmd = match parse_cli(raw_args) {

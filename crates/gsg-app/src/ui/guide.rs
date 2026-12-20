@@ -9,7 +9,7 @@
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 
-use super::{theme, widgets};
+use super::{loc, theme, widgets};
 
 /// カードの枚数。
 pub const PAGES: usize = 3;
@@ -23,47 +23,51 @@ pub enum InputKind {
 }
 
 /// 1 枚のカードの文言。`rule` と操作枠は `\n` で改行する。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct GuideCard {
-    pub title: &'static str,
-    pub rule: &'static str,
-    pub op_pointer: &'static str,
-    pub op_touch: &'static str,
-    pub note: &'static str,
+    pub title: String,
+    pub rule: String,
+    pub op_pointer: String,
+    pub op_touch: String,
+    pub note: String,
 }
 
 impl GuideCard {
-    pub fn operation(&self, input: InputKind) -> &'static str {
+    pub fn operation(&self, input: InputKind) -> &str {
         match input {
-            InputKind::Pointer => self.op_pointer,
-            InputKind::Touch => self.op_touch,
+            InputKind::Pointer => &self.op_pointer,
+            InputKind::Touch => &self.op_touch,
         }
     }
 }
 
-pub const CARDS: [GuideCard; PAGES] = [
-    GuideCard {
-        title: "部隊を動かす",
-        rule: "自軍の部隊を選び、隣の県へ進軍します。",
-        op_pointer: "左クリックで選択 → 右クリックで移動\nShift+ドラッグで範囲選択",
-        op_touch: "タップで選択 →「移動先を選ぶ」で進軍\n長押しドラッグで範囲選択",
-        note: "右上の ▶ で時間を進めます。",
-    },
-    GuideCard {
-        title: "首都・大都市と編成",
-        rule: "★首都・大都市は収入増。\n首都を奪われると全軍が弱体化します。",
-        op_pointer: "自国の県をクリック →「部隊編成」\n（物資を消費して新部隊を配置）",
-        op_touch: "自国の県をタップ →「部隊編成」\n（物資を消費して新部隊を配置）",
-        note: "物資・要所の内訳はクリック/タップで確認可。",
-    },
-    GuideCard {
-        title: "講和と領土の確定",
-        rule: "占領地で講和すると、占領中の県が自国領になります（首都は割譲不可）。",
-        op_pointer: "左上の「外交」をクリック → 講和を提案",
-        op_touch: "左上の「外交」をタップ → 講和を提案",
-        note: "受諾見込み〇/×を事前確認可。講和後は停戦。",
-    },
-];
+/// `page` (`0..PAGES`) のカードの文言 (表示言語に従う)。
+pub fn card_text(page: usize) -> GuideCard {
+    let (title, rule, op_pointer, op_touch, note) = match page.min(PAGES - 1) {
+        0 => (
+            loc::t("guide.1.title", "部隊を動かす"),
+            loc::t("guide.1.rule", "自軍の部隊を選び、隣の県へ進軍します。"),
+            loc::t("guide.1.op_pointer", "左クリックで選択 → 右クリックで移動\nShift+ドラッグで範囲選択"),
+            loc::t("guide.1.op_touch", "タップで選択 →「移動先を選ぶ」で進軍\n長押しドラッグで範囲選択"),
+            loc::t("guide.1.note", "右上の ▶ で時間を進めます。"),
+        ),
+        1 => (
+            loc::t("guide.2.title", "首都・大都市と編成"),
+            loc::t("guide.2.rule", "★首都・大都市は収入増。\n首都を奪われると全軍が弱体化します。"),
+            loc::t("guide.2.op_pointer", "自国の県をクリック →「部隊編成」\n（物資を消費して新部隊を配置）"),
+            loc::t("guide.2.op_touch", "自国の県をタップ →「部隊編成」\n（物資を消費して新部隊を配置）"),
+            loc::t("guide.2.note", "物資・要所の内訳はクリック/タップで確認可。"),
+        ),
+        _ => (
+            loc::t("guide.3.title", "講和と領土の確定"),
+            loc::t("guide.3.rule", "占領地で講和すると、占領中の県が自国領になります（首都は割譲不可）。"),
+            loc::t("guide.3.op_pointer", "左上の「外交」をクリック → 講和を提案"),
+            loc::t("guide.3.op_touch", "左上の「外交」をタップ → 講和を提案"),
+            loc::t("guide.3.note", "受諾見込み〇/×を事前確認可。講和後は停戦。"),
+        ),
+    };
+    GuideCard { title, rule, op_pointer, op_touch, note }
+}
 
 /// ガイドの表示状態 (GUI だけの状態。セーブには入れない)。
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -153,7 +157,7 @@ pub fn last_card_rect(ctx: &egui::Context) -> Option<Rect> {
 /// カードを 1 枚描く。押されたボタンを返す。
 pub fn card(ctx: &egui::Context, page: usize, input: InputKind) -> Option<GuideAction> {
     let page = page.min(PAGES - 1);
-    let c = CARDS[page];
+    let c = card_text(page);
     let compact = theme::is_compact(ctx.content_rect().size());
     let width = card_width(compact);
     let mut action = None;
@@ -171,7 +175,7 @@ pub fn card(ctx: &egui::Context, page: usize, input: InputKind) -> Option<GuideA
                 let head = widgets::snap_rect(widgets::full_width_rect(ui, theme::WIN_HEAD_H));
                 let p = ui.painter();
                 p.rect_filled(head, CornerRadius::ZERO, theme::HEADER_BG);
-                widgets::paint_text_left(p, head, head.left() + theme::SPACE_MD, c.title, &theme::large(), theme::HEADER_FG);
+                widgets::paint_text_left(p, head, head.left() + theme::SPACE_MD, &c.title, &theme::large(), theme::HEADER_FG);
                 let close = Rect::from_min_size(
                     Pos2::new(head.right() - theme::CLOSE_BTN, head.top()),
                     Vec2::splat(theme::CLOSE_BTN),
@@ -185,7 +189,7 @@ pub fn card(ctx: &egui::Context, page: usize, input: InputKind) -> Option<GuideA
                     theme::HEADER_MUTED,
                 );
                 let resp = ui.interact(close, ui.scope_id().with("guide_close"), Sense::click());
-                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "閉じる"));
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, loc::t("common.close", "閉じる")));
                 let (bg, fg) = if resp.hovered() { (theme::SURFACE_BG, theme::TEXT_PRIMARY) } else { (theme::HEADER_BG, theme::HEADER_FG) };
                 ui.painter().rect_filled(close, CornerRadius::ZERO, bg);
                 ui.painter().rect_stroke(close, CornerRadius::ZERO, theme::CELL_STROKE, StrokeKind::Inside);
@@ -244,15 +248,15 @@ pub fn card(ctx: &egui::Context, page: usize, input: InputKind) -> Option<GuideA
                 let skip = Rect::from_min_size(Pos2::new(foot.left() + theme::SPACE_SM, top), egui::vec2(SKIP_W, btn_h));
                 let next = Rect::from_min_size(Pos2::new(foot.right() - theme::SPACE_SM - NEXT_W, top), egui::vec2(NEXT_W, btn_h));
                 let back = Rect::from_min_size(Pos2::new(next.left() - theme::SPACE_SM - BACK_W, top), egui::vec2(BACK_W, btn_h));
-                if widgets::button(ui, skip, "guide_skip", "スキップ", widgets::ButtonStyle::NORMAL).clicked() {
+                if widgets::button(ui, skip, "guide_skip", &loc::t("guide.skip", "スキップ"), widgets::ButtonStyle::NORMAL).clicked() {
                     action = Some(GuideAction::Close);
                 }
-                if page > 0 && widgets::button(ui, back, "guide_back", "戻る", widgets::ButtonStyle::NORMAL).clicked() {
+                if page > 0 && widgets::button(ui, back, "guide_back", &loc::t("guide.back", "戻る"), widgets::ButtonStyle::NORMAL).clicked() {
                     action = Some(GuideAction::Back);
                 }
                 let last = page + 1 == PAGES;
-                let label = if last { "始める" } else { "次へ" };
-                if widgets::button(ui, next, "guide_next", label, widgets::ButtonStyle::PRIMARY).clicked() {
+                let label = if last { loc::t("guide.start", "始める") } else { loc::t("guide.next", "次へ") };
+                if widgets::button(ui, next, "guide_next", &label, widgets::ButtonStyle::PRIMARY).clicked() {
                     action = Some(if last { GuideAction::Close } else { GuideAction::Next });
                 }
             });

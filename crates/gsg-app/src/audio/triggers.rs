@@ -59,7 +59,7 @@ impl GsgApp {
     pub(crate) fn play_end_jingle(&mut self) {
         use crate::ui::outcome::{classify, Stance};
         let Some(outcome) = self.world.match_outcome().copied() else { return };
-        match classify(&self.world, Some(&outcome), self.player, self.territory()).stance {
+        match classify(&self.world, Some(&outcome), self.player, &self.territory()).stance {
             Stance::Win => self.audio.play(Sfx::Victory),
             Stance::Loss => self.audio.play(Sfx::Defeat),
             Stance::Spectator => false,

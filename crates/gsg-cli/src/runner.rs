@@ -10,7 +10,7 @@ use gsg_core::{
 };
 use serde::Serialize;
 
-use crate::args::{resolve_cmds, ObserveArgs, ReplayArgs, RunArgs, ScheduledCmd};
+use crate::args::{resolve_cmds, ObserveArgs, ReplayArgs, RunArgs, ScheduledCmd, ValidateArgs};
 
 pub mod exit_code {
     pub const SUCCESS: i32 = 0;
@@ -893,4 +893,75 @@ pub fn execute_observe(args: &ObserveArgs, assets_dir: &Path) -> CliOutput {
         }
         Err(e) => CliOutput::err(exit_code::ARG_OR_LOAD_ERROR, e),
     }
+}
+
+fn format_validate_human(report: &gsg_cli::validate::ValidateReport) -> String {
+    let mut out = String::new();
+    let s = &report.stats;
+    let _ = writeln!(
+        out,
+        "{}: provinces={} (land={}, sea={}, lake={}, impassable={}), states={}, realms={}, land_components={}",
+        if report.ok { "OK" } else { "ERROR" },
+        s.provinces,
+        s.land,
+        s.sea,
+        s.lake,
+        s.impassable,
+        s.states,
+        s.realms,
+        s.land_components
+    );
+    for error in &report.errors {
+        let _ = writeln!(out, "  ERROR: {error}");
+    }
+    let _ = writeln!(out, "warnings: {}", report.warnings.len());
+    for warning in &report.warnings {
+        match warning.province {
+            Some(id) => {
+                let _ = writeln!(
+                    out,
+                    "  [{}] province {}: {}",
+                    warning.kind, id, warning.message
+                );
+            }
+            None => {
+                let _ = writeln!(out, "  [{}] {}", warning.kind, warning.message);
+            }
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// `validate`: マップ自動バリデータ。検証そのものはライブラリの [`gsg_cli::validate`]。
+pub fn execute_validate(args: &ValidateArgs, assets_dir: &Path) -> CliOutput {
+    let (_, report) = match gsg_cli::validate::validate_world(assets_dir) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            let message = format!("アセット読み込み失敗: {error}");
+            if !args.json {
+                return CliOutput::err(exit_code::ARG_OR_LOAD_ERROR, message);
+            }
+            let report = gsg_cli::validate::ValidateReport {
+                ok: false,
+                errors: vec![message],
+                warnings: Vec::new(),
+                stats: gsg_cli::validate::ValidateStats::default(),
+            };
+            return CliOutput {
+                exit_code: exit_code::ARG_OR_LOAD_ERROR,
+                stdout: Some(
+                    serde_json::to_string_pretty(&report)
+                        .expect("ValidateReport は常に JSON 化できる"),
+                ),
+                stderr: None,
+            };
+        }
+    };
+
+    let stdout = if args.json {
+        serde_json::to_string_pretty(&report).expect("ValidateReport は常に JSON 化できる")
+    } else {
+        format_validate_human(&report)
+    };
+    CliOutput::ok(stdout)
 }

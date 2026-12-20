@@ -123,10 +123,10 @@ fn target_label(world: &World, t: ModifierTarget) -> String {
 }
 
 /// 日あたりの数値の注記。`/日` を数値の末尾に付けると行ごとに桁がずれるので、見出し側に 1 度だけ出す。
-fn unit_label(kind: ModifierKind) -> &'static str {
+fn unit_label(kind: ModifierKind) -> String {
     match kind {
-        ModifierKind::ResourceIncome | ModifierKind::ReinforceRate => "（日次）",
-        _ => "",
+        ModifierKind::ResourceIncome | ModifierKind::ReinforceRate => loc::t("breakdown.unit.daily", "（日次）"),
+        _ => String::new(),
     }
 }
 
@@ -196,11 +196,11 @@ fn effect_value(add: Fixed, mult: Fixed) -> String {
 fn source_text(world: &World, source: &ModifierSource, mode: UiMode) -> String {
     match source {
         ModifierSource::ProvinceTag { province, tag } => {
-            format!("{}（{}）", province_display(world, *province, mode), tag_label(tag))
+            loc::tf("breakdown.source.place_tag", "{place}（{tag}）", &[("place", &province_display(world, *province, mode)), ("tag", &tag_label(tag))])
         }
         // M5a Step 4: 臨時首都の修正値。
         ModifierSource::TemporaryCapital { province } => {
-            format!("{}（{}）", province_display(world, *province, mode), super::landmarks::temporary_capital_label())
+            loc::tf("breakdown.source.place_tag", "{place}（{tag}）", &[("place", &province_display(world, *province, mode)), ("tag", &super::landmarks::temporary_capital_label())])
         }
         ModifierSource::Active { .. } => loc::t("modifier.source.active", "出来事・決定の効果"),
     }
@@ -211,8 +211,8 @@ fn contribution_row(world: &World, state: BreakdownState, c: &ModifierContributi
     let sub = match &c.source {
         ModifierSource::Active { origin } => {
             let left = match c.remaining_days {
-                Some(d) => format!("残り {d} 日"),
-                None => "期限なし".to_string(),
+                Some(d) => loc::tf("breakdown.days_left", "残り {d} 日", &[("d", &d.to_string())]),
+                None => loc::t("breakdown.no_expiry", "期限なし"),
             };
             Some(if mode.is_developer() { format!("{left} ・ {origin}") } else { left })
         }
@@ -291,13 +291,13 @@ pub fn build_view(world: &World, state: BreakdownState, mode: UiMode) -> CardVie
     let raw = compose_modifier(b.base, b.total_add, b.total_mult, None, None);
     if !b.contributions.is_empty() {
         if b.total_mult <= -Fixed::ONE {
-            notes.push("倍率の合計が -100% 以下のため 0 になります".to_string());
+            notes.push(loc::t("breakdown.note.zero", "倍率の合計が -100% 以下のため 0 になります"));
         }
         if let Some(lo) = b.min.filter(|&lo| raw < lo && b.value == lo) {
-            notes.push(format!("下限 {} で止まっています", num(lo)));
+            notes.push(loc::tf("breakdown.note.min", "下限 {n} で止まっています", &[("n", &num(lo))]));
         }
         if let Some(hi) = b.max.filter(|&hi| raw > hi && b.value == hi) {
-            notes.push(format!("上限 {} で止まっています", num(hi)));
+            notes.push(loc::tf("breakdown.note.max", "上限 {n} で止まっています", &[("n", &num(hi))]));
         }
     }
 
@@ -330,25 +330,25 @@ pub fn build_view(world: &World, state: BreakdownState, mode: UiMode) -> CardVie
     let mut body: Vec<Line> =
         b.contributions.iter().map(|c| Line::Row(contribution_row(world, state, c, mode))).collect();
     if body.is_empty() {
-        body.push(Line::text("いま効いている修正値はありません"));
+        body.push(Line::text(loc::t("breakdown.none", "いま効いている修正値はありません")));
     }
     if kind == ModifierKind::ResourceIncome {
         // 収入のセルのツールチップにあった説明を、カードの中に移した (ホバーでしか見えない情報を作らない)。
         body.insert(0, Line::text(loc::t("breakdown.income.rule", "支配中の陸地から毎日収入を得ます")));
     }
-    let mut foot = vec![Line::value(format!("合計{unit}"), num(b.value), Tone::Neutral, true)];
+    let mut foot = vec![Line::value(loc::tf("breakdown.total", "合計{unit}", &[("unit", &unit)]), num(b.value), Tone::Neutral, true)];
     foot.extend(notes.into_iter().map(Line::text));
 
     CardView {
         icon: kind_picto(kind),
         title: if kind == ModifierKind::ResourceIncome {
-            format!("{}（陣営全体）", target_label(world, state.target.target()))
+            loc::tf("breakdown.title.income", "{label}（陣営全体）", &[("label", &target_label(world, state.target.target()))])
         } else {
             target_label(world, state.target.target())
         },
         subtitle: Some(realm_display(world, state.target.realm, mode)),
         switchers,
-        head: vec![Line::value(format!("基礎値{unit}"), num(b.base), Tone::Neutral, false)],
+        head: vec![Line::value(loc::tf("breakdown.base", "基礎値{unit}", &[("unit", &unit)]), num(b.base), Tone::Neutral, false)],
         body,
         foot,
     }
@@ -376,20 +376,20 @@ fn source_rule(world: &World, source: &ModifierSource, mode: UiMode) -> String {
 pub fn source_view(world: &World, state: BreakdownState, modifier: &str, source: &ModifierSource, mode: UiMode) -> CardView {
     let b = breakdown_of(world, state.target);
     let found = b.contributions.iter().find(|c| c.modifier == modifier && &c.source == source);
-    let mut body = vec![Line::value("出どころ", source_text(world, source, mode), Tone::Neutral, false)];
+    let mut body = vec![Line::value(loc::t("breakdown.source", "出どころ"), source_text(world, source, mode), Tone::Neutral, false)];
     if let ModifierSource::Active { origin } = source {
         let left = match found.and_then(|c| c.remaining_days) {
-            Some(d) => format!("残り {d} 日"),
-            None => "期限なし".to_string(),
+            Some(d) => loc::tf("breakdown.days_left", "残り {d} 日", &[("d", &d.to_string())]),
+            None => loc::t("breakdown.no_expiry", "期限なし"),
         };
-        body.push(Line::value("期限", left, Tone::Neutral, false));
+        body.push(Line::value(loc::t("breakdown.expiry", "期限"), left, Tone::Neutral, false));
         if mode.is_developer() {
-            body.push(Line::value("付与元", origin.clone(), Tone::Neutral, false));
+            body.push(Line::value(loc::t("breakdown.origin", "付与元"), origin.clone(), Tone::Neutral, false));
         }
     }
     if found.is_none() {
         body.push(Line::Text {
-            text: "いまは効いていません（期限が切れたか、条件を満たさなくなりました）".to_string(),
+            text: loc::t("breakdown.inactive", "いまは効いていません（期限が切れたか、条件を満たさなくなりました）"),
             tone: Tone::Bad,
             emphasis: false,
         });

@@ -77,28 +77,32 @@ pub struct LoadFailure {
     pub detail: String,
 }
 
-fn save_error_player_text(e: &SaveError) -> &'static str {
+fn save_error_player_text(e: &SaveError) -> String {
     match e {
         SaveError::UnsupportedVersion { .. } | SaveError::StateHashVersionMismatch { .. } => {
-            "このセーブは別のバージョンで作られたため読み込めません"
+            crate::ui::loc::t("save.err.version", "このセーブは別のバージョンで作られたため読み込めません")
         }
-        SaveError::DataHashMismatch { .. } => "このセーブは別のシナリオデータで作られたため読み込めません",
-        SaveError::Invalid { .. } | SaveError::StateHashMismatch { .. } => "セーブデータが壊れているため読み込めません",
+        SaveError::DataHashMismatch { .. } => {
+            crate::ui::loc::t("save.err.data", "このセーブは別のシナリオデータで作られたため読み込めません")
+        }
+        SaveError::Invalid { .. } | SaveError::StateHashMismatch { .. } => {
+            crate::ui::loc::t("save.err.corrupt", "セーブデータが壊れているため読み込めません")
+        }
     }
 }
 
 /// `path` のセーブを読んで `world` に反映する。失敗したら理由を返し、`world` は変わらない。
 pub fn load_save(world: &mut World, path: &Path) -> Result<(), LoadFailure> {
     let raw = gsg_core::vfs::read_to_string(path).map_err(|e| LoadFailure {
-        player: "セーブファイルを読み込めません".to_string(),
+        player: crate::ui::loc::t("save.err.read", "セーブファイルを読み込めません"),
         detail: format!("`{}` を読み込めません: {e}", path.display()),
     })?;
     let save = WorldSave::from_json(&raw).map_err(|e| LoadFailure {
-        player: "セーブデータが壊れているため読み込めません".to_string(),
+        player: crate::ui::loc::t("save.err.corrupt", "セーブデータが壊れているため読み込めません"),
         detail: format!("`{}` の JSON 解析に失敗: {e}", path.display()),
     })?;
     world.apply_save(&save).map_err(|e| LoadFailure {
-        player: save_error_player_text(&e).to_string(),
+        player: save_error_player_text(&e),
         detail: format!("`{}` を復元できません: {e}", path.display()),
     })
 }

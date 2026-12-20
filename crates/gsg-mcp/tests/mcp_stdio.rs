@@ -1,10 +1,66 @@
 //! M4c-2: `gsg-mcp` を子プロセスとして起動し、標準入出力の JSON-RPC で道具を呼ぶ。
 
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use serde_json::{json, Value};
+
+fn ensure_cli_bin() -> &'static Path {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let mcp = PathBuf::from(env!("CARGO_BIN_EXE_gsg-mcp"));
+        let path = mcp.with_file_name(format!("gsg-cli{}", std::env::consts::EXE_SUFFIX));
+        if !path.exists() {
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let mut cmd = Command::new(cargo);
+            cmd.args(["build", "-p", "gsg-cli", "--bin", "gsg-cli"]);
+            if !cfg!(debug_assertions) {
+                cmd.arg("--release");
+            }
+            let status = cmd.status().expect("gsg-cli をビルドできる");
+            assert!(status.success(), "gsg-cli のビルドに失敗しました");
+        }
+        assert!(path.exists(), "gsg-cli バイナリが見つかりません: {}", path.display());
+        path
+    })
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), n));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if src_path.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path);
+        } else {
+            fs::copy(&src_path, &dst_path).unwrap();
+        }
+    }
+}
 
 fn assets(name: &str) -> String {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -65,25 +121,40 @@ fn handshake_list_and_tools() {
 
     let v = &replies[2]["result"]["structuredContent"];
     assert_eq!(v["ok"], true);
+    assert_eq!(v["errors"], json!([]));
+    assert!(v["warnings"].is_array());
+    assert_eq!(v["stats"]["provinces"], 53);
+    assert_eq!(v["provinces"], v["stats"]["provinces"]);
     assert_eq!(v["decisions"], 3);
     assert_eq!(v["events"], 2);
 
-    // simulate は決定論的で、CLI の run と同じ state_hash になる。
+    // simulate は決定論的で、CLI の run と同じ state_hash / data_hash になる。
     let a = &replies[3]["result"]["structuredContent"];
     let b = &replies[4]["result"]["structuredContent"];
     assert_eq!(a["state_hash"], b["state_hash"]);
+    assert_eq!(a["data_hash"], v["data_hash"]);
     assert_eq!(a["end_tick"].as_u64().unwrap() - a["start_tick"].as_u64().unwrap(), 2400);
     assert!(a["evals"][0]["value"].is_string());
     assert!(a["rejected"].as_array().unwrap().is_empty());
-    let cli = Command::new(env!("CARGO_BIN_EXE_gsg-mcp").replace("gsg-mcp", "gsg-cli"))
+    let cli_path = ensure_cli_bin();
+    let out = Command::new(cli_path)
         .args(["run", "--assets", &proto, "--seed", "3", "--ai-all", "--ticks", "2400", "--json"])
-        .output();
-    if let Ok(out) = cli {
-        if out.status.success() {
-            let rv: Value = serde_json::from_slice(&out.stdout).unwrap();
-            assert_eq!(rv["end"]["state_hash"], a["state_hash"], "CLI の run と一致する");
-        }
-    }
+        .output()
+        .expect("gsg-cli を起動できる");
+    assert!(out.status.success(), "gsg-cli 失敗: {}", String::from_utf8_lossy(&out.stderr));
+    let rv: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rv["end"]["state_hash"], a["state_hash"], "CLI の run と一致する");
+    assert_eq!(rv["data_hash"], a["data_hash"], "CLI の run の data_hash と一致する");
+    assert_eq!(rv["data_hash"], v["data_hash"], "validate_assets の data_hash と一致する");
+
+    let val_out = Command::new(cli_path)
+        .args(["validate", "--assets", &proto, "--json"])
+        .output()
+        .expect("gsg-cli を起動できる");
+    assert!(val_out.status.success(), "gsg-cli 失敗: {}", String::from_utf8_lossy(&val_out.stderr));
+    let vv: Value = serde_json::from_slice(&val_out.stdout).unwrap();
+    assert_eq!(v["provinces"], vv["stats"]["provinces"]);
+    assert_eq!(v["stats"], vv["stats"]);
 
     let o = &replies[5]["result"]["structuredContent"];
     assert_eq!(o["summary"]["games"], 4);
@@ -125,4 +196,53 @@ fn simulate_returns_diagnostics_only_when_asked() {
     assert_eq!(with["diagnostics_truncated"], 0);
     assert!(without.get("diagnostics_jsonl").is_none());
     assert!(without.get("diagnostic_counts").is_none());
+}
+
+#[test]
+fn validate_assets_reports_warnings() {
+    let temp = TempDir::new("gsg_mcp_validate_warn");
+    copy_dir_recursive(Path::new(&assets("prototype")), &temp.0);
+    let realms_path = temp.0.join("data/realms.json");
+    let mut realms: Vec<Value> = serde_json::from_slice(&fs::read(&realms_path).unwrap()).unwrap();
+    realms.push(json!({
+        "tag": "ZZZ",
+        "name": "Unused Realm",
+        "color": [10, 20, 30],
+        "stockpile": 0
+    }));
+    fs::write(&realms_path, serde_json::to_string_pretty(&realms).unwrap()).unwrap();
+
+    let replies = session(&[call(1, "validate_assets", json!({ "assets": temp.0 }))]);
+    let v = &replies[0]["result"]["structuredContent"];
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["errors"], json!([]));
+    let warnings = v["warnings"].as_array().expect("warnings は配列");
+    assert!(!warnings.is_empty(), "警告が返るはず: {v}");
+    assert!(
+        warnings.iter().any(|w| w["kind"] == "realm_without_states"),
+        "realm_without_states 警告があるはず: {warnings:?}"
+    );
+    assert_eq!(v["provinces"], v["stats"]["provinces"]);
+}
+
+#[test]
+fn simulate_match_outcome_includes_tick_and_day() {
+    let proto = assets("prototype");
+    let ticks = 11100;
+    let replies = session(&[call(1, "simulate", json!({ "assets": proto, "seed": 0, "ticks": ticks }))]);
+    let s = &replies[0]["result"]["structuredContent"];
+    let end_tick = s["end_tick"].as_u64().unwrap();
+    let outcome = &s["match_outcome"];
+    let outcome_tick = outcome["tick"].as_u64().expect("match_outcome.tick は整数");
+    assert!(outcome_tick <= end_tick, "outcome tick {outcome_tick} <= end tick {end_tick}");
+    assert!(outcome["day"].is_u64(), "match_outcome.day は整数: {outcome}");
+
+    let out = Command::new(ensure_cli_bin())
+        .args(["run", "--assets", &proto, "--seed", "0", "--ai-all", "--ticks", &ticks.to_string(), "--json"])
+        .output()
+        .expect("gsg-cli を起動できる");
+    assert!(out.status.success(), "gsg-cli 失敗: {}", String::from_utf8_lossy(&out.stderr));
+    let rv: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rv["end"]["match_outcome"]["tick"], outcome["tick"]);
+    assert_eq!(rv["data_hash"], s["data_hash"]);
 }

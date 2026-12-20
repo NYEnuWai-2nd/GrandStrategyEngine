@@ -260,6 +260,15 @@ fn find_assets_dir(cli: Option<&Path>, cwd: &Path, exe: Option<&Path>) -> Result
         })
 }
 
+/// 通知文の言語切り替え。プレイヤーモードは表示言語の文言の表を引き、開発者モードは日本語の既定文のまま
+/// (コンソールは日本語固定)。
+fn ln(mode: UiMode, key: &str, ja: &str, args: &[(&str, &str)]) -> String {
+    match mode {
+        UiMode::Developer => gsg_core::loc::format_loc(ja, args),
+        UiMode::Player => ui::loc::tf(key, ja, args),
+    }
+}
+
 /// ワールドイベントの通知文 (コンソール・HUD 共通)。
 ///
 /// 文末は「〜しました」「〜されました」に揃える。開発者モードは内部 ID (`ユニット #1` / `大阪 (27)` /
@@ -270,39 +279,39 @@ fn event_note(world: &World, e: &gsg_core::WorldEvent, mode: UiMode) -> Option<S
     let realm = |r: gsg_core::RealmId| ui::realm_display(world, r, mode);
     let unit = |id: UnitId| match mode {
         UiMode::Developer => format!("ユニット #{id}"),
-        UiMode::Player => "ユニット".to_string(),
+        UiMode::Player => ui::loc::t("unit.generic", "ユニット"),
     };
     let battle = |id| ui::battles::battle_title(id, mode);
     Some(match *e {
         WorldEvent::UnitMoveBlocked { unit: u, at, next, reason } => {
             let why = match reason {
-                MoveBlockReason::CannotEnter => "進入できません",
-                MoveBlockReason::HostileUnit => "敵ユニットがいます",
+                MoveBlockReason::CannotEnter => ln(mode, "note.move.cannot_enter", "進入できません", &[]),
+                MoveBlockReason::HostileUnit => ln(mode, "note.move.hostile", "敵ユニットがいます", &[]),
             };
-            format!("{}の移動が{}で止まりました ({}に{why})", unit(u), place(at), place(next))
+            ln(mode, "note.move_blocked", "{unit}の移動が{at}で止まりました ({next}に{why})", &[("unit", &unit(u)), ("at", &place(at)), ("next", &place(next)), ("why", &why)])
         }
         WorldEvent::BattleStarted { battle: b, province } => {
-            format!("{}で{}が開始されました", place(province), battle(b))
+            ln(mode, "note.battle_started", "{place}で{battle}が開始されました", &[("place", &place(province)), ("battle", &battle(b))])
         }
         WorldEvent::BattleEnded { battle: b, province, winner } => {
             let result = match winner {
-                Some(BattleSide::Attacker) => "決着しました (攻撃側の勝利)",
-                Some(BattleSide::Defender) => "決着しました (防御側の勝利)",
-                None => "中断されました (講和など)",
+                Some(BattleSide::Attacker) => ln(mode, "note.battle.attacker_won", "決着しました (攻撃側の勝利)", &[]),
+                Some(BattleSide::Defender) => ln(mode, "note.battle.defender_won", "決着しました (防御側の勝利)", &[]),
+                None => ln(mode, "note.battle.interrupted", "中断されました (講和など)", &[]),
             };
-            format!("{}の{}が{result}", place(province), battle(b))
+            ln(mode, "note.battle_ended", "{place}の{battle}が{result}", &[("place", &place(province)), ("battle", &battle(b)), ("result", &result)])
         }
         WorldEvent::UnitDestroyed { unit: u, battle: b } => {
-            format!("{}が{}で壊滅しました", unit(u), battle(b))
+            ln(mode, "note.unit_destroyed", "{unit}が{battle}で壊滅しました", &[("unit", &unit(u)), ("battle", &battle(b))])
         }
         WorldEvent::UnitExpelled { unit: u, from, to } => {
-            format!("{}は{}に入れなくなったため{}へ移されました", unit(u), place(from), place(to))
+            ln(mode, "note.unit_expelled", "{unit}は{from}に入れなくなったため{to}へ移されました", &[("unit", &unit(u)), ("from", &place(from)), ("to", &place(to))])
         }
         WorldEvent::UnitRetreated { unit: u, from, to } if from == to => {
-            format!("{}が{}から退却しました (その場に留まります)", unit(u), place(from))
+            ln(mode, "note.unit_retreat_stay", "{unit}が{from}から退却しました (その場に留まります)", &[("unit", &unit(u)), ("from", &place(from))])
         }
         WorldEvent::UnitRetreated { unit: u, from, to } => {
-            format!("{}が{}から{}へ退却しました", unit(u), place(from), place(to))
+            ln(mode, "note.unit_retreated", "{unit}が{from}から{to}へ退却しました", &[("unit", &unit(u)), ("from", &place(from)), ("to", &place(to))])
         }
         WorldEvent::UnitRecruited { unit: u, owner, province, cost } => {
             let resource = &world.scenario().labels.resource;
@@ -312,48 +321,48 @@ fn event_note(world: &World, e: &gsg_core::WorldEvent, mode: UiMode) -> Option<S
                     realm(owner),
                     place(province)
                 ),
-                UiMode::Player => format!(
-                    "{}が{}で部隊を編成しました ({resource} {cost} を消費)",
-                    realm(owner),
-                    place(province)
-                ),
+                UiMode::Player => ln(mode, "note.recruited", "{realm}が{place}で部隊を編成しました ({resource} {cost} を消費)", &[("realm", &realm(owner)), ("place", &place(province)), ("resource", resource), ("cost", &cost.to_string())]),
             }
         }
         WorldEvent::MatchEnded { winner, reason } => ui::outcome::match_end_note(world, winner, reason, realm),
         WorldEvent::WarDeclared { a, b } => {
-            format!("{}と{}が戦争状態に入りました", realm(a), realm(b))
+            ln(mode, "note.war_declared", "{a}と{b}が戦争状態に入りました", &[("a", &realm(a)), ("b", &realm(b))])
         }
         // AI の陣営は陸地をすべて失った日に降伏して滅ぶ (部隊が残っていても。コアの economy.rs の 3.)。
         WorldEvent::RealmEliminated { realm: r } if world.is_ai(r) => {
-            format!("{}は陸地をすべて失い、降伏しました", realm(r))
+            ln(mode, "note.ai_surrendered", "{realm}は陸地をすべて失い、降伏しました", &[("realm", &realm(r))])
         }
         WorldEvent::RealmEliminated { realm: r } => {
-            format!("{}はすべての領土と部隊を失い、脱落しました", realm(r))
+            ln(mode, "note.eliminated", "{realm}はすべての領土と部隊を失い、脱落しました", &[("realm", &realm(r))])
         }
         WorldEvent::EventFired { realm: r, event: ref id, .. } => {
             let title = world.scripted().event_index(id).map_or(id.as_str(), |i| world.scripted().events[i].title.as_str());
-            format!("{}に出来事「{title}」が起きました", realm(r))
+            ln(mode, "note.event_fired", "{realm}に出来事「{title}」が起きました", &[("realm", &realm(r)), ("title", title)])
         }
         WorldEvent::EventOptionChosen { realm: r, event: ref id, option, timeout, .. } => {
             let data = world.scripted();
             let ev = data.event_index(id).map(|i| &data.events[i]);
             let title = ev.map_or(id.as_str(), |e| e.title.as_str());
             let choice = ev.and_then(|e| e.options.get(usize::from(option))).map_or("?", |o| o.name.as_str());
-            let how = if timeout { "期限切れで" } else { "" };
-            format!("{}は出来事「{title}」で{how}「{choice}」を選びました", realm(r))
+            let how = if timeout { ln(mode, "note.event_timeout", "期限切れで", &[]) } else { String::new() };
+            ln(mode, "note.event_chosen", "{realm}は出来事「{title}」で{how}「{choice}」を選びました", &[("realm", &realm(r)), ("title", title), ("how", &how), ("choice", choice)])
         }
         WorldEvent::DecisionTaken { realm: r, decision: ref id } => {
             let data = world.scripted();
             let name = data.decision_index(id).map_or(id.as_str(), |i| data.decisions[i].name.as_str());
-            format!("{}は政策「{name}」を実行しました", realm(r))
+            ln(mode, "note.decision_taken", "{realm}は政策「{name}」を実行しました", &[("realm", &realm(r)), ("name", name)])
         }
         WorldEvent::ScriptEffectFailed { realm: r, ref source, ref reason } => match mode {
             UiMode::Developer => format!("{}の効果 ({source}) を飛ばしました: {reason}", realm(r)),
             UiMode::Player => return None,
         },
         WorldEvent::RealmAiChanged { realm: r, enabled } => {
-            let state = if enabled { "AI が担当するようになりました" } else { "AI の担当から外れました" };
-            format!("{}は{state}", realm(r))
+            let state = if enabled {
+                ln(mode, "note.ai_on", "AI が担当するようになりました", &[])
+            } else {
+                ln(mode, "note.ai_off", "AI の担当から外れました", &[])
+            };
+            ln(mode, "note.ai_changed", "{realm}は{state}", &[("realm", &realm(r)), ("state", &state)])
         }
         // M5a: 修正値の付与・解除 (首都陥落とその奪還など)。
         WorldEvent::ModifierAdded { realm: r, ref modifier, until_day } => {
@@ -403,11 +412,12 @@ fn modifier_note(world: &World, kind: &str, realm: &str, id: &str, days: Option<
     let text = if !custom.is_empty() {
         custom
     } else {
+        let a = &args[..];
         match kind {
-            "added" => format!("{realm}に「{name}」が発生しました（{d}日間）"),
-            "added_forever" => format!("{realm}に「{name}」が発生しました"),
-            "expired" => format!("{realm}の「{name}」が期限切れで終わりました"),
-            _ => format!("{realm}の「{name}」が解除されました"),
+            "added" => ln(mode, "note.modifier.added", "{realm}に「{name}」が発生しました（{d}日間）", &[("realm", realm), ("name", name.as_str()), ("d", d.as_str())]),
+            "added_forever" => ln(mode, "note.modifier.added_forever", "{realm}に「{name}」が発生しました", a),
+            "expired" => ln(mode, "note.modifier.expired", "{realm}の「{name}」が期限切れで終わりました", a),
+            _ => ln(mode, "note.modifier.removed", "{realm}の「{name}」が解除されました", a),
         }
     };
     match mode {
@@ -426,29 +436,29 @@ fn player_move_error_text(
     use gsg_core::CommandError;
     let place = ui::province_display(world, to, UiMode::Player);
     match e {
-        CommandError::ReservedProvince => "海域へは移動できません".to_string(),
-        CommandError::UnknownProvince(_) => "そこへは移動できません".to_string(),
+        CommandError::ReservedProvince => ui::loc::t("move.err.sea", "海域へは移動できません"),
+        CommandError::UnknownProvince(_) => ui::loc::t("move.err.unreachable", "そこへは移動できません"),
         CommandError::NoPath { .. } => {
             let Some(p) = world.province(to) else {
-                return "そこへは移動できません".to_string();
+                return ui::loc::t("move.err.unreachable", "そこへは移動できません");
             };
             if p.kind.is_water() {
-                format!("{place}は海域のため移動できません")
+                ui::loc::tf("move.err.water", "{place}は海域のため移動できません", &[("place", &place)])
             } else if p.kind == ProvinceKind::Impassable {
-                format!("{place}は通行不可のため移動できません")
+                ui::loc::tf("move.err.impassable", "{place}は通行不可のため移動できません", &[("place", &place)])
             } else if let Some(owner) = unit_owner.filter(|&r| !world.can_enter(r, to)) {
                 let holder = p.controller.unwrap_or_else(|| world.province_owner(to));
                 if holder.0 != 0 && !world.same_top_realm(owner, holder) && !world.at_war(owner, holder) {
                     let top_name = ui::realm_display(world, world.top_realm(holder), UiMode::Player);
-                    format!("{top_name}とは交戦していないため{place}へ進入できません")
+                    ui::loc::tf("move.err.not_at_war", "{top_name}とは交戦していないため{place}へ進入できません", &[("top_name", &top_name), ("place", &place)])
                 } else {
-                    format!("{place}へは進入できません")
+                    ui::loc::tf("move.err.no_entry", "{place}へは進入できません", &[("place", &place)])
                 }
             } else {
-                format!("{place}へは移動できません（通行できる経路がありません）")
+                ui::loc::tf("move.err.no_route", "{place}へは移動できません（通行できる経路がありません）", &[("place", &place)])
             }
         }
-        _ => "移動を指示できませんでした".to_string(),
+        _ => ui::loc::t("move.err.generic", "移動を指示できませんでした"),
     }
 }
 
@@ -760,7 +770,7 @@ impl GsgApp {
                 Some(realm) => app.begin_match(Some(realm)),
                 None => {
                     app.console.push(LogKind::Error, format!("`--player` の国タグ `{tag}` は存在しません"));
-                    app.notify(format!("指定した陣営 ({tag}) が見つかりません。陣営を選んでください"), true);
+                    app.notify(ui::loc::tf("start.tag_missing", "指定した陣営 ({tag}) が見つかりません。陣営を選んでください", &[("tag", &tag)]), true);
                 }
             }
         }
@@ -929,7 +939,7 @@ impl GsgApp {
             AppCommand::SaveReplay => self.save_replay(),
             AppCommand::ToggleDevMode => {
                 self.ui_mode = self.ui_mode.toggled();
-                let text = format!("{}に切り替えました", self.ui_mode.label());
+                let text = ui::loc::tf("mode.switched", "{mode}に切り替えました", &[("mode", &self.ui_mode.label())]);
                 self.notify(text.clone(), false);
                 Ok(text)
             }
@@ -1072,7 +1082,7 @@ impl GsgApp {
         self.move_pick = false;
         let commandable: Vec<UnitId> = ids.iter().copied().filter(|&u| self.can_command_unit(u)).collect();
         if commandable.is_empty() {
-            self.notify("他国のユニットには命令できません", true);
+            self.notify(ui::loc::t("order.foreign", "他国のユニットには命令できません"), true);
             return;
         }
         let developer = self.ui_mode.is_developer();
@@ -1090,10 +1100,7 @@ impl GsgApp {
                         .unwrap_or_default();
                     let player_eta = eta_ticks
                         .map(|n| {
-                            format!(
-                                " — 到着見込み あと {}",
-                                ui::format_duration(n, self.world.clock().tick_unit)
-                            )
+                            ui::loc::tf("order.eta", " — 到着見込み あと {eta}", &[("eta", &ui::format_duration(n, self.world.clock().tick_unit))])
                         })
                         .unwrap_or_default();
                     let log_text = format!("{}{dev_eta}", result.message);
@@ -1103,14 +1110,11 @@ impl GsgApp {
                         last_ok_text = Some(if developer {
                             log_text
                         } else {
-                            format!(
-                                "{}へ移動を開始しました{player_eta}",
-                                ui::province_display(&self.world, to, self.ui_mode)
-                            )
+                            ui::loc::tf("order.moving", "{place}へ移動を開始しました{eta}", &[("place", &ui::province_display(&self.world, to, self.ui_mode)), ("eta", &player_eta)])
                         });
                     } else {
                         not_started += 1;
-                        last_ok_text = Some(if developer { log_text } else { "移動を中止しました".to_string() });
+                        last_ok_text = Some(if developer { log_text } else { ui::loc::t("order.stopped", "移動を中止しました") });
                     }
                 }
                 Err(e) => {
@@ -1141,15 +1145,15 @@ impl GsgApp {
         }
         let place = ui::province_display(&self.world, to, self.ui_mode);
         if started > 0 {
-            let mut text = format!("{started} 部隊が{place}へ移動を開始");
+            let mut text = ui::loc::tf("order.multi_started", "{n} 部隊が{place}へ移動を開始", &[("n", &started.to_string()), ("place", &place)]);
             if not_started > 0 {
-                text.push_str(&format!("（{not_started} 部隊は移動不可）"));
+                text.push_str(&ui::loc::tf("order.multi_blocked", "（{n} 部隊は移動不可）", &[("n", &not_started.to_string())]));
             }
             self.notify(text, false);
         } else {
             let error = first_error.is_some();
-            let reason = first_error.unwrap_or_else(|| "移動を中止しました".to_string());
-            self.notify(format!("{reason}（{not_started} 部隊）"), error);
+            let reason = first_error.unwrap_or_else(|| ui::loc::t("order.stopped", "移動を中止しました"));
+            self.notify(ui::loc::tf("order.multi_failed", "{reason}（{n} 部隊）", &[("reason", &reason), ("n", &not_started.to_string())]), error);
         }
     }
 
@@ -1458,7 +1462,7 @@ impl GsgApp {
                 ui.painter().text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
-                    "マップが読み込まれていません。assets ディレクトリを確認してください",
+                    ui::loc::t("map.not_loaded", "マップが読み込まれていません。assets ディレクトリを確認してください"),
                     egui::FontId::proportional(theme::TEXT_HEADING),
                     theme::TEXT_SECONDARY,
                 );
@@ -1637,15 +1641,15 @@ impl GsgApp {
         };
         let result = (|| -> Result<PathBuf, String> {
             let png = share::crop_and_encode_png(&img, rect, ppp)?;
-            std::fs::create_dir_all(&self.saves_dir).map_err(|e| format!("フォルダを作成できません: {e}"))?;
+            std::fs::create_dir_all(&self.saves_dir).map_err(|e| ui::loc::tf("share.err.mkdir", "フォルダを作成できません: {e}", &[("e", &e.to_string())]))?;
             let path = self.saves_dir.join(format!("result_{}.png", self.world.clock().tick));
-            std::fs::write(&path, png).map_err(|e| format!("画像を書き込めません: {e}"))?;
+            std::fs::write(&path, png).map_err(|e| ui::loc::tf("share.err.write", "画像を書き込めません: {e}", &[("e", &e.to_string())]))?;
             Ok(path)
         })();
         if let Some(card) = &mut self.share_card {
             card.pending_shot = None;
             card.status = Some(match result {
-                Ok(path) => (format!("結果画像を保存しました: {}", path.display()), false),
+                Ok(path) => (ui::loc::tf("share.status.saved", "結果画像を保存しました: {path}", &[("path", &path.display().to_string())]), false),
                 Err(e) => (e, true),
             });
         }

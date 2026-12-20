@@ -26,7 +26,7 @@ use super::theme::{
 };
 use super::widgets::{self, Glyph, HoiTooltip, TouchKind};
 use super::{
-    battles, format_fixed1, is_occupied, province_display, province_kind_label, realm_color, realm_display, short_hash,
+    battles, format_fixed1, loc, is_occupied, province_display, province_kind_label, realm_color, realm_display, short_hash,
     suzerain_of, units, UiMode,
 };
 use crate::camera::Camera2D;
@@ -123,7 +123,7 @@ pub struct DevBar {
 /// HUD 全体の上部・コーナー表示状態 (`TopBarState` 名をテスト互換のため維持)。
 pub struct TopBarState {
     pub player: Option<PlayerBar>,
-    pub no_player_label: &'static str,
+    pub no_player_label: String,
     pub datetime_text: String,
     pub paused: bool,
     pub speed: u8,
@@ -416,11 +416,16 @@ fn push_inspect(actions: &mut Vec<HudAction>, t: &widgets::Touch, page: InspectP
     }
 }
 
+/// 名前を並べるときの区切り (`・` / `, `)。
+fn list_sep() -> String {
+    loc::t("hud.list_sep", "・")
+}
+
 fn enemy_chip_text(enemies: &[String]) -> String {
     match enemies {
         [] => String::new(),
-        [only] => format!("交戦: {only}"),
-        [first, rest @ ..] => format!("交戦: {first} ほか{}", rest.len()),
+        [only] => loc::tf("hud.chip.at_war", "交戦: {only}", &[("only", only)]),
+        [first, rest @ ..] => loc::tf("hud.chip.at_war_more", "交戦: {first} ほか{n}", &[("first", first), ("n", &rest.len().to_string())]),
     }
 }
 
@@ -442,21 +447,21 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
             ui.set_height(theme::MIN_TOUCH);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
-                let realm_name = state.player.as_ref().map_or(state.no_player_label, |p| p.name.as_str());
+                let realm_name = state.player.as_ref().map_or(state.no_player_label.as_str(), |p| p.name.as_str());
                 let name_tip = match &state.player {
                     Some(p) => {
                         let mut t = HoiTooltip::new(&p.name)
                             .icon(Picto::Crown, theme::TEXT_PRIMARY)
                             .summary(
-                                format!("支配 {} ({}) / {} 部隊", p.land.counts, p.land.ratio, p.unit_count),
+                                loc::tf("hud.tip.realm_summary", "支配 {counts} ({ratio}) / {units} 部隊", &[("counts", &p.land.counts), ("ratio", &p.land.ratio), ("units", &p.unit_count.to_string())]),
                                 theme::TEXT_PRIMARY,
                             );
                         if !p.enemies.is_empty() {
-                            t = t.colored(format!("交戦中: {}", p.enemies.join("・")), theme::DANGER);
+                            t = t.colored(loc::tf("hud.tip.at_war_with", "交戦中: {enemies}", &[("enemies", &p.enemies.join(&list_sep()))]), theme::DANGER);
                         }
-                        t.line("現在操作している陣営です")
+                        t.line(loc::t("hud.tip.you_control", "現在操作している陣営です"))
                     }
-                    None => HoiTooltip::new(realm_name).line("現在操作中の陣営はありません"),
+                    None => HoiTooltip::new(realm_name).line(loc::t("hud.tip.no_realm", "現在操作中の陣営はありません")),
                 };
                 if compact {
                     // 旗枠を畳んだぶん、国旗または色見本を国名の左へ移す。
@@ -479,11 +484,11 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                     StatusCell::new(TouchKind::Reference, name_tip).seg(Seg::new(realm_name, theme::body(), theme::TEXT_PRIMARY)),
                 );
                 if let Some(p) = state.player.as_ref().filter(|p| !p.enemies.is_empty()) {
-                    let tip = HoiTooltip::new("交戦中の陣営")
+                    let tip = HoiTooltip::new(loc::t("hud.tip.enemies_title", "交戦中の陣営"))
                         .icon(Picto::Swords, theme::DANGER)
-                        .summary(p.enemies.join("・"), theme::DANGER)
-                        .line("現在戦争状態にある陣営です（外交パネルから講和できます）")
-                        .hint("タップで外交・勢力一覧を開く");
+                        .summary(p.enemies.join(&list_sep()), theme::DANGER)
+                        .line(loc::t("hud.tip.enemies_line", "現在戦争状態にある陣営です（外交パネルから講和できます）"))
+                        .hint(loc::t("hud.tip.open_diplomacy", "タップで外交・勢力一覧を開く"));
                     let mut cell = StatusCell::new(TouchKind::Action, tip).glyph(Glyph::Picto(Picto::Swords), theme::DANGER);
                     cell.danger = true;
                     cell = cell.seg(Seg::new(enemy_chip_text(&p.enemies), theme::body(), theme::DANGER));
@@ -493,26 +498,26 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                 }
                 let mut dip = StatusCell::new(
                     TouchKind::Action,
-                    HoiTooltip::new("外交・勢力一覧")
+                    HoiTooltip::new(loc::t("hud.tip.dip_title", "外交・勢力一覧"))
                         .icon(Picto::Globe, theme::TEXT_PRIMARY)
-                        .line("全陣営の支配率・交戦状況の確認、講和と宣戦布告を行います")
-                        .hint("タップで一覧を開閉"),
+                        .line(loc::t("hud.tip.dip_line", "全陣営の支配率・交戦状況の確認、講和と宣戦布告を行います"))
+                        .hint(loc::t("hud.tip.toggle_list", "タップで一覧を開閉")),
                 )
                 .glyph(Glyph::Picto(Picto::Globe), theme::TEXT_PRIMARY)
-                .seg(Seg::new("外交", theme::body(), theme::TEXT_PRIMARY));
+                .seg(Seg::new(loc::t("hud.btn.diplomacy", "外交"), theme::body(), theme::TEXT_PRIMARY));
                 dip.active = state.diplomacy_open;
                 if status_cell(ui, &atlas, "tl_dip", dip) {
                     actions.push(HudAction::ToggleDiplomacy);
                 }
                 if let Some(waiting) = state.decisions {
-                    let mut tip = HoiTooltip::new("政策と出来事")
+                    let mut tip = HoiTooltip::new(loc::t("decisions.title", "政策と出来事"))
                         .icon(Picto::Policy, theme::TEXT_PRIMARY)
-                        .line("政策 (決定) の実行と、決めていない出来事の確認を行います")
-                        .hint("タップで一覧を開閉");
+                        .line(loc::t("hud.tip.decisions_line", "政策 (決定) の実行と、決めていない出来事の確認を行います"))
+                        .hint(loc::t("hud.tip.toggle_list", "タップで一覧を開閉"));
                     if waiting > 0 {
-                        tip = tip.summary(format!("決めていない出来事 {waiting} 件"), theme::DANGER);
+                        tip = tip.summary(loc::tf("hud.tip.pending_events", "決めていない出来事 {n} 件", &[("n", &waiting.to_string())]), theme::DANGER);
                     }
-                    let label = if waiting > 0 { format!("政策 ({waiting})") } else { "政策".to_string() };
+                    let label = if waiting > 0 { loc::tf("hud.btn.decisions_n", "政策 ({n})", &[("n", &waiting.to_string())]) } else { loc::t("hud.btn.decisions", "政策") };
                     let color = if waiting > 0 { theme::DANGER } else { theme::TEXT_PRIMARY };
                     let mut cell = StatusCell::new(TouchKind::Action, tip)
                         .glyph(Glyph::Picto(Picto::Policy), color)
@@ -525,13 +530,13 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                 }
                 let mut log = StatusCell::new(
                     TouchKind::Action,
-                    HoiTooltip::new("出来事の履歴")
+                    HoiTooltip::new(loc::t("hud.tip.log_title", "出来事の履歴"))
                         .icon(Picto::Ledger, theme::TEXT_PRIMARY)
-                        .line("戦闘の開始・決着や編成などの最近の出来事一覧を開閉します")
-                        .hint("タップで履歴を開閉"),
+                        .line(loc::t("hud.tip.log_line", "戦闘の開始・決着や編成などの最近の出来事一覧を開閉します"))
+                        .hint(loc::t("hud.tip.toggle_log", "タップで履歴を開閉")),
                 )
                 .glyph(Glyph::Picto(Picto::Ledger), theme::TEXT_PRIMARY)
-                .seg(Seg::new("履歴", theme::body(), theme::TEXT_PRIMARY));
+                .seg(Seg::new(loc::t("hud.btn.log", "履歴"), theme::body(), theme::TEXT_PRIMARY));
                 log.active = state.log_open;
                 log.divider = false;
                 if status_cell(ui, &atlas, "tl_log", log) {
@@ -552,12 +557,12 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                     if let Some(res) = &p.resource {
                         let mut tip = HoiTooltip::new(&res.label)
                             .icon(Picto::Supply, theme::POSITIVE)
-                            .summary(format!("現在 {}（{}/日）", res.stockpile, res.income), theme::POSITIVE)
-                            .line("支配中の陸地プロヴィンスから毎日収入を得ます")
-                            .note(format!("部隊編成 1 部隊あたり {} を消費します", res.recruit_cost));
+                            .summary(loc::tf("hud.tip.stock_income", "現在 {stock}（{income}/日）", &[("stock", &res.stockpile), ("income", &res.income)]), theme::POSITIVE)
+                            .line(loc::t("hud.tip.income_line", "支配中の陸地プロヴィンスから毎日収入を得ます"))
+                            .note(loc::tf("hud.tip.recruit_cost", "部隊編成 1 部隊あたり {cost} を消費します", &[("cost", &res.recruit_cost)]));
                         let income = BreakdownState::new(BreakdownTarget::income(p.realm, ResourceId::MAIN));
                         let kind = if res.breakdown {
-                            tip = tip.hint("タップで収入・編成費などの内訳を開く");
+                            tip = tip.hint(loc::t("hud.tip.open_income_breakdown", "タップで収入・編成費などの内訳を開く"));
                             TouchKind::Inspect
                         } else {
                             TouchKind::Reference
@@ -575,11 +580,11 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                             let picto = extra_resource_picto(&ex.id);
                             let mut tip = HoiTooltip::new(&ex.label)
                                 .icon(picto, theme::TEXT_SECONDARY)
-                                .summary(format!("現在 {}（{}/日）", ex.stockpile, ex.income), theme::POSITIVE)
-                                .line("部隊の種類によっては編成と補充にこの資源も使います");
+                                .summary(loc::tf("hud.tip.stock_income", "現在 {stock}（{income}/日）", &[("stock", &ex.stockpile), ("income", &ex.income)]), theme::POSITIVE)
+                                .line(loc::t("hud.tip.extra_line", "部隊の種類によっては編成と補充にこの資源も使います"));
                             let ex_income = BreakdownState::new(BreakdownTarget::income(p.realm, ex.resource));
                             let kind = if res.breakdown {
-                                tip = tip.hint("タップで収入の内訳を開く");
+                                tip = tip.hint(loc::t("hud.tip.open_income", "タップで収入の内訳を開く"));
                                 TouchKind::Inspect
                             } else {
                                 TouchKind::Reference
@@ -599,30 +604,30 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                     // 勝利進捗セル (勝利条件があれば `29.7%/70%` + 残日数、なければ県数のフォールバック)
                     match &p.land.target {
                         Some(target) => {
-                            let mut tip = HoiTooltip::new("勝利条件")
+                            let mut tip = HoiTooltip::new(loc::t("hud.tip.victory_title", "勝利条件"))
                                 .icon(Picto::Crown, theme::TEXT_PRIMARY)
-                                .summary(format!("支配率 {} / 目標 {target}", p.land.ratio), theme::TEXT_PRIMARY)
-                                .line(format!("支配 {} {pl}（占領中の{pl}を含む）", p.land.counts, pl = p.land.province_label))
-                                .note("支配率が勝利条件に達すると勝利になります");
+                                .summary(loc::tf("hud.tip.victory_summary", "支配率 {ratio} / 目標 {target}", &[("ratio", &p.land.ratio), ("target", target)]), theme::TEXT_PRIMARY)
+                                .line(loc::tf("hud.tip.victory_line", "支配 {counts} {pl}（占領中の{pl}を含む）", &[("counts", &p.land.counts), ("pl", &p.land.province_label)]))
+                                .note(loc::t("hud.tip.victory_note", "支配率が勝利条件に達すると勝利になります"));
                             if let Some(d) = p.land.days_left {
-                                tip = tip.colored(format!("期限まで残り {d} 日"), theme::TEXT_PRIMARY);
+                                tip = tip.colored(loc::tf("hud.tip.days_left", "期限まで残り {d} 日", &[("d", &d.to_string())]), theme::TEXT_PRIMARY);
                             }
                             let mut cell = StatusCell::new(TouchKind::Reference, tip)
                                 .glyph(Glyph::Picto(Picto::Crown), theme::TEXT_PRIMARY)
                                 .seg(Seg::new(format!("{}/{target}", p.land.ratio), body.clone(), theme::TEXT_PRIMARY));
                             if let (false, Some(d)) = (compact, p.land.days_left) {
-                                cell = cell.seg(Seg::new(format!("残{d}日"), theme::small(), theme::TEXT_SECONDARY));
+                                cell = cell.seg(Seg::new(loc::tf("hud.cell.days_left", "残{d}日", &[("d", &d.to_string())]), theme::small(), theme::TEXT_SECONDARY));
                             }
                             cell.bar = Some(p.land.progress.unwrap_or(0.0));
                             status_cell(ui, &atlas, "tl_victory", cell);
                         }
                         None => {
                             let pl = &p.land.province_label;
-                            let tip = HoiTooltip::new(format!("支配{pl}数"))
+                            let tip = HoiTooltip::new(loc::tf("hud.tip.land_title", "支配{pl}数", &[("pl", pl)]))
                                 .icon(Picto::Flag, theme::TEXT_PRIMARY)
-                                .summary(format!("{}（{}）", p.land.counts, p.land.ratio), theme::TEXT_PRIMARY)
-                                .line(format!("現在実効支配している陸地の{pl}数です"))
-                                .note(format!("占領中の{pl}も支配数に含まれます"));
+                                .summary(loc::tf("hud.tip.land_summary", "{counts}（{ratio}）", &[("counts", &p.land.counts), ("ratio", &p.land.ratio)]), theme::TEXT_PRIMARY)
+                                .line(loc::tf("hud.tip.land_line", "現在実効支配している陸地の{pl}数です", &[("pl", pl)]))
+                                .note(loc::tf("hud.tip.land_note", "占領中の{pl}も支配数に含まれます", &[("pl", pl)]));
                             status_cell(
                                 ui,
                                 &atlas,
@@ -637,17 +642,17 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                             );
                         }
                     }
-                    let unit_label = if compact { p.unit_count.to_string() } else { format!("部隊 {}", p.unit_count) };
+                    let unit_label = if compact { p.unit_count.to_string() } else { loc::tf("hud.cell.units", "部隊 {n}", &[("n", &p.unit_count.to_string())]) };
                     let mut units_cell = StatusCell::new(
                         TouchKind::Action,
-                        HoiTooltip::new("自軍の部隊")
+                        HoiTooltip::new(loc::t("hud.tip.units_title", "自軍の部隊"))
                             .icon(Picto::Helmet, theme::TEXT_PRIMARY)
                             .summary(
-                                format!("{} 部隊（平均兵力 {}%）", p.unit_count, p.avg_strength_pct),
+                                loc::tf("hud.tip.units_summary", "{n} 部隊（平均兵力 {pct}%）", &[("n", &p.unit_count.to_string()), ("pct", &p.avg_strength_pct.to_string())]),
                                 theme::TEXT_PRIMARY,
                             )
                             .line(super::loc::t("hud.units.line", "現在展開している自陣営の部隊数です"))
-                            .hint("タップで左の部隊一覧を開閉"),
+                            .hint(loc::t("hud.tip.toggle_army", "タップで左の部隊一覧を開閉")),
                     )
                     .glyph(Glyph::Picto(Picto::Helmet), theme::TEXT_PRIMARY)
                     .seg(Seg::new(unit_label, theme::body(), theme::TEXT_PRIMARY));
@@ -657,22 +662,22 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                     }
                 }
                 let b_col = if active_battles > 0 { theme::DANGER } else { theme::TEXT_PRIMARY };
-                let mut b_tip = HoiTooltip::new("進行中の戦闘")
+                let mut b_tip = HoiTooltip::new(loc::t("hud.tip.battles_title", "進行中の戦闘"))
                     .icon(Picto::Swords, b_col)
-                    .summary(format!("{active_battles} 件"), b_col)
-                    .line("自軍が攻撃または防御している戦場の件数です");
+                    .summary(loc::tf("hud.tip.battles_summary", "{n} 件", &[("n", &active_battles.to_string())]), b_col)
+                    .line(loc::t("hud.tip.battles_line", "自軍が攻撃または防御している戦場の件数です"));
                 if let Some(p) = &state.player {
                     if !p.enemies.is_empty() {
-                        b_tip = b_tip.colored(format!("交戦中の陣営: {}", p.enemies.join("・")), theme::DANGER);
+                        b_tip = b_tip.colored(loc::tf("hud.tip.at_war_with_n", "交戦中の陣営: {enemies}", &[("enemies", &p.enemies.join(&list_sep()))]), theme::DANGER);
                     }
                 }
                 let kind = if active_battles > 0 {
-                    b_tip = b_tip.hint("タップで戦場へカメラ移動");
+                    b_tip = b_tip.hint(loc::t("hud.tip.focus_battle", "タップで戦場へカメラ移動"));
                     TouchKind::Action
                 } else {
                     TouchKind::Reference
                 };
-                let b_label = if compact { active_battles.to_string() } else { format!("戦闘 {active_battles}") };
+                let b_label = if compact { active_battles.to_string() } else { loc::tf("hud.cell.battles", "戦闘 {n}", &[("n", &active_battles.to_string())]) };
                 let mut b_cell = StatusCell::new(kind, b_tip)
                     .glyph(Glyph::Picto(Picto::Swords), b_col)
                     .seg(Seg::new(b_label, theme::body(), b_col));
@@ -697,14 +702,14 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                         p.realm.0,
                         HoiTooltip::new(&p.name)
                             .icon(Picto::Crown, theme::TEXT_PRIMARY)
-                            .summary(format!("支配 {} ({})", p.land.counts, p.land.ratio), theme::TEXT_PRIMARY)
-                            .line("現在操作中の陣営です")
-                            .hint("タップで自軍の拠点へカメラ移動"),
+                            .summary(loc::tf("hud.tip.flag_summary", "支配 {counts} ({ratio})", &[("counts", &p.land.counts), ("ratio", &p.land.ratio)]), theme::TEXT_PRIMARY)
+                            .line(loc::t("hud.tip.you_playing", "現在操作中の陣営です"))
+                            .hint(loc::t("hud.tip.focus_base", "タップで自軍の拠点へカメラ移動")),
                     ),
                     None => (
                         theme::TEXT_SECONDARY,
                         0,
-                        HoiTooltip::new("観戦中").line("全陣営を AI が操作しています"),
+                        HoiTooltip::new(loc::t("hud.tip.spectating_title", "観戦中")).line(loc::t("hud.tip.spectating_line", "全陣営を AI が操作しています")),
                     ),
                 };
                 let flag = state.player.as_ref().and_then(|p| gfx.flag(&p.tag));
@@ -735,19 +740,23 @@ pub fn top_right_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudAct
             ui.set_height(theme::MIN_TOUCH);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
-                let pause_title = if state.paused { "再生する" } else { "一時停止する" };
-                let pause_sum = if state.paused {
-                    "現在: 一時停止中".to_string()
+                let pause_title = if state.paused {
+                    loc::t("hud.tip.play", "再生する")
                 } else {
-                    format!("現在: 進行中（速度 {}）", state.speed)
+                    loc::t("hud.tip.pause", "一時停止する")
+                };
+                let pause_sum = if state.paused {
+                    loc::t("hud.tip.now_paused", "現在: 一時停止中")
+                } else {
+                    loc::tf("hud.tip.now_playing", "現在: 進行中（速度 {speed}）", &[("speed", &state.speed.to_string())])
                 };
                 let pause_w = inner_w - 5.0 * theme::SPEED_BTN;
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(pause_w, theme::MIN_TOUCH), Sense::hover());
                 let r = widgets::snap_rect(rect);
                 let tip = HoiTooltip::new(pause_title)
                     .summary(pause_sum, theme::TEXT_PRIMARY)
-                    .line("ゲーム内時間の進行と停止を切り替えます")
-                    .hint("ショートカット: Space");
+                    .line(loc::t("hud.tip.pause_line", "ゲーム内時間の進行と停止を切り替えます"))
+                    .hint(loc::t("hud.tip.shortcut_space", "ショートカット: Space"));
                 let t = widgets::touch(ui, r, "tr_pause", tip, TouchKind::Action);
                 let playing = !state.paused;
                 // 再生ボタンは再生中だけ黒反転 (一時停止中は白地 + ▶ で「押すと再生」を示す)。
@@ -766,19 +775,23 @@ pub fn top_right_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudAct
                 for s in 1..=5u8 {
                     let on = s <= state.speed;
                     let pace = match s {
-                        1 => "速度 1: 最低速（精密操作向け）",
-                        2 => "速度 2: 低速",
-                        3 => "速度 3: 標準速度",
-                        4 => "速度 4: 高速",
-                        _ => "速度 5: 最速",
+                        1 => loc::t("hud.tip.speed1", "速度 1: 最低速（精密操作向け）"),
+                        2 => loc::t("hud.tip.speed2", "速度 2: 低速"),
+                        3 => loc::t("hud.tip.speed3", "速度 3: 標準速度"),
+                        4 => loc::t("hud.tip.speed4", "速度 4: 高速"),
+                        _ => loc::t("hud.tip.speed5", "速度 5: 最速"),
                     };
-                    let tip = HoiTooltip::new(format!("ゲーム速度 {s} / 5"))
+                    let tip = HoiTooltip::new(loc::tf("hud.tip.speed_title", "ゲーム速度 {s} / 5", &[("s", &s.to_string())]))
                         .summary(
-                            if state.speed == s { "現在の速度" } else { "この速度へ切替" },
+                            if state.speed == s {
+                                loc::t("hud.tip.speed_current", "現在の速度")
+                            } else {
+                                loc::t("hud.tip.speed_switch", "この速度へ切替")
+                            },
                             theme::TEXT_PRIMARY,
                         )
                         .line(pace)
-                        .hint("タップまたは + / - キーで切替");
+                        .hint(loc::t("hud.tip.speed_hint", "タップまたは + / - キーで切替"));
                     let (rect, _) =
                         ui.allocate_exact_size(Vec2::new(theme::SPEED_BTN, theme::MIN_TOUCH), Sense::hover());
                     let r = widgets::snap_rect(rect);
@@ -822,18 +835,28 @@ pub fn top_right_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudAct
                 let clock_w = inner_w - theme::MIN_TOUCH;
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(clock_w, theme::MIN_TOUCH), Sense::hover());
                 let r = widgets::snap_rect(rect);
-                let tip = HoiTooltip::new("現在日時")
+                let tip = HoiTooltip::new(loc::t("hud.tip.clock_title", "現在日時"))
                     .summary(
-                        format!(
-                            "{}（{}・速度 {}）",
-                            state.datetime_text,
-                            if state.paused { "一時停止中" } else { "進行中" },
-                            state.speed
+                        loc::tf(
+                            "hud.tip.clock_summary",
+                            "{date}（{state}・速度 {speed}）",
+                            &[
+                                ("date", state.datetime_text.as_str()),
+                                (
+                                    "state",
+                                    &if state.paused {
+                                        loc::t("hud.tip.state_paused", "一時停止中")
+                                    } else {
+                                        loc::t("hud.tip.state_running", "進行中")
+                                    },
+                                ),
+                                ("speed", &state.speed.to_string()),
+                            ],
                         ),
                         theme::TEXT_PRIMARY,
                     )
-                    .line("現在のゲーム内日付と時刻です")
-                    .hint("タップまたは Space で再生／一時停止");
+                    .line(loc::t("hud.tip.clock_line", "現在のゲーム内日付と時刻です"))
+                    .hint(loc::t("hud.tip.clock_hint", "タップまたは Space で再生／一時停止"));
                 let t = widgets::touch(ui, r, "tr_clock", tip, TouchKind::Action);
                 let look = if state.paused {
                     widgets::CellLook {
@@ -870,13 +893,13 @@ pub fn top_right_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudAct
                     "tr_menu",
                     rect,
                     state.menu_open,
-                    HoiTooltip::new("メニュー")
+                    HoiTooltip::new(loc::t("hud.tip.menu_title", "メニュー"))
                         .line(if cfg!(target_arch = "wasm32") {
-                            "セーブ／ロード・表示倍率・シナリオ切替・やり直しを開きます"
+                            loc::t("hud.tip.menu_web", "セーブ／ロード・表示倍率・シナリオ切替・やり直しを開きます")
                         } else {
-                            "セーブ／ロード・表示倍率・対局のやり直し・終了を開きます"
+                            loc::t("hud.tip.menu_native", "セーブ／ロード・表示倍率・対局のやり直し・終了を開きます")
                         })
-                        .hint("Esc で閉じる"),
+                        .hint(loc::t("hud.tip.close_esc", "Esc で閉じる")),
                     widgets::paint_menu_icon,
                 ) {
                     actions.push(HudAction::ToggleMenu);
@@ -909,11 +932,12 @@ pub fn map_mode_strip(ctx: &egui::Context, state: &MapStripState) -> Vec<HudActi
     // ラベル幅に応じて `4 px` 刻みでタイル幅を伸ばす (最小 48)。
     let mp = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::unique("gsg_measure")));
     let measure = |t: &str| widgets::ceil4(widgets::text_width(&mp, t, &theme::small()) + 8.0);
+    let fit_label = loc::t("hud.map.fit", "全体");
     let labels = [
         state.labels.realm.as_str(),
         state.labels.state.as_str(),
         state.labels.province.as_str(),
-        "全体",
+        fit_label.as_str(),
     ];
     let tile_w = labels.iter().map(|l| measure(l)).fold(theme::MM_TILE_W, f32::max);
 
@@ -927,24 +951,24 @@ pub fn map_mode_strip(ctx: &egui::Context, state: &MapStripState) -> Vec<HudActi
                     for (mode, icon) in MAP_MODES {
                         let (title, line, note, shortcut, label) = match mode {
                             MapMode::Country => (
-                                format!("{}マップ（政治）", state.labels.realm),
-                                "各県を所有国・占領国の陣営色で色分けします",
-                                Some("占領地は斜線で表示されます"),
-                                "ショートカット: 1",
+                                loc::tf("hud.map.country.title", "{label}マップ（政治）", &[("label", &state.labels.realm)]),
+                                loc::t("hud.map.country.line", "各県を所有国・占領国の陣営色で色分けします"),
+                                Some(loc::t("hud.map.country.note", "占領地は斜線で表示されます")),
+                                loc::t("hud.map.shortcut1", "ショートカット: 1"),
                                 state.labels.realm.clone(),
                             ),
                             MapMode::State => (
-                                format!("{}マップ（地方）", state.labels.state),
-                                "県を束ねる地方（ステート）単位で色分けします",
-                                Some("割譲された県は、新しい所有国の色の斜線で表示されます"),
-                                "ショートカット: 2",
+                                loc::tf("hud.map.state.title", "{label}マップ（地方）", &[("label", &state.labels.state)]),
+                                loc::t("hud.map.state.line", "県を束ねる地方（ステート）単位で色分けします"),
+                                Some(loc::t("hud.map.state.note", "割譲された県は、新しい所有国の色の斜線で表示されます")),
+                                loc::t("hud.map.shortcut2", "ショートカット: 2"),
                                 state.labels.state.clone(),
                             ),
                             MapMode::Province => (
-                                format!("{}マップ（県）", state.labels.province),
-                                "個々の県（プロヴィンス）境界を見やすく色分けします",
+                                loc::tf("hud.map.province.title", "{label}マップ（県）", &[("label", &state.labels.province)]),
+                                loc::t("hud.map.province.line", "個々の県（プロヴィンス）境界を見やすく色分けします"),
                                 None,
-                                "ショートカット: 3",
+                                loc::t("hud.map.shortcut3", "ショートカット: 3"),
                                 state.labels.province.clone(),
                             ),
                         };
@@ -967,12 +991,12 @@ pub fn map_mode_strip(ctx: &egui::Context, state: &MapStripState) -> Vec<HudActi
                         "mm_reset",
                         rect,
                         Glyph::Picto(Picto::Compass),
-                        "全体",
+                        &fit_label,
                         false,
-                        HoiTooltip::new("視点を初期化")
+                        HoiTooltip::new(loc::t("hud.map.reset.title", "視点を初期化"))
                             .icon(Picto::Compass, theme::TEXT_PRIMARY)
-                            .line("マップ全体が見える初期位置・倍率へ戻します")
-                            .hint("ショートカット: Home / R"),
+                            .line(loc::t("hud.map.reset.line", "マップ全体が見える初期位置・倍率へ戻します"))
+                            .hint(loc::t("hud.map.reset.hint", "ショートカット: Home / R")),
                     ) {
                         actions.push(HudAction::ResetCamera);
                     }
@@ -1081,7 +1105,7 @@ pub fn toast(ctx: &egui::Context, view: &ToastView<'_>, compact: bool) -> ToastA
                 let r = widgets::snap_rect(rect);
                 let close = Rect::from_min_size(Pos2::new(r.right() - theme::CLOSE_BTN, r.top()), Vec2::splat(theme::CLOSE_BTN));
                 let body_r = Rect::from_min_max(r.min, Pos2::new(close.left(), r.bottom()));
-                let tip = HoiTooltip::new("通知").line("タップで出来事の履歴を開きます");
+                let tip = HoiTooltip::new(loc::t("hud.tip.toast_title", "通知")).line(loc::t("hud.tip.toast_line", "タップで出来事の履歴を開きます"));
                 let t = widgets::touch(ui, body_r, "toast_body", tip, TouchKind::Action);
                 let g = widgets::layout_truncated(
                     ui.painter(),
@@ -1095,7 +1119,7 @@ pub fn toast(ctx: &egui::Context, view: &ToastView<'_>, compact: bool) -> ToastA
                 if t.fired {
                     action = ToastAction::OpenLog;
                 }
-                let tipx = HoiTooltip::new("通知を閉じる");
+                let tipx = HoiTooltip::new(loc::t("hud.tip.toast_close", "通知を閉じる"));
                 let tc = widgets::touch(ui, close, "toast_close", tipx, TouchKind::Action);
                 let look = widgets::cell_look(false, false, tc.hovered);
                 ui.painter().line_segment(
@@ -1142,7 +1166,7 @@ pub fn dev_strip(ctx: &egui::Context, state: &TopBarState) -> Vec<HudAction> {
                         widgets::paint_text_center(ui.painter(), r, text, &f, look.fg);
                         t.fired
                     };
-                    if pill(ui, UiMode::Developer.label(), true, "タップまたは F12 でプレイヤーモードに戻る") {
+                    if pill(ui, &UiMode::Developer.label(), true, "タップまたは F12 でプレイヤーモードに戻る") {
                         actions.push(HudAction::ToggleDevMode);
                     }
                     if pill(ui, "コンソール (F1)", dev.console_open, "F1 または ` で開閉") {
@@ -1206,7 +1230,7 @@ pub fn log_popup(ctx: &egui::Context, history: &[&Notice], open: bool, compact: 
                 // Area は前フレームの大きさを引き継ぐので、窓を広げ直したときも高さを制限しない。
                 ui.set_max_height(screen.height());
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
-                if widgets::window_header(ui, &atlas, Some(Picto::Ledger), "出来事の履歴", None, "log_close", "履歴を閉じる (Esc)") {
+                if widgets::window_header(ui, &atlas, Some(Picto::Ledger), &loc::t("hud.tip.log_title", "出来事の履歴"), None, "log_close", &loc::t("hud.log.close", "履歴を閉じる (Esc)")) {
                     close = true;
                 }
                 egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
@@ -1217,7 +1241,7 @@ pub fn log_popup(ctx: &egui::Context, history: &[&Notice], open: bool, compact: 
                             ui.painter(),
                             row,
                             row.left() + theme::SPACE_SM,
-                            "まだ出来事はありません",
+                            &loc::t("hud.log.empty", "まだ出来事はありません"),
                             &theme::small(),
                             theme::TEXT_SECONDARY,
                         );
@@ -1280,7 +1304,7 @@ pub fn diplomacy_popup(
                 // Area は前フレームの大きさを引き継ぐので、窓を広げ直したときも高さを制限しない。
                 ui.set_max_height(screen.height());
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
-                if widgets::window_header(ui, &atlas, Some(Picto::Globe), "外交・勢力一覧", None, "dip_close", "閉じる (Esc)") {
+                if widgets::window_header(ui, &atlas, Some(Picto::Globe), &loc::t("hud.tip.dip_title", "外交・勢力一覧"), None, "dip_close", &loc::t("hud.close_esc", "閉じる (Esc)")) {
                     close = true;
                 }
                 egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
@@ -1307,42 +1331,42 @@ pub fn diplomacy_popup(
                             widgets::paint_text_right(ui.painter(), row, button_r.left() - theme::SPACE_SM, &ratio, &theme::mono_small(), theme::TEXT_SECONDARY);
                             match player {
                                 Some(p) if world.same_top_realm(p, r.id) => {
-                                    widgets::paint_status_tag(ui.painter(), tag_r, "自陣営", theme::TEXT_SECONDARY, Some(theme::SURFACE_SUNK));
+                                    widgets::paint_status_tag(ui.painter(), tag_r, &loc::t("hud.dip.you", "自陣営"), theme::TEXT_SECONDARY, Some(theme::SURFACE_SUNK));
                                     let tip = HoiTooltip::new(&name)
                                         .icon(Picto::Crown, theme::TEXT_PRIMARY)
-                                        .summary(format!("支配率 {ratio}"), theme::TEXT_PRIMARY)
-                                        .line("現在あなたが操作している陣営です");
+                                        .summary(loc::tf("hud.dip.ratio", "支配率 {ratio}", &[("ratio", &ratio)]), theme::TEXT_PRIMARY)
+                                        .line(loc::t("hud.dip.you_line", "現在あなたが操作している陣営です"));
                                     widgets::touch(ui, button_r, ("dip_self", r.id.0), tip, TouchKind::Reference);
                                 }
                                 Some(p) if world.at_war(p, r.id) => {
-                                    widgets::paint_status_dot_tag(ui.painter(), tag_r, "交戦中", theme::DANGER);
-                                    let tip = HoiTooltip::new(format!("{name}（交戦中）"))
+                                    widgets::paint_status_dot_tag(ui.painter(), tag_r, &loc::t("hud.dip.at_war", "交戦中"), theme::DANGER);
+                                    let tip = HoiTooltip::new(loc::tf("hud.dip.at_war_title", "{name}（交戦中）", &[("name", &name)]))
                                         .icon(Picto::Swords, theme::DANGER)
-                                        .summary(format!("支配率 {ratio}"), theme::DANGER)
-                                        .line("現在この陣営と戦争状態です（部隊を進軍させて占領できます）")
-                                        .note("下の「白紙講和」「占領地で講和」で戦争を終えられます");
+                                        .summary(loc::tf("hud.dip.ratio", "支配率 {ratio}", &[("ratio", &ratio)]), theme::DANGER)
+                                        .line(loc::t("hud.dip.at_war_line", "現在この陣営と戦争状態です（部隊を進軍させて占領できます）"))
+                                        .note(loc::t("hud.dip.at_war_note", "下の「白紙講和」「占領地で講和」で戦争を終えられます"));
                                     widgets::touch(ui, button_r, ("dip_war_badge", r.id.0), tip, TouchKind::Reference);
                                 }
                                 Some(p) if super::peace::truce_days_left(world, p, r.id).is_some() => {
                                     let days = super::peace::truce_days_left(world, p, r.id).unwrap_or(0);
-                                    widgets::paint_status_tag(ui.painter(), tag_r, &format!("停戦 あと{days}日"), theme::TEXT_SECONDARY, Some(theme::SURFACE_SUNK));
-                                    let tip = HoiTooltip::new(format!("{name}と停戦中"))
+                                    widgets::paint_status_tag(ui.painter(), tag_r, &loc::tf("hud.dip.truce_tag", "停戦 あと{days}日", &[("days", &days.to_string())]), theme::TEXT_SECONDARY, Some(theme::SURFACE_SUNK));
+                                    let tip = HoiTooltip::new(loc::tf("hud.dip.truce_title", "{name}と停戦中", &[("name", &name)]))
                                         .icon(Picto::Swords, theme::TEXT_SECONDARY)
-                                        .summary(format!("あと {days} 日"), theme::TEXT_PRIMARY)
-                                        .line("講和したあとしばらくは、同じ相手へ宣戦布告できません");
+                                        .summary(loc::tf("hud.dip.days_left", "あと {days} 日", &[("days", &days.to_string())]), theme::TEXT_PRIMARY)
+                                        .line(loc::t("hud.dip.truce_line", "講和したあとしばらくは、同じ相手へ宣戦布告できません"));
                                     widgets::touch(ui, button_r, ("dip_truce", r.id.0), tip, TouchKind::Reference);
                                 }
                                 Some(_) => {
-                                    let tip = HoiTooltip::new(format!("{name}へ宣戦布告"))
+                                    let tip = HoiTooltip::new(loc::tf("hud.dip.declare_title", "{name}へ宣戦布告", &[("name", &name)]))
                                         .icon(Picto::Swords, theme::DANGER)
-                                        .summary(format!("相手の支配率 {ratio}"), theme::DANGER)
-                                        .line("戦争状態に入り、この陣営の領土へ進軍できるようになります")
-                                        .note(format!("戦争は講和で終えられます{}", crate::ui::peace::truce_suffix(world)))
-                                        .hint("タップで確認ダイアログを開きます");
+                                        .summary(loc::tf("hud.dip.their_ratio", "相手の支配率 {ratio}", &[("ratio", &ratio)]), theme::DANGER)
+                                        .line(loc::t("hud.dip.declare_line", "戦争状態に入り、この陣営の領土へ進軍できるようになります"))
+                                        .note(loc::tf("hud.dip.declare_note", "戦争は講和で終えられます{suffix}", &[("suffix", &crate::ui::peace::truce_suffix(world))]))
+                                        .hint(loc::t("hud.dip.confirm_hint", "タップで確認ダイアログを開きます"));
                                     let t = widgets::touch(ui, button_r, ("dip_war", r.id.0), tip, TouchKind::Action);
                                     let look = widgets::cell_look(false, true, t.hovered);
                                     widgets::paint_cell(ui.painter(), button_r, look);
-                                    widgets::paint_text_center(ui.painter(), button_r, "宣戦布告", &theme::small(), theme::DANGER);
+                                    widgets::paint_text_center(ui.painter(), button_r, &loc::t("hud.dip.declare_war", "宣戦布告"), &theme::small(), theme::DANGER);
                                     if t.fired {
                                         actions.push(InspectorAction::DeclareWar(r.id));
                                     }
@@ -1410,13 +1434,13 @@ pub struct AttackPreview {
 }
 
 /// 攻撃見通しの表示 (見立て・色・防御補正の %)。
-fn attack_preview_parts(preview: AttackPreview) -> (&'static str, Color32, i64) {
+fn attack_preview_parts(preview: AttackPreview) -> (String, Color32, i64) {
     use gsg_core::AttackOutlook;
     let pct = ((preview.defender_bonus.raw() - Fixed::ONE.raw()) * 100 / Fixed::SCALE).max(0);
     let (verdict, color) = match preview.outlook {
-        AttackOutlook::Favorable => ("有利", theme::POSITIVE),
-        AttackOutlook::Close => ("拮抗", theme::TEXT_PRIMARY),
-        AttackOutlook::Unfavorable => ("不利", theme::DANGER),
+        AttackOutlook::Favorable => (loc::t("hud.outlook.favorable", "有利"), theme::POSITIVE),
+        AttackOutlook::Close => (loc::t("hud.outlook.close", "拮抗"), theme::TEXT_PRIMARY),
+        AttackOutlook::Unfavorable => (loc::t("hud.outlook.unfavorable", "不利"), theme::DANGER),
     };
     (verdict, color, pct)
 }
@@ -1424,14 +1448,9 @@ fn attack_preview_parts(preview: AttackPreview) -> (&'static str, Color32, i64) 
 fn paint_attack_preview(ui: &mut egui::Ui, preview: AttackPreview) {
     let (verdict, color, pct) = attack_preview_parts(preview);
     ui.separator();
-    ui.label(RichText::new(format!("攻撃見通し: {verdict}")).strong().color(color));
+    ui.label(RichText::new(loc::tf("hud.outlook.line", "攻撃見通し: {verdict}", &[("verdict", &verdict)])).strong().color(color));
     ui.label(
-        RichText::new(format!(
-            "自軍選択 {} / 必要兵力 {} (敵兵力 {} / 防御 +{pct}%)",
-            format_fixed1(preview.own_strength),
-            format_fixed1(preview.required),
-            format_fixed1(preview.enemy_strength),
-        ))
+        RichText::new(loc::tf("hud.outlook.detail", "自軍選択 {own} / 必要兵力 {required} (敵兵力 {enemy} / 防御 +{pct}%)", &[("own", &format_fixed1(preview.own_strength)), ("required", &format_fixed1(preview.required)), ("enemy", &format_fixed1(preview.enemy_strength)), ("pct", &pct.to_string())]))
         .font(theme::small())
         .color(theme::TEXT_SECONDARY),
     );
@@ -1472,11 +1491,12 @@ pub fn hover_tooltip(
                 ui.set_max_width(280.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&p.name).strong().size(theme::TEXT_LARGE));
+                    let kind_label = province_kind_label(p.kind);
                     let sub = match (p.kind, state_name) {
                         (ProvinceKind::Land, Some(s)) => s,
                         (ProvinceKind::Land, None) => "?",
                         (_, Some(s)) => s,
-                        (_, None) => province_kind_label(p.kind),
+                        (_, None) => kind_label.as_str(),
                     };
                     ui.label(RichText::new(sub).color(theme::TEXT_SECONDARY));
                 });
@@ -1484,26 +1504,26 @@ pub fn hover_tooltip(
                     if !p.kind.is_water() && (p.kind == ProvinceKind::Land || owner.0 != 0) {
                         ui.horizontal(|ui| {
                             super::color_swatch(ui, realm_color(world, owner));
-                            ui.label(format!("所有: {}", realm_display(world, owner, mode)));
+                            ui.label(loc::tf("hud.tip.owner", "所有: {realm}", &[("realm", &realm_display(world, owner, mode))]));
                         });
                         if let Some(top) = suzerain_of(world, owner) {
                             ui.horizontal(|ui| {
                                 super::color_swatch(ui, realm_color(world, top));
-                                ui.label(format!("宗主: {}", realm_display(world, top, mode)));
+                                ui.label(loc::tf("hud.tip.suzerain", "宗主: {realm}", &[("realm", &realm_display(world, top, mode))]));
                             });
                         }
                     }
                     if p.kind == ProvinceKind::Land && world.resources_enabled() {
-                        ui.label(RichText::new(format!("地形: {}", terrain_text(world, p.id, p.kind))).color(theme::TEXT_SECONDARY));
+                        ui.label(RichText::new(loc::tf("hud.tip.terrain", "地形: {terrain}", &[("terrain", &terrain_text(world, p.id, p.kind))])).color(theme::TEXT_SECONDARY));
                     }
                     if p.kind == ProvinceKind::Impassable {
-                        ui.label(RichText::new(format!("種別: {}", province_kind_label(p.kind))).color(theme::TEXT_SECONDARY));
+                        ui.label(RichText::new(loc::tf("hud.tip.kind", "種別: {kind}", &[("kind", &province_kind_label(p.kind))])).color(theme::TEXT_SECONDARY));
                     }
                     if is_occupied(world, p) {
                         if let Some(ctl) = p.controller {
                             ui.horizontal(|ui| {
                                 super::color_swatch(ui, realm_color(world, ctl));
-                                ui.label(format!("占領: {}", realm_display(world, ctl, mode)));
+                                ui.label(loc::tf("hud.tip.occupier", "占領: {realm}", &[("realm", &realm_display(world, ctl, mode))]));
                                 super::occupied_badge(ui);
                             });
                         }
@@ -1555,7 +1575,7 @@ pub fn unit_hover_tooltip(
                 }
                 if marker.units.len() > 4 {
                     ui.label(
-                        RichText::new(format!("ほか {} 師団", marker.units.len() - 4))
+                        RichText::new(loc::tf("hud.tip.more_units", "ほか {n} 師団", &[("n", &(marker.units.len() - 4).to_string())]))
                             .font(theme::small())
                             .color(theme::TEXT_SECONDARY),
                     );
@@ -1586,7 +1606,7 @@ pub fn battle_hover_tooltip(
     let place = province_display(world, b.province, mode);
     let title = match mode {
         UiMode::Developer => format!("{place}（{}）", battles::battle_title(b.id, mode)),
-        UiMode::Player => format!("{place}の戦闘"),
+        UiMode::Player => loc::tf("hud.battle.title", "{place}の戦闘", &[("place", &place)]),
     };
     let realms_of = |ids: &[UnitId]| -> String {
         let mut set = std::collections::BTreeSet::new();
@@ -1596,7 +1616,11 @@ pub fn battle_hover_tooltip(
             }
         }
         let names: Vec<String> = set.into_iter().map(|r| realm_display(world, r, mode)).collect();
-        if names.is_empty() { "なし".to_string() } else { names.join("・") }
+        if names.is_empty() {
+            loc::t("hud.battle.none", "なし")
+        } else {
+            names.join(&list_sep())
+        }
     };
     let elapsed_ticks = world.clock().tick.saturating_sub(b.start_tick);
     let elapsed = match mode {
@@ -1605,17 +1629,17 @@ pub fn battle_hover_tooltip(
     };
     let tip = HoiTooltip::new(title)
         .icon(Picto::Swords, theme::DANGER)
-        .summary(format!("戦況（バブル数値）: 攻撃側 {pct}% / 防御側 {def_pct}%"), theme::DANGER)
+        .summary(loc::tf("hud.battle.summary", "戦況（バブル数値）: 攻撃側 {pct}% / 防御側 {def_pct}%", &[("pct", &pct.to_string()), ("def_pct", &def_pct.to_string())]), theme::DANGER)
         .colored(
-            format!("攻撃側 ({}): {} 部隊 / 兵力 {atk_str}", realms_of(&b.attackers), b.attackers.len()),
+            loc::tf("hud.battle.attackers", "攻撃側 ({realms}): {n} 部隊 / 兵力 {strength}", &[("realms", &realms_of(&b.attackers)), ("n", &b.attackers.len().to_string()), ("strength", &atk_str)]),
             theme::ACCENT,
         )
         .colored(
-            format!("防御側 ({}): {} 部隊 / 兵力 {def_str}", realms_of(&b.defenders), b.defenders.len()),
+            loc::tf("hud.battle.defenders", "防御側 ({realms}): {n} 部隊 / 兵力 {strength}", &[("realms", &realms_of(&b.defenders)), ("n", &b.defenders.len().to_string()), ("strength", &def_str)]),
             theme::DANGER,
         )
-        .line(format!("経過時間: {elapsed}"))
-        .hint("クリックで戦場プロヴィンスを選択");
+        .line(loc::tf("hud.battle.elapsed", "経過時間: {elapsed}", &[("elapsed", &elapsed)]))
+        .hint(loc::t("hud.battle.select_hint", "クリックで戦場プロヴィンスを選択"));
     let show_details = widgets::tooltip_details_ready(
         ctx,
         egui::Id::unique("gsg_battle_hover").with(battle_id),
@@ -1688,7 +1712,7 @@ fn recruit_blocked_text(world: &World, err: gsg_core::CommandError) -> Option<St
         | CommandError::InsufficientResource { .. }
         | CommandError::BattleInProgress(_)
         | CommandError::ProvinceNotOwned { .. } => Some(super::errors::command_error_text(world, &err)),
-        _ => Some("ここでは編成できません".to_string()),
+        _ => Some(loc::t("hud.recruit.blocked_here", "ここでは編成できません").to_string()),
     }
 }
 
@@ -1825,13 +1849,13 @@ fn army_view(c: &InspectorCtx<'_>) -> Option<ArmyView> {
         return None;
     }
     let (title, sub) = if selected.is_empty() || all_player_sel {
-        ("第1軍".to_string(), list_units.len().to_string())
+        (loc::t("hud.army.first", "第1軍"), list_units.len().to_string())
     } else {
         let owners: std::collections::BTreeSet<RealmId> =
             list_units.iter().filter_map(|&id| world.unit(id)).map(|u| u.owner).collect();
         let t = match owners.iter().next() {
             Some(&o) if owners.len() == 1 => realm_display(world, o, c.mode),
-            _ => "選択部隊".to_string(),
+            _ => loc::t("hud.army.selected", "選択部隊"),
         };
         (t, list_units.len().to_string())
     };
@@ -1874,33 +1898,27 @@ fn army_row_tip(world: &World, c: &InspectorCtx<'_>, id: UnitId, name: &str) -> 
     let mut tip = HoiTooltip::new(name)
         .icon(Picto::Helmet, theme::TEXT_PRIMARY)
         .summary(
-            format!("兵力 {} / {}", format_fixed1(u.strength), format_fixed1(max)),
+            loc::tf("hud.army.tip.strength", "兵力 {cur} / {max}", &[("cur", &format_fixed1(u.strength)), ("max", &format_fixed1(max))]),
             theme::TEXT_PRIMARY,
         )
-        .line(format!("現在地: {}", province_display(world, u.location, c.mode)));
+        .line(loc::tf("hud.army.tip.location", "現在地: {place}", &[("place", &province_display(world, u.location, c.mode))]));
     if world.catalog.unit_types.len() >= 2 {
         let ut = world.catalog.unit_type(u.unit_type);
-        tip = tip.line(format!(
-            "兵科: {} (攻撃 ×{} / 防御 ×{} / 速度 {})",
-            ut.name,
-            format_fixed1(ut.attack),
-            format_fixed1(ut.defense),
-            format_fixed1(ut.speed)
-        ));
+        tip = tip.line(loc::tf("hud.army.tip.type", "兵科: {name} (攻撃 ×{atk} / 防御 ×{def} / 速度 {spd})", &[("name", &ut.name), ("atk", &format_fixed1(ut.attack)), ("def", &format_fixed1(ut.defense)), ("spd", &format_fixed1(ut.speed))]));
     }
     tip = match u.movement.as_ref().and_then(|mv| mv.path.last()) {
-        Some(&to) => tip.line(format!("目的地: {}", province_display(world, to, c.mode))),
-        None => tip.note("待機中"),
+        Some(&to) => tip.line(loc::tf("hud.army.tip.destination", "目的地: {place}", &[("place", &province_display(world, to, c.mode))])),
+        None => tip.note(loc::t("hud.army.tip.idle", "待機中")),
     };
     if let Some(b) = world.attacking_battle(id) {
-        tip = tip.colored(format!("攻撃中（攻撃側 {}%）", battles::battle_progress_pct(world, b)), theme::DANGER);
+        tip = tip.colored(loc::tf("hud.army.tip.attacking", "攻撃中（攻撃側 {pct}%）", &[("pct", &battles::battle_progress_pct(world, b).to_string())]), theme::DANGER);
     } else if let Some(b) = world.defending_battle(id) {
         tip = tip.colored(
-            format!("防御中（防御側 {}%）", 100u8.saturating_sub(battles::battle_progress_pct(world, b))),
+            loc::tf("hud.army.tip.defending", "防御中（防御側 {pct}%）", &[("pct", &100u8.saturating_sub(battles::battle_progress_pct(world, b)).to_string())]),
             theme::DANGER,
         );
     }
-    tip.hint("タップでこの部隊だけを選択（Ctrl/Shift で複数切替）")
+    tip.hint(loc::t("hud.army.tip.select_hint", "タップでこの部隊だけを選択（Ctrl/Shift で複数切替）"))
 }
 
 fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, province_below: bool) -> Vec<InspectorAction> {
@@ -1959,7 +1977,7 @@ fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, provin
             // Area は前フレームの大きさを引き継ぐので、窓を広げ直したときも高さを制限しない。
             ui.set_max_height(c.screen.y);
             ui.spacing_mut().item_spacing = Vec2::ZERO;
-            if widgets::window_header(ui, &atlas, Some(Picto::Helmet), &view.title, Some(&view.sub), "army_close", "部隊パネルを閉じる (Esc)") {
+            if widgets::window_header(ui, &atlas, Some(Picto::Helmet), &view.title, Some(&view.sub), "army_close", &loc::t("hud.army.close", "部隊パネルを閉じる (Esc)")) {
                 actions.push(InspectorAction::CloseArmy);
             }
 
@@ -2050,36 +2068,36 @@ fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, provin
                     let half_r = Rect::from_min_size(Pos2::new(all_r.right() + theme::SPACE_XS, y), Vec2::new(rem_w, theme::MIN_TOUCH));
 
                     let all_enabled = selected.len() < list_units.len();
-                    let all_tip = HoiTooltip::new("全員選択")
-                        .summary(format!("表示中の {} 部隊をすべて選択します", list_units.len()), theme::TEXT_PRIMARY);
+                    let all_tip = HoiTooltip::new(loc::t("hud.army.select_all", "全員選択"))
+                        .summary(loc::tf("hud.army.tip.select_all", "表示中の {n} 部隊をすべて選択します", &[("n", &list_units.len().to_string())]), theme::TEXT_PRIMARY);
                     if all_enabled {
-                        if widgets::label_button(ui, "army_sel_all", &atlas, all_r, None, "全員選択", false, false, all_tip) {
+                        if widgets::label_button(ui, "army_sel_all", &atlas, all_r, None, &loc::t("hud.army.select_all", "全員選択"), false, false, all_tip) {
                             actions.push(InspectorAction::SelectAllUnits(list_units.clone()));
                         }
                     } else {
                         let r = widgets::snap_rect(all_r);
                         let _ = widgets::touch(ui, r, "army_sel_all", all_tip, TouchKind::Reference);
-                        widgets::paint_disabled_cell(ui.painter(), r, "全員選択", &theme::body());
+                        widgets::paint_disabled_cell(ui.painter(), r, &loc::t("hud.army.select_all", "全員選択"), &theme::body());
                     }
 
                     let half_enabled = selected.len() >= 2;
                     let half_tip = if half_enabled {
-                        HoiTooltip::new("半分選択")
-                            .summary(format!("選択中の {} 部隊から {} 部隊に絞ります", selected.len(), selected.len() / 2), theme::TEXT_PRIMARY)
-                            .hint("ショートカット: H")
+                        HoiTooltip::new(loc::t("hud.army.select_half", "半分選択"))
+                            .summary(loc::tf("hud.army.tip.select_half", "選択中の {n} 部隊から {half} 部隊に絞ります", &[("n", &selected.len().to_string()), ("half", &(selected.len() / 2).to_string())]), theme::TEXT_PRIMARY)
+                            .hint(loc::t("hud.army.tip.shortcut_h", "ショートカット: H"))
                     } else {
-                        HoiTooltip::new("半分選択")
-                            .summary("2 部隊以上選択すると半分に絞れます", theme::TEXT_SECONDARY)
-                            .hint("ショートカット: H")
+                        HoiTooltip::new(loc::t("hud.army.select_half", "半分選択"))
+                            .summary(loc::t("hud.army.tip.select_half_disabled", "2 部隊以上選択すると半分に絞れます"), theme::TEXT_SECONDARY)
+                            .hint(loc::t("hud.army.tip.shortcut_h", "ショートカット: H"))
                     };
                     if half_enabled {
-                        if widgets::label_button(ui, "army_sel_half", &atlas, half_r, None, "半分選択", false, false, half_tip) {
+                        if widgets::label_button(ui, "army_sel_half", &atlas, half_r, None, &loc::t("hud.army.select_half", "半分選択"), false, false, half_tip) {
                             actions.push(InspectorAction::SelectHalf);
                         }
                     } else {
                         let r = widgets::snap_rect(half_r);
                         let _ = widgets::touch(ui, r, "army_sel_half", half_tip, TouchKind::Reference);
-                        widgets::paint_disabled_cell(ui.painter(), r, "半分選択", &theme::body());
+                        widgets::paint_disabled_cell(ui.painter(), r, &loc::t("hud.army.select_half", "半分選択"), &theme::body());
                     }
                     ui.allocate_space(Vec2::new(total, theme::MIN_TOUCH));
                 });
@@ -2118,30 +2136,30 @@ fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, provin
                     let pick_r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(pick_w, theme::ACTION_H));
                     let (pick_label, pick_glyph, pick_tip) = if c.move_pick {
                         (
-                            "選択を取消",
+                            loc::t("hud.army.pick_cancel", "選択を取消"),
                             Glyph::Geo(theme::paint_cancel_icon),
-                            HoiTooltip::new("移動先の選択を取り消す")
-                                .line("移動先を選ぶ操作をやめます")
-                                .hint("Esc でも取り消せます"),
+                            HoiTooltip::new(loc::t("hud.army.tip.pick_cancel", "移動先の選択を取り消す"))
+                                .line(loc::t("hud.army.tip.pick_cancel_line", "移動先を選ぶ操作をやめます"))
+                                .hint(loc::t("hud.army.tip.esc_cancel", "Esc でも取り消せます")),
                         )
                     } else {
                         (
-                            "移動先を選ぶ",
+                            loc::t("hud.army.pick", "移動先を選ぶ"),
                             Glyph::Geo(widgets::paint_arrow_right_icon),
-                            HoiTooltip::new("移動先を選ぶ")
-                                .line("押したあと、地図上の県をタップして進軍させます")
-                                .hint("地図の右クリックでも直接移動を命令できます"),
+                            HoiTooltip::new(loc::t("hud.army.pick", "移動先を選ぶ"))
+                                .line(loc::t("hud.army.tip.pick_line", "押したあと、地図上の県をタップして進軍させます"))
+                                .hint(loc::t("hud.army.tip.pick_hint", "地図の右クリックでも直接移動を命令できます")),
                         )
                     };
-                    if widgets::label_button(ui, "army_pick", &atlas, pick_r, Some(pick_glyph), pick_label, c.move_pick, false, pick_tip) {
+                    if widgets::label_button(ui, "army_pick", &atlas, pick_r, Some(pick_glyph), &pick_label, c.move_pick, false, pick_tip) {
                         actions.push(if c.move_pick { InspectorAction::CancelMovePick } else { InspectorAction::PickMoveTarget });
                     }
                     if !moving.is_empty() {
                         let stop_r = Rect::from_min_size(Pos2::new(pick_r.right() + theme::SPACE_XS, y), Vec2::new(stop_w, theme::ACTION_H));
-                        let tip = HoiTooltip::new("移動を中止")
-                            .summary(format!("{} 部隊が進軍中", moving.len()), theme::DANGER)
-                            .line("選択中の部隊の進軍計画を取り消してその場に停止させます");
-                        if widgets::label_button(ui, "army_stop", &atlas, stop_r, Some(Glyph::Geo(widgets::paint_stop_icon)), "停止", false, true, tip) {
+                        let tip = HoiTooltip::new(loc::t("hud.army.tip.stop_title", "移動を中止"))
+                            .summary(loc::tf("hud.army.tip.marching", "{n} 部隊が進軍中", &[("n", &moving.len().to_string())]), theme::DANGER)
+                            .line(loc::t("hud.army.tip.stop_line", "選択中の部隊の進軍計画を取り消してその場に停止させます"));
+                        if widgets::label_button(ui, "army_stop", &atlas, stop_r, Some(Glyph::Geo(widgets::paint_stop_icon)), &loc::t("hud.army.stop", "停止"), false, true, tip) {
                             match moving.as_slice() {
                                 [only] if c.commandable.len() == 1 => actions.push(InspectorAction::StopUnit(*only)),
                                 _ => actions.push(InspectorAction::StopSelected),
@@ -2155,7 +2173,7 @@ fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, provin
                         widgets::paint_text_center(
                             ui.painter(),
                             hint,
-                            "地図で行き先をタップ（Esc で取消）",
+                            &loc::t("hud.army.pick_hint", "地図で行き先をタップ（Esc で取消）"),
                             &theme::small(),
                             theme::TEXT_PRIMARY,
                         );
@@ -2165,7 +2183,7 @@ fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, provin
                 egui::Frame::NONE.inner_margin(body_margin).show(ui, |ui| {
                     let note = widgets::snap_rect(widgets::full_width_rect(ui, theme::MIN_TOUCH));
                     ui.painter().rect_filled(note, CornerRadius::ZERO, theme::SURFACE_SUNK);
-                    widgets::paint_text_center(ui.painter(), note, "他国の部隊です（閲覧のみ）", &theme::small(), theme::TEXT_SECONDARY);
+                    widgets::paint_text_center(ui.painter(), note, &loc::t("hud.army.foreign", "他国の部隊です（閲覧のみ）"), &theme::small(), theme::TEXT_SECONDARY);
                 });
             } else {
                 // ボタンが無いときの下余白だけ詰める (リストの下マージンで足りる)
@@ -2188,14 +2206,14 @@ fn push_inspector_inspect(actions: &mut Vec<InspectorAction>, t: &widgets::Touch
 /// 軍パネルの攻撃見通し 1 行 (`攻撃見通し … 必要 55.0 / 自軍 100.0 有利`)。修正値のあるシナリオではタップで内訳カード。
 fn outlook_row(ui: &mut egui::Ui, world: &World, pv: AttackPreview, actions: &mut Vec<InspectorAction>) {
     let (verdict, color, pct) = attack_preview_parts(pv);
-    let detail = format!("必要 {} / 自軍 {}", format_fixed1(pv.required), format_fixed1(pv.own_strength));
-    let mut tip = HoiTooltip::new("攻撃見通し")
-        .summary(verdict, color)
-        .line(format!("自軍選択 {} / 必要兵力 {}", format_fixed1(pv.own_strength), format_fixed1(pv.required)))
-        .line(format!("敵兵力 {} / 防御 +{pct}%", format_fixed1(pv.enemy_strength)))
-        .note("必要兵力は乱数の振れ幅を 0 とみなした、攻め勝つのに要る兵力です");
+    let detail = loc::tf("hud.outlook.row_detail", "必要 {required} / 自軍 {own}", &[("required", &format_fixed1(pv.required)), ("own", &format_fixed1(pv.own_strength))]);
+    let mut tip = HoiTooltip::new(loc::t("hud.outlook.title", "攻撃見通し"))
+        .summary(verdict.clone(), color)
+        .line(loc::tf("hud.outlook.tip_line1", "自軍選択 {own} / 必要兵力 {required}", &[("own", &format_fixed1(pv.own_strength)), ("required", &format_fixed1(pv.required))]))
+        .line(loc::tf("hud.outlook.tip_line2", "敵兵力 {enemy} / 防御 +{pct}%", &[("enemy", &format_fixed1(pv.enemy_strength)), ("pct", &pct.to_string())]))
+        .note(loc::t("hud.outlook.tip_note", "必要兵力は乱数の振れ幅を 0 とみなした、攻め勝つのに要る兵力です"));
     let kind = if world.modifiers().is_present() {
-        tip = tip.hint("タップで攻撃・防御の修正値の内訳を開く");
+        tip = tip.hint(loc::t("hud.outlook.tip_hint", "タップで攻撃・防御の修正値の内訳を開く"));
         TouchKind::Inspect
     } else {
         TouchKind::Reference
@@ -2211,10 +2229,10 @@ fn outlook_row(ui: &mut egui::Ui, world: &World, pv: AttackPreview, actions: &mu
             widgets::paint_row_hover(painter, rect);
         }
         let value_right = paint_row_chevron(painter, rect, interactive, t.hovered || t.pressed);
-        let label_w = widgets::paint_text_left(painter, rect, rect.left() + theme::SPACE_SM, "攻撃見通し", &theme::body(), theme::TEXT_SECONDARY);
+        let label_w = widgets::paint_text_left(painter, rect, rect.left() + theme::SPACE_SM, &loc::t("hud.outlook.title", "攻撃見通し"), &theme::body(), theme::TEXT_SECONDARY);
         let mono = theme::mono();
-        let verdict_w = widgets::text_width(painter, verdict, &mono);
-        widgets::paint_text_right(painter, rect, value_right, verdict, &mono, color);
+        let verdict_w = widgets::text_width(painter, &verdict, &mono);
+        widgets::paint_text_right(painter, rect, value_right, &verdict, &mono, color);
         let (x0, x1) = (rect.left() + 2.0 * theme::SPACE_SM + label_w, value_right - theme::SPACE_SM - verdict_w);
         if x1 - x0 > theme::MIN_TOUCH {
             let g = widgets::layout_truncated(painter, &detail, &theme::small(), theme::TEXT_SECONDARY, x1 - x0);
@@ -2288,13 +2306,13 @@ fn paint_combat_strip(
         let owner_of = |ids: &[UnitId]| ids.first().and_then(|&id| world.unit(id)).map(|u| u.owner);
         let (atk_realm, def_realm) = (owner_of(&battle.attackers), owner_of(&battle.defenders));
         let breakdown_kind = |realm: Option<RealmId>| if world.modifiers().is_present() && realm.is_some() { TouchKind::Inspect } else { TouchKind::Reference };
-        let mut atk_tip = HoiTooltip::new("攻撃側総戦力")
+        let mut atk_tip = HoiTooltip::new(loc::t("hud.strip.atk_title", "攻撃側総戦力"))
             .icon(Picto::Swords, theme::ACCENT)
-            .summary(format!("{}（{} 部隊）", format_fixed1(atk), battle.attackers.len()), theme::ACCENT)
-            .line("この戦場に突入している攻撃側部隊の合計兵力です");
+            .summary(loc::tf("hud.strip.total", "{strength}（{n} 部隊）", &[("strength", &format_fixed1(atk)), ("n", &battle.attackers.len().to_string())]), theme::ACCENT)
+            .line(loc::t("hud.strip.atk_line", "この戦場に突入している攻撃側部隊の合計兵力です"));
         let atk_kind = breakdown_kind(atk_realm);
         if atk_kind == TouchKind::Inspect {
-            atk_tip = atk_tip.hint("タップで攻撃・防御の修正値の内訳を開く");
+            atk_tip = atk_tip.hint(loc::t("hud.outlook.tip_hint", "タップで攻撃・防御の修正値の内訳を開く"));
         }
         let t_atk = widgets::touch(ui, z_atk, "cstrip_atk", atk_tip, atk_kind);
         if let (Some(r), true) = (atk_realm, atk_kind == TouchKind::Inspect) {
@@ -2305,20 +2323,20 @@ fn paint_combat_strip(
             ui,
             z_mid,
             "cstrip_mid",
-            HoiTooltip::new("戦況")
-                .summary(format!("攻撃側 {pct}% / 防御側 {}%", 100u8.saturating_sub(pct)), theme::TEXT_PRIMARY)
-                .line(format!("戦場: {}", province_display(world, battle.province, mode)))
-                .line(format!("経過時間: {elapsed}"))
-                .note("青い範囲が攻撃側、赤い範囲が防御側の戦力比を表します"),
+            HoiTooltip::new(loc::t("hud.strip.status_title", "戦況"))
+                .summary(loc::tf("hud.strip.status_summary", "攻撃側 {pct}% / 防御側 {def}%", &[("pct", &pct.to_string()), ("def", &100u8.saturating_sub(pct).to_string())]), theme::TEXT_PRIMARY)
+                .line(loc::tf("hud.strip.battlefield", "戦場: {place}", &[("place", &province_display(world, battle.province, mode))]))
+                .line(loc::tf("hud.battle.elapsed", "経過時間: {elapsed}", &[("elapsed", &elapsed)]))
+                .note(loc::t("hud.strip.status_note", "青い範囲が攻撃側、赤い範囲が防御側の戦力比を表します")),
             TouchKind::Reference,
         );
-        let mut def_tip = HoiTooltip::new("防御側総戦力")
+        let mut def_tip = HoiTooltip::new(loc::t("hud.strip.def_title", "防御側総戦力"))
             .icon(Picto::Shield, theme::DANGER)
-            .summary(format!("{}（{} 部隊）", format_fixed1(def), battle.defenders.len()), theme::DANGER)
-            .line(format!("この{pl}を守っている防御側部隊の合計兵力です（地形防御補正が適用されます）", pl = world.scenario().labels.province));
+            .summary(loc::tf("hud.strip.total", "{strength}（{n} 部隊）", &[("strength", &format_fixed1(def)), ("n", &battle.defenders.len().to_string())]), theme::DANGER)
+            .line(loc::tf("hud.strip.def_line", "この{pl}を守っている防御側部隊の合計兵力です（地形防御補正が適用されます）", &[("pl", &world.scenario().labels.province)]));
         let def_kind = breakdown_kind(def_realm);
         if def_kind == TouchKind::Inspect {
-            def_tip = def_tip.hint("タップで攻撃・防御の修正値の内訳を開く");
+            def_tip = def_tip.hint(loc::t("hud.outlook.tip_hint", "タップで攻撃・防御の修正値の内訳を開く"));
         }
         let t_def = widgets::touch(ui, z_def, "cstrip_def", def_tip, def_kind);
         if let (Some(r), true) = (def_realm, def_kind == TouchKind::Inspect) {
@@ -2372,10 +2390,10 @@ fn quiet_note(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, t
 
 /// 編成できない理由の注記 (`部隊編成: 物資が足りません (必要 60.0 / 現在 13.2)`)。
 fn recruit_blocked_note(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, reason: &str) {
-    let tip = HoiTooltip::new("編成不可")
+    let tip = HoiTooltip::new(loc::t("hud.recruit.cant", "編成不可"))
         .icon(Picto::Helmet, theme::TEXT_SECONDARY)
         .note(reason.to_string())
-        .line("条件を満たすと部隊を編成できます");
+        .line(loc::t("hud.recruit.cant_line", "条件を満たすと部隊を編成できます"));
     quiet_note(ui, salt, reason, tip);
 }
 
@@ -2388,7 +2406,7 @@ fn truce_note(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, t
 
 /// 県の日収 (`物資/日`。M4d では資源ごと)。資源が無効なら `None`。
 pub fn province_income_text(world: &World, prov: ProvinceId) -> Option<String> {
-    world.resources_enabled().then(|| format!("+{}/日", amounts_text(world, &world.province_daily_yield(prov))))
+    world.resources_enabled().then(|| loc::tf("hud.income_per_day", "+{amounts}/日", &[("amounts", &amounts_text(world, &world.province_daily_yield(prov)))]))
 }
 
 /// 地形行の値 (`陸地（防御 +25%）`。M4d で地形が付いた県は `山地（防御 +50%）`。海域・進入不可は補正を省く)。
@@ -2397,7 +2415,7 @@ pub fn terrain_text(world: &World, prov: ProvinceId, kind: ProvinceKind) -> Stri
         let label = world.province_terrain(prov).map_or_else(|| province_kind_label(kind).to_string(), |t| t.name.clone());
         let def_b = world.province_defender_bonus(prov);
         let pct = ((def_b.raw() - Fixed::ONE.raw()) * 100 / Fixed::SCALE).max(0);
-        format!("{label}（防御 +{pct}%）")
+        loc::tf("hud.terrain.defense", "{label}（防御 +{pct}%）", &[("label", &label), ("pct", &pct.to_string())])
     } else {
         province_kind_label(kind).to_string()
     }
@@ -2431,10 +2449,10 @@ fn paint_row_chevron(painter: &egui::Painter, rect: Rect, interactive: bool, hot
 /// (内訳カードを開く / ホバーでプレビュー)。
 fn landmark_row(ui: &mut egui::Ui, atlas: &PictogramAtlas, entries: &[LandmarkEntry], tappable: bool, active: bool) -> widgets::Touch {
     let rect = widgets::snap_rect(widgets::full_width_rect(ui, theme::INFO_ROW_H));
-    let names = entries.iter().map(|e| e.label.as_str()).collect::<Vec<_>>().join("・");
-    let mut tip = HoiTooltip::new("要所")
+    let names = entries.iter().map(|e| e.label.as_str()).collect::<Vec<_>>().join(&list_sep());
+    let mut tip = HoiTooltip::new(loc::t("hud.landmark.title", "要所"))
         .summary(names.clone(), theme::TEXT_PRIMARY)
-        .line("この場所が持つ特別な役割です。支配している陣営の数値に修正値が加わります");
+        .line(loc::t("hud.landmark.line", "この場所が持つ特別な役割です。支配している陣営の数値に修正値が加わります"));
     if entries.iter().any(|e| e.icon == Some(landmarks::TEMPORARY_CAPITAL_ICON)) {
         tip = tip.line(super::loc::t(
             "temporary_capital.rule",
@@ -2442,7 +2460,7 @@ fn landmark_row(ui: &mut egui::Ui, atlas: &PictogramAtlas, entries: &[LandmarkEn
         ));
     }
     let kind = if tappable {
-        tip = tip.hint("タップで効果の内訳を開く");
+        tip = tip.hint(loc::t("hud.landmark.hint", "タップで効果の内訳を開く"));
         TouchKind::Inspect
     } else {
         TouchKind::Reference
@@ -2454,7 +2472,7 @@ fn landmark_row(ui: &mut egui::Ui, atlas: &PictogramAtlas, entries: &[LandmarkEn
     let value_right = paint_row_chevron(painter, rect, tappable, hot);
     let fg = theme::TEXT_PRIMARY;
     let mut x = rect.left() + theme::SPACE_SM + if tappable && active { theme::SELECT_BAR_W } else { 0.0 };
-    x += widgets::paint_text_left(painter, rect, x, "要所", &theme::body(), theme::TEXT_SECONDARY) + theme::SPACE_XS;
+    x += widgets::paint_text_left(painter, rect, x, &loc::t("hud.landmark.title", "要所"), &theme::body(), theme::TEXT_SECONDARY) + theme::SPACE_XS;
     for icon in entries.iter().filter_map(|e| e.icon) {
         let ic = Rect::from_center_size(Pos2::new(x + widgets::GLYPH_PX * 0.5, rect.center().y), Vec2::splat(widgets::GLYPH_PX));
         icons::paint_icon(painter, atlas, icon, ic, fg);
@@ -2525,7 +2543,7 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
     let gfx = gfx::current(ctx);
     let title = province_display(world, p.id, c.mode);
     let state = p.state_id.and_then(|sid| world.state(sid));
-    let sub = state.map_or_else(|| province_kind_label(p.kind), |s| s.name.as_str());
+    let sub = state.map_or_else(|| province_kind_label(p.kind), |s| s.name.clone());
     let panel_w = left_panel_width(c.compact);
     let (anchor, offset) = if c.compact {
         (egui::Align2::LEFT_TOP, egui::vec2(0.0, theme::LEFT_TOP))
@@ -2537,7 +2555,7 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
         widgets::bw_panel_frame().show(ui, |ui| {
             ui.set_width(panel_w - 2.0 * theme::PANEL_BORDER_WIDTH);
             ui.spacing_mut().item_spacing = Vec2::ZERO;
-            if widgets::window_header(ui, &atlas, None, &title, Some(sub), "prov_close", "選択を解除 (Esc)") {
+            if widgets::window_header(ui, &atlas, None, &title, Some(&sub), "prov_close", &loc::t("hud.prov.close", "選択を解除 (Esc)")) {
                 actions.push(InspectorAction::CloseProvince);
             }
             egui::Frame::NONE.inner_margin(egui::Margin { left: 4, right: 4, top: 0, bottom: 4 }).show(ui, |ui| {
@@ -2554,13 +2572,13 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                 if !p.kind.is_water() && (p.kind == ProvinceKind::Land || holder.0 != 0) {
                     let own_r = widgets::snap_rect(widgets::full_width_rect(ui, theme::INFO_ROW_H));
                     let holder_name = realm_display(world, holder, c.mode);
-                    let mut own_tip = HoiTooltip::new(format!("実効支配国: {holder_name}"))
+                    let mut own_tip = HoiTooltip::new(loc::tf("hud.prov.controller", "実効支配国: {name}", &[("name", &holder_name)]))
                         .icon(Picto::Flag, theme::TEXT_PRIMARY)
-                        .line(format!("この{pl}を現在支配している陣営です", pl = world.scenario().labels.province));
+                        .line(loc::tf("hud.prov.controller_line", "この{pl}を現在支配している陣営です", &[("pl", &world.scenario().labels.province)]));
                     let mut own_name = holder_name.clone();
                     if is_occupied(world, p) {
-                        own_name.push_str("（占領）");
-                        own_tip = own_tip.note(format!("本来の領有国: {}", realm_display(world, owner, c.mode)));
+                        own_name.push_str(&loc::t("hud.prov.occupied_suffix", "（占領）"));
+                        own_tip = own_tip.note(loc::tf("hud.prov.original_owner", "本来の領有国: {realm}", &[("realm", &realm_display(world, owner, c.mode))]));
                     }
                     widgets::touch(ui, own_r, "prov_owner", own_tip, TouchKind::Reference);
                     let painter = ui.painter();
@@ -2587,13 +2605,13 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                             Pos2::new(own_r.right() - theme::SPACE_SM - 40.0, own_r.center().y),
                             Vec2::new(80.0, theme::BADGE_H),
                         );
-                        let tip = HoiTooltip::new("交戦中")
+                        let tip = HoiTooltip::new(loc::t("hud.dip.at_war", "交戦中"))
                             .icon(Picto::Swords, theme::DANGER)
-                            .summary(format!("{}と戦争状態", realm_display(world, *with, c.mode)), theme::DANGER)
-                            .line("自軍の部隊を進軍させて占領できます");
+                            .summary(loc::tf("hud.prov.at_war_with", "{realm}と戦争状態", &[("realm", &realm_display(world, *with, c.mode))]), theme::DANGER)
+                            .line(loc::t("hud.prov.at_war_line", "自軍の部隊を進軍させて占領できます"));
                         widgets::touch(ui, badge_r, "prov_atwar", tip, TouchKind::Reference);
                         // 押せない状態タグ (③): 枠なし。赤いドット + 赤文字だけ。
-                        widgets::paint_status_dot_tag(ui.painter(), badge_r, "交戦中", theme::DANGER);
+                        widgets::paint_status_dot_tag(ui.painter(), badge_r, &loc::t("hud.dip.at_war", "交戦中"), theme::DANGER);
                     }
                 }
 
@@ -2616,8 +2634,8 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                     let pl = &world.scenario().labels.province;
                     let tip = HoiTooltip::new(landmarks::victory_points_label())
                         .summary(vp.to_string(), theme::TEXT_PRIMARY)
-                        .line(format!("この{pl}の重要度です。首都を失った陣営は、残った{pl}で勝利点が最大のものが臨時首都になります"))
-                        .line("同じ点なら番号の小さい方です");
+                        .line(loc::tf("hud.prov.vp_line", "この{pl}の重要度です。首都を失った陣営は、残った{pl}で勝利点が最大のものが臨時首都になります", &[("pl", pl)]))
+                        .line(loc::t("hud.prov.vp_tie", "同じ点なら番号の小さい方です"));
                     info_row(ui, "prov_vp", &landmarks::victory_points_label(), &vp.to_string(), theme::TEXT_PRIMARY, TouchKind::Reference, false, tip);
                 }
 
@@ -2629,17 +2647,17 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                             .modifiers()
                             .affects(gsg_core::ModifierKind::ResourceIncome)
                             .then(|| BreakdownState::new(BreakdownTarget::income(holder, ResourceId::MAIN)));
-                        let mut income_tip = HoiTooltip::new(format!("この{pl}の日次収入", pl = world.scenario().labels.province))
+                        let mut income_tip = HoiTooltip::new(loc::tf("hud.prov.income_title", "この{pl}の日次収入", &[("pl", &world.scenario().labels.province)]))
                             .icon(Picto::Supply, theme::POSITIVE)
                             .summary(income.clone(), theme::POSITIVE)
-                            .line(format!("この{pl} 1 つが生み出す 1 日あたりの資源収入です", pl = world.scenario().labels.province));
+                            .line(loc::tf("hud.prov.income_line", "この{pl} 1 つが生み出す 1 日あたりの資源収入です", &[("pl", &world.scenario().labels.province)]));
                         let kind = if income_state.is_some() {
-                            income_tip = income_tip.hint("タップで支配国の収入の内訳を開く");
+                            income_tip = income_tip.hint(loc::t("hud.prov.income_hint", "タップで支配国の収入の内訳を開く"));
                             TouchKind::Inspect
                         } else {
                             TouchKind::Reference
                         };
-                        let t = info_row_touch(ui, "prov_income", "日収", &income, theme::POSITIVE, kind, income_state.is_some(), income_tip);
+                        let t = info_row_touch(ui, "prov_income", &loc::t("hud.prov.income_label", "日収"), &income, theme::POSITIVE, kind, income_state.is_some(), income_tip);
                         if let Some(s) = income_state {
                             push_inspector_inspect(&mut actions, &t, InspectPage::Breakdown(s));
                         }
@@ -2660,18 +2678,18 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                 info_row(
                     ui,
                     "prov_terrain",
-                    "地形",
+                    &loc::t("hud.prov.terrain_label", "地形"),
                     &terrain,
                     theme::TEXT_PRIMARY,
                     TouchKind::Reference,
                     false,
-                    HoiTooltip::new("地形と防御補正")
+                    HoiTooltip::new(loc::t("hud.prov.terrain_title", "地形と防御補正"))
                         .icon(Picto::MapTer, theme::TEXT_PRIMARY)
                         .summary(terrain.clone(), theme::TEXT_PRIMARY)
                         .line(if p.kind == ProvinceKind::Land {
-                            format!("この{pl}で防御側として戦う部隊に加算される戦闘力補正です", pl = world.scenario().labels.province)
+                            loc::tf("hud.prov.terrain_line", "この{pl}で防御側として戦う部隊に加算される戦闘力補正です", &[("pl", &world.scenario().labels.province)])
                         } else {
-                            "この地形には陸戦の防御補正がありません".to_string()
+                            loc::t("hud.prov.terrain_none", "この地形には陸戦の防御補正がありません")
                         }),
                 );
                 if !p.kind.is_water() && holder.0 != 0 {
@@ -2679,20 +2697,20 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                     let garrison = world.units_at(p.id).count();
                     if let Some(b) = battle {
                         let pct = battles::battle_progress_pct(world, b);
-                        let value = format!("戦闘中 攻撃側 {pct}%");
+                        let value = loc::tf("hud.prov.in_battle", "戦闘中 攻撃側 {pct}%", &[("pct", &pct.to_string())]);
                         if info_row(
                             ui,
                             "prov_garrison",
-                            "駐留部隊",
+                            &loc::t("hud.prov.garrison_label", "駐留部隊"),
                             &value,
                             theme::DANGER,
                             TouchKind::Action,
                             true,
-                            HoiTooltip::new("戦闘の優劣")
+                            HoiTooltip::new(loc::t("hud.prov.balance_title", "戦闘の優劣"))
                                 .icon(Picto::Swords, theme::DANGER)
-                                .summary(format!("攻撃側 {pct}%"), theme::DANGER)
-                                .line(format!("この{pl}で進行中の戦闘の戦力比です", pl = world.scenario().labels.province))
-                                .hint(format!("タップでこの{pl}の部隊を選択", pl = world.scenario().labels.province)),
+                                .summary(loc::tf("hud.prov.balance_summary", "攻撃側 {pct}%", &[("pct", &pct.to_string())]), theme::DANGER)
+                                .line(loc::tf("hud.prov.balance_line", "この{pl}で進行中の戦闘の戦力比です", &[("pl", &world.scenario().labels.province)]))
+                                .hint(loc::tf("hud.prov.balance_hint", "タップでこの{pl}の部隊を選択", &[("pl", &world.scenario().labels.province)])),
                         ) {
                             actions.push(InspectorAction::SelectProvinceUnits(p.id));
                         }
@@ -2700,21 +2718,21 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                         let total_str: Fixed = world.units_at(p.id).map(|u| u.strength).sum();
                         let value = if garrison > 0 {
                             let s = (total_str.raw() as f32 / Fixed::SCALE as f32).round();
-                            format!("{garrison} 部隊（兵力 {s:.0}）")
+                            loc::tf("hud.prov.garrison_value", "{n} 部隊（兵力 {s}）", &[("n", &garrison.to_string()), ("s", &format!("{s:.0}"))])
                         } else {
-                            format!("{garrison} 部隊")
+                            loc::tf("hud.prov.garrison_count", "{n} 部隊", &[("n", &garrison.to_string())])
                         };
-                        let mut tip = HoiTooltip::new("駐留部隊数")
+                        let mut tip = HoiTooltip::new(loc::t("hud.prov.garrison_title", "駐留部隊数"))
                             .icon(Picto::Helmet, theme::TEXT_PRIMARY)
                             .summary(value.clone(), theme::TEXT_PRIMARY)
-                            .line(format!("現在この{pl}に駐留している部隊の数です", pl = world.scenario().labels.province));
+                            .line(loc::tf("hud.prov.garrison_line", "現在この{pl}に駐留している部隊の数です", &[("pl", &world.scenario().labels.province)]));
                         let kind = if garrison > 0 {
-                            tip = tip.hint("タップで駐留部隊を選択");
+                            tip = tip.hint(loc::t("hud.prov.garrison_hint", "タップで駐留部隊を選択"));
                             TouchKind::Action
                         } else {
                             TouchKind::Reference
                         };
-                        if info_row(ui, "prov_garrison", "駐留部隊", &value, theme::TEXT_PRIMARY, kind, garrison > 0, tip) {
+                        if info_row(ui, "prov_garrison", &loc::t("hud.prov.garrison_label", "駐留部隊"), &value, theme::TEXT_PRIMARY, kind, garrison > 0, tip) {
                             actions.push(InspectorAction::SelectProvinceUnits(p.id));
                         }
                     }
@@ -2727,16 +2745,16 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                             let picto = unit_type_picto(&opt.id);
                             match &opt.blocked {
                                 None => {
-                                    let tip = HoiTooltip::new(format!("{}を編成", opt.name))
+                                    let tip = HoiTooltip::new(loc::tf("hud.recruit.title_typed", "{name}を編成", &[("name", &opt.name)]))
                                         .icon(picto, theme::TEXT_PRIMARY)
-                                        .summary(format!("コスト: {}", opt.cost_text), theme::POSITIVE)
+                                        .summary(loc::tf("hud.recruit.cost", "コスト: {cost}", &[("cost", &opt.cost_text)]), theme::POSITIVE)
                                         .line(super::loc::tf(
                                             "recruit.line_typed",
                                             "この{province}に{type}を 1 部隊編成します",
                                             &[("province", &world.scenario().labels.province), ("type", &opt.name)],
                                         ))
-                                        .hint("タップで即座に編成");
-                                    let label = format!("{} 編成", opt.name);
+                                        .hint(loc::t("hud.recruit.hint", "タップで即座に編成"));
+                                    let label = loc::tf("hud.recruit.label_typed", "{name} 編成", &[("name", &opt.name)]);
                                     if recruit_button(ui, &atlas, ("prov_recruit", i), picto, &label, &opt.cost_text, tip) {
                                         actions.push(InspectorAction::Recruit { owner, province: p.id, unit_type: Some(opt.unit_type) });
                                     }
@@ -2750,39 +2768,43 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                     ProvinceAction::Recruit { owner, cost, blocked: None, .. } => {
                         let cost_txt = format_fixed1(cost);
                         let picto = unit_type_picto(&world.catalog.unit_type(UnitTypeId(0)).id);
-                        let tip = HoiTooltip::new("部隊編成")
+                        let tip = HoiTooltip::new(loc::t("hud.recruit.title", "部隊編成"))
                             .icon(picto, theme::TEXT_PRIMARY)
-                            .summary(format!("コスト: {} {cost_txt}", world.scenario().labels.resource), theme::POSITIVE)
+                            .summary(loc::tf("hud.recruit.cost_res", "コスト: {res} {cost}", &[("res", &world.scenario().labels.resource), ("cost", &cost_txt)]), theme::POSITIVE)
                             .line(super::loc::tf(
                                 "recruit.line",
                                 "この{province}に新しい部隊を 1 つ編成します",
                                 &[("province", &world.scenario().labels.province)],
                             ))
-                            .hint("タップで即座に編成");
-                        if recruit_button(ui, &atlas, "prov_recruit", picto, "部隊編成", &cost_txt, tip) {
+                            .hint(loc::t("hud.recruit.hint", "タップで即座に編成"));
+                        if recruit_button(ui, &atlas, "prov_recruit", picto, &loc::t("hud.recruit.title", "部隊編成"), &cost_txt, tip) {
                             actions.push(InspectorAction::Recruit { owner, province: p.id, unit_type: None });
                         }
                     }
                     ProvinceAction::Recruit { blocked: Some(reason), .. } => {
                         // 主語を補う: `部隊編成: 物資が足りません (必要 60.0 / 現在 13.2)` (理由に「編成」が入る文はそのまま)。
-                        let text = if reason.contains("編成") { reason } else { format!("部隊編成: {reason}") };
+                        let text = if reason.contains("編成") || reason.to_lowercase().contains("recruit") {
+                            reason
+                        } else {
+                            loc::tf("hud.recruit.blocked_prefix", "部隊編成: {reason}", &[("reason", &reason)])
+                        };
                         recruit_blocked_note(ui, "prov_blocked", &text);
                     }
                     ProvinceAction::DeclareWar { target } => {
                         let rect = widgets::snap_rect(widgets::full_width_rect(ui, theme::ACTION_H));
                         let target_name = realm_display(world, target, c.mode);
-                        let tip = HoiTooltip::new(format!("{target_name}に宣戦布告"))
+                        let tip = HoiTooltip::new(loc::tf("hud.prov.declare_title", "{name}に宣戦布告", &[("name", &target_name)]))
                             .icon(Picto::Swords, theme::DANGER)
-                            .line("戦争状態に入り、この陣営の領土へ進軍できます")
-                            .note("戦争は外交パネルの講和で終えられます")
-                            .hint("タップで確認ダイアログを開きます");
+                            .line(loc::t("hud.prov.declare_line", "戦争状態に入り、この陣営の領土へ進軍できます"))
+                            .note(loc::t("hud.prov.declare_note", "戦争は外交パネルの講和で終えられます"))
+                            .hint(loc::t("hud.dip.confirm_hint", "タップで確認ダイアログを開きます"));
                         if widgets::label_button(
                             ui,
                             "prov_war_btn",
                             &atlas,
                             rect,
                             Some(Glyph::Picto(Picto::Swords)),
-                            "宣戦布告",
+                            &loc::t("hud.dip.declare_war", "宣戦布告"),
                             false,
                             true,
                             tip,
@@ -2792,11 +2814,11 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                     }
                     ProvinceAction::Truce { with, days } => {
                         let name = realm_display(world, with, c.mode);
-                        let text = format!("{name}とは停戦中（あと {days} 日）");
-                        let tip = HoiTooltip::new("停戦中")
+                        let text = loc::tf("hud.prov.truce_text", "{name}とは停戦中（あと {days} 日）", &[("name", &name), ("days", &days.to_string())]);
+                        let tip = HoiTooltip::new(loc::t("hud.prov.truce_title", "停戦中"))
                             .icon(Picto::Swords, theme::TEXT_SECONDARY)
-                            .summary(format!("あと {days} 日"), theme::TEXT_PRIMARY)
-                            .line("講和したあとしばらくは、同じ相手へ宣戦布告できません");
+                            .summary(loc::tf("hud.dip.days_left", "あと {days} 日", &[("days", &days.to_string())]), theme::TEXT_PRIMARY)
+                            .line(loc::t("hud.dip.truce_line", "講和したあとしばらくは、同じ相手へ宣戦布告できません"));
                         truce_note(ui, "prov_truce", &text, tip);
                     }
                     ProvinceAction::AtWar { .. } | ProvinceAction::None => {}

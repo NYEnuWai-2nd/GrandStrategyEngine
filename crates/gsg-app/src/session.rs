@@ -26,6 +26,16 @@ use crate::ui::{self, theme, widgets, UiMode};
 
 /// 講和の提案のトーストの末尾 (提案カードが出ているかを見て重ねないための目印にも使う)。
 const PEACE_CARD_HINT: &str = "受諾・拒否は画面下のカード";
+
+/// 終戦の通知に添える停戦の日数 (`（停戦 30 日）` / ` (truce 30 days)`)。停戦が無ければ空。
+fn truce_note(days: Option<u64>) -> String {
+    days.map(|d| ui::loc::tf("peace.notice.truce_days", "（停戦 {d} 日）", &[("d", &d.to_string())])).unwrap_or_default()
+}
+
+/// [`PEACE_CARD_HINT`] の表示言語版。
+fn peace_card_hint() -> String {
+    ui::loc::t("peace.card_hint", "受諾・拒否は画面下のカード")
+}
 use crate::{event_note, saves, AppCommand, GsgApp};
 
 /// 排他にするポップアップ (メニュー・外交・決定・履歴は常に 1 つだけ。インスペクトカードは圧縮レイアウトでだけ排他)。
@@ -214,8 +224,8 @@ impl GsgApp {
             self.camera.reset();
         }
         let text = match self.player.and_then(|p| self.world.realm(p)) {
-            Some(r) => format!("{}で対局を開始しました", r.name),
-            None => "観戦を開始しました (全陣営を AI が担当します)".to_string(),
+            Some(r) => ui::loc::tf("session.started", "{realm}で対局を開始しました", &[("realm", &r.name)]),
+            None => ui::loc::t("session.started_spectate", "観戦を開始しました (全陣営を AI が担当します)"),
         };
         // 操作ガイドを出したときは、開始の通知を履歴にだけ残す (844×390 ではトーストがカードの見出しに重なるため)。
         let minor = self.guide.page.is_some();
@@ -254,7 +264,7 @@ impl GsgApp {
     }
 
     /// 全土 (陸地の 100%) の呼び名。
-    pub(crate) fn territory(&self) -> &'static str {
+    pub(crate) fn territory(&self) -> String {
         ui::outcome::territory_label(self.assets_dir.as_deref())
     }
 
@@ -287,7 +297,7 @@ impl GsgApp {
             if let Some(p) = self.player {
                 let name = ui::realm_display(&self.world, p, self.ui_mode);
                 // 拒否の音 (`notify`) ではなく、敗北のジングルだけを鳴らす。
-                self.push_notice(format!("{name}はすべての領土と部隊を失い、滅亡しました"), true, false);
+                self.push_notice(ui::loc::tf("session.eliminated", "{name}はすべての領土と部隊を失い、滅亡しました", &[("name", &name)]), true, false);
                 self.audio.play(Sfx::Defeat);
             }
         }
@@ -297,7 +307,7 @@ impl GsgApp {
     /// 操作中の陣営が勝者側か観戦なら祝いの画面を、負けた側ならトーストだけにする。
     fn begin_conquest(&mut self, side: RealmId) {
         let name = ui::realm_display(&self.world, side, self.ui_mode);
-        let text = format!("{name}が{}を統一しました（完全制圧）", self.territory());
+        let text = ui::loc::tf("session.conquest", "{name}が{territory}を統一しました（完全制圧）", &[("name", &name), ("territory", &self.territory())]);
         let celebrate = self.player.is_none_or(|p| self.world.same_top_realm(p, side));
         self.console.push(LogKind::Success, text.clone());
         self.notify(text, false);
@@ -432,7 +442,7 @@ impl GsgApp {
 
     pub(crate) fn quick_save(&mut self) {
         let path = saves::quicksave_path(&self.saves_dir);
-        self.save_to(&path, "クイックセーブしました");
+        self.save_to(&path, &ui::loc::t("save.quick_saved", "クイックセーブしました"));
     }
 
     pub(crate) fn quick_load(&mut self) {
@@ -442,7 +452,7 @@ impl GsgApp {
 
     pub(crate) fn save_new(&mut self) {
         let path = saves::new_save_path(&self.saves_dir, self.world.clock().tick);
-        self.save_to(&path, "セーブしました");
+        self.save_to(&path, &ui::loc::t("save.saved", "セーブしました"));
     }
 
     fn save_to(&mut self, path: &Path, ok_text: &str) {
@@ -460,7 +470,7 @@ impl GsgApp {
             }
             Err(e) => {
                 self.console.push(LogKind::Error, format!("セーブに失敗しました: {e}"));
-                self.notify(format!("セーブに失敗しました: {e}"), true);
+                self.notify(ui::loc::tf("save.failed", "セーブに失敗しました: {error}", &[("error", &e.to_string())]), true);
             }
         }
     }
@@ -470,11 +480,11 @@ impl GsgApp {
             Ok(()) => {
                 self.after_load();
                 self.console.push(LogKind::Success, format!("ロードしました: {}", path.display()));
-                self.notify("ロードしました", false);
+                self.notify(ui::loc::t("save.loaded", "ロードしました"), false);
             }
             Err(f) => {
                 self.console.push(LogKind::Error, format!("ロードに失敗しました: {}", f.detail));
-                self.notify(format!("ロードに失敗しました: {}", f.player), true);
+                self.notify(ui::loc::tf("save.load_failed", "ロードに失敗しました: {reason}", &[("reason", &f.player)]), true);
             }
         }
     }
@@ -518,7 +528,7 @@ impl GsgApp {
 
     pub(crate) fn restart(&mut self) {
         let Some(dir) = self.assets_dir.clone() else {
-            self.notify("やり直せません (シナリオのフォルダが不明です)", true);
+            self.notify(ui::loc::t("restart.no_folder", "やり直せません (シナリオのフォルダが不明です)"), true);
             return;
         };
         match gsg_core::load_from_dir_with_warnings(&dir) {
@@ -558,7 +568,7 @@ impl GsgApp {
             }
             Err(e) => {
                 self.console.push(LogKind::Error, format!("やり直しに失敗しました: {}", ui::error_chain(&e)));
-                self.notify("やり直しに失敗しました (現在の対局を続けます)", true);
+                self.notify(ui::loc::t("restart.failed", "やり直しに失敗しました (現在の対局を続けます)"), true);
             }
         }
     }
@@ -635,7 +645,7 @@ impl GsgApp {
             }
             Err(e) => {
                 self.console.push(LogKind::Error, ui::error_chain(&e));
-                self.notify("実行できませんでした", true);
+                self.notify(ui::loc::t("decision.failed", "実行できませんでした"), true);
             }
         }
     }
@@ -651,7 +661,7 @@ impl GsgApp {
             }
             Err(e) => {
                 self.console.push(LogKind::Error, ui::error_chain(&e));
-                self.notify("選択できませんでした", true);
+                self.notify(ui::loc::t("event.failed", "選択できませんでした"), true);
             }
         }
     }
@@ -674,7 +684,7 @@ impl GsgApp {
                     | CommandError::InsufficientResource { .. }
                     | CommandError::BattleInProgress(_)
                     | CommandError::ProvinceNotOwned { .. } => ui::errors::command_error_text(&self.world, &e),
-                    _ => "編成できませんでした".to_string(),
+                    _ => ui::loc::t("recruit.failed", "編成できませんでした"),
                 };
                 self.notify(text, true);
             }
@@ -694,7 +704,7 @@ impl GsgApp {
                 self.console.push(LogKind::Error, ui::error_chain(&e));
                 let text = match &e {
                     CommandError::Truce { .. } => ui::errors::command_error_text(&self.world, &e),
-                    _ => "宣戦布告できませんでした".to_string(),
+                    _ => ui::loc::t("war.failed", "宣戦布告できませんでした"),
                 };
                 self.notify(text, true);
             }
@@ -714,9 +724,9 @@ impl GsgApp {
             Err(e) => {
                 self.console.push(LogKind::Error, ui::error_chain(&e));
                 let text = match e {
-                    CommandError::PeaceProposalPending { .. } => "すでに講和を提案しています",
-                    CommandError::NotAtWar { .. } => "戦争中ではありません",
-                    _ => "講和を提案できませんでした",
+                    CommandError::PeaceProposalPending { .. } => ui::loc::t("error.peace_pending", "すでに講和を提案しています"),
+                    CommandError::NotAtWar { .. } => ui::loc::t("error.not_at_war", "戦争中ではありません"),
+                    _ => ui::loc::t("peace.propose_failed", "講和を提案できませんでした"),
                 };
                 self.notify(text, true);
             }
@@ -735,24 +745,24 @@ impl GsgApp {
             }
             Err(e) => {
                 self.console.push(LogKind::Error, ui::error_chain(&e));
-                self.notify("講和の提案に答えられませんでした（期限切れかもしれません）", true);
+                self.notify(ui::loc::t("peace.respond_failed", "講和の提案に答えられませんでした（期限切れかもしれません）"), true);
             }
         }
     }
 
     pub(crate) fn stop_unit(&mut self, unit: UnitId) {
         if !self.can_command_unit(unit) {
-            self.notify("他国のユニットには命令できません", true);
+            self.notify(ui::loc::t("order.foreign", "他国のユニットには命令できません"), true);
             return;
         }
         match self.apply_sim(SimCommand::StopUnit { unit }) {
             Ok(result) => {
                 self.console.push(LogKind::Success, result.message);
-                self.notify("移動を中止しました", false);
+                self.notify(ui::loc::t("order.stopped", "移動を中止しました"), false);
             }
             Err(e) => {
                 self.console.push(LogKind::Error, ui::error_chain(&e));
-                self.notify("移動を中止できませんでした", true);
+                self.notify(ui::loc::t("order.stop_failed", "移動を中止できませんでした"), true);
             }
         }
     }
@@ -766,7 +776,7 @@ impl GsgApp {
             .filter(|&u| self.can_command_unit(u) && self.world.unit(u).is_some_and(|x| x.movement.is_some()))
             .collect();
         if targets.is_empty() {
-            self.notify("他国のユニットには命令できません", true);
+            self.notify(ui::loc::t("order.foreign", "他国のユニットには命令できません"), true);
             return;
         }
         let mut stopped = 0usize;
@@ -780,11 +790,11 @@ impl GsgApp {
             }
         }
         if stopped == 0 {
-            self.notify("移動を中止できませんでした", true);
+            self.notify(ui::loc::t("order.stop_failed", "移動を中止できませんでした"), true);
         } else if stopped == 1 {
-            self.notify("移動を中止しました", false);
+            self.notify(ui::loc::t("order.stopped", "移動を中止しました"), false);
         } else {
-            self.notify(format!("{stopped} 部隊の移動を中止しました"), false);
+            self.notify(ui::loc::tf("order.stopped_n", "{n} 部隊の移動を中止しました", &[("n", &stopped.to_string())]), false);
         }
     }
 
@@ -884,7 +894,7 @@ impl GsgApp {
                     self.console.push(LogKind::Info, line);
                     if self.is_player_side(to) {
                         let name = ui::realm_display(&self.world, from, self.ui_mode);
-                        let text = format!("{name}が{}を提案しました（あと {days} 日。{PEACE_CARD_HINT}）", ui::peace::terms_name(terms));
+                        let text = ui::loc::tf("peace.notice.proposed", "{name}が{terms}を提案しました（あと {days} 日。{hint}）", &[("name", &name), ("terms", &ui::peace::terms_name(terms)), ("days", &days.to_string()), ("hint", &peace_card_hint())]);
                         // 提案カードが出る状態なら、同じ内容のトーストは重ねず履歴だけに残す。
                         let card_shown = self.peace_card_visible();
                         self.push_notice(text, false, card_shown);
@@ -905,18 +915,18 @@ impl GsgApp {
                     if self.is_player_side(from) {
                         // プレイヤーが出した提案への、相手 (AI) の答え。
                         let text = if accepted {
-                            format!("{}が{}を受諾しました（{reason_text}）", name(self, to), ui::peace::terms_name(terms))
+                            ui::loc::tf("peace.notice.accepted", "{name}が{terms}を受諾しました（{reason}）", &[("name", &name(self, to)), ("terms", &ui::peace::terms_name(terms)), ("reason", &reason_text)])
                         } else {
-                            format!("{}は講和を拒否しました（{reason_text}）", name(self, to))
+                            ui::loc::tf("peace.notice.refused", "{name}は講和を拒否しました（{reason}）", &[("name", &name(self, to)), ("reason", &reason_text)])
                         };
                         self.push_notice(text, !accepted, false);
                     } else if self.is_player_side(to) {
                         // プレイヤーへの提案の結果 (期限切れ・自分の答え)。受諾なら続く終戦の通知に任せる。
                         let text = match (accepted, reason) {
                             (_, gsg_core::PeaceReason::Expired) => {
-                                Some(format!("{}の講和の提案は期限切れになりました", name(self, from)))
+                                Some(ui::loc::tf("peace.notice.expired", "{name}の講和の提案は期限切れになりました", &[("name", &name(self, from))]))
                             }
-                            (false, _) => Some(format!("{}の講和の提案を拒否しました", name(self, from))),
+                            (false, _) => Some(ui::loc::tf("peace.notice.you_refused", "{name}の講和の提案を拒否しました", &[("name", &name(self, from))])),
                             (true, _) => None,
                         };
                         if let Some(text) = text {
@@ -930,14 +940,8 @@ impl GsgApp {
                         ui::realm_display(&self.world, b, UiMode::Developer),
                     );
                     self.console.push(LogKind::Info, format!("{da}と{db}の戦争が終わりました"));
-                    let truce = ui::peace::truce_days_left(&self.world, a, b)
-                        .map(|d| format!("（停戦 {d} 日）"))
-                        .unwrap_or_default();
-                    let text = format!(
-                        "{}と{}の戦争が終わりました{truce}",
-                        ui::realm_display(&self.world, a, self.ui_mode),
-                        ui::realm_display(&self.world, b, self.ui_mode),
-                    );
+                    let truce = truce_note(ui::peace::truce_days_left(&self.world, a, b));
+                    let text = ui::loc::tf("peace.notice.war_ended", "{a}と{b}の戦争が終わりました{truce}", &[("a", &ui::realm_display(&self.world, a, self.ui_mode)), ("b", &ui::realm_display(&self.world, b, self.ui_mode)), ("truce", &truce)]);
                     let mine = player_involved(self, a, b);
                     // 降伏や宗主変更・併合による自動終戦は履歴だけ。ほかの陣営どうしの本物の講和はトーストにする。
                     let auto_ended = fell(&self.world, &fallen, a)
@@ -970,12 +974,10 @@ impl GsgApp {
             let (f, t) = (ui::realm_display(&self.world, from, self.ui_mode), ui::realm_display(&self.world, to, self.ui_mode));
             let text = if peace_in_batch && !by_fall {
                 // 同じ処理の終戦の通知を上書きするので、停戦の日数はこちらに載せる。
-                let truce = ui::peace::truce_days_left(&self.world, from, to)
-                    .map(|d| format!("（停戦 {d} 日）"))
-                    .unwrap_or_default();
-                format!("{f}が{t}へ {n} {province}を割譲しました{truce}")
+                let truce = truce_note(ui::peace::truce_days_left(&self.world, from, to));
+                ui::loc::tf("peace.notice.ceded", "{f}が{t}へ {n} {province}を割譲しました{truce}", &[("f", &f), ("t", &t), ("n", &n.to_string()), ("province", &province), ("truce", &truce)])
             } else {
-                format!("{f}の {n} {province}が{t}の領土になりました")
+                ui::loc::tf("peace.notice.capitulated", "{f}の {n} {province}が{t}の領土になりました", &[("f", &f), ("t", &t), ("n", &n.to_string()), ("province", &province)])
             };
             let mine = player_involved(self, from, to);
             // 失うのは自陣営に不利な知らせなので赤、得るのは通常。ほかの陣営どうしの講和の割譲はトースト、降伏は履歴だけ。
@@ -1047,11 +1049,7 @@ impl GsgApp {
                         ui::realm_display(&self.world, new_controller, UiMode::Developer),
                     );
                     self.console.push(LogKind::Error, dev_text);
-                    let player_text = format!(
-                        "{}が{}に占領されました",
-                        ui::province_display(&self.world, province, self.ui_mode),
-                        ui::realm_display(&self.world, new_controller, self.ui_mode),
-                    );
+                    let player_text = ui::loc::tf("notice.occupied", "{place}が{realm}に占領されました", &[("place", &ui::province_display(&self.world, province, self.ui_mode)), ("realm", &ui::realm_display(&self.world, new_controller, self.ui_mode))]);
                     self.push_notice(player_text, true, false);
                 }
                 continue;
@@ -1559,7 +1557,7 @@ impl GsgApp {
             return;
         };
         // 講和の提案のトーストは、あとから提案カードが出たら重ねない (外交の窓を閉じたときなど)。
-        if t.text.contains(PEACE_CARD_HINT) && self.peace_card_visible() {
+        if (t.text.contains(PEACE_CARD_HINT) || t.text.contains(&peace_card_hint())) && self.peace_card_visible() {
             self.toast = None;
             return;
         }
@@ -1608,7 +1606,7 @@ impl GsgApp {
                 self.ui_mode,
                 self.web_scenario(),
                 self.web_fullscreen(),
-                &screens::LauncherInfo { scenario_name: &scenario_name },
+                &screens::LauncherInfo { scenario_name: &scenario_name, lang: self.lang },
             );
             for a in actions {
                 self.ui_sfx(Sfx::Tap);
@@ -1622,6 +1620,7 @@ impl GsgApp {
                     NationAction::Spectate => self.begin_match(None),
                     NationAction::SwitchScenario(target) => self.switch_web_scenario(target),
                     NationAction::ToggleFullscreen => self.toggle_web_fullscreen(ctx),
+                    NationAction::SetLang(pref) => self.set_lang_pref(pref),
                 }
             }
             return;
@@ -1827,7 +1826,7 @@ impl GsgApp {
             if let Some(outcome) = self.world.match_outcome().copied() {
                 ensure_scrim(ctx);
                 modals.push(screens::end_screen_id());
-                let actions = screens::end_screen(ctx, &self.world, &outcome, self.player, self.territory());
+                let actions = screens::end_screen(ctx, &self.world, &outcome, self.player, &self.territory());
                 // 確認・共有ダイアログが開いている間は、背後の終局画面の操作を受け付けない。
                 if self.confirm.is_none() && self.share_card.is_none() {
                     for a in actions {
@@ -1850,7 +1849,7 @@ impl GsgApp {
                     reason: gsg_core::MatchEndReason::LandControl,
                     tick: self.world.clock().tick,
                 };
-                let actions = screens::end_screen(ctx, &self.world, &shown, self.player, self.territory());
+                let actions = screens::end_screen(ctx, &self.world, &shown, self.player, &self.territory());
                 if self.confirm.is_none() && self.share_card.is_none() {
                     for a in actions {
                         self.ui_sfx(Sfx::Tap);
@@ -1867,7 +1866,7 @@ impl GsgApp {
         } else if self.end_screen == EndScreen::PlayerDefeated {
             ensure_scrim(ctx);
             modals.push(screens::end_screen_id());
-            let actions = screens::defeat_screen(ctx, &self.world, self.player, self.territory());
+            let actions = screens::defeat_screen(ctx, &self.world, self.player, &self.territory());
             if self.confirm.is_none() && self.share_card.is_none() {
                 for a in actions {
                     self.ui_sfx(Sfx::Tap);
@@ -1891,30 +1890,25 @@ impl GsgApp {
             modals.push(screens::confirm_id());
             let (title, message, yes, danger) = match confirm {
                 Confirm::DeclareWar(target) => (
-                    "宣戦布告".to_string(),
-                    format!(
-                        "{}に宣戦布告します。戦争は外交パネルの講和で終えられます{}。よろしいですか？",
-                        ui::realm_display(&self.world, target, self.ui_mode),
-                        ui::peace::truce_suffix(&self.world)
-                    ),
-                    "宣戦する",
+                    ui::loc::t("hud.dip.declare_war", "宣戦布告"),
+                    ui::loc::tf("confirm.war.body", "{realm}に宣戦布告します。戦争は外交パネルの講和で終えられます{suffix}。よろしいですか？", &[("realm", &ui::realm_display(&self.world, target, self.ui_mode)), ("suffix", &ui::peace::truce_suffix(&self.world))]),
+                    ui::loc::t("confirm.war.yes", "宣戦する"),
                     true,
                 ),
                 Confirm::Restart => (
-                    "最初からやり直す".to_string(),
-                    "現在の対局を破棄して、陣営の選択からやり直します。セーブしていない進行は失われます。よろしいですか？"
-                        .to_string(),
-                    "やり直す",
+                    ui::loc::t("menu.restart", "最初からやり直す"),
+                    ui::loc::t("confirm.restart.body", "現在の対局を破棄して、陣営の選択からやり直します。セーブしていない進行は失われます。よろしいですか？"),
+                    ui::loc::t("confirm.restart.yes", "やり直す"),
                     false,
                 ),
                 Confirm::Quit => (
-                    "ゲームを終了".to_string(),
-                    "ゲームを終了します。セーブしていない進行は失われます。よろしいですか？".to_string(),
-                    "終了する",
+                    ui::loc::t("menu.quit", "ゲームを終了"),
+                    ui::loc::t("confirm.quit.body", "ゲームを終了します。セーブしていない進行は失われます。よろしいですか？"),
+                    ui::loc::t("confirm.quit.yes", "終了する"),
                     true,
                 ),
             };
-            match screens::confirm_dialog(ctx, &title, &message, yes, danger) {
+            match screens::confirm_dialog(ctx, &title, &message, &yes, danger) {
                 Some(ConfirmResult::Yes) => self.resolve_confirm(true),
                 Some(ConfirmResult::No) => self.resolve_confirm(false),
                 None => {}
@@ -2000,19 +1994,19 @@ impl GsgApp {
                     #[cfg(not(target_arch = "wasm32"))]
                     ctx.open_url(egui::OpenUrl::new_tab(url));
                     card.status = Some((
-                        "X の投稿画面を開きました（画像を貼り付けて投稿できます）".to_string(),
+                        ui::loc::t("share.status.x_opened", "X の投稿画面を開きました（画像を貼り付けて投稿できます）"),
                         false,
                     ));
                 }
                 screens::ShareAction::CopyText => {
                     ctx.copy_text(card.summary.copy_bundle_text());
-                    card.status = Some(("投稿文とリンクをコピーしました".to_string(), false));
+                    card.status = Some((ui::loc::t("share.status.text_copied", "投稿文とリンクをコピーしました"), false));
                 }
                 screens::ShareAction::CopyImage => {
                     #[cfg(target_arch = "wasm32")]
                     {
                         let flag = read_share_flag_bytes(self.assets_dir.as_deref(), card.summary.player_tag.as_deref());
-                        card.status = Some(("画像をクリップボードへコピーしています...".to_string(), false));
+                        card.status = Some((ui::loc::t("share.status.copying_image", "画像をクリップボードへコピーしています..."), false));
                         crate::web::copy_result_card(ctx, &card.summary, &card.map, &flag);
                     }
                 }
@@ -2021,7 +2015,7 @@ impl GsgApp {
                     {
                         let flag = read_share_flag_bytes(self.assets_dir.as_deref(), card.summary.player_tag.as_deref());
                         let name = format!("gsg_result_{}.png", self.world.clock().tick);
-                        card.status = Some(("結果カード画像を保存しています...".to_string(), false));
+                        card.status = Some((ui::loc::t("share.status.saving_card", "結果カード画像を保存しています..."), false));
                         crate::web::download_result_card(ctx, &card.summary, &card.map, &flag, &name);
                     }
                     #[cfg(not(target_arch = "wasm32"))]
@@ -2036,7 +2030,7 @@ impl GsgApp {
                             }
                         });
                         card.pending_shot = Some((slot, rect, ppp));
-                        card.status = Some(("結果画像を書き出しています...".to_string(), false));
+                        card.status = Some((ui::loc::t("share.status.writing_image", "結果画像を書き出しています..."), false));
                         ctx.request_repaint();
                     }
                 }
@@ -2044,7 +2038,7 @@ impl GsgApp {
                     #[cfg(target_arch = "wasm32")]
                     {
                         let flag = read_share_flag_bytes(self.assets_dir.as_deref(), card.summary.player_tag.as_deref());
-                        card.status = Some(("共有シートを開いています...".to_string(), false));
+                        card.status = Some((ui::loc::t("share.status.opening_sheet", "共有シートを開いています..."), false));
                         crate::web::native_share_result_card(ctx, &card.summary, &card.map, &flag);
                     }
                 }
@@ -2145,7 +2139,11 @@ impl GsgApp {
     pub(crate) fn top_bar_state(&self) -> hud::TopBarState {
         hud::TopBarState {
             player: self.player_bar(),
-            no_player_label: if self.phase == Phase::NationSelect { "陣営未選択" } else { "観戦" },
+            no_player_label: if self.phase == Phase::NationSelect {
+                ui::loc::t("hud.no_realm", "陣営未選択")
+            } else {
+                ui::loc::t("hud.spectating", "観戦")
+            },
             datetime_text: self.world.format_datetime(),
             paused: self.tick_driver.paused,
             speed: self.tick_driver.speed,

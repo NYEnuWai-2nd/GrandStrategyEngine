@@ -15,6 +15,7 @@ use gsg_core::{ModifierSource, PeaceTerms, RealmId, World};
 
 use super::breakdown::{self, BreakdownState};
 use super::icons::{self, Icon as Picto};
+use super::loc;
 use super::peace::{self, PeaceTerm};
 use super::theme::{self, Icon};
 use super::widgets::{self, HoiTooltip, TouchKind};
@@ -295,7 +296,13 @@ const ROW_H: f32 = 10.0 * theme::U;
 /// プレビューの最下段 (`クリックで固定`)。
 const HINT_H: f32 = 6.0 * theme::U;
 /// プレビューの最下段の文言。
+#[cfg(test)]
 pub const PREVIEW_HINT: &str = "クリックで固定";
+
+/// [`PREVIEW_HINT`] の表示言語版。
+pub fn preview_hint() -> String {
+    loc::t("inspect.preview_hint", "クリックで固定")
+}
 
 fn text_font(emphasis: bool) -> egui::FontId {
     if emphasis {
@@ -431,7 +438,7 @@ fn tab_row(ui: &mut egui::Ui, atlas: &icons::PictogramAtlas, salt: usize, tabs: 
         let w = if i + 1 == tabs.len() { total - each * (n - 1.0) } else { each };
         let r = Rect::from_min_size(Pos2::new(x0 + each * i as f32, y), Vec2::new(w, theme::MIN_TOUCH));
         if interactive {
-            let tip = HoiTooltip::new(tab.label.clone()).hint("タップで切り替え");
+            let tip = HoiTooltip::new(tab.label.clone()).hint(loc::t("inspect.tab_hint", "タップで切り替え"));
             if widgets::label_button(ui, ("insp_tab", salt, i), atlas, r, None, &tab.label, tab.active, false, tip) && !tab.active {
                 picked = Some(tab.page.clone());
             }
@@ -465,12 +472,12 @@ fn header(ui: &mut egui::Ui, atlas: &icons::PictogramAtlas, view: &CardView, mod
 
     let back_resp = can_back.then(|| {
         let resp = ui.interact(back_r, ui.scope_id().with("insp_back"), Sense::click());
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "前のページへ戻る"));
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, loc::t("inspect.back", "前のページへ戻る")));
         resp
     });
     let close_resp = pinned.then(|| {
         let resp = ui.interact(close_r, ui.scope_id().with("insp_close"), Sense::click());
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "閉じる (Esc)"));
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, loc::t("hud.close_esc", "閉じる (Esc)")));
         resp
     });
 
@@ -511,13 +518,13 @@ fn header(ui: &mut egui::Ui, atlas: &icons::PictogramAtlas, view: &CardView, mod
     };
     if let Some(resp) = back_resp {
         paint_btn(back_r, resp.hovered(), &|r, fg| widgets::paint_arrow_left_icon(painter, r, fg));
-        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("前のページへ戻る").clicked() {
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(loc::t("inspect.back", "前のページへ戻る")).clicked() {
             action = HeaderAction::Back;
         }
     }
     if let Some(resp) = close_resp {
         paint_btn(close_r, resp.hovered(), &|r, fg| theme::paint_icon(painter, r, Icon::Close, fg));
-        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("閉じる (Esc)").clicked() {
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(loc::t("hud.close_esc", "閉じる (Esc)")).clicked() {
             action = HeaderAction::Close;
         }
     }
@@ -619,7 +626,7 @@ pub fn card(ctx: &egui::Context, view: &CardView, compact: bool, mode: CardMode)
                 }
                 if !interactive {
                     let rect = widgets::snap_rect(widgets::full_width_rect(ui, HINT_H));
-                    widgets::paint_text_left(ui.painter(), rect, rect.left() + theme::SPACE_SM, PREVIEW_HINT, &theme::small(), theme::TEXT_SECONDARY);
+                    widgets::paint_text_left(ui.painter(), rect, rect.left() + theme::SPACE_SM, &preview_hint(), &theme::small(), theme::TEXT_SECONDARY);
                 }
             });
         });

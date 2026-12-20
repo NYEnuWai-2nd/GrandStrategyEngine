@@ -229,14 +229,19 @@ fn top_realm_tags(world: &World) -> Vec<String> {
 }
 
 fn validate_assets(args: &Value) -> Result<Value, String> {
-    let world = load(args)?;
+    let dir = assets_arg(args)?;
+    let (world, report) = gsg_cli::validate::validate_world(&dir)
+        .map_err(|e| format!("アセット読み込み失敗 ({}): {e}", dir.display()))?;
     let scripted = world.scripted();
     Ok(json!({
-        "ok": true,
-        "data_hash": format_hash(world.data_hash()),
+        "ok": report.ok,
+        "errors": report.errors,
+        "warnings": report.warnings,
+        "stats": report.stats,
+        "data_hash": format_hash(world.asset_data_hash()),
         "state_hash": format_hash(world.state_hash()),
         "realms": top_realm_tags(&world),
-        "provinces": world.provinces.len(),
+        "provinces": report.stats.provinces,
         "units": world.units().len(),
         "decisions": scripted.decisions.len(),
         "events": scripted.events.len(),
@@ -338,9 +343,14 @@ fn simulate(args: &Value) -> Result<Value, String> {
         })
         .collect();
     let outcome = world.match_outcome().map(|o| {
+        let mut c = *world.clock();
+        c.tick = o.tick;
+        let outcome_day = c.day_index();
         json!({
             "winner": o.winner.and_then(|w| world.realm(w)).map(|r| r.tag.clone()),
             "reason": o.reason.as_str(),
+            "tick": o.tick,
+            "day": outcome_day,
         })
     });
     let diagnostics = args.get("diagnostics").and_then(Value::as_bool).unwrap_or(false).then(|| {
@@ -355,7 +365,7 @@ fn simulate(args: &Value) -> Result<Value, String> {
         (jsonl, truncated)
     });
     let mut out = json!({
-        "data_hash": format_hash(world.data_hash()),
+        "data_hash": format_hash(world.asset_data_hash()),
         "seed": seed,
         "start_tick": start_tick,
         "end_tick": world.clock().tick,

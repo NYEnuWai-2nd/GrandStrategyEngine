@@ -306,6 +306,15 @@ mod tests {
             "province_tag.capital", "province_tag.metropolis",
             "modifier.target.unit_attack", "modifier.target.unit_defense", "modifier.target.unit_speed",
             "modifier.target.resource_income", "modifier.target.recruit_cost", "modifier.target.reinforce_rate",
+            // ステップ 2 の画面 (国選択・HUD・操作ガイド・終局と共有カード・講和・通知とエラー)。
+            "nation.title", "nation.ai_note", "nation.start_as", "end.share", "end.continue", "decisions.title",
+            "hud.map.fit", "hud.btn.diplomacy", "hud.recruit.title", "guide.1.title", "guide.2.title", "guide.3.title",
+            "guide.skip", "guide.back", "guide.next", "guide.start", "outcome.headline.win", "outcome.headline.loss",
+            "outcome.headline.eliminated", "outcome.headline.total_conquest", "outcome.sub.unified", "share.post.win",
+            "share.post.over", "peace.card.accept", "peace.card_hint", "peace.notice.proposed", "peace.terms.white",
+            "duration.days", "duration.hours", "duration.days_hours", "mode.player", "mode.developer", "move.err.sea",
+            "move.err.not_at_war", "error.shortage", "save.quick_saved", "save.err.corrupt", "confirm.war.body",
+            "note.battle_started", "note.war_declared", "session.started",
         ];
         for k in must {
             assert!(table.contains_key(k), "en.json に `{k}` がない");

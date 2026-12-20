@@ -181,7 +181,7 @@ impl ShareSummary {
         };
 
         let territory = outcome::territory_label(assets_dir);
-        let report = outcome::classify(world, outcome, player, territory);
+        let report = outcome::classify(world, outcome, player, &territory);
         let (fill, _) = report.colors();
         let winner_id = outcome.and_then(|o| o.winner);
 
@@ -222,7 +222,7 @@ impl ShareSummary {
             .map(|s| s.ratio_text.clone());
 
         Self {
-            headline: report.headline.to_string(),
+            headline: report.headline.clone(),
             accent: [fill.r(), fill.g(), fill.b()],
             subtitle: report.subtitle.clone(),
             scenario_name,
@@ -245,32 +245,49 @@ impl ShareSummary {
 
     /// X に投稿する本文 (ハッシュタグ含む、URL は Web Intent の `url=` または末尾に付与)。
     pub fn post_text(&self) -> String {
-        let days = self.elapsed_days;
-        let scen = &self.scenario_name;
-        let terr = &self.territory;
+        let days = self.elapsed_days.to_string();
+        let days = days.as_str();
+        let scen = self.scenario_name.as_str();
+        let terr = self.territory.as_str();
         let top = self.winner_ratio.as_deref().unwrap_or("-");
         let you = self.player_name.as_deref();
         let winner = self.winner_name.as_deref();
         let pct = self.player_ratio.as_deref().unwrap_or("100.0%");
         let body = match (self.kind, self.stance, you, winner) {
-            (OutcomeKind::Eliminated, _, Some(p), Some(w)) => format!("{p}は滅亡…（{days}日 / 勝者: {w} / {scen}）"),
-            (OutcomeKind::Eliminated, _, Some(p), None) => format!("{p}は滅亡…（{days}日で脱落 / {scen}）"),
-            (OutcomeKind::TotalConquest, Stance::Win, Some(p), _) => {
-                format!("{p}で{terr}を統一！完全制圧（{days}日 / {scen}）")
+            (OutcomeKind::Eliminated, _, Some(p), Some(w)) => {
+                loc::tf("share.post.eliminated_winner", "{p}は滅亡…（{days}日 / 勝者: {w} / {scen}）", &[("p", p), ("days", days), ("w", w), ("scen", scen)])
             }
-            (OutcomeKind::TotalConquest, _, _, Some(w)) => format!("{w}が{terr}を統一！完全制圧（{days}日 / {scen}）"),
+            (OutcomeKind::Eliminated, _, Some(p), None) => {
+                loc::tf("share.post.eliminated", "{p}は滅亡…（{days}日で脱落 / {scen}）", &[("p", p), ("days", days), ("scen", scen)])
+            }
+            (OutcomeKind::TotalConquest, Stance::Win, Some(p), _) => {
+                loc::tf("share.post.conquest_win", "{p}で{terr}を統一！完全制圧（{days}日 / {scen}）", &[("p", p), ("terr", terr), ("days", days), ("scen", scen)])
+            }
+            (OutcomeKind::TotalConquest, _, _, Some(w)) => {
+                loc::tf("share.post.conquest_other", "{w}が{terr}を統一！完全制圧（{days}日 / {scen}）", &[("w", w), ("terr", terr), ("days", days), ("scen", scen)])
+            }
             (OutcomeKind::TimeLimit, Stance::Win, Some(p), _) => {
-                format!("{p}で判定勝ち！（{days}日・支配率 {pct} / {scen}）")
+                loc::tf("share.post.points_win", "{p}で判定勝ち！（{days}日・支配率 {pct} / {scen}）", &[("p", p), ("days", days), ("pct", pct), ("scen", scen)])
             }
             (OutcomeKind::TimeLimit, Stance::Loss, Some(p), Some(w)) => {
-                format!("{p}で判定負け…（{days}日 / 勝者: {w}（支配率 {top}） / {scen}）")
+                loc::tf("share.post.points_loss", "{p}で判定負け…（{days}日 / 勝者: {w}（支配率 {top}） / {scen}）", &[("p", p), ("days", days), ("w", w), ("top", top), ("scen", scen)])
             }
-            (OutcomeKind::TimeLimit, _, _, Some(w)) => format!("{w}が判定勝ち！（{days}日・支配率 {top} / {scen}）"),
-            (_, Stance::Win, Some(p), _) => format!("{p}で勝利！（支配率 {pct}・{days}日 / {scen}）"),
-            (_, Stance::Loss, Some(p), Some(w)) => format!("{p}で敗北…（{days}日 / 勝者: {w} / {scen}）"),
-            (_, Stance::Loss, Some(p), None) => format!("{p}で敗北…（{days}日で脱落 / {scen}）"),
-            (_, _, _, Some(w)) => format!("{w}が制覇！（{days}日 / {scen}）"),
-            _ => format!("対局終了（{days}日 / {scen}）"),
+            (OutcomeKind::TimeLimit, _, _, Some(w)) => {
+                loc::tf("share.post.points_other", "{w}が判定勝ち！（{days}日・支配率 {top} / {scen}）", &[("w", w), ("days", days), ("top", top), ("scen", scen)])
+            }
+            (_, Stance::Win, Some(p), _) => {
+                loc::tf("share.post.win", "{p}で勝利！（支配率 {pct}・{days}日 / {scen}）", &[("p", p), ("pct", pct), ("days", days), ("scen", scen)])
+            }
+            (_, Stance::Loss, Some(p), Some(w)) => {
+                loc::tf("share.post.loss_winner", "{p}で敗北…（{days}日 / 勝者: {w} / {scen}）", &[("p", p), ("days", days), ("w", w), ("scen", scen)])
+            }
+            (_, Stance::Loss, Some(p), None) => {
+                loc::tf("share.post.loss", "{p}で敗北…（{days}日で脱落 / {scen}）", &[("p", p), ("days", days), ("scen", scen)])
+            }
+            (_, _, _, Some(w)) => {
+                loc::tf("share.post.other", "{w}が制覇！（{days}日 / {scen}）", &[("w", w), ("days", days), ("scen", scen)])
+            }
+            _ => loc::tf("share.post.over", "対局終了（{days}日 / {scen}）", &[("days", days), ("scen", scen)]),
         };
         format!("{body}\n#GrandStrategyEngine")
     }
@@ -624,7 +641,7 @@ pub fn crop_and_encode_png(img: &egui::ColorImage, rect_pts: egui::Rect, ppp: f3
     let x1 = ((rect_pts.right() * scale).ceil().max(0.0) as usize).min(img_w);
     let y1 = ((rect_pts.bottom() * scale).ceil().max(0.0) as usize).min(img_h);
     if x1 <= x0 || y1 <= y0 {
-        return Err("切り出し領域が空です".to_string());
+        return Err(loc::t("share.err.crop_empty", "切り出し領域が空です"));
     }
 
     let cw = x1 - x0;
@@ -640,7 +657,7 @@ pub fn crop_and_encode_png(img: &egui::ColorImage, rect_pts: egui::Rect, ppp: f3
     let mut out = Vec::new();
     PngEncoder::new(&mut out)
         .write_image(&cropped, cw as u32, ch as u32, ExtendedColorType::Rgba8)
-        .map_err(|e| format!("PNG エンコードに失敗しました: {e}"))?;
+        .map_err(|e| loc::tf("share.err.png", "PNG エンコードに失敗しました: {error}", &[("error", &e.to_string())]))?;
     Ok(out)
 }
 
@@ -803,6 +820,40 @@ mod tests {
         assert!(s_spec.post_text().contains("東日本連邦が制覇！"), "{}", s_spec.post_text());
         assert_eq!(s_spec.standings.len(), 2);
         assert!(s_spec.standings.iter().all(|r| Fixed::from_int(0).raw() == 0 && !r.ratio_text.is_empty()));
+    }
+
+    /// 英語表示のとき、見出し・副題・結果ラベル・投稿文・カード JSON が英語になる (陣営名などシナリオのデータは原文のまま)。
+    #[test]
+    fn share_summary_is_english_when_the_language_is_english() {
+        use crate::ui::loc::{set_active, Lang};
+        set_active(Lang::En, &std::sync::Arc::default());
+        let mut world = fixture_world();
+        world.scenario.rules.max_days = Some(900);
+        let proto = Some(Path::new("assets/prototype"));
+        let win = MatchOutcome { winner: Some(RealmId(1)), reason: MatchEndReason::LandControl, tick: 24 * 10 };
+        let s = ShareSummary::from_world(&world, Some(&win), Some(RealmId(1)), proto);
+        assert_eq!(s.headline, "Victory");
+        assert!(s.post_text().starts_with("Playing 東日本連邦, won!"), "{}", s.post_text());
+        assert!(s.post_text().ends_with("Prototype Scenario)\n#GrandStrategyEngine"), "{}", s.post_text());
+        let lose = ShareSummary::from_world(&world, Some(&win), Some(RealmId(2)), proto);
+        assert_eq!(lose.headline, "Defeat");
+        assert!(lose.post_text().contains("defeated") && lose.post_text().contains("Winner:"), "{}", lose.post_text());
+        assert!(lose.post_text().contains("東日本連邦"), "{}", lose.post_text());
+        let elim = ShareSummary::from_world(&world, None, Some(RealmId(2)), None);
+        assert_eq!(elim.headline, "Eliminated");
+        assert_eq!(elim.result_label, "Eliminated (0 days)");
+        let judged = MatchOutcome { winner: Some(RealmId(1)), reason: MatchEndReason::TimeLimit, tick: 24 * 900 };
+        let pts = ShareSummary::from_world(&world, Some(&judged), Some(RealmId(1)), proto);
+        assert_eq!(pts.headline, "Won on Points");
+        assert!(pts.post_text().contains("Prototype Scenario"), "{}", pts.post_text());
+        let spec = ShareSummary::from_world(&world, Some(&win), None, proto);
+        assert_eq!(spec.headline, "Match Over");
+        assert!(spec.to_card_json().contains("\"headline\":\"Match Over\""), "{}", spec.to_card_json());
+        for text in [&s.subtitle, &s.result_label, &s.post_text(), &lose.subtitle, &pts.subtitle, &pts.result_label, &spec.subtitle] {
+            let stripped = text.replace("東日本連邦", "").replace("西日本連合", "");
+            assert!(stripped.chars().all(|c| c.is_ascii() || c == '—' || c == '…'), "日本語が残っている: {text}");
+        }
+        set_active(Lang::Ja, &std::sync::Arc::default());
     }
 
     #[test]

@@ -2145,14 +2145,14 @@ fn time_limit_shows_a_judged_result_with_the_deadline_and_the_top_ratio() {
     app.run_line("tick 72");
     let o = *app.world.match_outcome().expect("期限で決着");
     assert_eq!(o.reason, gsg_core::MatchEndReason::TimeLimit);
-    let report = crate::ui::outcome::classify(&app.world, Some(&o), app.player, app.territory());
-    assert!(["判定勝ち", "判定負け"].contains(&report.headline), "{report:?}");
+    let report = crate::ui::outcome::classify(&app.world, Some(&o), app.player, &app.territory());
+    assert!(["判定勝ち", "判定負け"].contains(&report.headline.as_str()), "{report:?}");
     assert!(report.subtitle.contains("期限（3 日）に達し"), "{report:?}");
-    assert!(report.result_label.starts_with(report.headline) && report.result_label.contains("3 日・"), "{report:?}");
+    assert!(report.result_label.starts_with(report.headline.as_str()) && report.result_label.contains("3 日・"), "{report:?}");
     run_frame(&ctx, &mut app, vec![]);
     run_frame(&ctx, &mut app, vec![]);
     let text = frame_text(&ctx, &mut app, vec![]);
-    assert!(text.contains(report.headline) && text.contains("期限（3 日）に達し"), "{text}");
+    assert!(text.contains(report.headline.as_str()) && text.contains("期限（3 日）に達し"), "{text}");
     assert!(text.contains(&report.result_label), "{text}");
 
     // 結果共有のカードにも同じ分類が出る。
@@ -2747,7 +2747,7 @@ fn guide_fits_the_phone_layout_closes_every_way_and_reopens_from_the_menu() {
     for page in 0..guide::PAGES {
         app.guide.page = Some(page);
         let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
-        assert!(screen.contains(guide::CARDS[page].title), "{screen}");
+        assert!(screen.contains(guide::card_text(page).title.as_str()), "{screen}");
         let rect = guide::last_card_rect(&ctx).expect("ガイドの矩形");
         assert!(screen_rect.contains_rect(rect), "{page}: 画面内に収まる {rect:?}");
         assert!((rect.width() - guide::card_width(true)).abs() < 0.5, "{rect:?}");
@@ -4564,4 +4564,182 @@ fn switching_the_language_reloads_the_scenarios_loc_table_for_that_language() {
     app.apply_menu_actions(vec![MenuAction::SetLang(LangPref::Ja)]);
     assert_eq!(crate::ui::loc::t("menu.quit", "ゲームを終了"), "終わる");
     let _ = std::fs::remove_dir_all(&app.saves_dir);
+}
+
+// ---- 英語表示 (i18n ステップ 2) ----
+//
+// 表示言語は `GsgApp.lang` で決まり、毎フレームの頭で `ui::loc::set_active` に渡される。シナリオのデータ
+// (陣営名・県名など) は原文のままなので、固有名詞を除いて日本語の UI 文言が残らないことを確かめる。
+
+fn english_app(name: &str, tag: Option<&str>) -> GsgApp {
+    let mut app = match tag {
+        Some(tag) => playing_as(name, tag),
+        None => proto_app(name),
+    };
+    app.lang = crate::ui::loc::Lang::En;
+    crate::ui::loc::set_active(crate::ui::loc::Lang::En, &std::sync::Arc::default());
+    app
+}
+
+/// 画面の文字列を、1 文字だけの行 (地図のラベルが 1 字ずつ並ぶ) を除いて 1 行ずつにそろえる。
+fn compact_screen(screen: &str) -> String {
+    screen.lines().filter(|l| l.chars().count() > 1).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn english_nation_select_shows_english_labels() {
+    let mut app = english_app("en_nation_select", None);
+    let ctx = egui::Context::default();
+    run_frame(&ctx, &mut app, vec![]);
+    let screen = frame_text(&ctx, &mut app, vec![]);
+    for needle in ["Choose a Nation", "Others are AI-controlled"] {
+        assert!(screen.contains(needle), "国選択に `{needle}` がない:\n{screen}");
+    }
+    let screen = compact_screen(&screen);
+    for jp in ["陣営を選択", "観戦", "全画面", "ほかの陣営", "勝利条件", "シナリオ", "開始"] {
+        assert!(!screen.contains(jp), "国選択に日本語の UI 文言 `{jp}` が残っている:\n{screen}");
+    }
+    for needle in ["Play ", "Victory"] {
+        assert!(screen.contains(needle), "国選択に `{needle}` がない:\n{screen}");
+    }
+}
+
+#[test]
+fn english_hud_map_modes_and_guide_cards_are_english() {
+    use crate::ui::guide;
+    let mut app = english_app("en_hud", Some("EJP"));
+    let ctx = egui::Context::default();
+    run_frame(&ctx, &mut app, vec![]);
+    let screen = compact_screen(&frame_text(&ctx, &mut app, vec![]));
+    assert!(screen.contains("Fit"), "マップモードの Fit がない:\n{screen}");
+    assert!(screen.contains("Diplomacy") || screen.contains("Policy"), "HUD が英語でない:\n{screen}");
+    for jp in ["全体", "外交", "政策"] {
+        assert!(!screen.contains(jp), "HUD に日本語 `{jp}` が残っている:\n{screen}");
+    }
+    // 操作ガイドの 3 枚 + ボタン。
+    for page in 0..3 {
+        let c = guide::card_text(page);
+        for part in [&c.title, &c.rule, &c.op_pointer, &c.op_touch, &c.note] {
+            assert!(!part.trim().is_empty(), "ガイド {page} の文言が空");
+            assert!(part.chars().all(|ch| !('\u{3040}'..='\u{30ff}').contains(&ch) && !('\u{4e00}'..='\u{9fff}').contains(&ch)), "ガイド {page}: {part}");
+        }
+    }
+    assert_eq!(guide::card_text(0).title, "Move Units");
+    app.open_guide();
+    run_frame(&ctx, &mut app, vec![]);
+    let screen = compact_screen(&frame_text(&ctx, &mut app, vec![]));
+    assert!(screen.contains("Move Units") && screen.contains("Skip") && screen.contains("Next"), "{screen}");
+}
+
+#[test]
+fn english_durations_player_mode_label_and_move_errors() {
+    use gsg_core::TickUnit;
+    let mut app = english_app("en_misc", Some("EJP"));
+    assert_eq!(crate::ui::format_duration(3, TickUnit::Day), "3d");
+    assert_eq!(crate::ui::format_duration(5, TickUnit::Hour), "5h");
+    assert_eq!(crate::ui::format_duration(50, TickUnit::Hour), "2d 2h");
+    assert_eq!(UiMode::Player.label(), "Player Mode");
+
+    // 海域・他国の領土へ進入できない通知は英語 (内部 ID や日本語の定型文を含まない)。
+    let own = unit_of(&app, "EJP");
+    app.selection.set_single(own);
+    app.order_selected_units_move(ProvinceId(0));
+    let sea = app.last_notice().cloned().expect("海域への移動の通知");
+    assert!(sea.error && sea.text == "Can't move into the sea", "{sea:?}");
+    let ctx = egui::Context::default();
+    app.camera.reset();
+    run_frame(&ctx, &mut app, vec![]);
+    let cjp_pos = screen_of(&app, 23);
+    click_at(&ctx, &mut app, cjp_pos, egui::PointerButton::Secondary);
+    let err = app.last_notice().cloned().expect("非交戦国への進入不可通知");
+    assert!(err.error && err.text.starts_with("Can't enter ") && err.text.contains(": not at war with "), "{err:?}");
+}
+
+#[test]
+fn english_peace_proposal_notice_and_card_text() {
+    use crate::ui::peace;
+    let ctx = egui::Context::default();
+    let mut app = english_app("en_peace", Some("EJP"));
+    let (ejp, cjp) = (realm(&app, "EJP"), realm(&app, "CJP"));
+    app.run_line("war EJP CJP");
+    occupy(&mut app, "EJP", "CJP", 2);
+    occupy(&mut app, "CJP", "EJP", 1);
+    app.selected = land_of(&app, "EJP");
+    app.tick_driver.paused = false;
+    let events = app
+        .apply_sim(SimCommand::ProposePeace { from: cjp, to: ejp, terms: gsg_core::PeaceTerms::CedeOccupied })
+        .unwrap()
+        .events;
+    app.report_tick_events(&events);
+    let notice = app.notices.iter().find(|n| n.text.contains("proposes")).map(|n| n.text.clone()).expect("英語の提案通知");
+    assert!(notice.contains("Peace with Cession") && notice.contains("days left"), "{notice}");
+    assert!(notice.contains("Accept or refuse on the card"), "{notice}");
+    let pending = app.world.peace_proposal_between(ejp, cjp).expect("保留中の提案");
+    let view = peace::ProposalView {
+        from: cjp,
+        terms: pending.terms,
+        expires_day: pending.expires_day,
+        days_left: pending.expires_day - app.world.clock().day_index(),
+        gain: 2,
+        lose: 1,
+    };
+    assert_eq!(peace::terms_name(gsg_core::PeaceTerms::White), "White Peace");
+    assert!(view.title(&app.world).starts_with("Peace with Cession ("), "{}", view.title(&app.world));
+    // 県の呼び名 (`labels.province`) はシナリオのデータなので原文のまま。
+    assert!(view.detail(&app.world).starts_with("You gain 2"), "{}", view.detail(&app.world));
+    assert!(view.deadline(&app.world).contains("days left") || view.deadline(&app.world).contains("Expires"), "{}", view.deadline(&app.world));
+    crate::ui::theme::apply(&ctx);
+    let mut t = 1.0;
+    let screen = all_text(&settle(&ctx, &mut app, egui::vec2(844.0, 390.0), &mut t));
+    for needle in ["proposes peace", "Peace with Cession", "Accept", "Refuse"] {
+        assert!(screen.contains(needle), "提案カードに `{needle}`:\n{screen}");
+    }
+    for jp in ["受諾", "拒否", "講和を提案", "期限"] {
+        assert!(!screen.contains(jp), "提案カードに日本語 `{jp}` が残っている:\n{screen}");
+    }
+}
+
+#[test]
+fn english_session_toasts_for_save_load_and_restart() {
+    let mut app = english_app("en_toasts", Some("EJP"));
+    app.quick_save();
+    let saved = app.last_notice().cloned().expect("セーブの通知");
+    assert!(!saved.error && saved.text == "Quick saved", "{saved:?}");
+    app.quick_load();
+    let loaded = app.last_notice().cloned().expect("ロードの通知");
+    assert_eq!(loaded.text, "Loaded");
+    let _ = std::fs::remove_dir_all(&app.saves_dir);
+}
+
+#[test]
+fn tapping_lang_toggle_on_nation_select_switches_language_and_persists() {
+    use crate::ui::loc::{Lang, LangPref};
+    let size = egui::vec2(1280.0, 720.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = proto_app("nation_lang_toggle");
+    let _cleanup = TestTempDir(app.saves_dir.clone());
+    assert_eq!(app.phase, Phase::NationSelect);
+    let hash = app.world.state_hash();
+    let mut t = 1.0;
+    let texts = settle(&ctx, &mut app, size, &mut t);
+    let screen = all_text(&texts);
+    assert!(screen.contains("日本語") && screen.contains("EN") && screen.contains("陣営を選択"), "{screen}");
+
+    tap_text(&ctx, &mut app, size, "EN", 0, &mut t);
+    assert_eq!(app.lang, Lang::En);
+    assert_eq!(app.lang_pref, LangPref::En);
+    assert_eq!(crate::prefs::lang_pref(&app.saves_dir), LangPref::En);
+    assert_eq!(app.world.state_hash(), hash);
+    let en_texts = settle(&ctx, &mut app, size, &mut t);
+    let en_screen = all_text(&en_texts);
+    assert!(en_screen.contains("Choose a Nation"), "{en_screen}");
+
+    tap_text(&ctx, &mut app, size, "日本語", 0, &mut t);
+    assert_eq!(app.lang, Lang::Ja);
+    assert_eq!(app.lang_pref, LangPref::Ja);
+    assert_eq!(app.world.state_hash(), hash);
+    let ja_texts = settle(&ctx, &mut app, size, &mut t);
+    let ja_screen = all_text(&ja_texts);
+    assert!(ja_screen.contains("陣営を選択"), "{ja_screen}");
 }

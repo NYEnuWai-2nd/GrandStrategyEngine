@@ -16,14 +16,10 @@
 //! [`LoadError::UnknownMapColor`]: gsg_core::LoadError::UnknownMapColor
 
 use std::collections::VecDeque;
-use std::fmt::Write as _;
 use std::path::Path;
 
 use gsg_core::{load_from_dir_with_warnings, ProvinceId, ProvinceKind, World};
 use serde::Serialize;
-
-use crate::args::ValidateArgs;
-use crate::runner::{exit_code, CliOutput};
 
 /// ローダーが返した警告 (旧 `countries.json` など) をそのまま運ぶ種別。
 pub const KIND_LOAD_WARNING: &str = "load_warning";
@@ -59,11 +55,11 @@ pub struct ValidateStats {
 }
 
 #[derive(Debug, Serialize)]
-struct ValidateReport {
-    ok: bool,
-    errors: Vec<String>,
-    warnings: Vec<WarningEntry>,
-    stats: ValidateStats,
+pub struct ValidateReport {
+    pub ok: bool,
+    pub errors: Vec<String>,
+    pub warnings: Vec<WarningEntry>,
+    pub stats: ValidateStats,
 }
 
 fn is_land(world: &World, id: u16) -> bool {
@@ -122,7 +118,7 @@ fn count_kinds(world: &World, land_components: usize) -> ValidateStats {
 }
 
 /// ロード済み `World` に対して追加チェックを行い、警告と stats を返す。
-fn analyze(world: &World, load_warnings: &[String]) -> (Vec<WarningEntry>, ValidateStats) {
+pub fn analyze(world: &World, load_warnings: &[String]) -> (Vec<WarningEntry>, ValidateStats) {
     let mut warnings: Vec<WarningEntry> = load_warnings
         .iter()
         .map(|message| WarningEntry {
@@ -224,68 +220,10 @@ fn analyze(world: &World, load_warnings: &[String]) -> (Vec<WarningEntry>, Valid
     (warnings, stats)
 }
 
-fn format_human(report: &ValidateReport) -> String {
-    let mut out = String::new();
-    let s = &report.stats;
-    let _ = writeln!(
-        out,
-        "{}: provinces={} (land={}, sea={}, lake={}, impassable={}), states={}, realms={}, land_components={}",
-        if report.ok { "OK" } else { "ERROR" },
-        s.provinces,
-        s.land,
-        s.sea,
-        s.lake,
-        s.impassable,
-        s.states,
-        s.realms,
-        s.land_components
-    );
-    for error in &report.errors {
-        let _ = writeln!(out, "  ERROR: {error}");
-    }
-    let _ = writeln!(out, "warnings: {}", report.warnings.len());
-    for warning in &report.warnings {
-        match warning.province {
-            Some(id) => {
-                let _ = writeln!(
-                    out,
-                    "  [{}] province {}: {}",
-                    warning.kind, id, warning.message
-                );
-            }
-            None => {
-                let _ = writeln!(out, "  [{}] {}", warning.kind, warning.message);
-            }
-        }
-    }
-    out.trim_end().to_string()
-}
-
-pub fn execute_validate(args: &ValidateArgs, assets_dir: &Path) -> CliOutput {
-    let (world, load_warnings) = match load_from_dir_with_warnings(assets_dir) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            let message = format!("アセット読み込み失敗: {error}");
-            if !args.json {
-                return CliOutput::err(exit_code::ARG_OR_LOAD_ERROR, message);
-            }
-            let report = ValidateReport {
-                ok: false,
-                errors: vec![message],
-                warnings: Vec::new(),
-                stats: ValidateStats::default(),
-            };
-            return CliOutput {
-                exit_code: exit_code::ARG_OR_LOAD_ERROR,
-                stdout: Some(
-                    serde_json::to_string_pretty(&report)
-                        .expect("ValidateReport は常に JSON 化できる"),
-                ),
-                stderr: None,
-            };
-        }
-    };
-
+/// アセットディレクトリを読み込み、追加チェックを含めた検証結果を返す。
+pub fn validate_world(assets_dir: &Path) -> Result<(World, ValidateReport), String> {
+    let (world, load_warnings) =
+        load_from_dir_with_warnings(assets_dir).map_err(|error| error.to_string())?;
     let (warnings, stats) = analyze(&world, &load_warnings);
     let report = ValidateReport {
         ok: true,
@@ -293,12 +231,7 @@ pub fn execute_validate(args: &ValidateArgs, assets_dir: &Path) -> CliOutput {
         warnings,
         stats,
     };
-    let stdout = if args.json {
-        serde_json::to_string_pretty(&report).expect("ValidateReport は常に JSON 化できる")
-    } else {
-        format_human(&report)
-    };
-    CliOutput::ok(stdout)
+    Ok((world, report))
 }
 
 #[cfg(test)]

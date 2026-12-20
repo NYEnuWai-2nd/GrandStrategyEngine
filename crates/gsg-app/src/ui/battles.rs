@@ -13,7 +13,7 @@ use super::theme::{
     self, BATTLE as BATTLE_RED, BATTLE_EDGE, BATTLE_FILL, COUNTER_SHADOW, GAUGE_HIGH, GAUGE_LOW, GAUGE_MID,
 };
 use super::units::{marker_radius, symbol_size};
-use super::{widgets, UiMode};
+use super::{loc, widgets, UiMode};
 
 /// 画面上の 1 つの戦場マーカー (1 戦闘の 1 周期コピー)。
 #[derive(Clone, Debug, PartialEq)]
@@ -102,7 +102,7 @@ pub fn strength_color(world: &World, ratio: f32) -> Color32 {
 pub fn format_elapsed_short(world: &World, ticks: u64) -> String {
     match world.clock().tick_unit {
         TickUnit::Hour => format!("{ticks}h"),
-        TickUnit::Day => format!("{ticks}日"),
+        TickUnit::Day => loc::tf("duration.days", "{n}日", &[("n", &ticks.to_string())]),
     }
 }
 
@@ -127,7 +127,7 @@ fn centroid(world: &World, id: ProvinceId) -> Option<[f32; 2]> {
 pub fn battle_title(id: BattleId, mode: UiMode) -> String {
     match mode {
         UiMode::Developer => format!("戦闘 #{id}"),
-        UiMode::Player => "戦闘".to_string(),
+        UiMode::Player => loc::t("battle.title", "戦闘"),
     }
 }
 

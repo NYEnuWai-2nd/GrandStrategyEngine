@@ -55,10 +55,10 @@ impl UiMode {
     }
 
     /// 表示名。
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            UiMode::Player => "プレイヤーモード",
-            UiMode::Developer => "開発者モード",
+            UiMode::Player => loc::t("mode.player", "プレイヤーモード"),
+            UiMode::Developer => loc::t("mode.developer", "開発者モード"),
         }
     }
 }
@@ -109,14 +109,14 @@ pub fn format_percent1(ratio: Fixed) -> String {
 /// tick 数を人間が読みやすい所要時間へ整形する (`2日 5時間` / `6時間` / `3日`)。
 pub fn format_duration(ticks: u64, unit: gsg_core::TickUnit) -> String {
     match unit {
-        gsg_core::TickUnit::Day => format!("{ticks}日"),
+        gsg_core::TickUnit::Day => loc::tf("duration.days", "{n}日", &[("n", &ticks.to_string())]),
         gsg_core::TickUnit::Hour => {
             let days = ticks / 24;
             let hours = ticks % 24;
             match (days, hours) {
-                (0, h) => format!("{h}時間"),
-                (d, 0) => format!("{d}日"),
-                (d, h) => format!("{d}日 {h}時間"),
+                (0, h) => loc::tf("duration.hours", "{n}時間", &[("n", &h.to_string())]),
+                (d, 0) => loc::tf("duration.days", "{n}日", &[("n", &d.to_string())]),
+                (d, h) => loc::tf("duration.days_hours", "{d}日 {h}時間", &[("d", &d.to_string()), ("h", &h.to_string())]),
             }
         }
     }
@@ -201,7 +201,7 @@ pub fn realm_display(world: &World, id: RealmId, mode: UiMode) -> String {
         UiMode::Developer => realm_label(world, id),
         UiMode::Player => world
             .realm(id)
-            .map_or_else(|| "不明な国".to_string(), |c| c.name.clone()),
+            .map_or_else(|| loc::t("realm.unknown", "不明な国"), |c| c.name.clone()),
     }
 }
 
@@ -211,7 +211,7 @@ pub fn province_display(world: &World, id: ProvinceId, mode: UiMode) -> String {
         (Some(p), UiMode::Developer) => format!("{} ({})", p.name, id),
         (Some(p), UiMode::Player) => p.name.clone(),
         (None, UiMode::Developer) => format!("プロヴィンス {id}"),
-        (None, UiMode::Player) => "不明な地点".to_string(),
+        (None, UiMode::Player) => loc::t("place.unknown", "不明な地点"),
     }
 }
 
@@ -233,12 +233,12 @@ pub fn is_occupied(world: &World, prov: &gsg_core::Province) -> bool {
 }
 
 /// プロヴィンス種別の表示名。
-pub fn province_kind_label(kind: ProvinceKind) -> &'static str {
+pub fn province_kind_label(kind: ProvinceKind) -> String {
     match kind {
-        ProvinceKind::Land => "陸地",
-        ProvinceKind::Sea => "海域",
-        ProvinceKind::Lake => "湖沼",
-        ProvinceKind::Impassable => "通行不可",
+        ProvinceKind::Land => loc::t("kind.land", "陸地"),
+        ProvinceKind::Sea => loc::t("kind.sea", "海域"),
+        ProvinceKind::Lake => loc::t("kind.lake", "湖沼"),
+        ProvinceKind::Impassable => loc::t("kind.impassable", "通行不可"),
     }
 }
 
@@ -325,7 +325,7 @@ pub fn occupied_badge(ui: &mut egui::Ui) {
         .stroke(theme::DANGER_CELL_STROKE)
         .inner_margin(egui::Margin::symmetric(theme::SPACE_XS as i8, 0))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new("占領中").color(theme::DANGER_TEXT).small());
+            ui.label(egui::RichText::new(loc::t("badge.occupied", "占領中")).color(theme::DANGER_TEXT).small());
         });
 }
 
