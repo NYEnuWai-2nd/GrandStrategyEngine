@@ -106,6 +106,14 @@ const MIN_INTERVAL_OF_LEN: f64 = 0.75;
 /// 1 フレームに鳴らせる効果音の数。
 pub const MAX_PER_FRAME: u8 = 3;
 
+/// 音の長さ (秒) から、同じ音を続けて鳴らせる最短間隔 (秒) を決める。非有限・0 以下は下限値に落とす。
+pub(crate) fn interval_for_secs(secs: f64) -> f64 {
+    if !secs.is_finite() || secs <= 0.0 {
+        return MIN_INTERVAL_FLOOR;
+    }
+    (secs * MIN_INTERVAL_OF_LEN).clamp(MIN_INTERVAL_FLOOR, MIN_INTERVAL_CEIL)
+}
+
 /// Native: ファイル指定の音を今読む。読めなければ理由を `log` へ 1 行足して `None` (合成音のまま)。
 #[cfg(not(target_arch = "wasm32"))]
 fn decode_now(src: &ClipSource, sfx: Sfx, log: &mut Vec<String>) -> Option<Arc<[f32]>> {
@@ -183,7 +191,7 @@ impl SfxBank {
                 }
             }
             let secs = pcm.len() as f64 / f64::from(synth::SAMPLE_RATE);
-            bank.intervals.push((secs * MIN_INTERVAL_OF_LEN).clamp(MIN_INTERVAL_FLOOR, MIN_INTERVAL_CEIL));
+            bank.intervals.push(interval_for_secs(secs));
             bank.samples.push(pcm);
             bank.clips.push(source);
             bank.from_file.push(from_file);
@@ -259,8 +267,9 @@ impl AudioSettings {
     }
 }
 
-/// 全体の余裕 (ヘッドルーム)。最大 3 つ (`MAX_PER_FRAME`) が同時に鳴っても、音量 100% で `[-1, 1]` を超えないように、
-/// 再生ゲインへ掛ける。既定の合成音は最大振幅が 0.5 以下 (上位 3 つの合計 1.45) なので、0.65 を掛ければ 1 を超えない。音声ファイルの音はファイルの作り (と `volume`) 次第。
+/// 全体の余裕 (ヘッドルーム)。既定の合成音を同一フレームで最大 `MAX_PER_FRAME` 個開始したときに、音量 100% で
+/// `[-1, 1]` を超えないように再生ゲインへ掛ける (既定の合成音は最大振幅が 0.5 以下、上位 3 つの合計 1.45 なので 0.65 を掛ける)。
+/// シナリオによる上書き・音声ファイル・複数フレームにまたがる重なりでは超えてクリップし得る。
 pub const MASTER_HEADROOM: f32 = 0.65;
 
 /// 鳴らす先 (出力デバイス・Web Audio・無音・記録)。
@@ -273,6 +282,11 @@ pub trait AudioBackend {
 
     /// コンソールへ 1 行出したい出来事 (出力先が開けなかった・途中で壊れた・ファイルが読めなかった等)。1 度出したら `None` に戻る。
     fn take_note(&mut self) -> Option<String> {
+        None
+    }
+
+    /// 非同期に読み込んだ音声ファイルの実長 (秒)。届いたら `Audio` がその音の最短間隔を更新する (Web)。
+    fn take_clip_duration(&mut self) -> Option<(Sfx, f64)> {
         None
     }
 
@@ -343,12 +357,26 @@ pub struct Audio {
     now: f64,
     frame_count: u8,
     last_played: [f64; Sfx::ALL.len()],
+    /// 音ごとの最短間隔 (秒)。Web で音声ファイルが届いたら実長から更新する。
+    intervals: [f64; Sfx::ALL.len()],
 }
 
 impl Audio {
     pub fn new(mut backend: Box<dyn AudioBackend>, bank: Arc<SfxBank>, settings: AudioSettings) -> Self {
         backend.attach(&bank);
-        Self { backend, bank, settings, now: 0.0, frame_count: 0, last_played: [f64::NEG_INFINITY; Sfx::ALL.len()] }
+        let mut intervals = [MIN_INTERVAL_FLOOR; Sfx::ALL.len()];
+        for sfx in Sfx::ALL {
+            intervals[sfx.index()] = bank.min_interval(sfx);
+        }
+        Self {
+            backend,
+            bank,
+            settings,
+            now: 0.0,
+            frame_count: 0,
+            last_played: [f64::NEG_INFINITY; Sfx::ALL.len()],
+            intervals,
+        }
     }
 
     /// バックエンドからの 1 行のお知らせ (あれば)。毎フレーム呼んでコンソールへ出す。
@@ -366,6 +394,11 @@ impl Audio {
     pub fn begin_frame(&mut self, now: f64) {
         self.now = now;
         self.frame_count = 0;
+        while let Some((sfx, secs)) = self.backend.take_clip_duration() {
+            if secs.is_finite() && secs > 0.0 {
+                self.intervals[sfx.index()] = interval_for_secs(secs);
+            }
+        }
     }
 
     /// 効果音を 1 つ鳴らす。オフ・音量 0・同じ音が直前・このフレームの上限のときは鳴らさない (`false`)。
@@ -374,7 +407,7 @@ impl Audio {
             return false;
         }
         let i = sfx.index();
-        if self.now - self.last_played[i] < self.bank.min_interval(sfx) {
+        if self.now - self.last_played[i] < self.intervals[i] {
             return false;
         }
         self.last_played[i] = self.now;
@@ -479,6 +512,31 @@ mod tests {
         assert_eq!(snap_volume(51), 60);
         assert_eq!(snap_volume(250), 100);
         assert!(VOLUME_STEPS.contains(&DEFAULT_VOLUME));
+    }
+
+    #[test]
+    fn clip_duration_updates_the_rate_limit_interval() {
+        struct DurationBackend(Option<(Sfx, f64)>);
+        impl AudioBackend for DurationBackend {
+            fn play(&mut self, _sfx: Sfx, _samples: &Arc<[f32]>, _gain: f32) {}
+            fn take_clip_duration(&mut self) -> Option<(Sfx, f64)> {
+                self.0.take()
+            }
+        }
+        let mut a = Audio::new(
+            Box::new(DurationBackend(Some((Sfx::Tap, 2.0)))),
+            SfxBank::shared_default(),
+            AudioSettings::default(),
+        );
+        a.begin_frame(1.0);
+        assert!(a.play(Sfx::Tap));
+        // 既定の短い間隔 (0.1 秒) より長くても、読み込んだ実長 (上限 0.6 秒) を満たすまでは鳴らさない。
+        a.begin_frame(1.3);
+        assert!(!a.play(Sfx::Tap));
+        a.begin_frame(1.61);
+        assert!(a.play(Sfx::Tap));
+        assert_eq!(interval_for_secs(f64::NAN), MIN_INTERVAL_FLOOR);
+        assert_eq!(interval_for_secs(-1.0), MIN_INTERVAL_FLOOR);
     }
 
     #[test]

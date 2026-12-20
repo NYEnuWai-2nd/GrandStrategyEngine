@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use eframe::egui;
 use gsg_core::{MapMode, MatchOutcome, ProvinceKind, RealmId, World};
 
+use crate::ui::loc;
 use crate::ui::outcome::{self, OutcomeKind, Stance};
 use crate::ui::screens;
 
@@ -288,6 +289,25 @@ impl ShareSummary {
         )
     }
 
+    /// 見出しが空のときの見出し (`終局` / `Match Over`)。表示言語に従う。
+    pub fn fallback_headline(&self) -> String {
+        loc::t("share.fallback_headline", "終局")
+    }
+
+    /// 最終勢力図の下の 1 行 (`最終勢力図 · 2030-01-01（完全制圧（312 日））` / `Final Map · …`)。表示言語に従う。
+    pub fn map_caption(&self) -> String {
+        loc::tf(
+            "share.map_caption",
+            "最終勢力図 · {date}（{result}）",
+            &[("date", &self.final_date), ("result", &self.result_label)],
+        )
+    }
+
+    /// 勢力順位の見出し (`勢力順位` / `Standings`)。表示言語に従う。
+    pub fn standings_title(&self) -> String {
+        loc::t("share.standings_title", "勢力順位")
+    }
+
     /// Web 版の 1200×630 Canvas 2D 描画へ渡す JSON (`serde_json` を増やさずに生成)。
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub fn to_card_json(&self) -> String {
@@ -301,7 +321,7 @@ impl ShareSummary {
             out,
             "{{\"headline\":\"{}\",\"accent\":\"{}\",\"subtitle\":\"{}\",\"scenario_name\":\"{}\",\
              \"player_name\":{},\"player_ratio\":{},\"elapsed_days\":{},\"result_label\":\"{}\",\"final_date\":\"{}\",\
-             \"demo_url\":\"{}\",\"standings\":[",
+             \"demo_url\":\"{}\",\"fallback_headline\":\"{}\",\"map_caption\":\"{}\",\"standings_title\":\"{}\",\"standings\":[",
             json_escape(&self.headline),
             hex(self.accent),
             json_escape(&self.subtitle),
@@ -312,6 +332,9 @@ impl ShareSummary {
             json_escape(&self.result_label),
             json_escape(&self.final_date),
             json_escape(&self.demo_url),
+            json_escape(&self.fallback_headline()),
+            json_escape(&self.map_caption()),
+            json_escape(&self.standings_title()),
         );
         for (i, s) in self.standings.iter().take(5).enumerate() {
             if i > 0 {
@@ -837,6 +860,41 @@ mod tests {
         let json = summary.to_card_json();
         assert!(json.contains(r#"\"国\\改\n行"#), "{json}");
         assert!(!json.contains('\n'), "JSON に生の改行を残さない: {json}");
+    }
+
+    #[test]
+    fn card_json_labels_follow_the_display_language() {
+        let mut world = fixture_world();
+        world.realms[1].name = "東日本連邦".to_string();
+        let outcome = MatchOutcome { winner: Some(RealmId(1)), reason: MatchEndReason::Elimination, tick: 24 };
+        let summary = ShareSummary::from_world(&world, Some(&outcome), Some(RealmId(1)), None);
+        let field = |json: &str, k: &str| {
+            let v: serde_json::Value = serde_json::from_str(json).expect("正しい JSON");
+            v[k].as_str().unwrap_or_else(|| panic!("`{k}` が文字列で無い: {json}")).to_string()
+        };
+
+        // 日本語 (既定)。
+        let ja = summary.to_card_json();
+        assert_eq!(field(&ja, "fallback_headline"), "終局");
+        assert_eq!(field(&ja, "standings_title"), "勢力順位");
+        assert_eq!(
+            field(&ja, "map_caption"),
+            format!("最終勢力図 · {}（{}）", summary.final_date, summary.result_label)
+        );
+
+        // 英語。
+        loc::set_active(loc::Lang::En, &std::sync::Arc::new(std::collections::BTreeMap::new()));
+        let en = summary.to_card_json();
+        loc::set_active(loc::Lang::Ja, &std::sync::Arc::new(std::collections::BTreeMap::new()));
+        assert_eq!(field(&en, "fallback_headline"), "Match Over");
+        assert_eq!(field(&en, "standings_title"), "Standings");
+        assert_eq!(
+            field(&en, "map_caption"),
+            format!("Final Map · {} ({})", summary.final_date, summary.result_label)
+        );
+        // 既存のフィールドはそのまま。
+        assert_eq!(field(&en, "headline"), summary.headline);
+        assert_eq!(field(&en, "demo_url"), summary.demo_url);
     }
 
     /// M5c: 共有カードの地図に国名が載る (切り抜き範囲の座標で、JSON にも出る)。

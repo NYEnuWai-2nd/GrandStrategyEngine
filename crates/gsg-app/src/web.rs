@@ -8,6 +8,8 @@
 //! 3. URL の `#` 以降でシナリオと起動モードを選び、`eframe::WebRunner` でキャンバスに描く。
 //!    - `#fictional` を含む: 架空の大陸 (`assets/examples/fictional_continent`)。無ければ試作シナリオ。
 //!    - `#dev` を含む: 開発者モード。`#webgl` を含む: WebGPU を使わず WebGL2 で描く。
+//!    - コンマ区切りの語が `en` / `ja` (完全一致): 表示言語を指定する (保存した設定・ブラウザの言語より優先)。
+//!      `index.html` の表紙も同じ順 (URL → `localStorage` の `gsg:prefs:lang` → `navigator.languages`) で言語を決める。
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -17,6 +19,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
 use super::{find_assets_dir, GsgApp, Startup, UiMode};
+use crate::ui::loc::{self, Lang};
 
 const CANVAS_ID: &str = "gsg_canvas";
 const STORAGE_PREFIX: &str = "gsg:";
@@ -106,18 +109,18 @@ pub fn open_url(url: &str) {
 fn handle_share_promise(
     ctx: eframe::egui::Context,
     promise: js_sys::Promise,
-    ok_msg: &'static str,
-    unsupported_msg: &'static str,
-    fail_prefix: &'static str,
+    ok_msg: String,
+    unsupported_msg: String,
+    fail_prefix: String,
 ) {
     wasm_bindgen_futures::spawn_local(async move {
         match JsFuture::from(promise).await {
             Ok(v) => match v.as_string().as_deref() {
-                Some("OK") => set_share_feedback(ok_msg.to_string(), false),
-                Some("ABORTED") => set_share_feedback("共有をキャンセルしました".to_string(), false),
-                Some("UNSUPPORTED") => set_share_feedback(unsupported_msg.to_string(), true),
+                Some("OK") => set_share_feedback(ok_msg, false),
+                Some("ABORTED") => set_share_feedback(loc::t("web.share.cancelled", "共有をキャンセルしました"), false),
+                Some("UNSUPPORTED") => set_share_feedback(unsupported_msg, true),
                 Some(err) => set_share_feedback(format!("{fail_prefix}: {err}"), true),
-                None => set_share_feedback(ok_msg.to_string(), false),
+                None => set_share_feedback(ok_msg, false),
             },
             Err(e) => set_share_feedback(format!("{fail_prefix}: {e:?}"), true),
         }
@@ -135,9 +138,9 @@ pub fn copy_result_card(
     handle_share_promise(
         ctx.clone(),
         promise,
-        "画像をコピーしました（X 投稿欄に Ctrl+V で貼り付けできます）",
-        "このブラウザは画像のクリップボードコピーに未対応です（「画像を保存」をご利用ください）",
-        "画像をコピーできませんでした",
+        loc::t("web.share.copy.ok", "画像をコピーしました（X 投稿欄に Ctrl+V で貼り付けできます）"),
+        loc::t("web.share.copy.unsupported", "このブラウザは画像のクリップボードコピーに未対応です（「画像を保存」をご利用ください）"),
+        loc::t("web.share.copy.failed", "画像をコピーできませんでした"),
     );
 }
 
@@ -159,9 +162,9 @@ pub fn download_result_card(
     handle_share_promise(
         ctx.clone(),
         promise,
-        "結果カード画像 (PNG) をダウンロードしました",
-        "画像のダウンロードに未対応です",
-        "画像を保存できませんでした",
+        loc::t("web.share.download.ok", "結果カード画像 (PNG) をダウンロードしました"),
+        loc::t("web.share.download.unsupported", "画像のダウンロードに未対応です"),
+        loc::t("web.share.download.failed", "画像を保存できませんでした"),
     );
 }
 
@@ -183,9 +186,9 @@ pub fn native_share_result_card(
     handle_share_promise(
         ctx.clone(),
         promise,
-        "共有しました",
-        "このブラウザは画像付きネイティブ共有に未対応です",
-        "共有できませんでした",
+        loc::t("web.share.native.ok", "共有しました"),
+        loc::t("web.share.native.unsupported", "このブラウザは画像付きネイティブ共有に未対応です"),
+        loc::t("web.share.native.failed", "共有できませんでした"),
     );
 }
 
@@ -205,6 +208,27 @@ extern "C" {
 
     #[wasm_bindgen(js_namespace = ["window", "__gsgDisplay"], js_name = enterFullscreenLandscape)]
     fn js_enter_fullscreen_landscape() -> js_sys::Promise;
+
+    #[wasm_bindgen(js_namespace = ["window", "__gsgDisplay"], js_name = setDocumentLang)]
+    fn js_set_document_lang(code: &str, clear_hash: bool);
+}
+
+/// ブラウザの言語設定 (`navigator.languages`。空なら `navigator.language`) を優先順に返す。
+pub fn browser_languages() -> Vec<String> {
+    let Some(nav) = web_sys::window().map(|w| w.navigator()) else {
+        return Vec::new();
+    };
+    let mut tags: Vec<String> = nav.languages().iter().filter_map(|v| v.as_string()).collect();
+    if tags.is_empty() {
+        tags.extend(nav.language());
+    }
+    tags
+}
+
+/// ページの言語 (`<html lang>`) と、`index.html` の表紙の文言・横画面の案内を `code` (`ja` / `en`) に切り替える。
+/// `clear_hash` が真なら、手動切替が次の再読み込みで URL に巻き戻らないようハッシュの `en` / `ja` を外す。
+pub fn set_document_lang(code: &str, clear_hash: bool) {
+    js_set_document_lang(code, clear_hash);
 }
 
 pub fn is_fullscreen() -> bool {
@@ -226,17 +250,24 @@ pub fn toggle_fullscreen(ctx: &eframe::egui::Context) {
     wasm_bindgen_futures::spawn_local(async move {
         match JsFuture::from(promise).await {
             Ok(v) => match v.as_string().as_deref() {
-                Some("OK") => set_display_feedback("全画面表示にしました".to_string(), false),
-                Some("EXITED") => set_display_feedback("全画面表示を終了しました".to_string(), false),
+                Some("OK") => set_display_feedback(loc::t("web.fullscreen.entered", "全画面表示にしました"), false),
+                Some("EXITED") => set_display_feedback(loc::t("web.fullscreen.exited", "全画面表示を終了しました"), false),
                 Some("UNSUPPORTED") => set_display_feedback(
-                    "このブラウザは全画面 API に未対応です（iPhone Safari は共有 →「ホーム画面に追加」で全画面になります）"
-                        .to_string(),
+                    loc::t(
+                        "web.fullscreen.unsupported",
+                        "このブラウザは全画面 API に未対応です（iPhone Safari は共有 →「ホーム画面に追加」で全画面になります）",
+                    ),
                     true,
                 ),
-                Some(err) => set_display_feedback(format!("全画面表示に切り替えられませんでした: {err}"), true),
+                Some(err) => {
+                    set_display_feedback(format!("{}: {err}", loc::t("web.fullscreen.failed", "全画面表示に切り替えられませんでした")), true)
+                }
                 None => {}
             },
-            Err(e) => set_display_feedback(format!("全画面表示に切り替えられませんでした: {e:?}"), true),
+            Err(e) => set_display_feedback(
+                format!("{}: {e:?}", loc::t("web.fullscreen.failed", "全画面表示に切り替えられませんでした")),
+                true,
+            ),
         }
         ctx.request_repaint();
     });
@@ -303,7 +334,11 @@ async fn load_manifest() -> Result<usize, String> {
     let pending: Vec<(&str, js_sys::Promise)> = paths.iter().map(|p| (*p, window.fetch_with_str(p))).collect();
     let total = pending.len();
     for (i, (path, promise)) in pending.into_iter().enumerate() {
-        status(&format!("読み込み中 {}/{total}: {path}", i + 1));
+        status(&loc::tf(
+            "web.loading.file",
+            "読み込み中 {n}/{total}: {path}",
+            &[("n", &(i + 1).to_string()), ("total", &total.to_string()), ("path", path)],
+        ));
         // ファイルの取得が全体の 9 割。残りは描画の準備と最初のフレーム。
         progress(0.9 * i as f32 / total.max(1) as f32);
         let resp = JsFuture::from(promise).await.map_err(|e| format!("{path}: {e:?}"))?;
@@ -351,7 +386,7 @@ fn connect_storage() {
                 return;
             }
             set_storage_warning(
-                "ブラウザの localStorage が使えないため、このタブを閉じるとセーブは消えます".to_string(),
+                loc::t("web.storage.unavailable", "ブラウザの localStorage が使えないため、このタブを閉じるとセーブは消えます"),
                 format!("localStorage unavailable while writing '{path}'"),
             );
         }));
@@ -376,7 +411,10 @@ fn connect_storage() {
                 if let Ok(text) = std::str::from_utf8(b) {
                     if let Err(e) = storage.set_item(&key, text) {
                         set_storage_warning(
-                            "ブラウザの保存容量 (localStorage) 上限のため永続化できませんでした（このタブを閉じると失われます）".to_string(),
+                            loc::t(
+                                "web.storage.quota",
+                                "ブラウザの保存容量 (localStorage) 上限のため永続化できませんでした（このタブを閉じると失われます）",
+                            ),
                             format!("localStorage.setItem('{key}', {} KiB) failed: {e:?}", text.len() / 1024),
                         );
                     }
@@ -401,8 +439,11 @@ fn hash() -> String {
 }
 
 /// URL ハッシュを切り替えてシナリオを再読み込みする (`index.html` の `hashchange` で再起動)。
-pub fn switch_scenario(fictional: bool) {
-    let next = crate::ui::screens::build_web_scenario_hash(&hash(), fictional);
+/// `keep_hash_lang` が偽 (手動で言語を選んだ後) なら、ハッシュの `en` / `ja` を落として保存済み設定を優先させる。
+pub fn switch_scenario(fictional: bool, keep_hash_lang: bool) {
+    let cur = hash();
+    let base = if keep_hash_lang { cur } else { crate::ui::screens::strip_hash_lang(&cur) };
+    let next = crate::ui::screens::build_web_scenario_hash(&base, fictional);
     if let Some(w) = web_sys::window() {
         let _ = w.location().set_hash(&next);
     }
@@ -410,18 +451,33 @@ pub fn switch_scenario(fictional: bool) {
 
 /// wasm-bindgen が読み込み直後に呼ぶ入口。
 pub fn start() {
+    // 読み込み中のメッセージから使うので、表示言語は最初に決める (URL の `#en` `#ja` > 保存した設定 > ブラウザの言語)。
+    // `index.html` の表紙も同じ順で決めている。
+    let lang = initial_lang();
+    loc::set_active(lang, &Arc::default());
+    set_document_lang(lang.code(), false);
     wasm_bindgen_futures::spawn_local(async {
         if let Err(e) = run().await {
-            status(&format!("起動できませんでした: {e}"));
+            status(&loc::tf("web.startup.failed", "起動できませんでした: {error}", &[("error", &e)]));
         }
     });
+}
+
+/// 起動時の表示言語。
+fn initial_lang() -> Lang {
+    let pref = crate::prefs::lang_pref(Path::new(SAVES_DIR));
+    loc::resolve_lang(crate::ui::screens::hash_lang(&hash()), pref, loc::detect_system_lang())
 }
 
 async fn run() -> Result<(), String> {
     let files = load_manifest().await?;
     connect_storage();
     progress(0.95);
-    status(&format!("{files} ファイルを読み込みました。描画を準備しています"));
+    status(&loc::tf(
+        "web.loading.done",
+        "{files} ファイルを読み込みました。描画を準備しています",
+        &[("files", &files.to_string())],
+    ));
 
     let h = hash();
     let root = if h.contains("fictional") {
@@ -436,6 +492,7 @@ async fn run() -> Result<(), String> {
         saves_dir: PathBuf::from(SAVES_DIR),
         capture_dir: None,
         capture_error: Arc::new(Mutex::new(None)),
+        lang_override: crate::ui::screens::hash_lang(&h),
     };
 
     let mut options = eframe::WebOptions::default();

@@ -51,6 +51,8 @@ struct State {
     failed: bool,
     /// コンソールへ出したい 1 行 (`take_note` が取り出す)。
     notes: Vec<String>,
+    /// 読み込み終わった音声ファイルの実長 (秒。`take_clip_duration` が取り出す)。
+    durations: Vec<(Sfx, f64)>,
 }
 
 pub struct WebBackend {
@@ -71,6 +73,7 @@ impl WebBackend {
             files: (0..n).map(|_| FileState::Idle).collect(),
             failed: false,
             notes: Vec::new(),
+            durations: Vec::new(),
         }));
         for name in GESTURE_EVENTS {
             let state = Rc::clone(&state);
@@ -124,6 +127,13 @@ async fn read_bytes(path: &Path) -> Result<js_sys::ArrayBuffer, String> {
     let resp: web_sys::Response = resp.dyn_into().map_err(|_| format!("{url}: Response ではありません"))?;
     if !resp.ok() {
         return Err(format!("{url}: HTTP {}", resp.status()));
+    }
+    if let Ok(Some(len)) = resp.headers().get("content-length") {
+        if let Ok(bytes_len) = len.trim().parse::<u64>() {
+            if bytes_len > MAX_FILE_BYTES {
+                return Err(format!("{url}: {} MB を超えています", MAX_FILE_BYTES / (1024 * 1024)));
+            }
+        }
     }
     let buf = JsFuture::from(resp.array_buffer().map_err(|e| format!("{url}: {e:?}"))?)
         .await
@@ -179,7 +189,10 @@ impl AudioBackend for WebBackend {
                     let result = load_clip(&load_ctx, &clip).await;
                     let Ok(mut s) = state.try_borrow_mut() else { return };
                     match result {
-                        Ok(buffer) => s.files[i] = FileState::Ready(buffer),
+                        Ok(buffer) => {
+                            s.durations.push((sfx, buffer.duration()));
+                            s.files[i] = FileState::Ready(buffer);
+                        }
                         Err(why) => {
                             s.files[i] = FileState::Failed;
                             s.notes.push(format!(
@@ -224,6 +237,15 @@ impl AudioBackend for WebBackend {
             None
         } else {
             Some(s.notes.remove(0))
+        }
+    }
+
+    fn take_clip_duration(&mut self) -> Option<(Sfx, f64)> {
+        let mut s = self.state.try_borrow_mut().ok()?;
+        if s.durations.is_empty() {
+            None
+        } else {
+            Some(s.durations.remove(0))
         }
     }
 }

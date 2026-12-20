@@ -4148,22 +4148,110 @@ fn loading_a_save_with_a_waiting_event_does_not_ring_the_bell() {
     let id = stage_player_event(&mut app);
     app.quick_save();
     app.quick_load();
-    assert_eq!(app.event_bell_muted, Some(id), "ロード時に待っていた出来事を覚える");
+    assert_eq!(app.event_bell_muted, std::collections::BTreeSet::from([id]), "ロード時に待っていた出来事を覚える");
     app.audio.take_recorded();
     let mut t = 1.0;
     text_rects(&ctx, &mut app, size, vec![], t);
     assert!(app.event_modal_since.is_some(), "窓は開く");
     assert!(!app.audio.take_recorded_sfx().contains(&Sfx::Bell), "ロード直後の窓ではベルを鳴らさない");
-    assert_eq!(app.event_bell_muted, None, "窓が開いたら解除する");
+    assert!(app.event_bell_muted.contains(&id), "保留中は消音のまま (あとで決める→再開でも鳴らさない)");
     t += 1.0;
     text_rects(&ctx, &mut app, size, vec![], t);
     assert!(app.audio.take_recorded().is_empty());
-    // 対局の開始・やり直しでも、そのとき待っている出来事 (なければなし) で初期化する。
+
+    // 「あとで決める」で閉じて開き直しても鳴らない。
+    app.events_later.insert(id);
+    t += 1.0;
+    text_rects(&ctx, &mut app, size, vec![], t);
+    assert!(app.event_modal_since.is_none());
+    app.events_later.remove(&id);
+    app.audio.take_recorded();
+    t += 1.0;
+    text_rects(&ctx, &mut app, size, vec![], t);
+    assert!(app.event_modal_since.is_some());
+    assert!(!app.audio.take_recorded_sfx().contains(&Sfx::Bell), "再開した窓でもベルを鳴らさない");
+
+    // 回答すると集合から外れる。
+    let pending = app.next_player_event().unwrap();
+    app.choose_event_option(pending.id, 0);
+    t += 1.0;
+    text_rects(&ctx, &mut app, size, vec![], t);
+    assert!(!app.event_bell_muted.contains(&id), "回答したら消音集合から掃除される");
+
+    // 対局の開始・やり直しでも、そのとき待っている出来事 (なければ空) で初期化する。
+    app.quick_load();
     let ejp = realm(&app, "EJP");
     app.begin_match(Some(ejp));
-    assert_eq!(app.event_bell_muted, Some(id));
+    assert_eq!(app.event_bell_muted, std::collections::BTreeSet::from([id]));
     app.begin_match(None);
-    assert_eq!(app.event_bell_muted, None, "観戦では待っている出来事がない");
+    assert!(app.event_bell_muted.is_empty(), "観戦では待っている出来事がない");
+}
+
+#[test]
+fn loading_a_save_with_two_waiting_events_mutes_both_and_a_new_event_still_rings() {
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("sfx_event_load_two", "EJP");
+    let _cleanup = TestTempDir(app.saves_dir.clone());
+    let (ejp, cjp) = (realm(&app, "EJP"), realm(&app, "CJP"));
+    app.run_line("war EJP CJP");
+    // 領土を 2 県まで減らしつつ厭戦も上げることで homeland_defense と war_weariness の両方を発生させる。
+    let ejp_land: Vec<ProvinceId> = app
+        .world
+        .provinces
+        .iter()
+        .filter(|p| p.id.0 != 0 && p.kind == ProvinceKind::Land && p.controller == Some(ejp))
+        .map(|p| p.id)
+        .collect();
+    for &prov in ejp_land.iter().skip(2) {
+        app.world.apply_command(SimCommand::SetController { province: prov, realm: cjp }).unwrap();
+    }
+    app.run_line("setvar realm.war_weariness EJP 65");
+    for _ in 0..200 {
+        let count = app.world.pending_events().iter().filter(|p| p.realm == ejp).count();
+        if count >= 2 {
+            break;
+        }
+        app.run_line("tick 1");
+    }
+    let ids: std::collections::BTreeSet<u32> = app.world.pending_events().iter().filter(|p| p.realm == ejp).map(|p| p.id).collect();
+    assert!(ids.len() >= 2, "保留中の出来事が 2 件以上ある: {ids:?}");
+
+    app.quick_save();
+    app.quick_load();
+    assert_eq!(app.event_bell_muted, ids, "保留中の全件を覚えておく");
+    let mut t = 1.0;
+    app.audio.take_recorded();
+    text_rects(&ctx, &mut app, size, vec![], t);
+    assert!(!app.audio.take_recorded_sfx().contains(&Sfx::Bell), "1 件目は無音");
+    // 1 件目に答えて即座に 2 件目が開いてもベルは鳴らない。
+    let first = app.next_player_event().unwrap();
+    app.choose_event_option(first.id, 1);
+    assert!(app.next_player_event().is_some(), "2 件目が続けて開く");
+    app.audio.take_recorded();
+    t += 1.0;
+    text_rects(&ctx, &mut app, size, vec![], t);
+    assert!(!app.audio.take_recorded_sfx().contains(&Sfx::Bell), "2 件目も無音");
+    // 2 件目も答えて掃除された後に新しく届いた出来事はベルが鳴る。
+    let second = app.next_player_event().unwrap();
+    app.choose_event_option(second.id, 1);
+    t += 1.0;
+    text_rects(&ctx, &mut app, size, vec![], t);
+    assert!(app.event_bell_muted.is_empty());
+    // 同じ条件を保ったまま次の発火を待つ (クールダウン明け)。
+    app.run_line("setvar realm.war_weariness EJP 65");
+    for _ in 0..2000 {
+        if app.world.pending_events().iter().any(|p| p.realm == ejp) {
+            break;
+        }
+        app.run_line("tick 24");
+    }
+    assert!(app.next_player_event().is_some(), "新しい出来事が届く");
+    app.audio.take_recorded();
+    t += 1.0;
+    text_rects(&ctx, &mut app, size, vec![], t);
+    assert_eq!(app.audio.take_recorded_sfx(), vec![Sfx::Bell], "新しい出来事ではベルが鳴る");
 }
 
 #[test]
@@ -4248,4 +4336,232 @@ fn a_scenario_sfx_json_overrides_the_defaults_and_bad_entries_are_logged() {
     assert!(joined.contains("freq") && joined.contains("nope"), "不正な項目の注意書きがコンソールに出る:\n{joined}");
     audio.begin_frame(1.0);
     assert!(audio.play(Sfx::Tap) && audio.take_recorded().is_empty(), "キャプチャ中の再生口は無音 (記録もしない)");
+}
+
+// ---- AI どうしの講和のトースト (無音) ----
+
+/// 自陣営 (EJP) に関わらない 2 陣営 (CJP / WJP) と、WJP の県を 1 つ返す。
+fn spectator_pair(app: &GsgApp) -> (RealmId, RealmId, ProvinceId) {
+    let (cjp, wjp) = (realm(app, "CJP"), realm(app, "WJP"));
+    assert!(!app.is_player_side(cjp) && !app.is_player_side(wjp));
+    (cjp, wjp, land_of(app, "WJP"))
+}
+
+#[test]
+fn an_ai_vs_ai_white_peace_toasts_without_any_sound() {
+    let mut app = playing_as("ai_white_peace", "EJP");
+    let (cjp, wjp, _) = spectator_pair(&app);
+    app.toast_pending = None;
+    app.notices.clear();
+    app.audio.take_recorded();
+    app.audio.begin_frame(1.0);
+    app.report_tick_events(&[gsg_core::WorldEvent::WarEnded { a: cjp, b: wjp }]);
+    let n = app.notices.back().expect("終戦の通知");
+    assert!(n.text.contains("戦争が終わりました") && n.text.contains("中日本同盟") && n.text.contains("西日本連合"), "{}", n.text);
+    assert!(!n.minor, "ほかの陣営どうしの本物の講和もトーストにする");
+    assert!(!n.error);
+    let (toast, is_err) = app.toast_pending.clone().expect("トーストになる");
+    assert!(toast.contains("戦争が終わりました") && !is_err, "{toast}");
+    assert!(app.audio.take_recorded().is_empty(), "AI どうしの講和は鳴らさない");
+}
+
+#[test]
+fn an_ai_vs_ai_cession_peace_toasts_the_war_end_and_the_cession_without_any_sound() {
+    let mut app = playing_as("ai_cession_peace", "EJP");
+    let (cjp, wjp, province) = spectator_pair(&app);
+    app.toast_pending = None;
+    app.notices.clear();
+    app.audio.take_recorded();
+    app.audio.begin_frame(1.0);
+    app.report_tick_events(&[
+        gsg_core::WorldEvent::WarEnded { a: cjp, b: wjp },
+        gsg_core::WorldEvent::ProvinceOwnerChanged { province, from: wjp, to: cjp },
+    ]);
+    let texts: Vec<&str> = app.notices.iter().map(|n| n.text.as_str()).collect();
+    assert!(texts.iter().any(|t| t.contains("戦争が終わりました")), "{texts:?}");
+    let cession = app.notices.iter().find(|n| n.text.contains("割譲しました")).expect("割譲の通知");
+    assert!(cession.text.contains("西日本連合") && cession.text.contains("中日本同盟"), "{}", cession.text);
+    assert!(app.notices.iter().all(|n| !n.minor), "終戦も割譲もトースト: {texts:?}");
+    let (toast, _) = app.toast_pending.clone().expect("トーストになる");
+    assert!(toast.contains("割譲しました") || toast.contains("戦争が終わりました"), "{toast}");
+    assert!(app.audio.take_recorded().is_empty(), "AI どうしの割譲講和は鳴らさない");
+}
+
+#[test]
+fn an_ai_capitulation_stays_history_only_and_silent_for_an_uninvolved_player() {
+    let mut app = playing_as("ai_capitulation_quiet", "EJP");
+    let (cjp, wjp, province) = spectator_pair(&app);
+    app.toast_pending = None;
+    app.notices.clear();
+    app.audio.take_recorded();
+    app.audio.begin_frame(1.0);
+    // コアの順: RealmEliminated → ProvinceOwnerChanged → (UnitDisbanded) → WarEnded。
+    app.report_tick_events(&[
+        gsg_core::WorldEvent::RealmEliminated { realm: wjp },
+        gsg_core::WorldEvent::ProvinceOwnerChanged { province, from: wjp, to: cjp },
+        gsg_core::WorldEvent::WarEnded { a: cjp, b: wjp },
+    ]);
+    let texts: Vec<&str> = app.notices.iter().map(|n| n.text.as_str()).collect();
+    let end = app.notices.iter().find(|n| n.text.contains("戦争が終わりました")).expect("終戦の通知");
+    assert!(end.minor, "降伏による終戦は履歴だけ: {texts:?}");
+    let moved = app.notices.iter().find(|n| n.text.contains("の領土になりました")).expect("領土の移動の通知");
+    assert!(moved.minor, "{texts:?}");
+    assert!(!texts.iter().any(|t| t.contains("割譲")), "降伏は割譲講和ではない: {texts:?}");
+    // 降伏そのものの知らせ (赤) はこれまでどおりトーストになる。終戦と領土の移動はトーストにならない。
+    let (toast, _) = app.toast_pending.clone().unwrap_or_default();
+    assert!(toast.is_empty() || toast.contains("降伏"), "終戦・領土の移動はトーストにしない: {toast}");
+    assert!(app.audio.take_recorded().is_empty(), "AI の降伏は鳴らさない");
+    // 自陣営に関わる終戦は、降伏の途中でも常にトースト。
+    app.notices.clear();
+    app.report_tick_events(&[gsg_core::WorldEvent::WarEnded { a: cjp, b: realm(&app, "EJP") }]);
+    assert!(app.notices.iter().all(|n| !n.minor), "自陣営に関わる終戦は常にトースト");
+}
+
+#[test]
+fn a_real_ai_capitulation_in_the_simulation_keeps_the_war_end_and_land_transfer_history_only() {
+    // 実際に日次処理を回し、`RealmEliminated` → 所有の移動 → `WarEnded` の順 (コア) で、自陣営に関わらない降伏が履歴だけになること。
+    let mut app = playing_as("ai_capitulation_real", "EJP");
+    let (cjp, wjp) = (realm(&app, "CJP"), realm(&app, "WJP"));
+    assert!(app.world.is_ai(wjp) && app.world.is_ai(cjp));
+    app.world.apply_command(SimCommand::DeclareWar { a: cjp, b: wjp }).unwrap();
+    let taken: Vec<ProvinceId> = app
+        .world
+        .provinces
+        .iter()
+        .filter(|p| p.id.0 != 0 && p.kind == ProvinceKind::Land && p.controller == Some(wjp))
+        .map(|p| p.id)
+        .collect();
+    for &province in &taken {
+        app.world.apply_command(SimCommand::SetController { province, realm: cjp }).unwrap();
+    }
+    app.notices.clear();
+    app.toast_pending = None;
+    app.audio.take_recorded();
+    let ticks = app.world.clock().ticks_to_next_day();
+    app.run_line(&format!("tick {ticks}"));
+    assert!(app.world.eliminated_realms().contains(&wjp));
+    let end = app.notices.iter().find(|n| n.text.contains("戦争が終わりました")).expect("終戦の通知");
+    assert!(end.minor, "降伏による終戦は履歴だけ: {:?}", app.notices.iter().map(|n| &n.text).collect::<Vec<_>>());
+    let moved: Vec<_> = app.notices.iter().filter(|n| n.text.contains("の領土になりました")).collect();
+    assert!(!moved.is_empty() && moved.iter().all(|n| n.minor), "領土の移動も履歴だけ");
+    assert!(app.notices.iter().all(|n| !n.text.contains("割譲")));
+}
+
+#[test]
+fn same_batch_cession_peace_then_capitulation_keeps_cession_as_a_toast() {
+    let mut app = playing_as("ai_peace_then_cap", "EJP");
+    let (cjp, wjp, kyu) = (realm(&app, "CJP"), realm(&app, "WJP"), realm(&app, "KYU"));
+    let prov1 = land_of(&app, "WJP");
+    let prov2 = app
+        .world
+        .provinces
+        .iter()
+        .find(|p| p.id.0 != 0 && p.kind == ProvinceKind::Land && p.id != prov1 && p.controller == Some(wjp))
+        .map(|p| p.id)
+        .unwrap();
+    app.notices.clear();
+    app.audio.take_recorded();
+    app.audio.begin_frame(1.0);
+    app.report_tick_events(&[
+        gsg_core::WorldEvent::WarEnded { a: cjp, b: wjp },
+        gsg_core::WorldEvent::ProvinceOwnerChanged { province: prov1, from: wjp, to: cjp },
+        gsg_core::WorldEvent::RealmEliminated { realm: wjp },
+        gsg_core::WorldEvent::ProvinceOwnerChanged { province: prov2, from: wjp, to: kyu },
+        gsg_core::WorldEvent::WarEnded { a: wjp, b: kyu },
+    ]);
+    let ceded = app.notices.iter().find(|n| n.text.contains("割譲しました")).expect("割譲の通知");
+    assert!(!ceded.minor, "同バッチ後続で降伏しても先の講和の割譲はトースト: {:?}", ceded);
+    let cap_moved = app.notices.iter().find(|n| n.text.contains("の領土になりました")).expect("降伏の領土移転");
+    assert!(cap_moved.minor, "降伏後の領土移転は履歴のみ: {:?}", cap_moved);
+    let cap_end = app
+        .notices
+        .iter()
+        .find(|n| n.text.contains("戦争が終わりました") && n.text.contains(&crate::ui::realm_display(&app.world, kyu, app.ui_mode)))
+        .expect("降伏の終戦通知");
+    assert!(cap_end.minor, "降伏の終戦は履歴のみ: {:?}", cap_end);
+    assert!(app.audio.take_recorded().is_empty(), "無関係なので効果音なし");
+}
+
+#[test]
+fn set_parent_and_annex_war_ends_stay_history_only_without_sfx() {
+    let mut app = playing_as("ai_reorg_war_end", "EJP");
+    let (cjp, wjp, kyu) = (realm(&app, "CJP"), realm(&app, "WJP"), realm(&app, "KYU"));
+    for ev in [
+        gsg_core::WorldEvent::RealmParentChanged { realm: wjp, old_parent: None, new_parent: Some(kyu) },
+        gsg_core::WorldEvent::RealmAnnexed { target: wjp, by: kyu, states_transferred: 1, provinces_transferred: 1 },
+    ] {
+        app.notices.clear();
+        app.audio.take_recorded();
+        app.audio.begin_frame(1.0);
+        app.report_tick_events(&[gsg_core::WorldEvent::WarEnded { a: cjp, b: wjp }, ev]);
+        let end = app.notices.iter().find(|n| n.text.contains("戦争が終わりました")).expect("終戦通知");
+        assert!(end.minor, "宗主変更・併合による自動終戦は履歴のみ: {:?}", end);
+        assert!(app.audio.take_recorded().is_empty(), "効果音なし");
+    }
+}
+
+// ---- 表示言語 (i18n Step 1) ----
+
+#[test]
+fn set_lang_switches_the_menu_immediately_saves_the_pref_and_keeps_the_world_hash() {
+    use crate::ui::loc::{Lang, LangPref};
+    use crate::ui::screens::MenuAction;
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("set_lang", "EJP");
+    let hash = app.world.state_hash();
+    app.menu_open = true;
+    app.refresh_saves();
+    let mut t = 1.0;
+    let ja = all_text(&settle(&ctx, &mut app, size, &mut t));
+    assert!(ja.contains("メニュー") && ja.contains("言語") && ja.contains("日本語") && ja.contains("English"), "{ja}");
+    assert_eq!(app.lang, Lang::Ja);
+
+    // 起動時の指定 (`--lang` / `#en`) があっても、メニューで選んだものが即座に効く。
+    app.lang_override = Some(Lang::Ja);
+    app.apply_menu_actions(vec![MenuAction::SetLang(LangPref::En)]);
+    assert_eq!((app.lang_pref, app.lang, app.lang_override), (LangPref::En, Lang::En, None));
+    assert_eq!(crate::prefs::lang_pref(&app.saves_dir), LangPref::En, "選び方を設定に残す");
+    let en = all_text(&settle(&ctx, &mut app, size, &mut t));
+    for want in ["Menu", "Language", "UI Scale", "Quick Save", "How to Play", "日本語", "English"] {
+        assert!(en.contains(want), "英語のメニューに `{want}` がない:\n{en}");
+    }
+    assert!(!en.contains("メニュー") && !en.contains("クイックセーブ"), "日本語が残っている:\n{en}");
+    assert_eq!(app.world.state_hash(), hash, "言語は World (state_hash) に入らない");
+
+    app.apply_menu_actions(vec![MenuAction::SetLang(LangPref::Ja)]);
+    assert_eq!((app.lang_pref, app.lang), (LangPref::Ja, Lang::Ja));
+    assert_eq!(crate::prefs::lang_pref(&app.saves_dir), LangPref::Ja);
+    let back = all_text(&settle(&ctx, &mut app, size, &mut t));
+    assert!(back.contains("メニュー") && !back.contains("Quick Save"), "{back}");
+
+    // 自動は OS / ブラウザの言語に従う (CI の言語に依らず、検出結果と一致すること)。
+    app.apply_menu_actions(vec![MenuAction::SetLang(LangPref::Auto)]);
+    assert_eq!(app.lang_pref, LangPref::Auto);
+    assert_eq!(app.lang, crate::ui::loc::detect_system_lang());
+    assert_eq!(crate::prefs::lang_pref(&app.saves_dir), LangPref::Auto);
+    assert_eq!(app.world.state_hash(), hash);
+    let _ = std::fs::remove_dir_all(&app.saves_dir);
+}
+
+#[test]
+fn switching_the_language_reloads_the_scenarios_loc_table_for_that_language() {
+    use crate::ui::loc::{Lang, LangPref};
+    use crate::ui::screens::MenuAction;
+    let dir = TestTempDir::new("gsg_lang_loc_table");
+    std::fs::create_dir_all(dir.join("loc")).unwrap();
+    std::fs::write(dir.join("loc").join("ja.json"), r#"{"menu.quit":"終わる"}"#).unwrap();
+    std::fs::write(dir.join("loc").join("en.json"), r#"{"menu.quit":"Exit now"}"#).unwrap();
+    let mut app = make_test_app();
+    app.assets_dir = Some(dir.to_path_buf());
+    app.saves_dir = fresh_dir("lang_loc_table");
+    app.reload_loc_table(false);
+    assert_eq!(crate::ui::loc::t("menu.quit", "ゲームを終了"), "終わる");
+    app.apply_menu_actions(vec![MenuAction::SetLang(LangPref::En)]);
+    assert_eq!(app.lang, Lang::En);
+    assert_eq!(crate::ui::loc::t("menu.quit", "ゲームを終了"), "Exit now", "英語のときは loc/en.json");
+    app.apply_menu_actions(vec![MenuAction::SetLang(LangPref::Ja)]);
+    assert_eq!(crate::ui::loc::t("menu.quit", "ゲームを終了"), "終わる");
+    let _ = std::fs::remove_dir_all(&app.saves_dir);
 }

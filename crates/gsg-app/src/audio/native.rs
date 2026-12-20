@@ -127,8 +127,11 @@ impl NativeBackend {
             match rx.try_recv() {
                 Ok(mixer) => self.state = State::Ready(mixer),
                 Err(TryRecvError::Empty) => {}
-                // 開けずに終わった (理由は `shared` に入っている)。
-                Err(TryRecvError::Disconnected) => self.state = State::Dead,
+                // 開けずに終わった (理由は通常 `shared` に入っている。スレッド異常終了など空なら既定の 1 行を補う)。
+                Err(TryRecvError::Disconnected) => {
+                    self.shared.kill("効果音: 音声の出力先を開けないので無音で続けます".to_string());
+                    self.state = State::Dead;
+                }
             }
         }
         if self.shared.is_dead() {

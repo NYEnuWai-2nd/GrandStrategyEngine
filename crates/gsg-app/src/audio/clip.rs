@@ -52,6 +52,9 @@ pub fn validate_rel_path(path: &str) -> Result<(String, ClipKind), String> {
     if path.contains('\\') || path.contains(':') || path.starts_with('/') {
         return Err("のパスは `sfx/tap.ogg` のように `/` 区切りの相対パスにしてください".to_string());
     }
+    if path.chars().any(|c| c.is_control() || matches!(c, '?' | '#' | '%')) {
+        return Err("のパスに制御文字・`?`・`#`・`%` は使えません".to_string());
+    }
     if path.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
         return Err("のパスに `.` / `..` / 空の区切りは使えません".to_string());
     }
@@ -158,7 +161,7 @@ mod tests {
         assert_eq!(validate_rel_path(" a.WAV ").unwrap(), ("a.WAV".to_string(), ClipKind::Wav));
         for bad in [
             "", "   ", "/etc/passwd.wav", "C:/x.wav", "..\\x.wav", "../x.wav", "a/../b.wav", "a//b.wav", "./a.wav", "a.mp3", "a.flac", "noext",
-            "dir/",
+            "dir/", "sfx/%2e%2e/a.wav", "sfx/a.wav?x=1", "sfx/a.wav#frag", "sfx/a\0.wav",
         ] {
             assert!(validate_rel_path(bad).is_err(), "{bad:?} は拒否する");
         }

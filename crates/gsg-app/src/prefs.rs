@@ -8,6 +8,7 @@
 use std::path::Path;
 
 use crate::audio::AudioSettings;
+use crate::ui::loc::LangPref;
 
 /// 初回操作ガイドを閉じたことを表すキー。
 pub const GUIDE_SEEN: &str = "guide_seen";
@@ -16,6 +17,9 @@ pub const GUIDE_SEEN: &str = "guide_seen";
 pub const SFX_ON: &str = "sfx_on";
 /// 効果音の音量 (%)。無い・読めないときは既定値。
 pub const SFX_VOLUME: &str = "sfx_volume";
+
+/// 表示言語の選び方 (`auto` / `ja` / `en`。無い・読めないときは `auto`)。
+pub const LANG: &str = "lang";
 
 /// Native の設定ファイル名 (セーブフォルダの中。拡張子が `json` でないのでセーブ一覧には出ない)。
 #[cfg(not(target_arch = "wasm32"))]
@@ -46,6 +50,16 @@ pub fn audio_settings(saves_dir: &Path) -> AudioSettings {
 pub fn save_audio_settings(saves_dir: &Path, settings: AudioSettings) {
     write(saves_dir, SFX_ON, if settings.enabled { "1" } else { "0" });
     write(saves_dir, SFX_VOLUME, &settings.volume.to_string());
+}
+
+/// 保存してある表示言語の選び方 (無い・壊れているときは `Auto`)。
+pub fn lang_pref(saves_dir: &Path) -> LangPref {
+    read(saves_dir, LANG).and_then(|v| LangPref::from_key(&v)).unwrap_or_default()
+}
+
+/// 表示言語の選び方を残す (失敗は無視する)。
+pub fn save_lang_pref(saves_dir: &Path, pref: LangPref) {
+    write(saves_dir, LANG, pref.key());
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -129,6 +143,30 @@ mod tests {
         assert_eq!(audio_settings(&dir), AudioSettings::default(), "volume が読めなければ既定。on は `0` 以外ならオン");
         std::fs::write(dir.join(PREFS_FILE), "sfx_on=0\nsfx_volume=51\n").unwrap();
         assert_eq!(audio_settings(&dir), AudioSettings { enabled: false, volume: 60 }, "選べる値へそろえる");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lang_pref_round_trips_alongside_guide_and_audio() {
+        let dir = std::env::temp_dir().join(format!("gsg_prefs_lang_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(lang_pref(&dir), LangPref::Auto, "ファイルが無ければ自動");
+        mark_guide_seen(&dir);
+        save_audio_settings(&dir, AudioSettings { enabled: false, volume: 80 });
+        for pref in LangPref::ALL {
+            save_lang_pref(&dir, pref);
+            assert_eq!(lang_pref(&dir), pref);
+        }
+        save_lang_pref(&dir, LangPref::En);
+        assert!(guide_seen(&dir), "ほかのキーを壊さない");
+        assert_eq!(audio_settings(&dir), AudioSettings { enabled: false, volume: 80 });
+        let text = std::fs::read_to_string(dir.join(PREFS_FILE)).unwrap();
+        assert!(text.contains("lang=en"), "{text}");
+        // 手で書き換えた壊れた値は自動に戻る。
+        std::fs::write(dir.join(PREFS_FILE), "lang=klingon\n").unwrap();
+        assert_eq!(lang_pref(&dir), LangPref::Auto);
+        std::fs::write(dir.join(PREFS_FILE), "lang=\n").unwrap();
+        assert_eq!(lang_pref(&dir), LangPref::Auto);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

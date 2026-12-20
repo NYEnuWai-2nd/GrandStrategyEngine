@@ -20,7 +20,7 @@ mod web;
 #[cfg(test)]
 mod flow_tests;
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -43,6 +43,7 @@ use saves::SaveEntry;
 use session::{Confirm, EndScreen, Phase, ToastState};
 use ui::console::{Console, LogKind, PathOverlayCmd, SubmitOutcome};
 use ui::hud::{self, LeftFocus, Notice, OverlayView};
+use ui::loc::{Lang, LangPref};
 use ui::selection::{BoxGesture, GestureOutcome, UnitSelection};
 use ui::theme;
 use ui::units::UnitMarker;
@@ -195,6 +196,12 @@ fn parse_select_arg(args: &[String]) -> Option<ProvinceId> {
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn parse_dev_arg(args: &[String]) -> bool {
     args.iter().any(|a| a == "--dev")
+}
+
+/// CLI 引数から `--lang <ja|en>` / `--lang=<ja|en>` を取り出す (日本語・英語以外の値は無視する)。
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn parse_lang_arg(args: &[String]) -> Option<Lang> {
+    parse_flag_value(args, "--lang").and_then(Lang::from_code)
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -445,6 +452,26 @@ fn player_move_error_text(
     }
 }
 
+/// `dir` のシナリオの文言の表 (`loc/<lang>.json`) を読む。ファイルが無ければ空。読めなければ理由をコンソールへ出して空にする。
+/// `announce` なら項目数も 1 行出す (起動時だけ)。
+fn load_loc_table(dir: Option<&Path>, lang: Lang, console: &mut Console, announce: bool) -> Arc<BTreeMap<String, String>> {
+    let Some(dir) = dir else {
+        return Arc::default();
+    };
+    match ui::loc::load_scenario_loc(dir, lang) {
+        Ok(table) => {
+            if announce && !table.is_empty() {
+                console.push(LogKind::Info, format!("文言の表: {} 項目", table.len()));
+            }
+            Arc::new(table)
+        }
+        Err(e) => {
+            console.push(LogKind::Error, format!("文言の表を読めません: {e}"));
+            Arc::default()
+        }
+    }
+}
+
 struct GsgApp {
     world: World,
     assets_dir: Option<PathBuf>,
@@ -512,6 +539,14 @@ struct GsgApp {
     capture: Option<capture::Capture>,
     /// UI 倍率 (メニュー「表示」)。GUI だけの状態で `WorldSave` には保存しない。
     ui_scale: UiScale,
+    /// 表示言語の選び方 (メニュー「言語」。`prefs` に残す。`WorldSave` には保存しない)。
+    lang_pref: LangPref,
+    /// いまの表示言語 (`lang_override` > `lang_pref` > OS / ブラウザの言語)。表示専用で `World` には持たせない。
+    lang: Lang,
+    /// 起動時の指定 (`--lang` / URL の `#en` `#ja`)。メニューで言語を選んだら外す。
+    lang_override: Option<Lang>,
+    /// シナリオの文言の表 (`<assets>/loc/<lang>.json`)。`ui::loc::set_active` へ毎フレーム渡す。
+    loc_table: Arc<BTreeMap<String, String>>,
     /// 実際に `Context::set_zoom_factor` へ反映済みの倍率 (起動時は 100% 扱いで何もしない。キャプチャ時の `pixels_per_point` を壊さない)。
     applied_ui_scale: Option<UiScale>,
     /// 表示中のトースト。
@@ -532,9 +567,9 @@ struct GsgApp {
     inspect: ui::inspect::Inspect,
     /// 出来事の窓が出た時刻 `(出来事の ID, 時刻)`。出た直後の Space を無視する間 (`theme::EVENT_SPACE_GUARD_SECS`) の判定に使う。
     event_modal_since: Option<(u32, f64)>,
-    /// ロード・やり直し・対局開始の時点で既に待っていた出来事の ID。その窓が開いても出来事のベルは鳴らさない
-    /// (ベルは「対局中に新しく届いた」知らせ)。
-    event_bell_muted: Option<u32>,
+    /// ロード・やり直し・対局開始の時点で既に待っていた出来事の ID。それらの窓が開いても出来事のベルは鳴らさない
+    /// (ベルは「対局中に新しく届いた」知らせ)。回答済み・期限切れになった ID は毎フレーム外す。
+    event_bell_muted: BTreeSet<u32>,
     /// M5c: 初回操作ガイド (表示状態と既読。既読は `prefs` に残し、セーブには入れない)。
     guide: ui::guide::GuideState,
     /// 効果音 (UI だけの状態。設定は `prefs` に残し、セーブ・`World` には入れない)。
@@ -552,6 +587,8 @@ struct Startup {
     capture_dir: Option<PathBuf>,
     /// キャプチャ中の失敗をプロセス終了コードへ伝える枠。
     capture_error: Arc<Mutex<Option<String>>>,
+    /// `--lang <ja|en>` (Web は URL の `#ja` / `#en`): 保存した設定・OS の言語より優先する表示言語。
+    lang_override: Option<Lang>,
 }
 
 impl GsgApp {
@@ -567,6 +604,9 @@ impl GsgApp {
         let mut ui_mode = ui_mode;
 
         let mut console = Console::default();
+        // 表示言語: 起動時の指定 > 保存した選び方 > OS / ブラウザの言語。シナリオの文言の表を読む前に決める。
+        let lang_pref = prefs::lang_pref(&startup.saves_dir);
+        let lang = ui::loc::resolve_lang(startup.lang_override, lang_pref, ui::loc::detect_system_lang());
         match ui::install_japanese_fonts(&cc.egui_ctx) {
             Some(p) => console.push(LogKind::Info, format!("日本語フォント: {}", p.display())),
             None => console.push(LogKind::Error, "日本語フォントが見つかりません (文字化けの可能性)"),
@@ -602,11 +642,6 @@ impl GsgApp {
                     for warning in warnings {
                         console.push(LogKind::Info, format!("警告: {warning}"));
                     }
-                    match ui::loc::install(&dir) {
-                        Ok(0) => {}
-                        Ok(n) => console.push(LogKind::Info, format!("文言の表: {n} 項目")),
-                        Err(e) => console.push(LogKind::Error, format!("文言の表を読めません: {e}")),
-                    }
                     console.push(
                         LogKind::Success,
                         format!(
@@ -637,6 +672,11 @@ impl GsgApp {
                 (World::empty([24, 48, 84]), None)
             }
         };
+
+        let loc_table = load_loc_table(assets_dir.as_deref(), lang, &mut console, true);
+        ui::loc::set_active(lang, &loc_table);
+        #[cfg(target_arch = "wasm32")]
+        crate::web::set_document_lang(lang.code(), false);
 
         let mut camera = Camera2D::default();
         camera.set_wrap(world.wrap_x, world.wrap_y);
@@ -696,6 +736,10 @@ impl GsgApp {
             saves_dir: startup.saves_dir,
             capture: startup.capture_dir.map(|dir| capture::Capture::new(dir, startup.capture_error)),
             ui_scale: UiScale::default(),
+            lang_pref,
+            lang,
+            lang_override: startup.lang_override,
+            loc_table,
             applied_ui_scale: Some(UiScale::default()),
             toast: None,
             toast_pending: None,
@@ -706,7 +750,7 @@ impl GsgApp {
             share_card: None,
             inspect: ui::inspect::Inspect::default(),
             event_modal_since: None,
-            event_bell_muted: None,
+            event_bell_muted: BTreeSet::new(),
             guide: ui::guide::GuideState { seen: guide_seen, input: initial_input, coarse, ..Default::default() },
             audio,
         };
@@ -925,9 +969,8 @@ impl GsgApp {
                 for warning in warnings {
                     self.console.push(LogKind::Info, format!("警告: {warning}"));
                 }
-                if let Err(e) = ui::loc::install(&dir) {
-                    self.console.push(LogKind::Error, format!("文言の表を読めません: {e}"));
-                }
+                self.reload_loc_table(false);
+                self.mute_bell_for_restored_event();
                 self.gfx_generation = self.gfx_generation.wrapping_add(1);
                 self.validate_ids();
                 self.recompute_active_path();
@@ -1499,6 +1542,9 @@ impl GsgApp {
     fn update_frame(&mut self, ui: &mut egui::Ui, now: Instant) {
         let ctx = ui.ctx().clone();
 
+        // 表示言語とシナリオの文言の表 (`Arc` の複製だけ)。このフレームの文言はすべてこれで引く。
+        ui::loc::set_active(self.lang, &self.loc_table);
+
         // 効果音のレート制限は UI の時間 (入力時刻) で数える。シミュレーションの時間・速度とは無関係。
         // このフレームで最初に鳴らし得る音 (下の `notify` など) より前に、時刻と 1 フレームの上限を更新する。
         self.audio.begin_frame(ctx.input(|i| i.time));
@@ -1640,6 +1686,7 @@ fn main() -> std::process::ExitCode {
         saves_dir: cwd.join("saves"),
         capture_dir: parse_flag_value(&args, "--capture-dir").map(PathBuf::from),
         capture_error: Arc::clone(&capture_error),
+        lang_override: parse_lang_arg(&args),
     };
 
     let mut viewport = egui::ViewportBuilder::default()
@@ -1738,6 +1785,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn parses_lang_flag() {
+        let l = |v: &[&str]| parse_lang_arg(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(l(&["--lang", "en"]), Some(Lang::En));
+        assert_eq!(l(&["--lang", "ja"]), Some(Lang::Ja));
+        assert_eq!(l(&["--lang=en"]), Some(Lang::En));
+        assert_eq!(l(&["--lang=ja"]), Some(Lang::Ja));
+        assert_eq!(l(&["--dev", "--lang=EN-us", "--assets", "x"]), Some(Lang::En));
+        assert_eq!(l(&["--lang", "fr"]), None, "対応していない言語は無視する");
+        assert_eq!(l(&["--lang"]), None);
+        assert_eq!(l(&[]), None);
+        assert_eq!(Startup::default().lang_override, None);
+    }
+
+    #[test]
     fn finds_assets_dir_in_order() {
         let root = TestTempDir::new("gsg_app_assets_test");
         let nested = root.join("crates").join("gsg-app");
@@ -1765,6 +1826,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn make_test_app() -> GsgApp {
+        ui::loc::set_active(Lang::Ja, &Arc::default());
         let mut world = World::empty([18, 38, 64]);
         world.map_width = 4;
         world.map_height = 4;
@@ -1817,6 +1879,11 @@ pub(crate) mod tests {
             saves_dir: std::env::temp_dir().join("gsg_test_saves_unused"),
             capture: None,
             ui_scale: UiScale::default(),
+            // 既存のテストは日本語の文言を確かめるので、OS の言語に関わらず日本語で固定する。
+            lang_pref: LangPref::Ja,
+            lang: Lang::Ja,
+            lang_override: None,
+            loc_table: Arc::default(),
             applied_ui_scale: Some(UiScale::default()),
             toast: None,
             toast_pending: None,
@@ -1827,7 +1894,7 @@ pub(crate) mod tests {
             share_card: None,
             inspect: ui::inspect::Inspect::default(),
             event_modal_since: None,
-            event_bell_muted: None,
+            event_bell_muted: BTreeSet::new(),
             // 既存のテストの邪魔をしないよう既読で始める (ガイドのテストは明示的に未読へ戻す)。
             guide: ui::guide::GuideState { seen: true, ..Default::default() },
             // 鳴らした音を記録するだけの再生口 (テストは `app.audio.take_recorded_sfx()` で確かめる)。

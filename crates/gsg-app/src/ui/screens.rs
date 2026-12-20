@@ -11,6 +11,7 @@ use gsg_core::{Fixed, MatchOutcome, RealmId, World};
 use super::brand;
 use super::gfx;
 use super::icons;
+use super::loc::{self, Lang, LangPref};
 use super::outcome::{self, EndReport};
 use super::theme;
 use super::widgets::{self, ButtonStyle};
@@ -258,16 +259,51 @@ pub enum WebScenario {
     Fictional,
 }
 
-/// Web 版の URL ハッシュを切り替える（`dev` / `webgl` フラグは保持する）。
+/// URL ハッシュをコンマ区切りの語に分ける (先頭の `#` を除き、前後の空白を落として小文字にする。空の語は捨てる)。
+/// `fictional` のような語の一部に `en` が入っていても言語指定とは取り違えないよう、語の完全一致で見る。
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn hash_tokens(hash: &str) -> Vec<String> {
+    hash.trim()
+        .trim_start_matches('#')
+        .split(',')
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+/// URL ハッシュの言語指定 (語が `en` / `ja` のどちらか。両方あれば先に書いた方。`index.html` の判定と同じ)。
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn hash_lang(hash: &str) -> Option<Lang> {
+    hash_tokens(hash).iter().find_map(|t| match t.as_str() {
+        "en" => Some(Lang::En),
+        "ja" => Some(Lang::Ja),
+        _ => None,
+    })
+}
+
+/// URL ハッシュから言語トークン (`en` / `ja` の完全一致) だけを外す。
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn strip_hash_lang(hash: &str) -> String {
+    hash_tokens(hash)
+        .into_iter()
+        .filter(|t| t != "en" && t != "ja")
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Web 版の URL ハッシュを切り替える（`dev` / `webgl` フラグと `en` / `ja` の言語指定は保持する）。
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub fn build_web_scenario_hash(current_hash: &str, fictional: bool) -> String {
-    let h = current_hash.to_ascii_lowercase();
+    let tokens = hash_tokens(current_hash);
     let mut parts = vec![if fictional { "fictional" } else { "prototype" }];
-    if h.contains("dev") {
+    if tokens.iter().any(|t| t == "dev") {
         parts.push("dev");
     }
-    if h.contains("webgl") {
+    if tokens.iter().any(|t| t == "webgl") {
         parts.push("webgl");
+    }
+    if let Some(lang) = hash_lang(current_hash) {
+        parts.push(lang.code());
     }
     parts.join(",")
 }
@@ -601,6 +637,8 @@ pub enum MenuAction {
     /// 「ゲームを終了」(確認ダイアログを経由する)。
     Quit,
     SetUiScale(UiScale),
+    /// 表示言語の選び方 (自動 / 日本語 / English)。
+    SetLang(LangPref),
     ToggleAutoPause,
     /// 効果音のオン / オフ。
     ToggleSfx,
@@ -624,6 +662,8 @@ pub struct MenuCtx<'a> {
     pub saves: &'a [SaveEntry],
     pub has_quicksave: bool,
     pub ui_scale: UiScale,
+    /// 表示言語の選び方 (メニュー「言語」)。
+    pub lang_pref: LangPref,
     pub auto_pause: bool,
     /// 効果音の設定 (オン / オフと音量 %)。
     pub sfx: AudioSettings,
@@ -685,6 +725,29 @@ fn ui_scale_segment(ui: &mut egui::Ui, current: UiScale) -> Option<UiScale> {
     picked
 }
 
+/// 表示言語の 3 択セグメント (高さ 32 px)。「日本語」「English」は、いまの表示言語に関わらず見つけられるよう自国語の表記のまま。
+fn lang_segment(ui: &mut egui::Ui, current: LangPref) -> Option<LangPref> {
+    let row = widgets::full_width_rect(ui, theme::MIN_TOUCH + 2.0 * theme::SPACE_XS);
+    let inner = row.shrink2(egui::vec2(theme::SPACE_MD, theme::SPACE_XS));
+    let gap = theme::SPACE_XS;
+    let w = widgets::snap((inner.width() - 2.0 * gap) / 3.0);
+    let mut picked = None;
+    for (i, pref) in LangPref::ALL.into_iter().enumerate() {
+        let x = inner.left() + i as f32 * (w + gap);
+        let r = Rect::from_min_size(Pos2::new(x, inner.top()), egui::vec2(w, inner.height()));
+        let style = if pref == current { ButtonStyle::PRIMARY } else { ButtonStyle::NORMAL };
+        let label = match pref {
+            LangPref::Auto => loc::t("menu.lang.auto", "自動"),
+            LangPref::Ja => "日本語".to_string(),
+            LangPref::En => "English".to_string(),
+        };
+        if widgets::button(ui, r, ("lang_pref", i), &label, style).clicked() {
+            picked = Some(pref);
+        }
+    }
+    picked
+}
+
 /// 効果音の音量の 5 択セグメント (高さ 32 px。選べる値は `audio::VOLUME_STEPS`)。
 fn volume_segment(ui: &mut egui::Ui, current: u8) -> Option<u8> {
     let steps = crate::audio::VOLUME_STEPS;
@@ -726,7 +789,7 @@ pub fn menu(ctx: &egui::Context, c: &MenuCtx<'_>) -> Vec<MenuAction> {
         |ui| {
             // Area は前フレームの大きさを引き継ぐので、窓を広げ直したときに残りの高さも明示して伸ばす (見出しの前で指定)。
             ui.set_max_height(max_h + theme::WIN_HEAD_H);
-            if header(ui, theme::HEADER_BG, theme::HEADER_FG, "メニュー", true) {
+            if header(ui, theme::HEADER_BG, theme::HEADER_FG, &loc::t("menu.title", "メニュー"), true) {
                 actions.push(MenuAction::Close);
             }
             egui::ScrollArea::vertical()
@@ -735,75 +798,89 @@ pub fn menu(ctx: &egui::Context, c: &MenuCtx<'_>) -> Vec<MenuAction> {
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                 .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
-                menu_section(ui, "セーブ・ロード");
-                let quick_hint = if c.web_scenario.is_some() { "メニュー操作" } else { "F5" };
-                if menu_row(ui, "quick_save", "クイックセーブ", quick_hint, true, false) {
+                menu_section(ui, &loc::t("menu.section.save", "セーブ・ロード"));
+                let quick_hint =
+                    if c.web_scenario.is_some() { loc::t("menu.quick_save.web_hint", "メニュー操作") } else { "F5".to_string() };
+                if menu_row(ui, "quick_save", &loc::t("menu.quick_save", "クイックセーブ"), &quick_hint, true, false) {
                     actions.push(MenuAction::QuickSave);
                 }
                 if c.web_scenario.is_some() {
-                    menu_note(ui, "※F5はブラウザ更新のためここから保存");
+                    menu_note(ui, &loc::t("menu.note.f5", "※F5はブラウザ更新のためここから保存"));
                 }
                 if c.has_quicksave {
-                    if menu_row(ui, "quick_load", "クイックロード", "F9", true, false) {
+                    if menu_row(ui, "quick_load", &loc::t("menu.quick_load", "クイックロード"), "F9", true, false) {
                         actions.push(MenuAction::QuickLoad);
                     }
                 } else {
-                    menu_note(ui, "クイックセーブなし");
+                    menu_note(ui, &loc::t("menu.note.no_quicksave", "クイックセーブなし"));
                 }
-                if menu_row(ui, "save_new", "新しいセーブを作る", "", true, false) {
+                if menu_row(ui, "save_new", &loc::t("menu.save_new", "新しいセーブを作る"), "", true, false) {
                     actions.push(MenuAction::SaveNew);
                 }
                 if c.saves.is_empty() {
-                    menu_note(ui, "セーブはまだありません");
+                    menu_note(ui, &loc::t("menu.note.no_saves", "セーブはまだありません"));
                 }
+                let load_hint = loc::t("menu.load", "ロード");
                 for (i, s) in c.saves.iter().take(MENU_SAVE_ROWS).enumerate() {
-                    if menu_row(ui, &format!("save_{i}"), &s.name, "ロード", true, false) {
+                    if menu_row(ui, &format!("save_{i}"), &s.name, &load_hint, true, false) {
                         actions.push(MenuAction::LoadFile(s.path.clone()));
                     }
                 }
-                menu_section(ui, "表示");
+                let on_off = |on: bool| if on { loc::t("menu.on", "オン") } else { loc::t("menu.off", "オフ") };
+                menu_section(ui, &loc::t("menu.section.display", "表示"));
                 let label_r = widgets::full_width_rect(ui, theme::MENU_SECTION_H);
-                widgets::paint_text_left(ui.painter(), label_r, label_r.left() + theme::SPACE_MD, "UI 倍率", &theme::small(), theme::TEXT_SECONDARY);
+                widgets::paint_text_left(ui.painter(), label_r, label_r.left() + theme::SPACE_MD, &loc::t("menu.ui_scale", "UI 倍率"), &theme::small(), theme::TEXT_SECONDARY);
                 if let Some(s) = ui_scale_segment(ui, c.ui_scale) {
                     actions.push(MenuAction::SetUiScale(s));
                 }
+                let label_r = widgets::full_width_rect(ui, theme::MENU_SECTION_H);
+                widgets::paint_text_left(ui.painter(), label_r, label_r.left() + theme::SPACE_MD, &loc::t("menu.language", "言語"), &theme::small(), theme::TEXT_SECONDARY);
+                if let Some(pref) = lang_segment(ui, c.lang_pref) {
+                    actions.push(MenuAction::SetLang(pref));
+                }
                 if c.web_scenario.is_some() {
-                    let fs_hint = if c.web_fullscreen { "オン" } else { "オフ" };
-                    if menu_row(ui, "web_fullscreen", "全画面表示（横画面）", fs_hint, true, c.web_fullscreen) {
+                    let fs_hint = on_off(c.web_fullscreen);
+                    if menu_row(ui, "web_fullscreen", &loc::t("menu.fullscreen", "全画面表示（横画面）"), &fs_hint, true, c.web_fullscreen) {
                         actions.push(MenuAction::ToggleFullscreen);
                     }
                 }
                 // 効果音: オン / オフの行 (右に音量)。下の 5 択で音量を変える (どちらも設定に残る)。
-                menu_section(ui, "サウンド");
-                let sfx_hint = if c.sfx.enabled { format!("オン  {}%", c.sfx.volume) } else { "オフ".to_string() };
-                if menu_row(ui, "sfx_toggle", "効果音", &sfx_hint, true, false) {
+                menu_section(ui, &loc::t("menu.section.sound", "サウンド"));
+                let sfx_hint = if c.sfx.enabled {
+                    loc::tf("menu.sfx.on_volume", "オン  {volume}%", &[("volume", &c.sfx.volume.to_string())])
+                } else {
+                    on_off(false)
+                };
+                if menu_row(ui, "sfx_toggle", &loc::t("menu.sfx", "効果音"), &sfx_hint, true, false) {
                     actions.push(MenuAction::ToggleSfx);
                 }
                 if let Some(v) = volume_segment(ui, c.sfx.volume) {
                     actions.push(MenuAction::SetSfxVolume(v));
                 }
-                menu_section(ui, "対局");
-                let ap_hint = if c.auto_pause { "オン" } else { "オフ" };
-                if menu_row(ui, "auto_pause", "重要イベントで自動一時停止", ap_hint, true, false) {
+                menu_section(ui, &loc::t("menu.section.match", "対局"));
+                let ap_hint = on_off(c.auto_pause);
+                if menu_row(ui, "auto_pause", &loc::t("menu.auto_pause", "重要イベントで自動一時停止"), &ap_hint, true, false) {
                     actions.push(MenuAction::ToggleAutoPause);
                 }
                 // 操作ガイドは「最初からやり直す」「ゲームを終了」の上 (危険な操作を一番下に離す)。
-                if menu_row(ui, "guide", "操作ガイド", "", true, false) {
+                if menu_row(ui, "guide", &loc::t("menu.guide", "操作ガイド"), "", true, false) {
                     actions.push(MenuAction::OpenGuide);
                 }
-                if menu_row(ui, "restart", "最初からやり直す", "", true, false) {
+                if menu_row(ui, "restart", &loc::t("menu.restart", "最初からやり直す"), "", true, false) {
                     actions.push(MenuAction::Restart);
                 }
-                if c.web_scenario.is_none() && menu_row(ui, "quit", "ゲームを終了", "", true, false) {
+                if c.web_scenario.is_none() && menu_row(ui, "quit", &loc::t("menu.quit", "ゲームを終了"), "", true, false) {
                     actions.push(MenuAction::Quit);
                 }
                 if let Some(current) = c.web_scenario {
-                    menu_section(ui, "シナリオ");
+                    menu_section(ui, &loc::t("menu.section.scenario", "シナリオ"));
+                    let (selected, switch) =
+                        (loc::t("menu.scenario.selected", "選択中"), loc::t("menu.scenario.switch", "切替"));
                     if menu_row(
                         ui,
                         "web_scen_prototype",
-                        "試作シナリオ（日本）",
-                        if current == WebScenario::Prototype { "選択中" } else { "切替" },
+                        &loc::t("menu.scenario.prototype", "試作シナリオ（日本）"),
+                        if current == WebScenario::Prototype { &selected } else { &switch },
                         current != WebScenario::Prototype,
                         current == WebScenario::Prototype,
                     ) {
@@ -812,8 +889,8 @@ pub fn menu(ctx: &egui::Context, c: &MenuCtx<'_>) -> Vec<MenuAction> {
                     if menu_row(
                         ui,
                         "web_scen_fictional",
-                        "架空の大陸",
-                        if current == WebScenario::Fictional { "選択中" } else { "切替" },
+                        &loc::t("menu.scenario.fictional", "架空の大陸"),
+                        if current == WebScenario::Fictional { &selected } else { &switch },
                         current != WebScenario::Fictional,
                         current == WebScenario::Fictional,
                     ) {
@@ -821,11 +898,11 @@ pub fn menu(ctx: &egui::Context, c: &MenuCtx<'_>) -> Vec<MenuAction> {
                     }
                 }
                 if c.mode.is_developer() {
-                    menu_section(ui, "開発者モード");
-                    if menu_row(ui, "dev_toggle", "開発者モードを終了", "F12", true, false) {
+                    menu_section(ui, &loc::t("menu.section.dev", "開発者モード"));
+                    if menu_row(ui, "dev_toggle", &loc::t("menu.dev_exit", "開発者モードを終了"), "F12", true, false) {
                         actions.push(MenuAction::ToggleDevMode);
                     }
-                    if menu_row(ui, "spectate", "観戦 (全陣営 AI)", "", true, c.player.is_none()) {
+                    if menu_row(ui, "spectate", &loc::t("menu.spectate", "観戦 (全陣営 AI)"), "", true, c.player.is_none()) {
                         actions.push(MenuAction::Spectate);
                     }
                     for s in standings(c.world) {
@@ -1137,7 +1214,7 @@ fn paint_share_map(
         ui.painter(),
         cap,
         cap.left(),
-        &format!("最終勢力図 · {}（{}）", summary.final_date, summary.result_label),
+        &summary.map_caption(),
         &theme::small(),
         theme::TEXT_SECONDARY,
     );
@@ -1145,7 +1222,7 @@ fn paint_share_map(
 
 fn paint_share_standings(ui: &mut egui::Ui, summary: &crate::share::ShareSummary) {
     let head = widgets::full_width_rect(ui, theme::STRIP_H);
-    widgets::paint_text_left(ui.painter(), head, head.left(), "勢力順位", &theme::small(), theme::TEXT_SECONDARY);
+    widgets::paint_text_left(ui.painter(), head, head.left(), &summary.standings_title(), &theme::small(), theme::TEXT_SECONDARY);
     let y = head.bottom() - 0.5;
     ui.painter()
         .line_segment([Pos2::new(head.left(), y), Pos2::new(head.right(), y)], theme::CELL_STROKE);
@@ -1453,6 +1530,39 @@ mod tests {
     }
 
     #[test]
+    fn build_web_scenario_hash_preserves_exact_language_tokens() {
+        assert_eq!(build_web_scenario_hash("#en", true), "fictional,en");
+        assert_eq!(build_web_scenario_hash("#fictional,ja", false), "prototype,ja");
+        assert_eq!(build_web_scenario_hash("#EN,Dev,WebGL", true), "fictional,dev,webgl,en");
+        assert_eq!(build_web_scenario_hash("#webgl,en", false), "prototype,webgl,en");
+        // 語の一部に en / ja / dev が入っていても言語指定・フラグとは見なさない。
+        assert_eq!(build_web_scenario_hash("#fictional", true), "fictional");
+        assert_eq!(build_web_scenario_hash("#fictional", false), "prototype");
+        assert_eq!(build_web_scenario_hash("#fictionalen,devx,webglja", false), "prototype");
+        assert_eq!(build_web_scenario_hash("#en,ja", true), "fictional,en", "両方あれば先に書いた方");
+    }
+
+    #[test]
+    fn hash_language_is_read_from_exact_comma_separated_tokens() {
+        assert_eq!(hash_lang(""), None);
+        assert_eq!(hash_lang("#"), None);
+        assert_eq!(hash_lang("#en"), Some(Lang::En));
+        assert_eq!(hash_lang("#JA"), Some(Lang::Ja));
+        assert_eq!(hash_lang("#fictional,en"), Some(Lang::En));
+        assert_eq!(hash_lang("#fictional, ja ,dev"), Some(Lang::Ja));
+        assert_eq!(hash_lang("#ja,en"), Some(Lang::Ja));
+        assert_eq!(hash_lang("#fictional"), None, "fictional に en は含まれない扱い");
+        assert_eq!(hash_lang("#prototype,webgl,dev"), None);
+        assert_eq!(hash_lang("#english"), None);
+        assert_eq!(hash_lang("#en-US"), None);
+        assert_eq!(hash_tokens("#a,,b ,"), vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(strip_hash_lang("#fictional,en,dev"), "fictional,dev");
+        assert_eq!(strip_hash_lang("#ja,webgl"), "webgl");
+        assert_eq!(strip_hash_lang("#en"), "");
+        assert_eq!(strip_hash_lang("##fictional,EN,ja"), "fictional");
+    }
+
+    #[test]
     fn web_menu_hides_quit_shows_f5_note_and_scenario_rows() {
         let world = World::empty([0, 0, 0]);
         let run_menu = |web_scenario| {
@@ -1468,6 +1578,7 @@ mod tests {
                         saves: &[],
                         has_quicksave: false,
                         ui_scale: UiScale::default(),
+                        lang_pref: LangPref::default(),
                         auto_pause: true,
                         sfx: AudioSettings::default(),
                         top_offset: 64.0,
@@ -1490,6 +1601,56 @@ mod tests {
         assert!(native_text.contains("F5"), "{native_text}");
         assert!(!native_text.contains("架空の大陸"), "{native_text}");
         assert!(!native_text.contains("全画面表示（横画面）"), "{native_text}");
+    }
+
+    #[test]
+    fn menu_shows_the_language_segment_and_turns_english_when_the_language_is_english() {
+        let world = World::empty([0, 0, 0]);
+        let run_menu = |lang: Lang, pref: LangPref, web_scenario| {
+            loc::set_active(lang, &std::sync::Arc::new(std::collections::BTreeMap::new()));
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            let text = render_texts(&ctx, |c| {
+                let _ = menu(
+                    c,
+                    &MenuCtx {
+                        world: &world,
+                        mode: UiMode::Player,
+                        player: None,
+                        saves: &[],
+                        has_quicksave: false,
+                        ui_scale: UiScale::default(),
+                        lang_pref: pref,
+                        auto_pause: true,
+                        sfx: AudioSettings::default(),
+                        top_offset: 64.0,
+                        web_scenario,
+                        web_fullscreen: false,
+                    },
+                );
+            });
+            loc::set_active(Lang::Ja, &std::sync::Arc::new(std::collections::BTreeMap::new()));
+            text
+        };
+
+        let ja = run_menu(Lang::Ja, LangPref::Auto, None);
+        for want in ["メニュー", "言語", "自動", "日本語", "English", "UI 倍率", "ゲームを終了"] {
+            assert!(ja.contains(want), "日本語のメニューに `{want}` がない:\n{ja}");
+        }
+
+        let en = run_menu(Lang::En, LangPref::En, Some(WebScenario::Prototype));
+        for want in [
+            "Menu", "Language", "Auto", "日本語", "English", "UI Scale", "Display", "Sound", "Quick Save", "How to Play",
+            "Restart from Beginning", "Scenario", "Prototype Scenario (Japan)", "Fictional Continent", "Selected", "Switch",
+            "Fullscreen (landscape)", "F5 reloads the browser, so save from here",
+        ] {
+            assert!(en.contains(want), "英語のメニューに `{want}` がない:\n{en}");
+        }
+        for gone in ["メニュー", "言語", "UI 倍率", "クイックセーブ", "操作ガイド", "試作シナリオ", "架空の大陸"] {
+            assert!(!en.contains(gone), "英語のメニューに日本語 `{gone}` が残っている:\n{en}");
+        }
+        let en_native = run_menu(Lang::En, LangPref::Auto, None);
+        assert!(en_native.contains("Quit Game") && en_native.contains("No quick save"), "{en_native}");
     }
 
     #[test]

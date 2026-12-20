@@ -320,8 +320,17 @@ impl GsgApp {
     }
 
     /// ロード・やり直し・対局開始の直後に呼ぶ: そのとき既に待っている出来事の窓では、ベルを鳴らさない。
+    /// 保留中の全件を覚えておく (1 件目に答えた直後に開く 2 件目や、「あとで決める」で開き直したときにも鳴らさない)。
     pub(crate) fn mute_bell_for_restored_event(&mut self) {
-        self.event_bell_muted = self.next_player_event().map(|p| p.id);
+        self.event_bell_muted.clear();
+        if let Some(me) = self.player {
+            let known = self.world.scripted().events.len();
+            for p in self.world.pending_events() {
+                if p.realm == me && usize::from(p.event) < known {
+                    self.event_bell_muted.insert(p.id);
+                }
+            }
+        }
     }
 
     /// いま答えるべき (後回しにしていない) プレイヤー宛ての出来事。
@@ -544,6 +553,7 @@ impl GsgApp {
                 self.tick_driver.paused = true;
                 self.phase = Phase::NationSelect;
                 self.nation_choice = previous.or_else(|| self.top_realms().first().copied());
+                self.reload_loc_table(false);
                 self.console.push(LogKind::Success, format!("シナリオを読み直しました: {}", dir.display()));
             }
             Err(e) => {
@@ -822,8 +832,10 @@ impl GsgApp {
             .collect();
     }
 
-    /// M5b Step 3: 講和の提案・答え・終戦・割譲の通知。自陣営に関わるものはトースト、ほかの陣営どうしの分は履歴だけ
-    /// (観戦中はすべてトースト)。割譲は 1 回の講和ごとに「割譲する側 → 受ける側」で県の数をまとめて 1 行にする。
+    /// M5b Step 3: 講和の提案・答え・終戦・割譲の通知。自陣営に関わるものはトースト。ほかの陣営どうしの本物の講和
+    /// (終戦・割譲) もトーストにする (無音。効果音は `audio::triggers` が自陣営に関わるものだけ鳴らす)。ほかの陣営どうしの
+    /// 降伏による終戦・領土の移動は履歴だけ (観戦中はすべてトースト)。割譲は 1 回の講和ごとに「割譲する側 → 受ける側」で
+    /// 県の数をまとめて 1 行にする。
     /// 開発者モードのコンソールには内部 ID つきの 1 行を出す。
     fn report_peace_events(&mut self, events: &[WorldEvent]) {
         let player_involved = |app: &Self, a: RealmId, b: RealmId| app.is_player_side(a) || app.is_player_side(b);
@@ -834,6 +846,32 @@ impl GsgApp {
         // あっても混ぜないよう、その陣営の RealmEliminated より後に出た所有の移動だけを降伏による移動として数える。
         let mut fallen: std::collections::BTreeSet<RealmId> = std::collections::BTreeSet::new();
         let mut capitulated: std::collections::BTreeMap<(RealmId, RealmId), usize> = std::collections::BTreeMap::new();
+        // 同じ処理で新しく降伏した陣営。同一処理で「本物の割譲講和 → その後に降伏」が起きたとき、
+        // 終盤の `is_realm_eliminated` を見て前の講和まで降伏と誤判定しないように先に集める。
+        let newly_fallen: std::collections::BTreeSet<RealmId> = events
+            .iter()
+            .filter_map(|e| match *e {
+                WorldEvent::RealmEliminated { realm } => Some(realm),
+                _ => None,
+            })
+            .collect();
+        // 同じ処理で宗主変更・併合された陣営 (自動の戦争終了は講和ではないので無関係プレイヤーには履歴のみ)。
+        let reorganized: std::collections::BTreeSet<RealmId> = events
+            .iter()
+            .filter_map(|e| match *e {
+                WorldEvent::RealmParentChanged { realm, .. } | WorldEvent::RealmAnnexed { target: realm, .. } => Some(realm),
+                _ => None,
+            })
+            .collect();
+        // 降伏した側か: コアは `RealmEliminated` → 所有の移動 → 解散 → `WarEnded` の順 (economy.rs の `capitulate`) なので、
+        // 終戦の時点で `fallen` に入っている。2 回目以降の降伏では `RealmEliminated` が出ないので、陸地も部隊も無い (滅んだ)
+        // 陣営かどうかも見る。
+        let fell = |world: &gsg_core::World, fallen: &std::collections::BTreeSet<RealmId>, r: RealmId| {
+            let top = world.top_realm(r);
+            fallen.contains(&r)
+                || fallen.contains(&top)
+                || (!newly_fallen.contains(&top) && !reorganized.contains(&top) && world.is_realm_eliminated(top))
+        };
         for e in events {
             match *e {
                 WorldEvent::PeaceProposed { from, to, terms, expires_day } => {
@@ -901,14 +939,21 @@ impl GsgApp {
                         ui::realm_display(&self.world, b, self.ui_mode),
                     );
                     let mine = player_involved(self, a, b);
-                    self.push_notice(text, false, !mine && self.player.is_some());
+                    // 降伏や宗主変更・併合による自動終戦は履歴だけ。ほかの陣営どうしの本物の講和はトーストにする。
+                    let auto_ended = fell(&self.world, &fallen, a)
+                        || fell(&self.world, &fallen, b)
+                        || reorganized.contains(&a)
+                        || reorganized.contains(&b)
+                        || reorganized.contains(&self.world.top_realm(a))
+                        || reorganized.contains(&self.world.top_realm(b));
+                    self.push_notice(text, false, auto_ended && !mine && self.player.is_some());
                 }
                 WorldEvent::RealmEliminated { realm } => {
                     fallen.insert(realm);
                 }
                 WorldEvent::ProvinceOwnerChanged { province: p, from: raw_from, to } => {
                     let (from, to) = (self.world.top_realm(raw_from), self.world.top_realm(to));
-                    let by_fall = fallen.contains(&raw_from) || fallen.contains(&from);
+                    let by_fall = fell(&self.world, &fallen, raw_from) || fell(&self.world, &fallen, from);
                     *if by_fall { &mut capitulated } else { &mut ceded }.entry((from, to)).or_insert(0) += 1;
                     let place = ui::province_display(&self.world, p, UiMode::Developer);
                     let (df, dt) = (
@@ -933,8 +978,10 @@ impl GsgApp {
                 format!("{f}の {n} {province}が{t}の領土になりました")
             };
             let mine = player_involved(self, from, to);
-            // 失うのは自陣営に不利な知らせなので赤、得るのは通常。
-            self.push_notice(text, self.is_player_side(from), !mine && self.player.is_some());
+            // 失うのは自陣営に不利な知らせなので赤、得るのは通常。ほかの陣営どうしの講和の割譲はトースト、降伏は履歴だけ。
+            let real_peace = peace_in_batch && !by_fall;
+            let minor = !real_peace && !mine && self.player.is_some();
+            self.push_notice(text, self.is_player_side(from), minor);
         }
     }
 
@@ -1356,7 +1403,7 @@ impl GsgApp {
     pub(crate) fn switch_web_scenario(&mut self, target: WebScenario) {
         #[cfg(target_arch = "wasm32")]
         {
-            crate::web::switch_scenario(target == WebScenario::Fictional);
+            crate::web::switch_scenario(target == WebScenario::Fictional, self.lang_override.is_some());
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1384,6 +1431,24 @@ impl GsgApp {
         {
             let _ = ctx;
         }
+    }
+
+    /// 表示言語の選び方を変える (メニュー「言語」)。起動時の指定 (`--lang` / `#en` `#ja`) より手で選んだ方を優先し、
+    /// 選び方を `prefs` に残して、シナリオの文言の表を読み直す。`World` / `state_hash` には触れない。
+    pub(crate) fn set_lang_pref(&mut self, pref: ui::loc::LangPref) {
+        self.lang_pref = pref;
+        self.lang_override = None;
+        crate::prefs::save_lang_pref(&self.saves_dir, pref);
+        self.lang = ui::loc::resolve_lang(None, pref, ui::loc::detect_system_lang());
+        self.reload_loc_table(false);
+        #[cfg(target_arch = "wasm32")]
+        crate::web::set_document_lang(self.lang.code(), true);
+    }
+
+    /// `assets_dir` のシナリオの文言の表 (`loc/<lang>.json`) を、いまの表示言語で読み直して有効にする。
+    pub(crate) fn reload_loc_table(&mut self, announce: bool) {
+        self.loc_table = crate::load_loc_table(self.assets_dir.as_deref(), self.lang, &mut self.console, announce);
+        ui::loc::set_active(self.lang, &self.loc_table);
     }
 
     /// 効果音の設定を変えて `prefs` に残す。
@@ -1415,10 +1480,20 @@ impl GsgApp {
                 MenuAction::Restart => self.confirm = Some(Confirm::Restart),
                 MenuAction::Quit => self.confirm = Some(Confirm::Quit),
                 MenuAction::SetUiScale(scale) => self.ui_scale = scale,
+                MenuAction::SetLang(pref) => self.set_lang_pref(pref),
                 MenuAction::ToggleAutoPause => {
                     self.auto_pause = !self.auto_pause;
-                    let state = if self.auto_pause { "オン" } else { "オフ" };
-                    self.notify(format!("重要イベントで自動一時停止を{state}にしました"), false);
+                    let state = if self.auto_pause {
+                        ui::loc::t("menu.on", "オン")
+                    } else {
+                        ui::loc::t("menu.off", "オフ")
+                    };
+                    let text = ui::loc::tf(
+                        "menu.auto_pause.toggled",
+                        "重要イベントで自動一時停止を{state}にしました",
+                        &[("state", &state)],
+                    );
+                    self.notify(text, false);
                 }
                 MenuAction::ToggleDevMode => {
                     self.run_app_command(AppCommand::ToggleDevMode, false);
@@ -1565,10 +1640,10 @@ impl GsgApp {
                 if self.event_modal_since.is_none_or(|(id, _)| id != p.id) {
                     self.event_modal_since = Some((p.id, now));
                     // 出来事の窓が開いた (自陣営宛ての出来事だけがここへ来る)。ロード等の前から待っていた出来事では鳴らさない。
-                    if self.event_bell_muted != Some(p.id) {
+                    // 「あとで決める」で開き直したときも鳴らさないよう、ここでは集合から外さない (回答・期限切れで掃除する)。
+                    if !self.event_bell_muted.contains(&p.id) {
                         self.audio.play(Sfx::Bell);
                     }
-                    self.event_bell_muted = None;
                 }
             }
             None => self.event_modal_since = None,
@@ -1617,6 +1692,7 @@ impl GsgApp {
         // 後回しにしたものは窓を出さない (期限が過ぎて消えたものは忘れる)。
         let live: std::collections::BTreeSet<u32> = self.world.pending_events().iter().map(|p| p.id).collect();
         self.events_later.retain(|id| live.contains(id));
+        self.event_bell_muted.retain(|id| live.contains(id));
         // M5b: AI からの講和の提案カード (非モーダル)。モーダル・出来事の窓・外交/履歴の窓の間は出さない
         // (compact では重なる。提案は状態から作るので、窓を閉じればまた出る)。
         if let (Some(player), false) = (self.player, self.peace_card_blocked(event_shown)) {
@@ -1683,6 +1759,7 @@ impl GsgApp {
                     saves: &self.menu_saves,
                     has_quicksave: gsg_core::vfs::is_file(&saves::quicksave_path(&self.saves_dir)),
                     ui_scale: self.ui_scale,
+                    lang_pref: self.lang_pref,
                     auto_pause: self.auto_pause,
                     sfx: self.audio.settings,
                     top_offset: theme::TR_ROW2_TOP + theme::TR_ROW_H + theme::SPACE_XS,
