@@ -2,6 +2,7 @@
 
 pub mod anchors;
 pub mod battles;
+pub mod brand;
 pub mod breakdown;
 pub mod console;
 pub mod country_labels;

@@ -3360,3 +3360,188 @@ fn the_share_modal_fits_844x390_and_its_native_preview_uses_the_map_sea_colour()
         "地図に MAP_BG の海がある"
     );
 }
+
+// ---------------------------------------------------------------------------
+// UI Rev4 Step 3: 起動ランチャー (陣営選択) とブランド
+// ---------------------------------------------------------------------------
+
+#[test]
+fn launcher_names_the_scenario_and_reads_the_victory_condition_from_the_rules() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = proto_app("launcher_text");
+    let mut t = 1.0;
+    let size = egui::vec2(1280.0, 720.0);
+    let text = all_text(&settle(&ctx, &mut app, size, &mut t));
+    assert!(text.contains("試作シナリオ"), "シナリオ名:\n{text}");
+    let rules = app.world.scenario().rules.clone();
+    assert_eq!((rules.victory_land_ratio, rules.max_days), (Some(gsg_core::Fixed::from_milli(880)), Some(900)), "試作シナリオのルール");
+    assert!(text.contains("勝利条件"), "{text}");
+    assert!(text.contains("支配率 88% で勝利、900 日で判定"), "勝利条件はシナリオのルールから:\n{text}");
+
+    // ルールを変えると表示も変わる (数字は埋め込みではない)。
+    app.world.scenario.rules.victory_land_ratio = Some(gsg_core::Fixed::from_milli(600));
+    app.world.scenario.rules.max_days = Some(300);
+    let text = all_text(&settle(&ctx, &mut app, size, &mut t));
+    assert!(text.contains("支配率 60% で勝利、300 日で判定"), "{text}");
+    assert!(!text.contains("88%") && !text.contains("900 日"), "{text}");
+}
+
+#[test]
+fn launcher_sits_beside_the_map_and_keeps_the_whole_map_in_view() {
+    use crate::ui::screens::{launcher_inset, launcher_width};
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    for (w, h) in [(1920.0, 1200.0), (1280.0, 720.0), (844.0, 390.0)] {
+        let size = egui::vec2(w, h);
+        let mut app = proto_app("launcher_layout");
+        let mut t = 1.0;
+        let texts = settle(&ctx, &mut app, size, &mut t);
+        let title = texts.iter().find(|(s, _)| s == "陣営を選択").map(|(_, r)| *r).expect("見出し");
+        let start = texts.iter().find(|(s, _)| s.contains("で開始")).map(|(_, r)| *r).expect("開始ボタン");
+        let panel_w = launcher_width(size);
+        // パネルは左に寄り、画面の縦に収まる。
+        assert!(title.left() >= crate::ui::theme::MODAL_SCREEN_PAD && title.left() < panel_w, "{w}x{h}: {title:?}");
+        assert!(start.bottom() <= h - 8.0 && title.top() >= 0.0, "{w}x{h}: 縦に収まる {start:?}");
+        // 地図は右側の領域 (パネルの外) に全体が収まる。
+        let inset = launcher_inset(size);
+        assert!((app.last_map_rect.left() - inset).abs() <= 1.0, "{w}x{h}: {:?} vs {inset}", app.last_map_rect);
+        assert!(app.last_map_rect.right() == w && inset < w * 0.7, "{w}x{h}");
+        assert!(panel_w + crate::ui::theme::MODAL_SCREEN_PAD <= app.last_map_rect.left() + 1.0, "{w}x{h}: パネルと地図が重ならない");
+        // 地図の中心は右の領域の中。
+        let (map_w, map_h) = app.map_size();
+        let c = app.camera.uv_to_screen([0.5, 0.5], app.last_map_rect, (map_w, map_h));
+        assert!(c.x > inset, "{w}x{h}: {c:?}");
+    }
+}
+
+#[test]
+fn choosing_a_realm_in_the_launcher_leaves_the_world_untouched() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = proto_app("launcher_focus");
+    let mut t = 1.0;
+    let hash = app.world.state_hash();
+    let size = egui::vec2(844.0, 390.0);
+    settle(&ctx, &mut app, size, &mut t);
+    let tops = app.top_realms();
+    for r in tops {
+        app.nation_choice = Some(r);
+        settle(&ctx, &mut app, size, &mut t);
+        assert_eq!(app.world.state_hash(), hash, "選択の強調 (地図の上の印) は World に触れない");
+    }
+}
+
+#[test]
+fn share_card_footer_carries_the_brand_logotype() {
+    use crate::share::ShareSummary;
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("share_brand", "EJP");
+    let summary = ShareSummary::from_world(&app.world, None, app.player, app.assets_dir.as_deref());
+    let (w, h) = (844.0, 390.0);
+    let mut tx = Vec::new();
+    for i in 0..3 {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h))),
+            time: Some(1.0 + i as f64 * 0.05),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            let _ = crate::ui::screens::share_modal(ui.ctx(), &app.world, &summary, None, None, false, false);
+        });
+        out.textures_delta.clear();
+        tx = out.shapes.iter().flat_map(|c| shape_texts(&c.shape)).collect();
+    }
+    let all: Vec<&str> = tx.iter().map(|(s, _)| s.as_str()).collect();
+    assert!(all.contains(&"GRAND STRATEGY") && all.contains(&"ENGINE"), "ロゴタイプ: {all:?}");
+    assert!(all.contains(&"#GrandStrategyEngine"), "{all:?}");
+    let mark_present = ctx.data(|d| d.get_temp::<crate::ui::brand::BrandTextures>(egui::Id::unique("gsg_brand_textures"))).is_some();
+    assert!(mark_present, "マークのテクスチャが読み込まれている");
+    app.phase = Phase::Playing;
+}
+
+fn shape_texts(shape: &egui::Shape) -> Vec<(String, Rect)> {
+    match shape {
+        egui::Shape::Text(t) => vec![(t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()))],
+        egui::Shape::Vec(v) => v.iter().flat_map(shape_texts).collect(),
+        _ => Vec::new(),
+    }
+}
+
+#[test]
+fn brand_orange_never_appears_in_the_play_hud() {
+    // HUD は純白・墨・機能色のみ: 対局中の 1 フレームに、ブランド朱色で塗った矩形は 1 つもない。
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("no_brand_hud", "EJP");
+    let mut t = 1.0;
+    for size in [egui::vec2(1280.0, 720.0), egui::vec2(844.0, 390.0)] {
+        settle(&ctx, &mut app, size, &mut t);
+        let fills = filled_rects(&ctx, &mut app, size, t + 0.05);
+        let orange = crate::ui::theme::BRAND_ORANGE;
+        assert!(fills.iter().all(|(_, c)| *c != orange), "{size:?}: HUD にブランド朱色がある");
+    }
+}
+
+#[test]
+fn launcher_has_no_orange_bar_uses_square_mark_and_focuses_selected_realm() {
+    fn image_mesh_bounds(shape: &egui::Shape, tex: egui::TextureId, out: &mut Vec<Rect>) {
+        match shape {
+            egui::Shape::Mesh(m) if m.texture_id == tex && !m.vertices.is_empty() => {
+                out.push(m.calc_bounds());
+            }
+            egui::Shape::Vec(v) => v.iter().for_each(|s| image_mesh_bounds(s, tex, out)),
+            _ => {}
+        }
+    }
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = proto_app("launcher_blacklist_and_c2");
+    let mut t = 1.0;
+    let orange = crate::ui::theme::BRAND_ORANGE;
+    for size in [egui::vec2(1920.0, 1200.0), egui::vec2(1280.0, 720.0), egui::vec2(844.0, 390.0)] {
+        settle(&ctx, &mut app, size, &mut t);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            events: vec![],
+            time: Some(t + 0.05),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.update_frame(ui, std::time::Instant::now()));
+        out.textures_delta.clear();
+
+        let mut rects = Vec::new();
+        fn collect_fills(shape: &egui::Shape, out: &mut Vec<(Rect, egui::Color32)>) {
+            match shape {
+                egui::Shape::Rect(r) if r.fill != egui::Color32::TRANSPARENT => out.push((r.rect, r.fill)),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect_fills(s, out)),
+                _ => {}
+            }
+        }
+        out.shapes.iter().for_each(|c| collect_fills(&c.shape, &mut rects));
+        assert!(
+            rects.iter().all(|(_, c)| *c != orange),
+            "{size:?}: ランチャー帯の左端などにブランド朱色の装飾バーを描かない (ブラックリスト)"
+        );
+
+        let mark_id = ctx
+            .data(|d| d.get_temp::<crate::ui::brand::BrandTextures>(egui::Id::unique("gsg_brand_textures")))
+            .expect("brand textures loaded")
+            .mark_id();
+        let mut marks = Vec::new();
+        out.shapes.iter().for_each(|c| image_mesh_bounds(&c.shape, mark_id, &mut marks));
+        assert_eq!(marks.len(), 1, "{size:?}: マークを 1 つだけ描く");
+        let r = marks[0];
+        assert!((r.width() - r.height()).abs() <= 1.0, "{size:?}: ロックアップではなく正方形マーク {r:?}");
+    }
+
+    let tops = app.top_realms();
+    assert!(tops.len() >= 2);
+    for r in &tops {
+        app.nation_choice = Some(*r);
+        assert_eq!(app.focused_realm_id(), app.world.top_realm(*r).0);
+    }
+    app.phase = Phase::Playing;
+    assert_eq!(app.focused_realm_id(), 0, "対局中は二重輪郭の強調を解除する");
+}

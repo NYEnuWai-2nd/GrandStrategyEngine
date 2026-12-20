@@ -1443,6 +1443,7 @@ impl GsgApp {
         self.apply_hud_actions(ctx, dev_actions);
 
         if self.phase == Phase::NationSelect {
+            let scenario_name = ui::outcome::scenario_name(self.assets_dir.as_deref());
             let actions = screens::nation_select(
                 ctx,
                 &self.world,
@@ -1450,6 +1451,7 @@ impl GsgApp {
                 self.ui_mode,
                 self.web_scenario(),
                 self.web_fullscreen(),
+                &screens::LauncherInfo { scenario_name: &scenario_name },
             );
             for a in actions {
                 match a {

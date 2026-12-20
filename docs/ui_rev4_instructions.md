@@ -92,10 +92,10 @@
 ## Step 3: 新ロゴ一式の最適化と「エンジンの表紙 4 箇所」へのブランド統合
 
 1. **SVG・アイコン資産の最適化**:
-   - 新ロゴ SVG から `<c2pa:manifest>` を除去して軽量化し、国境スリットをマスク／パス減算で真の透過抜きにする。Light 版の中央★も白系（`#FFFFFF` / `#F0EEE8`）に統一し、32px / 16px 用にスリット幅を約 2 倍に広げた光学調整版（Dark ベース）を生成する。
+   - 新ロゴ SVG から `<c2pa:manifest>` を除去して軽量化し、国境スリットをマスク／パス減算で真の透過抜きにする。Light 版の中央★も純白（`#FFFFFF`）に統一し、32px / 16px 用にスリット幅を約 2 倍に広げた光学調整版（Dark ベース）を生成する。
    - `crates/gsg-app/assets/app_icon.png` / `.ico`、`crates/gsg-app/web/favicon.png`、`icon-192.png`、`icon-512.png`、`icon-maskable-512.png`、`apple-touch-icon.png`、および OGP 画像を現行の羅針盤から新マークへ全面刷新する。
 2. **表紙 4 箇所への統合（プレイ中 HUD には一切置かない）**:
-   - **Web ローディング画面（`web/index.html`）**: `#F0EEE8` ストーン紙地に新ロックアップ SVG と 2 px 黒枠＋ブランド朱色 `#FF5426` の進捗バーを配置。
+   - **Web ローディング画面（`web/index.html`）**: 純白 `#FFFFFF` 地に新ロックアップ SVG と 2 px 黒枠＋ブランド朱色 `#FF5426` の進捗バーを配置。
    - **陣営選択ランチャー（`01_nation_select`）**: 画面中央で日本列島を隠していたモーダルをサイド（モバイルはコンパクト）に寄せ、背後の地図全体を見せたまま選択中の陣営を強調する。上部に新ロゴマーク／ロックアップ＋シナリオ名＋勝利条件（支配率 88% / 900 日）を明示する。
    - **結果共有カード（`screens.rs` & `web/index.html`）**: フッター左の素文字を透過六角形マーク＋ロゴタイプに刷新する。
    - **`README.md`**: `<picture>`（`prefers-color-scheme` 対応）で Light / Dark ロックアップバナーを掲出する。
@@ -107,3 +107,16 @@
 - 修正済み: 外交の窓を閉じて提案カードが出たあとも、同じ内容のトーストが残っていた → カードが出たら講和の提案のトーストを消す。
 - 修正済み: データの読み直しで消えた出来事が保留のまま残ると、暗幕だけが出て操作できなくなった → 窓を描けない出来事は数えない。
 - 修正済み: 長押しで固定した小さなツールチップが暗幕・モーダルの上に出ていた → モーダルの間は出さない。
+
+### Step 3 実装後のメモ
+
+- **資産の出どころ**: 新ロゴの幾何 (六角形・首都・3 本のスリット・★) は `tools/gen_brand.py` に定数で持ち、SVG もラスターもそこから書く (Pillow のみ・決定論。2 回回して全ファイルのハッシュが同じ)。`tools/gen_app_icon.py` (旧・羅針盤) は削除して置き換えた。字 (GRAND STRATEGY / ENGINE) の輪郭だけはデザイナーの SVG から `python tools/gen_brand.py --import-lockup <svg>` で `tools/brand_wordmark.json` に取り込む (`<c2pa:manifest>` / `<metadata>` は読まない・書かない)。パスはすべてリポジトリ相対。
+- **SVG** (`crates/gsg-app/assets/brand/`): `gse_mark_{light,dark,small}.svg`・`gse_lockup_{light,dark}.svg`。1 つ 1 KB / 5 KB。国境のスリットは `<mask>` による本物の透過抜き (地色の矩形を持たない)。Light 版の★は `#FFFFFF`。`gse_mark_small.svg` は Dark ベースでスリット幅 14→28 (約 2 倍)・★ 1.25 倍。ラスターでは 24〜32 px が 28、16 px 以下が 34 (1 px 幅を保つため)。
+- **アイコン**: `app_icon.png` (256)・`app_icon.ico` (16/24/32/48/64/256 の 6 枚。32 以下は光学調整版)・`web/favicon.png` (32)・`apple-touch-icon.png` (180)・`icon-192.png`・`icon-512.png`・`icon-maskable-512.png` (六角形を中央 80% の円の内に収める)・OGP `assets/brand/ogp.png` (1200×630、純白地 + ロックアップ。`build_web.sh` が `ogp.png` として配る。旧はゲーム画面のスクリーンショット)。地は `#0A0C11` の不透明タイル、本体は Dark 版 (純白 `#FFFFFF`)。
+- **ブランドの色トークン**: `theme::BRAND_ORANGE` (`#FF5426`)・`BRAND_PAPER` (`#FFFFFF`)。`DANGER` (`#C42820`) と混ぜない (テストで距離を検査)。Web は `index.html` の CSS `--gse-paper / --gse-ink / --gse-orange`。対局中の 1 フレームにブランド朱色の塗りが無いことをテスト。マニフェストの `background_color` も `#FFFFFF` に。
+- **Web ローディング** (`index.html`): 純白 `#FFFFFF` に新ロックアップ (SVG をインライン。`tools/gen_brand.py` が `brand:lockup` の目印の間を書き換える) と、2 px 黒枠 + 朱色塗りの進捗バー (`#gsg_progress`)。`web.rs` の `progress()` が `manifest.txt` のファイル取得で 0〜90%、描画の準備で 95%。`prefers-reduced-motion` では動かさない。844×390 では注意書きを隠して収める。
+- **陣営選択ランチャー** (`screens::nation_select`): 中央の窓をやめて**左へ寄せた**。幅は PC 448 px・コンパクト 400 px (画面幅の 62% まで)。陣営選択のあいだは**地図の描画領域をパネルの右側に縮め** (`launcher_inset`)、地図全体がパネルの外に収まる (パン・ズームはその領域の中)。選択中の陣営はシェーダー (`map.wgsl` の `focused_realm_id`) で**純白内側 (`#FFFFFF`) ＋墨黒外側 (`#111111`) の二重輪郭 (C2)** にして強調する（白い小四角 `draw_nation_focus` は廃止・ブラックリスト入り）。上部のブランド帯は純白 `#FFFFFF` の地に**左端の縦オレンジ装飾バーなし**（ブラックリスト入り・テストで禁止）・**正方形マークのみ**、右にシナリオ名 (`outcome::scenario_name`。結果共有カードと同じ関数) と**勝利条件** (`outcome::victory_condition` = `rules.victory_land_ratio` / `max_days` から。例 `支配率 88% で勝利、900 日で判定`。数字は埋め込みでなく、ルールを変えると変わるテストあり)。行はコンパクトで 32 px。旧「操作する陣営を選んでください…」の行は見出し右の `ほかの陣営は AI が担当` に畳んだ。
+- **結果共有カード**: フッター左を「六角形マーク + `GRAND STRATEGY` (墨) `ENGINE` (朱)」に。ネイティブ (`screens::paint_share_card`) と Web の canvas (`index.html`、マークはデータ URI の SVG) で同じ並び。canvas 側は URL をその右へ移した。
+- **README**: 先頭に `<picture>` (`prefers-color-scheme: dark` で Dark ロックアップ、それ以外は Light) のバナー。
+- **テスト**: `gsg-app` 283 件 (Step 2 の 270 から +13: 埋め込み PNG のスリット透過・SVG にメタデータが無いこと・勝利条件・シナリオ名・ランチャーが地図と重ならない (1920×1200 / 1280×720 / 844×390)・共有フッターのロゴタイプ・HUD にブランド朱色が無いこと・トークン)。workspace 全体緑、clippy (native / wasm) 警告なし。`--capture-dir` は 61 枚 (`01_nation_select_1280x720` / `_844x390` を追加)。
+- **既知の差**: 共有カードのロゴタイプは字の輪郭ではなく UI のフォント (ネイティブは等幅 12 px・canvas は 18 px の字間つき) で組む (24〜54 px の高さでは縦組みロックアップの ENGINE が読めないため)。陣営選択の帯も同様に正方形マークのみにし、`gse_lockup_light_256.png` は削除した (縦組みロックアップは Web ローディングと OGP / README で使う)。

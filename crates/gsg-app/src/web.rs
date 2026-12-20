@@ -249,6 +249,20 @@ fn status(text: &str) {
     }
 }
 
+/// ローディング画面の進捗バー (`#gsg_progress`。2 px 黒枠 + ブランド朱色の塗り) を 0..=1 で進める。
+fn progress(fraction: f32) {
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    let pct = (fraction.clamp(0.0, 1.0) * 100.0).round();
+    if let Some(fill) = doc.get_element_by_id("gsg_progress_fill") {
+        let _ = fill.set_attribute("style", &format!("width:{pct}%"));
+    }
+    if let Some(bar) = doc.get_element_by_id("gsg_progress") {
+        let _ = bar.set_attribute("aria-valuenow", &format!("{pct}"));
+    }
+}
+
 async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
     let window = web_sys::window().ok_or("window がありません")?;
     let resp = JsFuture::from(window.fetch_with_str(url))
@@ -278,6 +292,8 @@ async fn load_manifest() -> Result<usize, String> {
     let total = pending.len();
     for (i, (path, promise)) in pending.into_iter().enumerate() {
         status(&format!("読み込み中 {}/{total}: {path}", i + 1));
+        // ファイルの取得が全体の 9 割。残りは描画の準備と最初のフレーム。
+        progress(0.9 * i as f32 / total.max(1) as f32);
         let resp = JsFuture::from(promise).await.map_err(|e| format!("{path}: {e:?}"))?;
         let resp: web_sys::Response = resp.dyn_into().map_err(|_| format!("{path}: Response ではありません"))?;
         if !resp.ok() {
@@ -392,6 +408,7 @@ pub fn start() {
 async fn run() -> Result<(), String> {
     let files = load_manifest().await?;
     connect_storage();
+    progress(0.95);
     status(&format!("{files} ファイルを読み込みました。描画を準備しています"));
 
     let h = hash();

@@ -31,7 +31,11 @@ pub struct MapUniforms {
     pub selected_prov_id: u32,
     /// bit0: レンダーターゲットが sRGB フォーマット ([`FLAG_SRGB_TARGET`])。
     pub flags: u32,
-    pub _pad: [f32; 4],
+    /// 陣営選択中などに二重輪郭で強調する最上位 `RealmId` (`0` = なし)。
+    pub focused_realm_id: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
 }
 
 /// [`MapUniforms::flags`]: レンダーターゲットが sRGB。
@@ -52,6 +56,7 @@ impl MapUniforms {
         map_size: (u32, u32),
         hovered: u16,
         selected: u16,
+        focused_realm: u16,
     ) -> Self {
         let (uv_min, uv_max) = camera.visible_uv_bounds(viewport_size, map_size);
         let mut flags = 0u32;
@@ -70,7 +75,10 @@ impl MapUniforms {
             hovered_prov_id: u32::from(hovered),
             selected_prov_id: u32::from(selected),
             flags,
-            _pad: [0.0; 4],
+            focused_realm_id: u32::from(focused_realm),
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
         }
     }
 }
@@ -497,9 +505,11 @@ mod tests {
         assert!(names.contains(&"vs_main") && names.contains(&"fs_main"));
     }
 
-    #[test]
-    fn uniform_layout_matches_wgsl() {
-        let (module, _) = parse_and_validate();
+    fn assert_uniform_layout(wgsl: &str) {
+        let module = naga::front::wgsl::parse_str(wgsl).expect("WGSL parse error");
+        let _ = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+            .validate(&module)
+            .expect("WGSL validation error");
         let (_, ty) = module
             .types
             .iter()
@@ -522,13 +532,22 @@ mod tests {
             ("hovered_prov_id", std::mem::offset_of!(MapUniforms, hovered_prov_id)),
             ("selected_prov_id", std::mem::offset_of!(MapUniforms, selected_prov_id)),
             ("flags", std::mem::offset_of!(MapUniforms, flags)),
-            ("_pad", std::mem::offset_of!(MapUniforms, _pad)),
+            ("focused_realm_id", std::mem::offset_of!(MapUniforms, focused_realm_id)),
+            ("_pad0", std::mem::offset_of!(MapUniforms, _pad0)),
+            ("_pad1", std::mem::offset_of!(MapUniforms, _pad1)),
+            ("_pad2", std::mem::offset_of!(MapUniforms, _pad2)),
         ];
         assert_eq!(offsets.len(), expected.len());
         for ((name, off), (ename, eoff)) in offsets.iter().zip(expected) {
             assert_eq!(name, ename);
             assert_eq!(*off as usize, eoff, "offset of {name}");
         }
+    }
+
+    #[test]
+    fn uniform_layout_matches_wgsl() {
+        assert_uniform_layout(MAP_SHADER_SOURCE);
+        assert_uniform_layout(include_str!("../../../assets/prototype/shaders/map.wgsl"));
     }
 
     /// WGSL のモジュール定数 `name` の値 (u32 リテラル) を naga で読む。
@@ -589,12 +608,17 @@ mod tests {
     #[test]
     fn uniforms_from_camera() {
         let cam = Camera2D::default();
-        let u = MapUniforms::new(&cam, egui::vec2(800.0, 800.0), (100, 200), 3, 0);
-        assert_eq!(u.uv_min[1], 0.0);
-        assert_eq!(u.uv_max[1], 1.0);
-        assert_eq!(u.map_size, [100.0, 200.0]);
-        assert_eq!(u.hovered_prov_id, 3);
-        assert!((u.uv_per_px[1] - 1.0 / 800.0).abs() < 1e-7);
+        let u0 = MapUniforms::new(&cam, egui::vec2(800.0, 800.0), (100, 200), 3, 0, 0);
+        assert_eq!(u0.uv_min[1], 0.0);
+        assert_eq!(u0.uv_max[1], 1.0);
+        assert_eq!(u0.map_size, [100.0, 200.0]);
+        assert_eq!(u0.hovered_prov_id, 3);
+        assert_eq!(u0.focused_realm_id, 0);
+        assert!((u0.uv_per_px[1] - 1.0 / 800.0).abs() < 1e-7);
+
+        let u2 = MapUniforms::new(&cam, egui::vec2(800.0, 800.0), (100, 200), 3, 0, 2);
+        assert_eq!(u2.focused_realm_id, 2);
+        assert_eq!((u2._pad0, u2._pad1, u2._pad2), (0, 0, 0));
     }
 
     #[test]

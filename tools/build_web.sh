@@ -34,12 +34,12 @@ cp "$root/crates/gsg-app/web/index.html" "$out/"
 if [ -f "$root/crates/gsg-app/web/manifest.webmanifest" ]; then
   cp "$root/crates/gsg-app/web/manifest.webmanifest" "$out/manifest.webmanifest"
 fi
-# アイコン類は tools/gen_app_icon.py --production で crates/gsg-app/web/ に生成・コミット済み
+# アイコン類と OGP 画像は tools/gen_brand.py (新ロゴのマークから) が crates/gsg-app/web/ と assets/brand/ に生成・コミット済み
 for icon in favicon.png apple-touch-icon.png icon-192.png icon-512.png icon-maskable-512.png; do
   cp "$root/crates/gsg-app/web/$icon" "$out/$icon"
 done
-if [ -f "$root/docs/screenshot_prototype.png" ]; then
-  cp "$root/docs/screenshot_prototype.png" "$out/ogp.png"
+if [ -f "$root/crates/gsg-app/assets/brand/ogp.png" ]; then
+  cp "$root/crates/gsg-app/assets/brand/ogp.png" "$out/ogp.png"
 fi
 : > "$out/.nojekyll"
 mkdir -p "$out/fonts"

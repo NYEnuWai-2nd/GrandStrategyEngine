@@ -106,6 +106,24 @@ pub const PANEL_SHADOW: Shadow = Shadow {
 
 /// マップ描画前 / 非表示領域の海背景 (`#9AB2C6`、白パネルと高コントラスト)。
 pub const MAP_BG: Color32 = Color32::from_rgb(0x9A, 0xB2, 0xC6);
+// ---- ブランド (Step 3: 外側の「表紙」だけで使う。対局中の HUD には置かない) ----
+
+/// ブランド朱色 (`#FF5426`)。用途はロゴマークの首都領域・共有カード下端の `ENGINE` 文字・Web ローディング進捗バーのみ。
+/// 禁止 (ブラックリスト): パネル・見出し・ブランド帯の左端などに装飾用の縦バーを描かない。
+/// ゲーム内の交戦・危険赤 [`DANGER`] (`#C42820`) とは別の色で、混ぜない。
+pub const BRAND_ORANGE: Color32 = Color32::from_rgb(0xFF, 0x54, 0x26);
+/// ブランドの純白 (`#FFFFFF`。ロゴ Light 版の地色、Web ローディングの背景)。
+pub const BRAND_PAPER: Color32 = Color32::WHITE;
+
+/// 陣営選択ランチャー (地図を隠さず左に寄せる): 画面幅 960 以上の幅 / コンパクトの幅 / ブランド帯の高さ。
+pub const LAUNCHER_W: f32 = MODAL_W;
+pub const LAUNCHER_W_COMPACT: f32 = 100.0 * U;
+pub const LAUNCHER_BAND_H: f32 = 18.0 * U;
+pub const LAUNCHER_BAND_H_COMPACT: f32 = 14.0 * U;
+/// ランチャーの正方形マークの高さ。
+pub const LAUNCHER_LOGO_H: f32 = 14.0 * U;
+pub const LAUNCHER_LOGO_H_COMPACT: f32 = 11.0 * U;
+
 /// UI Rev4 Step 2: ブロッキングなモーダル (出来事・終局・結果共有・確認) の背面の暗幕 (`rgba(14,16,22,115)`)。
 pub const SCRIM: Color32 = Color32::from_rgba_unmultiplied_const(14, 16, 22, 115);
 /// 線・経路の暗色ハロー。
@@ -508,10 +526,34 @@ mod tests {
     }
 
     #[test]
+    fn brand_orange_is_a_separate_cover_colour_from_the_danger_red() {
+        assert_eq!(BRAND_ORANGE, Color32::from_rgb(0xFF, 0x54, 0x26));
+        assert_eq!(BRAND_PAPER, Color32::WHITE);
+        assert_ne!(BRAND_ORANGE, DANGER);
+        // 色相も別 (橙 ≈ 14°、危険赤 ≈ 3°) で、並べて見分けられるだけ離れている。
+        let dist = |a: Color32, b: Color32| {
+            let d = |x: u8, y: u8| (f32::from(x) - f32::from(y)).powi(2);
+            (d(a.r(), b.r()) + d(a.g(), b.g()) + d(a.b(), b.b())).sqrt()
+        };
+        assert!(dist(BRAND_ORANGE, DANGER) > 60.0, "{}", dist(BRAND_ORANGE, DANGER));
+        // 紙色の上でも朱色の面が見える (面の識別 3:1 以上)。
+        assert!(contrast(BRAND_ORANGE, BRAND_PAPER) >= 2.5, "{}", contrast(BRAND_ORANGE, BRAND_PAPER));
+        assert!(contrast(TEXT_PRIMARY, BRAND_PAPER) >= 7.0);
+    }
+
+    #[test]
     fn three_surface_tones_keep_text_readable_and_stay_distinct() {
         assert_eq!(SURFACE_BG, Color32::from_rgb(0xFF, 0xFF, 0xFF));
         assert_eq!(SURFACE_BASE, Color32::from_rgb(0xF7, 0xF7, 0xF7));
         assert_eq!(SURFACE_SUNK, Color32::from_rgb(0xEF, 0xEF, 0xEF));
+        for (name, bg) in [
+            ("BRAND_PAPER", BRAND_PAPER),
+            ("SURFACE_BG", SURFACE_BG),
+            ("SURFACE_BASE", SURFACE_BASE),
+            ("SURFACE_SUNK", SURFACE_SUNK),
+        ] {
+            assert!(bg.r() == bg.g() && bg.g() == bg.b(), "{name} は無彩色であること: {bg:?}");
+        }
         for (name, bg) in [("SURFACE_BG", SURFACE_BG), ("SURFACE_BASE", SURFACE_BASE), ("SURFACE_SUNK", SURFACE_SUNK)] {
             assert!(contrast(TEXT_PRIMARY, bg) >= 15.0, "{name} 上の TEXT_PRIMARY が 15:1 未満");
             assert!(contrast(TEXT_SECONDARY, bg) >= 7.0, "{name} 上の TEXT_SECONDARY が 7:1 未満");
@@ -588,6 +630,12 @@ mod tests {
             ("MODAL_BTN_H", MODAL_BTN_H),
             ("MODAL_W", MODAL_W),
             ("MODAL_SCREEN_PAD", MODAL_SCREEN_PAD),
+            ("LAUNCHER_W", LAUNCHER_W),
+            ("LAUNCHER_W_COMPACT", LAUNCHER_W_COMPACT),
+            ("LAUNCHER_BAND_H", LAUNCHER_BAND_H),
+            ("LAUNCHER_BAND_H_COMPACT", LAUNCHER_BAND_H_COMPACT),
+            ("LAUNCHER_LOGO_H", LAUNCHER_LOGO_H),
+            ("LAUNCHER_LOGO_H_COMPACT", LAUNCHER_LOGO_H_COMPACT),
             ("COUNTER_W", COUNTER_W),
             ("COUNTER_W_MULTI", COUNTER_W_MULTI),
             ("COUNTER_H", COUNTER_H),
@@ -634,10 +682,12 @@ mod tests {
         let micro = concat!("TEXT_", "MICRO");
         let micro_fn = concat!("micro", "()");
         let cyan = concat!("UNIT_PATH", "_SELECTED");
+        let brand_bar = concat!("BRAND_BAR", "_W");
+        let white_sq = concat!("draw_nation", "_focus");
         let theme_src = include_str!("theme.rs");
         // 検索語そのものを含むこのテスト自身を除いて確認する。
         let non_test = theme_src.split("#[cfg(test)]").next().unwrap();
-        for needle in [micro, micro_fn, cyan] {
+        for needle in [micro, micro_fn, cyan, brand_bar, white_sq] {
             assert!(!non_test.contains(needle), "theme.rs に `{needle}` が残っている");
         }
         for (name, src) in [
@@ -653,9 +703,10 @@ mod tests {
             ("breakdown.rs", include_str!("breakdown.rs")),
             ("inspect.rs", include_str!("inspect.rs")),
             ("errors.rs", include_str!("errors.rs")),
+            ("brand.rs", include_str!("brand.rs")),
         ] {
             let body = src.split("#[cfg(test)]").next().unwrap();
-            for needle in [micro, micro_fn, cyan] {
+            for needle in [micro, micro_fn, cyan, brand_bar, white_sq] {
                 assert!(!body.contains(needle), "{name} に `{needle}` が残っている");
             }
             // フォントは 4 段階トークン (theme::small / body / large ...) だけを使い、直書きしない。

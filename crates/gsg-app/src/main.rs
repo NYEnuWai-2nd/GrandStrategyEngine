@@ -1203,7 +1203,12 @@ impl GsgApp {
     fn map_panel(&mut self, ui: &mut egui::Ui) {
         let frame = egui::Frame::NONE.fill(theme::MAP_BG);
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
-            let rect = ui.max_rect();
+            let mut rect = ui.max_rect();
+            // 陣営選択のあいだは、地図全体をランチャー (左) の右側に収めて見せる。
+            if self.phase == Phase::NationSelect {
+                let inset = ui::screens::launcher_inset(rect.size()).min(rect.width() * 0.7);
+                rect.min.x += inset;
+            }
             self.last_map_rect = rect;
             // FOCUSABLE を含めない: マップをクリックしてもキーボードフォーカスを奪わない。
             let response = ui.allocate_rect(rect, egui::Sense::CLICK | egui::Sense::DRAG);
@@ -1343,6 +1348,7 @@ impl GsgApp {
                     map_size,
                     self.hovered.0,
                     self.selected.0,
+                    self.focused_realm_id(),
                 );
                 render::paint_map(ui.painter(), rect, uniforms);
             } else {
@@ -1378,6 +1384,15 @@ impl GsgApp {
 }
 
 impl GsgApp {
+    /// 陣営選択中にマップシェーダーで二重輪郭 (C2) を描く最上位 `RealmId` (`0` = 強調なし)。
+    pub(crate) fn focused_realm_id(&self) -> u16 {
+        if self.phase == Phase::NationSelect {
+            self.nation_choice.map_or(0, |r| self.world.top_realm(r).0)
+        } else {
+            0
+        }
+    }
+
     /// 隣接線・経路のオーバーレイ描画。
     fn paint_overlays(
         &self,

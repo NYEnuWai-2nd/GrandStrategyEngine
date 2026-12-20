@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="crates/gsg-app/assets/brand/gse_lockup_dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="crates/gsg-app/assets/brand/gse_lockup_light.svg">
+    <img alt="Grand Strategy Engine" src="crates/gsg-app/assets/brand/gse_lockup_light.svg" width="480">
+  </picture>
+</p>
+
 # GrandStrategyEngine
 
 外部クレート最小・完全決定論・AI エージェント連携を前提にした、Rust 製の 2D グランドストラテジーエンジンです（**M5 到達版・技術プレビュー / 勝敗バランスは試遊向けに調整中**）。

@@ -134,6 +134,35 @@ fn percent_short(ratio: gsg_core::Fixed) -> String {
     t.strip_suffix(".0%").map_or(t.clone(), |head| format!("{head}%"))
 }
 
+/// 起動ランチャーに出す勝利条件 (シナリオの `rules` から。値は書き込まず、ある項目だけ並べる)。
+/// 例: `支配率 88% で勝利、900 日で判定` / `支配率 70% で勝利` / `900 日で判定` / `勝敗判定なし`。
+pub fn victory_condition(world: &World) -> String {
+    let rules = &world.scenario().rules;
+    let mut parts = Vec::new();
+    if let Some(r) = rules.victory_land_ratio {
+        parts.push(format!("支配率 {} で勝利", percent_short(r)));
+    }
+    if let Some(d) = rules.max_days {
+        parts.push(format!("{d} 日で判定"));
+    }
+    if parts.is_empty() {
+        "勝敗判定なし".to_string()
+    } else {
+        parts.join("、")
+    }
+}
+
+/// シナリオの表示名 (アセットのフォルダから)。結果共有カードと起動ランチャーで同じ名前を使う。
+pub fn scenario_name(assets_dir: Option<&Path>) -> String {
+    if assets_dir.is_some_and(|p| p.to_string_lossy().contains("fictional_continent")) {
+        return "架空の大陸".to_string();
+    }
+    match assets_dir.and_then(|p| p.file_name()).and_then(|s| s.to_str()) {
+        None | Some("prototype" | "assets" | ".") => "試作シナリオ".to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
 fn stance_of(world: &World, winner: RealmId, player: Option<RealmId>) -> Stance {
     match player {
         Some(p) if world.same_top_realm(winner, p) => Stance::Win,
@@ -387,6 +416,32 @@ mod tests {
         let spec = classify(&w, Some(&o), None, "日本全土");
         assert_eq!((spec.headline, spec.tone), ("決着", Tone::Neutral));
         assert_eq!(spec.result_label, "支配率決着（245 日）");
+    }
+
+    #[test]
+    fn victory_condition_is_read_from_the_scenario_rules() {
+        let mut w = world();
+        assert_eq!(victory_condition(&w), "支配率 50% で勝利、900 日で判定");
+        w.scenario.rules.victory_land_ratio = Some(Fixed::from_milli(880));
+        w.scenario.rules.max_days = Some(720);
+        assert_eq!(victory_condition(&w), "支配率 88% で勝利、720 日で判定");
+        w.scenario.rules.victory_land_ratio = Some(Fixed::from_milli(375));
+        w.scenario.rules.max_days = None;
+        assert_eq!(victory_condition(&w), "支配率 37.5% で勝利");
+        w.scenario.rules.victory_land_ratio = None;
+        w.scenario.rules.max_days = Some(100);
+        assert_eq!(victory_condition(&w), "100 日で判定");
+        w.scenario.rules.max_days = None;
+        assert_eq!(victory_condition(&w), "勝敗判定なし");
+    }
+
+    #[test]
+    fn scenario_name_follows_the_asset_folder() {
+        use std::path::Path;
+        assert_eq!(scenario_name(None), "試作シナリオ");
+        assert_eq!(scenario_name(Some(Path::new("assets/prototype"))), "試作シナリオ");
+        assert_eq!(scenario_name(Some(Path::new("assets/examples/fictional_continent"))), "架空の大陸");
+        assert_eq!(scenario_name(Some(Path::new("mods/my_world"))), "my_world");
     }
 
     #[test]

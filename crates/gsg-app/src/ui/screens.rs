@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, StrokeKind, Vec2};
 use gsg_core::{Fixed, MatchOutcome, RealmId, World};
 
+use super::brand;
 use super::gfx;
 use super::icons;
 use super::outcome::{self, EndReport};
@@ -139,9 +140,9 @@ const COL_RES_W: f32 = 20.0 * theme::U;
 
 /// 勢力表を縦スクロールに収める (狭い画面・勢力の多いシナリオでモーダルが画面からはみ出さないように)。
 /// 見出し・ボタンなど表以外の分として、画面高から `MODAL_TABLE_RESERVE` を差し引いた高さまで使う。
-fn scrolled_standings<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+fn scrolled_standings<R>(ui: &mut egui::Ui, reserve: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let screen_h = ui.ctx().content_rect().height();
-    let max_h = (screen_h - MODAL_TABLE_RESERVE).max(theme::MIN_TOUCH * 2.0);
+    let max_h = (screen_h - reserve).max(theme::MIN_TOUCH * 2.0);
     egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, add).inner
 }
 
@@ -154,6 +155,7 @@ fn standings_table(
     rows: &[Standing],
     selected: Option<RealmId>,
     clickable: bool,
+    click_row_h: f32,
 ) -> Option<RealmId> {
     let gfx = gfx::current(ui.ctx());
     let labels = &world.scenario().labels;
@@ -179,7 +181,7 @@ fn standings_table(
     p.line_segment([Pos2::new(head.left(), line), Pos2::new(head.right(), line)], theme::CELL_STROKE);
 
     let mut clicked = None;
-    let row_h = if clickable { theme::NATION_ROW_H } else { theme::BAR_H };
+    let row_h = if clickable { click_row_h } else { theme::BAR_H };
     for (i, s) in rows.iter().enumerate() {
         let rect = widgets::full_width_rect(ui, row_h);
         let resp = clickable.then(|| {
@@ -261,6 +263,58 @@ pub enum NationAction {
     ToggleFullscreen,
 }
 
+/// 起動ランチャー (陣営選択) の左パネルの幅。地図を右に残すため、画面幅の 62% までに収める。
+pub fn launcher_width(screen: Vec2) -> f32 {
+    let base = if theme::is_compact(screen) { theme::LAUNCHER_W_COMPACT } else { theme::LAUNCHER_W };
+    // 下限 200 px は、画面の外へはみ出さない範囲でだけ守る (とても狭い画面では画面幅に合わせる)。
+    let w = base.min((screen.x * 0.62).floor()).max(200.0).min(screen.x - 2.0 * theme::MODAL_SCREEN_PAD);
+    (w / theme::U).floor() * theme::U
+}
+
+/// 陣営選択のあいだ、地図が左に空ける幅 (パネル + 左右の余白)。地図はこの右側の領域に全体が収まる。
+pub fn launcher_inset(screen: Vec2) -> f32 {
+    launcher_width(screen) + 2.0 * theme::MODAL_SCREEN_PAD
+}
+
+/// 起動ランチャーに添えるシナリオの情報。
+pub struct LauncherInfo<'a> {
+    /// シナリオの表示名 (`outcome::scenario_name`)。
+    pub scenario_name: &'a str,
+}
+
+/// ブランド帯: 純白の地に左から六角形マークのみ、右にシナリオ名と勝利条件 (シナリオのルールから)。
+/// 左端のオレンジ色等の縦装飾バーは付けない (UI ブラックリスト)。
+fn launcher_band(ui: &mut egui::Ui, world: &World, info: &LauncherInfo<'_>, compact: bool) {
+    let band_h = if compact { theme::LAUNCHER_BAND_H_COMPACT } else { theme::LAUNCHER_BAND_H };
+    let logo_h = if compact { theme::LAUNCHER_LOGO_H_COMPACT } else { theme::LAUNCHER_LOGO_H };
+    let band = widgets::full_width_rect(ui, band_h);
+    let p = ui.painter();
+    p.rect_filled(band, CornerRadius::ZERO, theme::BRAND_PAPER);
+    widgets::paint_edges(p, band, [false, false, true, false], theme::BORDER);
+    let mut text_x = band.left() + theme::SPACE_MD;
+    if let Some(tex) = brand::textures(ui.ctx()) {
+        let r = Rect::from_min_size(Pos2::new(text_x, band.center().y - logo_h / 2.0), Vec2::splat(logo_h));
+        brand::paint_mark(ui.painter(), &tex, r);
+        text_x = r.right() + theme::SPACE_MD;
+    }
+    let p = ui.painter();
+    let top = Rect::from_min_max(band.min, Pos2::new(band.right(), band.center().y));
+    let bottom = Rect::from_min_max(Pos2::new(band.left(), band.center().y), band.max);
+    let max_right = band.right() - theme::SPACE_MD;
+    // パネルの外へはみ出さないよう、入りきらない文字は末尾を「…」で省く。
+    let left_truncated = |rect: Rect, x: f32, text: &str, font: &egui::FontId, color: Color32| -> f32 {
+        let galley = widgets::layout_truncated(p, text, font, color, max_right - x);
+        let w = galley.size().x;
+        let h = galley.size().y;
+        p.galley(widgets::snap_pos(Pos2::new(x, rect.center().y - h / 2.0)), galley, color);
+        w
+    };
+    left_truncated(top.translate(Vec2::new(0.0, theme::SPACE_XS)), text_x, info.scenario_name, &theme::large(), theme::TEXT_PRIMARY);
+    let w = left_truncated(bottom, text_x, "勝利条件", &theme::small(), theme::TEXT_SECONDARY);
+    left_truncated(bottom, text_x + w + theme::SPACE_SM, &outcome::victory_condition(world), &theme::small(), theme::TEXT_PRIMARY);
+}
+
+/// 陣営選択のランチャー。地図を隠さないよう左に寄せ、上部にブランド・シナリオ名・勝利条件を出す。
 pub fn nation_select(
     ctx: &egui::Context,
     world: &World,
@@ -268,28 +322,38 @@ pub fn nation_select(
     mode: UiMode,
     web_scenario: Option<WebScenario>,
     web_fullscreen: bool,
+    info: &LauncherInfo<'_>,
 ) -> Vec<NationAction> {
     let mut actions = Vec::new();
     let rows = standings(world);
+    let screen = ctx.content_rect().size();
+    let compact = theme::is_compact(screen);
+    let width = launcher_width(screen);
+    let band_h = if compact { theme::LAUNCHER_BAND_H_COMPACT } else { theme::LAUNCHER_BAND_H };
+    let row_h = if compact { theme::MIN_TOUCH } else { theme::NATION_ROW_H };
+    let scen_h = if web_scenario.is_some() { theme::MIN_TOUCH + 2.0 * theme::SPACE_XS } else { 0.0 };
+    let foot_h = theme::NATION_START_H + 2.0 * theme::SPACE_SM;
+    // 表以外 (ブランド帯・見出し・シナリオ切替・開始ボタン・外枠と上下の余白) が占める高さ。
+    let reserve = band_h + theme::WIN_HEAD_H + scen_h + foot_h + 2.0 * theme::PANEL_BORDER_WIDTH + 2.0 * theme::MODAL_SCREEN_PAD;
     panel(
         ctx,
         "gsg_nation_select",
         egui::Order::Foreground,
-        egui::Align2::CENTER_CENTER,
-        Vec2::ZERO,
-        modal_width(ctx, theme::MODAL_W),
+        egui::Align2::LEFT_CENTER,
+        Vec2::new(theme::MODAL_SCREEN_PAD, 0.0),
+        width,
         |ui| {
-            header(ui, theme::HEADER_BG, theme::HEADER_FG, "陣営を選択", false);
-            let note = widgets::full_width_rect(ui, theme::BAR_H);
-            ui.painter().rect_filled(note, CornerRadius::ZERO, theme::SURFACE_BG);
-            widgets::paint_edges(ui.painter(), note, [false, false, true, false], theme::BORDER);
-            widgets::paint_text_left(
+            launcher_band(ui, world, info, compact);
+            let head = widgets::snap_rect(widgets::full_width_rect(ui, theme::WIN_HEAD_H));
+            ui.painter().rect_filled(head, CornerRadius::ZERO, theme::HEADER_BG);
+            widgets::paint_text_left(ui.painter(), head, head.left() + theme::SPACE_MD, "陣営を選択", &theme::large(), theme::HEADER_FG);
+            widgets::paint_text_right(
                 ui.painter(),
-                note,
-                note.left() + theme::SPACE_MD,
-                "操作する陣営を選んでください。それ以外の陣営は AI が担当します。",
+                head,
+                head.right() - theme::SPACE_MD,
+                "ほかの陣営は AI が担当",
                 &theme::small(),
-                theme::TEXT_SECONDARY,
+                theme::HEADER_MUTED,
             );
             if let Some(current) = web_scenario {
                 let bar = widgets::full_width_rect(ui, theme::MIN_TOUCH + 2.0 * theme::SPACE_XS);
@@ -339,10 +403,10 @@ pub fn nation_select(
                 let r = widgets::full_width_rect(ui, theme::BAR_H);
                 widgets::paint_text_left(ui.painter(), r, r.left() + theme::SPACE_MD, "選べる陣営がありません", &theme::body(), theme::TEXT_SECONDARY);
             }
-            if let Some(r) = scrolled_standings(ui, |ui| standings_table(ui, world, &rows, choice, true)) {
+            if let Some(r) = scrolled_standings(ui, reserve, |ui| standings_table(ui, world, &rows, choice, true, row_h)) {
                 actions.push(NationAction::Choose(r));
             }
-            let foot = widgets::full_width_rect(ui, theme::NATION_START_H + 2.0 * theme::SPACE_SM);
+            let foot = widgets::full_width_rect(ui, foot_h);
             ui.painter().rect_filled(foot, CornerRadius::ZERO, theme::SURFACE_BG);
             widgets::paint_edges(ui.painter(), foot, [true, false, false, false], theme::BORDER);
             let inner = foot.shrink2(egui::vec2(theme::SPACE_MD, theme::SPACE_SM));
@@ -419,7 +483,7 @@ fn render_end_modal(ctx: &egui::Context, world: &World, report: &EndReport) -> V
             widgets::paint_edges(ui.painter(), info, [false, false, true, false], theme::BORDER);
             widgets::paint_text_left(ui.painter(), info, info.left() + theme::SPACE_MD, "結果", &theme::small(), theme::TEXT_SECONDARY);
             widgets::paint_text_right(ui.painter(), info, info.right() - theme::SPACE_MD, &report.result_label, &theme::mono(), theme::TEXT_PRIMARY);
-            scrolled_standings(ui, |ui| standings_table(ui, world, &rows, None, false));
+            scrolled_standings(ui, MODAL_TABLE_RESERVE, |ui| standings_table(ui, world, &rows, None, false, theme::BAR_H));
             let inner_w = ui.available_width() - 2.0 * theme::SPACE_MD;
             let (restart_w, cont_w) = (40.0 * theme::U, 32.0 * theme::U);
             let share_space = inner_w - restart_w - cont_w - 2.0 * theme::SPACE_SM;
@@ -1129,13 +1193,21 @@ fn paint_share_card(
             let foot = widgets::full_width_rect(ui, theme::STRIP_H);
             ui.painter().rect_filled(foot, CornerRadius::ZERO, theme::SURFACE_BG);
             widgets::paint_edges(ui.painter(), foot, [true, false, false, false], theme::BORDER);
+            // 左: 透過六角形マーク + ロゴタイプ (GRAND STRATEGY は墨、ENGINE はブランド朱色。Web 版の canvas と同じ並び)。
+            let mut logo_x = foot.left() + theme::SPACE_MD;
+            if let Some(tex) = brand::textures(ui.ctx()) {
+                let mark = Rect::from_center_size(Pos2::new(logo_x + 10.0, foot.center().y), Vec2::splat(20.0));
+                brand::paint_mark(ui.painter(), &tex, mark);
+                logo_x = mark.right() + theme::SPACE_SM;
+            }
+            let w = widgets::paint_text_left(ui.painter(), foot, logo_x, "GRAND STRATEGY", &theme::mono_small(), theme::TEXT_PRIMARY);
             widgets::paint_text_left(
                 ui.painter(),
                 foot,
-                foot.left() + theme::SPACE_MD,
-                "GrandStrategyEngine",
+                logo_x + w + theme::SPACE_SM,
+                "ENGINE",
                 &theme::mono_small(),
-                theme::TEXT_SECONDARY,
+                theme::BRAND_ORANGE,
             );
             widgets::paint_text_right(
                 ui.painter(),
@@ -1350,7 +1422,7 @@ mod tests {
             let ctx = egui::Context::default();
             theme::apply(&ctx);
             render_texts(&ctx, |c| {
-                let _ = nation_select(c, &world, None, UiMode::Player, web_scenario, false);
+                let _ = nation_select(c, &world, None, UiMode::Player, web_scenario, false, &LauncherInfo { scenario_name: "試作シナリオ" });
             })
         };
 

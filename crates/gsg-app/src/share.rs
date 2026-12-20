@@ -172,14 +172,7 @@ impl ShareSummary {
         assets_dir: Option<&Path>,
     ) -> Self {
         let is_fictional = assets_dir.is_some_and(|p| p.to_string_lossy().contains("fictional_continent"));
-        let scenario_name = if is_fictional {
-            "架空の大陸".to_string()
-        } else {
-            match assets_dir.and_then(|p| p.file_name()).and_then(|s| s.to_str()) {
-                None | Some("prototype" | "assets" | ".") => "試作シナリオ".to_string(),
-                Some(other) => other.to_string(),
-            }
-        };
+        let scenario_name = outcome::scenario_name(assets_dir);
         let demo_url = if is_fictional {
             format!("{DEMO_BASE_URL}#fictional")
         } else {

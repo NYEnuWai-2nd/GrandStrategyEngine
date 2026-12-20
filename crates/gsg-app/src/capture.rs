@@ -29,8 +29,10 @@ const fn shot(name: &'static str, setup: Option<usize>, size: (f32, f32)) -> Sho
 }
 
 /// UI Rev3 のレビュー用の場面。主要画面は 1920×1200、メインのプレイ画面は 1280×720 / 844×390 の変種も撮る。
-const SHOTS: [Shot; 58] = [
+const SHOTS: [Shot; 60] = [
     shot("01_nation_select", Some(0), DESKTOP),
+    shot("01_nation_select_1280x720", None, LAPTOP),
+    shot("01_nation_select_844x390", None, PHONE),
     shot("02_play_player_mode", Some(1), DESKTOP),
     shot("02_play_player_mode_1280x720", None, LAPTOP),
     shot("02_play_player_mode_844x390", None, PHONE),
@@ -100,8 +102,9 @@ const SHOTS: [Shot; 58] = [
 ];
 
 /// 日本の試作シナリオ以外 (EJP・CJP が無い。例: 架空の大陸) で撮る場面。
-const GENERIC_SHOTS: [Shot; 4] = [
+const GENERIC_SHOTS: [Shot; 5] = [
     shot("01_nation_select", Some(0), DESKTOP),
+    shot("01_nation_select_844x390", None, PHONE),
     shot("02_play_player_mode", Some(1), DESKTOP),
     shot("02_play_player_mode_844x390", None, PHONE),
     shot("09_developer_mode", Some(10), DESKTOP),

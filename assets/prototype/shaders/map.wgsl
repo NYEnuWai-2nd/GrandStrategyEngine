@@ -16,7 +16,10 @@ struct Uniforms {
     hovered_prov_id: u32,       // offset 36
     selected_prov_id: u32,      // offset 40
     flags: u32,                 // offset 44: bit0 = レンダーターゲットが sRGB フォーマット
-    _pad: vec4<f32>,            // offset 48 → 合計 64 bytes
+    focused_realm_id: u32,      // offset 48: 陣営選択中に二重輪郭で強調する最上位 RealmId (0 = なし)
+    _pad0: u32,                 // offset 52
+    _pad1: u32,                 // offset 56
+    _pad2: u32,                 // offset 60 → 合計 64 bytes
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -46,6 +49,8 @@ const COAST_COLOR: vec3<f32> = vec3<f32>(0.260, 0.390, 0.510);
 const COUNTRY_COLOR: vec3<f32> = vec3<f32>(0.150, 0.170, 0.210);
 const FRONT_COLOR: vec3<f32> = vec3<f32>(0.680, 0.110, 0.110);
 const SELECT_STATE_EDGE_COLOR: vec3<f32> = vec3<f32>(0.950, 0.480, 0.040);
+const FOCUS_INNER_COLOR: vec3<f32> = vec3<f32>(1.000, 1.000, 1.000); // 純白 #FFFFFF
+const FOCUS_OUTER_COLOR: vec3<f32> = vec3<f32>(0.067, 0.067, 0.067); // 墨黒 #111111
 
 // 境界線の基準半径 (スクリーン論理ポイント)。ズームアウト時は細くして潰れを防ぐ。
 const R_PROVINCE: f32 = 0.65;
@@ -106,6 +111,10 @@ fn prov_flags(id: u32) -> u32 {
 
 fn is_sea_id(id: u32) -> bool {
     return id == 0u || (prov_flags(id) & PROV_FLAG_SEA) != 0u;
+}
+
+fn is_focused_realm(pid: u32) -> bool {
+    return u.focused_realm_id != 0u && !is_sea_id(pid) && hier(pid).y == u.focused_realm_id;
 }
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
@@ -280,6 +289,49 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sel_state_alpha = 0.90 * smoothstep(0.05, 0.35, sel_state_hits / 8.0);
     let sel_alpha = 0.95 * smoothstep(0.05, 0.35, sel_hits / 8.0);
 
+    var focus_white_alpha = 0.0;
+    var focus_black_alpha = 0.0;
+    if (u.focused_realm_id != 0u) {
+        let in_focus = is_focused_realm(id);
+        let r_focus_in = mix(1.35, 1.85, detail_t);
+        let r_focus_out = mix(1.50, 2.05, detail_t);
+        if (in_focus) {
+            var far_hits = 0.0;
+            for (var i = 0; i < 8; i++) {
+                let n = id_at(uv + dirs8[i] * (r_focus_in * u.uv_per_px));
+                if (!is_focused_realm(n)) {
+                    far_hits += 1.0;
+                }
+            }
+            var near_hits = 0.0;
+            for (var i = 0; i < 4; i++) {
+                let n = id_at(uv + dirs8[i] * (0.5 * r_focus_in * u.uv_per_px));
+                if (!is_focused_realm(n)) {
+                    near_hits += 1.0;
+                }
+            }
+            let frac = max(far_hits / 8.0, near_hits / 4.0);
+            focus_white_alpha = 0.96 * smoothstep(0.05, 0.32, frac);
+        } else {
+            var far_hits = 0.0;
+            for (var i = 0; i < 8; i++) {
+                let n = id_at(uv + dirs8[i] * (r_focus_out * u.uv_per_px));
+                if (is_focused_realm(n)) {
+                    far_hits += 1.0;
+                }
+            }
+            var near_hits = 0.0;
+            for (var i = 0; i < 4; i++) {
+                let n = id_at(uv + dirs8[i] * (0.5 * r_focus_out * u.uv_per_px));
+                if (is_focused_realm(n)) {
+                    near_hits += 1.0;
+                }
+            }
+            let frac = max(far_hits / 8.0, near_hits / 4.0);
+            focus_black_alpha = 0.96 * smoothstep(0.05, 0.32, frac);
+        }
+    }
+
     var state_hits = 0.0;
     var prov_hits = 0.0;
     if (!is_sea) {
@@ -330,6 +382,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     color = mix(color, COAST_COLOR, coast_alpha);
     color = mix(color, SELECT_STATE_EDGE_COLOR, sel_state_alpha);
     color = mix(color, sel_prov_edge_color, sel_alpha);
+    color = mix(color, FOCUS_OUTER_COLOR, focus_black_alpha);
+    color = mix(color, FOCUS_INNER_COLOR, focus_white_alpha);
 
     return finish(color);
 }
