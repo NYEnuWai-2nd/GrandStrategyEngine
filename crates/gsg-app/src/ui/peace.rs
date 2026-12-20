@@ -118,7 +118,7 @@ pub fn peace_options(world: &World, player: RealmId, foe: RealmId) -> [PeaceOpti
     let me = world.top_realm(player);
     let gain = cessions.iter().filter(|c| world.top_realm(c.to) == me).count();
     let lose = cessions.len() - gain;
-    let province = world.scenario().labels.province.clone();
+    let province = loc::label_province(world);
     let outlook = |terms| {
         world.is_ai(world.top_realm(foe)).then(|| {
             let v = peace_acceptance(world, player, foe, terms);
@@ -149,7 +149,7 @@ pub fn peace_options(world: &World, player: RealmId, foe: RealmId) -> [PeaceOpti
 
 /// 長押しで出す詳細 (1 行ルールと、移る県の内訳・停戦の長さ)。
 fn option_tip(world: &World, opt: &PeaceOption, foe_name: &str) -> HoiTooltip {
-    let province = &world.scenario().labels.province;
+    let province = &loc::label_province(world);
     let mut tip = HoiTooltip::new(loc::tf("peace.tip.title", "{terms}（{foe}）", &[("terms", &terms_name(opt.terms)), ("foe", foe_name)])).icon(Picto::Flag, theme::TEXT_PRIMARY);
     match opt.terms {
         PeaceTerms::White => {
@@ -490,13 +490,13 @@ impl ProposalView {
     pub fn title(&self, world: &World) -> String {
         match self.terms {
             PeaceTerms::White => terms_name(self.terms),
-            PeaceTerms::CedeOccupied => loc::tf("peace.label_cede", "{terms}（{n}{province}）", &[("terms", &terms_name(self.terms)), ("n", &(self.gain + self.lose).to_string()), ("province", &world.scenario().labels.province)]),
+            PeaceTerms::CedeOccupied => loc::tf("peace.label_cede", "{terms}（{n}{province}）", &[("terms", &terms_name(self.terms)), ("n", &(self.gain + self.lose).to_string()), ("province", &loc::label_province(world))]),
         }
     }
 
     /// 2 行目: 何が起きるか (得る / 失う県)。
     pub fn detail(&self, world: &World) -> String {
-        let province = &world.scenario().labels.province;
+        let province = &loc::label_province(world);
         match (self.terms, self.gain, self.lose) {
             (PeaceTerms::White, _, _) => loc::tf("peace.detail.white", "占領している{province}は元の持ち主へ戻ります", &[("province", province)]),
             (PeaceTerms::CedeOccupied, g, 0) => loc::tf("peace.detail.gain", "あなたが{g}{province}を得ます", &[("g", &g.to_string()), ("province", province)]),

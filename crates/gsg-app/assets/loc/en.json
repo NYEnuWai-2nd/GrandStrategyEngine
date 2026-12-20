@@ -432,7 +432,7 @@
   "hud.strip.def_line": "Combined strength of the units defending this {pl} (terrain defense bonus applies)",
   "hud.recruit.cant": "Can't Recruit",
   "hud.recruit.cant_line": "You can recruit once the conditions are met",
-  "hud.income_per_day": "+{amounts}/day",
+  "hud.income_per_day": "+{amounts}",
   "hud.landmark.title": "Landmarks",
   "hud.landmark.line": "A special role this place holds. Modifiers apply to the controlling nation's numbers",
   "hud.landmark.hint": "Tap for the effect breakdown",

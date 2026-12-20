@@ -116,7 +116,7 @@ fn target_label(world: &World, t: ModifierTarget) -> String {
     let base = kind_label(t.kind);
     if t.kind.takes_resource() && world.catalog.resources.len() >= 2 {
         if let Some(r) = world.catalog.resource(t.resource) {
-            return format!("{base} ({})", r.name);
+            return format!("{base} ({})", loc::resource_name_of(world, usize::from(t.resource.0)).unwrap_or_else(|| r.name.clone()));
         }
     }
     base

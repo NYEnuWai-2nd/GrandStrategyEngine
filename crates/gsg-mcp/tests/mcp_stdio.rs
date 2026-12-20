@@ -89,8 +89,28 @@ fn session(messages: &[Value]) -> Vec<Value> {
     replies
 }
 
+fn init_msg(id: u64) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "0" } }
+    })
+}
+
 fn call(id: u64, name: &str, arguments: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name, "arguments": arguments } })
+}
+
+/// `initialize` + `notifications/initialized` を先に送り、渡したメッセージの応答だけを返す。
+fn initialized_session(messages: &[Value]) -> Vec<Value> {
+    let mut all = Vec::with_capacity(messages.len() + 2);
+    all.push(init_msg(0));
+    all.push(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    all.extend_from_slice(messages);
+    let replies = session(&all);
+    assert_eq!(replies.len(), messages.len() + 1, "通知には返さない");
+    replies.into_iter().skip(1).collect()
 }
 
 #[test]
@@ -180,7 +200,7 @@ fn bad_json_is_parse_error() {
 #[test]
 fn simulate_returns_diagnostics_only_when_asked() {
     let proto = assets("prototype");
-    let replies = session(&[
+    let replies = initialized_session(&[
         call(1, "simulate", json!({ "assets": proto, "seed": 1, "ticks": 240, "diagnostics": true })),
         call(2, "simulate", json!({ "assets": proto, "seed": 1, "ticks": 240 })),
     ]);
@@ -212,7 +232,7 @@ fn validate_assets_reports_warnings() {
     }));
     fs::write(&realms_path, serde_json::to_string_pretty(&realms).unwrap()).unwrap();
 
-    let replies = session(&[call(1, "validate_assets", json!({ "assets": temp.0 }))]);
+    let replies = initialized_session(&[call(1, "validate_assets", json!({ "assets": temp.0 }))]);
     let v = &replies[0]["result"]["structuredContent"];
     assert_eq!(v["ok"], true);
     assert_eq!(v["errors"], json!([]));
@@ -229,7 +249,7 @@ fn validate_assets_reports_warnings() {
 fn simulate_match_outcome_includes_tick_and_day() {
     let proto = assets("prototype");
     let ticks = 11100;
-    let replies = session(&[call(1, "simulate", json!({ "assets": proto, "seed": 0, "ticks": ticks }))]);
+    let replies = initialized_session(&[call(1, "simulate", json!({ "assets": proto, "seed": 0, "ticks": ticks }))]);
     let s = &replies[0]["result"]["structuredContent"];
     let end_tick = s["end_tick"].as_u64().unwrap();
     let outcome = &s["match_outcome"];
@@ -245,4 +265,246 @@ fn simulate_match_outcome_includes_tick_and_day() {
     let rv: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(rv["end"]["match_outcome"]["tick"], outcome["tick"]);
     assert_eq!(rv["data_hash"], s["data_hash"]);
+}
+
+#[test]
+fn simulate_rejects_commands_at_or_after_end_tick() {
+    let proto = assets("prototype");
+    let replies = initialized_session(&[call(
+        1,
+        "simulate",
+        json!({
+            "assets": proto,
+            "seed": 0,
+            "ticks": 240,
+            "commands": ["@999999 war EJP WJP", "@240 war EJP WJP", "@100 war EJP WJP"]
+        }),
+    )]);
+    let rejected = replies[0]["result"]["structuredContent"]["rejected"]
+        .as_array()
+        .expect("rejected は配列");
+    assert_eq!(rejected.len(), 2, "rejected: {rejected:?}");
+    let ticks: Vec<u64> = rejected.iter().map(|r| r["tick"].as_u64().unwrap()).collect();
+    assert_eq!(ticks, vec![240, 999999]);
+    for entry in rejected {
+        assert_eq!(entry["error"], "終了 tick 以降のため実行されませんでした");
+    }
+}
+
+#[test]
+fn list_decisions_returns_structured_details_and_availability() {
+    let proto = assets("prototype");
+    let replies = initialized_session(&[call(1, "list_decisions", json!({ "assets": proto }))]);
+    let d = &replies[0]["result"]["structuredContent"];
+    let decisions = d["decisions"].as_array().expect("decisions は配列");
+    let demob = decisions
+        .iter()
+        .find(|x| x["id"] == "demobilization")
+        .expect("demobilization があるはず");
+    assert_eq!(demob["cooldown_days"], 30);
+    assert!(demob["desc"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(demob["available"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(demob["effects_count"].as_u64().is_some_and(|n| n > 0));
+    assert!(!demob["cost"].is_null());
+
+    let events = d["events"].as_array().expect("events は配列");
+    assert_eq!(events.len(), 2);
+    for ev in events {
+        assert!(ev["has_trigger"].is_boolean());
+        assert!(ev["options_count"].as_u64().is_some_and(|n| n > 0));
+    }
+
+    let availability = d["availability"].as_array().expect("availability は配列");
+    let lines: Vec<&str> = d["lines"]
+        .as_array()
+        .expect("lines は配列")
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(!availability.is_empty());
+
+    for entry in availability {
+        let decision = entry["decision"].as_str().unwrap();
+        let visible = entry["visible"].as_bool().unwrap();
+        let available = entry["available"].as_bool().unwrap();
+        let reason = entry["reason"].as_str();
+        assert_eq!(available, reason.is_none(), "{entry}");
+        if visible {
+            let needle = format!("  決定 {decision} ");
+            let expected_suffix = if available { "実行できる" } else { reason.unwrap() };
+            assert!(
+                lines.iter().any(|l| l.starts_with(&needle) && l.ends_with(expected_suffix)),
+                "availability {entry} と一致する行が lines にありません: {lines:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn invalid_params_return_minus_32602_while_runtime_errors_set_is_error() {
+    let proto = assets("prototype");
+    let replies = initialized_session(&[
+        call(1, "no_such_tool", json!({})),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "arguments": {} } }),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "validate_assets", "arguments": [] } }),
+        call(4, "simulate", json!({ "assets": proto, "ticks": "abc" })),
+        call(5, "simulate", json!({ "assets": proto, "ticks": 0 })),
+        call(6, "simulate", json!({ "assets": proto, "ticks": 10, "commands": ["@abc war EJP WJP"] })),
+        call(7, "simulate", json!({ "assets": proto, "ticks": 10, "eval": "not_array" })),
+        call(8, "observe", json!({ "assets": proto, "seeds": "5..1" })),
+        call(9, "observe", json!({ "assets": proto, "seeds": "0..1", "days": 10, "years": 1 })),
+        call(10, "observe", json!({ "assets": proto, "seeds": "0..1", "max_win_share": 1001 })),
+        call(11, "list_decisions", json!({ "assets": proto, "realm": 123 })),
+        call(12, "observe", json!({ "assets": proto, "seeds": "0..1", "days": 0 })),
+        call(13, "observe", json!({ "assets": proto, "seeds": "0..1", "timeline": 0 })),
+        call(14, "observe", json!({ "assets": proto, "seeds": "0..1", "jobs": 0 })),
+        call(15, "observe", json!({ "assets": proto, "seeds": "0..1", "jobs": 65 })),
+        call(16, "simulate", json!({ "assets": "/nonexistent", "ticks": 1 })),
+    ]);
+    for r in &replies[..15] {
+        assert_eq!(r["error"]["code"], -32602, "expected -32602, got: {r}");
+    }
+    assert_eq!(replies[15]["result"]["isError"], true, "got: {}", replies[15]);
+}
+
+#[test]
+fn rejects_tools_before_initialize() {
+    let proto = assets("prototype");
+    let replies = session(&[
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        call(3, "validate_assets", json!({ "assets": proto })),
+        init_msg(4),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list" }),
+        call(6, "validate_assets", json!({ "assets": proto })),
+    ]);
+    assert_eq!(replies.len(), 6);
+    assert!(replies[0]["result"].is_object(), "ping は初期化前でも通る");
+    assert_eq!(replies[1]["error"]["code"], -32002);
+    assert_eq!(replies[2]["error"]["code"], -32002);
+    assert_eq!(replies[3]["result"]["serverInfo"]["name"], "gsg-mcp");
+    assert!(replies[4]["result"]["tools"].is_array());
+    assert_eq!(replies[5]["result"]["isError"], false);
+}
+
+fn assert_matches_schema(val: &Value, schema: &Value, path: &str) {
+    if let Some(ty) = schema.get("type") {
+        let allowed: Vec<&str> = match ty {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(arr) => arr.iter().map(|v| v.as_str().unwrap()).collect(),
+            _ => panic!("{path}: schema.type が不正: {ty}"),
+        };
+        let actual = match val {
+            Value::Null => "null",
+            Value::Bool(_) => "boolean",
+            Value::Number(n) if n.is_i64() || n.is_u64() => {
+                if allowed.contains(&"integer") {
+                    "integer"
+                } else {
+                    "number"
+                }
+            }
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+        };
+        assert!(
+            allowed.contains(&actual),
+            "{path}: 型不一致 (allowed={allowed:?}, actual={actual}, val={val})"
+        );
+    }
+    if let Some(obj) = val.as_object() {
+        if let Some(required) = schema.get("required").and_then(Value::as_array) {
+            for key in required {
+                let k = key.as_str().unwrap();
+                assert!(obj.contains_key(k), "{path}: required キー `{k}` が実測結果にない: {obj:?}");
+            }
+        }
+        if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+            for (k, sub) in props {
+                if let Some(child) = obj.get(k) {
+                    assert_matches_schema(child, sub, &format!("{path}.{k}"));
+                }
+            }
+        }
+    }
+    if let (Some(arr), Some(item_schema)) = (val.as_array(), schema.get("items")) {
+        for (i, item) in arr.iter().enumerate() {
+            assert_matches_schema(item, item_schema, &format!("{path}[{i}]"));
+        }
+    }
+}
+
+#[test]
+fn all_tools_declare_output_schema_matching_results() {
+    let proto = assets("prototype");
+    let replies = initialized_session(&[
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+        call(2, "validate_assets", json!({ "assets": proto })),
+        call(3, "simulate", json!({ "assets": proto, "seed": 0, "ticks": 240 })),
+        call(4, "observe", json!({ "assets": proto, "seeds": "0..0" })),
+        call(5, "list_decisions", json!({ "assets": proto })),
+    ]);
+    let tools = replies[0]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 4);
+    for (tool, reply) in tools.iter().zip(replies[1..].iter()) {
+        let name = tool["name"].as_str().unwrap();
+        let schema = tool.get("outputSchema").unwrap_or_else(|| panic!("{name} に outputSchema がない"));
+        let required = schema["required"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name}.outputSchema.required が配列ではない"));
+        assert!(!required.is_empty(), "{name}.outputSchema.required が空");
+        let content = &reply["result"]["structuredContent"];
+        assert!(content.is_object(), "{name} の structuredContent がオブジェクトではない: {reply}");
+        assert_matches_schema(content, schema, name);
+    }
+}
+
+#[test]
+fn list_decisions_unknown_realm_lists_valid_tags() {
+    let proto = assets("prototype");
+    let replies = initialized_session(&[
+        call(1, "list_decisions", json!({ "assets": proto, "realm": "XXX" })),
+        call(
+            2,
+            "simulate",
+            json!({
+                "assets": proto,
+                "seed": 0,
+                "ticks": 10,
+                "commands": ["@0 war XXX WJP"],
+                "eval": ["@XXX: realm.land_count"]
+            }),
+        ),
+    ]);
+    assert_eq!(replies[0]["result"]["isError"], true);
+    let msg = replies[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(msg.contains("XXX"), "{msg}");
+    assert!(msg.contains("EJP"), "有効な国タグ一覧がない: {msg}");
+
+    let rejected = replies[1]["result"]["structuredContent"]["rejected"].as_array().unwrap();
+    assert_eq!(rejected.len(), 1);
+    let sim_msg = rejected[0]["error"].as_str().unwrap();
+    assert!(sim_msg.contains("EJP"), "有効な国タグ一覧がない: {sim_msg}");
+
+    let evals = replies[1]["result"]["structuredContent"]["evals"].as_array().unwrap();
+    assert_eq!(evals.len(), 1);
+    let eval_msg = evals[0]["error"].as_str().unwrap();
+    assert!(eval_msg.contains("XXX") && eval_msg.contains("EJP"), "eval に有効な国タグ一覧がない: {eval_msg}");
+}
+
+#[test]
+fn list_decisions_handles_utf8_bom_events_json() {
+    let temp = TempDir::new("gsg_mcp_bom_events");
+    copy_dir_recursive(Path::new(&assets("prototype")), &temp.0);
+    let events_path = temp.0.join("data/events.json");
+    let raw = fs::read_to_string(&events_path).unwrap();
+    fs::write(&events_path, format!("\u{feff}{raw}")).unwrap();
+
+    let replies = initialized_session(&[call(1, "list_decisions", json!({ "assets": temp.0 }))]);
+    assert_eq!(replies[0]["result"]["isError"], false, "got: {}", replies[0]);
+    let decisions = replies[0]["result"]["structuredContent"]["decisions"].as_array().unwrap();
+    assert_eq!(decisions.len(), 3);
 }

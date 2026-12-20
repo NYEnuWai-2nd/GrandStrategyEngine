@@ -197,7 +197,7 @@ pub fn classify(world: &World, outcome: Option<&MatchOutcome>, player: Option<Re
     let Some(o) = outcome else {
         let days = world.clock().total_days();
         let subtitle = match player.and_then(|p| world.realm(world.top_realm(p))) {
-            Some(r) => loc::tf("outcome.sub.eliminated_named", "{name} — すべての領土と部隊を失いました", &[("name", &r.name)]),
+            Some(r) => loc::tf("outcome.sub.eliminated_named", "{name} — すべての領土と部隊を失いました", &[("name", &loc::realm_name_of(r))]),
             None => loc::t("outcome.sub.eliminated", "すべての領土と部隊を失いました"),
         };
         return EndReport {
@@ -226,7 +226,7 @@ pub fn classify(world: &World, outcome: Option<&MatchOutcome>, player: Option<Re
     };
     let top = world.top_realm(winner);
     let stance = stance_of(world, winner, player);
-    let name = world.realm(top).map_or_else(|| loc::t("outcome.winner_default", "勝者"), |r| r.name.clone());
+    let name = world.realm(top).map_or_else(|| loc::t("outcome.winner_default", "勝者"), loc::realm_name_of);
     let ratio = world.side_land_ratio(top);
     let ratio_text = format_percent1(ratio);
     let winner_ratio = Some(ratio_text.clone());

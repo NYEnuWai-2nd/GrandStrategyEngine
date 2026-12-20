@@ -185,7 +185,7 @@ impl ShareSummary {
         let (fill, _) = report.colors();
         let winner_id = outcome.and_then(|o| o.winner);
 
-        let winner_name = winner_id.and_then(|w| world.realm(w)).map(|r| r.name.clone());
+        let winner_name = winner_id.and_then(|w| crate::ui::loc::realm_name(world, w));
         let final_date = world
             .format_datetime()
             .split_whitespace()
@@ -211,8 +211,7 @@ impl ShareSummary {
 
         let player_top = player.map(|p| world.top_realm(p));
         let player_name = player_top
-            .and_then(|p| world.realm(p))
-            .map(|r| r.name.clone());
+            .and_then(|p| crate::ui::loc::realm_name(world, p));
         let player_tag = player_top
             .and_then(|p| world.realm(p))
             .map(|r| r.tag.clone());
@@ -946,6 +945,43 @@ mod tests {
         // 既存のフィールドはそのまま。
         assert_eq!(field(&en, "headline"), summary.headline);
         assert_eq!(field(&en, "demo_url"), summary.demo_url);
+    }
+
+    /// i18n Step 3: 英語の共有カードは、順位表・本文・地図の国名ラベルがシナリオの英語名 (`loc/en.json`) になる。
+    /// 表示言語は World に入らない (state_hash は変わらない)。
+    #[test]
+    fn english_share_card_uses_scenario_english_names_for_standings_text_and_map_labels() {
+        use crate::ui::loc::{self, Lang};
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/prototype");
+        let world = gsg_core::load_from_dir(&root).expect("prototype を読み込めること");
+        let hash = (world.state_hash(), world.data_hash());
+        let ejp = world.realm_by_tag("EJP").unwrap();
+        let outcome = MatchOutcome { winner: Some(ejp), reason: MatchEndReason::LandControl, tick: 24 * 312 };
+
+        loc::set_active(Lang::Ja, &std::sync::Arc::default());
+        let ja = ShareCardState::new(&world, Some(&outcome), Some(ejp), Some(&root));
+        assert!(ja.summary.standings.iter().any(|s| s.name == "東日本連邦"));
+        assert_eq!(ja.summary.player_name.as_deref(), Some("東日本連邦"));
+        assert!(ja.summary.map_labels.iter().any(|l| l.name == "東日本連邦"));
+
+        let table = std::sync::Arc::new(loc::load_scenario_loc(&root, Lang::En).expect("loc/en.json"));
+        loc::set_active(Lang::En, &table);
+        let en = ShareCardState::new(&world, Some(&outcome), Some(ejp), Some(&root));
+        loc::set_active(Lang::Ja, &std::sync::Arc::default());
+        let names: Vec<&str> = en.summary.standings.iter().map(|s| s.name.as_str()).collect();
+        for want in ["East Japan", "Central Japan", "West Japan", "Kyushu"] {
+            assert!(names.contains(&want), "順位表に `{want}`: {names:?}");
+        }
+        assert_eq!(en.summary.player_name.as_deref(), Some("East Japan"));
+        assert_eq!(en.summary.winner_name.as_deref(), Some("East Japan"));
+        assert!(en.summary.map_labels.iter().any(|l| l.name == "East Japan"), "地図に英語の国名: {:?}", en.summary.map_labels.iter().map(|l| &l.name).collect::<Vec<_>>());
+        for l in &en.summary.map_labels {
+            assert!(l.name.is_ascii(), "{l:?}");
+            assert_eq!(l.glyphs.len(), l.name.chars().count(), "{l:?}");
+        }
+        let json = en.summary.to_card_json();
+        assert!(json.contains("East Japan") && !json.contains("東日本連邦"), "{json}");
+        assert_eq!((world.state_hash(), world.data_hash()), hash, "言語は World に入らない");
     }
 
     /// M5c: 共有カードの地図に国名が載る (切り抜き範囲の座標で、JSON にも出る)。

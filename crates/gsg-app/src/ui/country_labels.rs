@@ -118,7 +118,7 @@ fn territory_key(world: &World, table: &[RealmId]) -> u64 {
     }
     for r in realms_in(table) {
         if let Some(realm) = world.realm(r) {
-            fnv(&mut h, realm.name.as_bytes());
+            fnv(&mut h, super::loc::realm_name_of(realm).as_bytes());
             fnv(&mut h, &[0]);
         }
     }
@@ -342,16 +342,18 @@ struct Territory {
     shapes: Vec<RealmShape>,
 }
 
-/// 字の横書きの送り (全角 1.0、ASCII 0.62)。
+/// 字の横書きの送り (全角 1.0、ASCII 0.62、半角の空白 0.3)。
 fn advance_of(c: char) -> f64 {
-    if c.is_ascii() {
+    if c == ' ' {
+        0.3
+    } else if c.is_ascii() {
         0.62
     } else {
         1.0
     }
 }
 
-/// 文字幅の合計 (全角 = 1.0、ASCII = 0.62、最小の字間 `0.12` を含む。文字の高さに対する倍率)。
+/// 文字幅の合計 (全角 = 1.0、ASCII = 0.62、空白 = 0.3、最小の字間 `0.12` を含む。文字の高さに対する倍率)。
 pub fn em_width(name: &str) -> f64 {
     let n = name.chars().count();
     let glyphs: f64 = name.chars().map(advance_of).sum();
@@ -691,7 +693,7 @@ fn build_territory(world: &World, table: &[RealmId]) -> Option<Territory> {
     for (r, pixel_parts) in realm_parts(&grid) {
         let pixel_parts = merge_linked(world, &grid, pixel_parts);
         let realm = RealmId(r);
-        let Some(name) = world.realm(realm).map(|x| x.name.clone()).filter(|n| !n.is_empty()) else {
+        let Some(name) = super::loc::realm_name(world, realm).filter(|n| !n.is_empty()) else {
             continue;
         };
         let chars: Vec<char> = name.chars().collect();
@@ -1508,6 +1510,47 @@ mod tests {
             if dir == "assets/prototype" {
                 assert_eq!(layout.labels.len(), realms_with_land(&world).len(), "{dir}: 4 国とも陸の上に出る");
             }
+        }
+    }
+
+    /// i18n Step 3: 英語の国名 (`loc/en.json`。空白・ラテン文字を含む) でも、国名が他の国名や他国の陸と重ならない。
+    /// JA ⇄ EN の切り替えでキャッシュが作り直され、名前が入れ替わる (領土は同じ)。
+    #[test]
+    fn english_realm_names_sit_on_own_land_apart_and_switching_language_rebuilds_the_cache() {
+        use super::super::loc::{self, Lang};
+        for dir in ["assets/prototype", "assets/examples/fictional_continent"] {
+            let world = load(dir);
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(dir);
+            let table = Arc::new(loc::load_scenario_loc(&root, Lang::En).expect("loc/en.json"));
+
+            loc::set_active(Lang::Ja, &Arc::default());
+            let ja_key = territory_key(&world, &holder_table(&world));
+            let ja_names: Vec<String> = canonical_layout(&world).expect("日本語の配置").labels.iter().map(|l| l.name.clone()).collect();
+            assert!(ja_names.iter().all(|n| !n.is_ascii()), "{dir}: 日本語の国名: {ja_names:?}");
+
+            loc::set_active(Lang::En, &table);
+            let en_key = territory_key(&world, &holder_table(&world));
+            assert_ne!(ja_key, en_key, "{dir}: 言語が変われば領土のキーも変わる (キャッシュが無効になる)");
+            let terr = build_territory(&world, &holder_table(&world)).expect("領土");
+            let layout = compute_layout(&world, &terr, canonical_scale(&world), Options { max_px: f64::from(MAX_PX) });
+            check(&world, &layout, dir);
+            assert!(!layout.labels.is_empty(), "{dir}: 英語でもラベルが出る");
+            if dir == "assets/prototype" {
+                assert_eq!(layout.labels.len(), realms_with_land(&world).len(), "{dir}: 英語でも 4 国とも陸の上に出る");
+            }
+            for l in &layout.labels {
+                assert!(l.name.is_ascii() && l.name.chars().all(|c| c.is_ascii_alphabetic() || c == ' '), "{dir}: {}", l.name);
+                // 空白の字はあるが、字の送りは詰める (全角の空白にしない)。
+                assert!(l.glyphs.iter().filter(|g| g.ch == ' ').all(|g| g.w < l.px * 0.5), "{dir}: {} の空白が広すぎる", l.name);
+            }
+            // 配置のキャッシュも英語に入れ替わる。
+            let en_names: Vec<String> = canonical_layout(&world).expect("英語の配置").labels.iter().map(|l| l.name.clone()).collect();
+            assert!(en_names.iter().all(|n| n.is_ascii()), "{dir}: {en_names:?}");
+            assert_eq!(en_names.len(), layout.labels.len());
+
+            loc::set_active(Lang::Ja, &Arc::default());
+            let back: Vec<String> = canonical_layout(&world).expect("日本語の配置").labels.iter().map(|l| l.name.clone()).collect();
+            assert_eq!(back, ja_names, "{dir}: 日本語へ戻せば元の配置");
         }
     }
 

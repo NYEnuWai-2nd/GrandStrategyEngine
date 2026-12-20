@@ -201,7 +201,7 @@ pub fn realm_display(world: &World, id: RealmId, mode: UiMode) -> String {
         UiMode::Developer => realm_label(world, id),
         UiMode::Player => world
             .realm(id)
-            .map_or_else(|| loc::t("realm.unknown", "不明な国"), |c| c.name.clone()),
+            .map_or_else(|| loc::t("realm.unknown", "不明な国"), loc::realm_name_of),
     }
 }
 
@@ -209,7 +209,7 @@ pub fn realm_display(world: &World, id: RealmId, mode: UiMode) -> String {
 pub fn province_display(world: &World, id: ProvinceId, mode: UiMode) -> String {
     match (world.province(id), mode) {
         (Some(p), UiMode::Developer) => format!("{} ({})", p.name, id),
-        (Some(p), UiMode::Player) => p.name.clone(),
+        (Some(p), UiMode::Player) => loc::province_name_of(p),
         (None, UiMode::Developer) => format!("プロヴィンス {id}"),
         (None, UiMode::Player) => loc::t("place.unknown", "不明な地点"),
     }

@@ -9,12 +9,9 @@ use gsg_core::{CommandError, Fixed, ProvinceId, RealmId, ResourceId, World};
 
 use super::{format_fixed1, loc};
 
-/// 資源の表示名 (添字 0 はシナリオの `labels.resource`、それ以外はカタログの名前)。
+/// 資源の表示名 (添字 0 はシナリオの `labels.resource`、それ以外はカタログの名前。表示言語の表を優先)。
 pub fn resource_name(world: &World, index: usize) -> String {
-    if index == 0 {
-        return world.scenario().labels.resource.clone();
-    }
-    world.catalog.resource(ResourceId(index as u16)).map_or_else(|| loc::t("error.resource", "資源"), |r| r.name.clone())
+    loc::resource_name_of(world, index).unwrap_or_else(|| loc::t("error.resource", "資源"))
 }
 
 /// `物資が足りません (必要 60.0 / 現在 13.2)`。
@@ -30,8 +27,7 @@ pub fn command_error_text(world: &World, e: &CommandError) -> String {
             let name = world
                 .catalog
                 .resource_by_id(resource)
-                .and_then(|r| world.catalog.resource(r))
-                .map_or_else(|| loc::t("error.resource", "資源"), |r| r.name.clone());
+                .map_or_else(|| loc::t("error.resource", "資源"), |r| resource_name(world, usize::from(r.0)));
             shortage_text(&name, *need, *have)
         }
         CommandError::BattleInProgress(_) => loc::t("error.battle_recruit", "戦闘中のため編成できません"),
@@ -75,10 +71,10 @@ pub fn scrub_debug(world: &World, text: &str) -> String {
         }
     }
     let text = replace_ids(&text[..cut], "国 ", |n| {
-        world.realm(RealmId(n)).map_or_else(|| loc::t("error.that_realm", "その陣営"), |r| r.name.clone())
+        world.realm(RealmId(n)).map_or_else(|| loc::t("error.that_realm", "その陣営"), loc::realm_name_of)
     });
     let text = replace_ids(&text, "プロヴィンス ", |n| {
-        world.province(ProvinceId(n)).map_or_else(|| loc::t("error.that_place", "その地点"), |p| p.name.clone())
+        world.province(ProvinceId(n)).map_or_else(|| loc::t("error.that_place", "その地点"), loc::province_name_of)
     });
     text.replace("保有 ", "現在 ").trim().to_string()
 }

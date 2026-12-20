@@ -124,7 +124,7 @@ pub fn standings(world: &World) -> Vec<Standing> {
         .filter(|r| r.id.0 != 0 && r.parent.is_none())
         .map(|r| Standing {
             realm: r.id,
-            name: r.name.clone(),
+            name: loc::realm_name_of(r),
             color: realm_color(world, r.id),
             land: counts.get(usize::from(r.id.0)).copied().unwrap_or(0),
             ratio: world.side_land_ratio(r.id),
@@ -142,6 +142,10 @@ const COL_RES_W: f32 = 20.0 * theme::U;
 const COL_LAND_COMPACT_W: f32 = 18.0 * theme::U;
 /// 旗 (24 px) + 隙間 (8 px) + 陣営名の最小幅。`844×390` (幅 400 px) では全列を残し、縦持ち等の狭幅でのみ列を畳む。
 const MIN_NAME_AREA_W: f32 = 22.0 * theme::U;
+/// 英語の列幅 (`Units` / `Held Pref.` / `Supplies`)。数字が収まる最小限にして、陣営名の幅を残す。
+const EN_COL_UNITS_W: f32 = 10.0 * theme::U;
+const EN_COL_LAND_W: f32 = 26.0 * theme::U;
+const EN_COL_RES_W: f32 = 16.0 * theme::U;
 
 /// 勢力表を縦スクロールに収める (狭い画面・勢力の多いシナリオでモーダルが画面からはみ出さないように)。
 /// 見出し・ボタンなど表以外の分として、画面高から `MODAL_TABLE_RESERVE` を差し引いた高さまで使う。
@@ -164,27 +168,34 @@ fn standings_table(
     click_row_h: f32,
 ) -> Option<RealmId> {
     let gfx = gfx::current(ui.ctx());
-    let labels = &world.scenario().labels;
+    // 英語は陣営名 (`Central Japan` など) が長いので、数字の列を詰めて名前の幅を取る (日本語の列幅は従来のまま)。
+    let (col_units_w, col_land_w, col_res_w) = if loc::active_lang() == Lang::En {
+        (EN_COL_UNITS_W, EN_COL_LAND_W, EN_COL_RES_W)
+    } else {
+        (COL_UNITS_W, COL_LAND_W, COL_RES_W)
+    };
+    let label_realm = loc::label_realm(world);
+    let label_province = loc::label_province(world);
     let head = widgets::full_width_rect(ui, theme::STRIP_H);
     let inner_w = head.width() - 2.0 * theme::SPACE_MD;
-    let show_resource = world.resources_enabled() && inner_w >= MIN_NAME_AREA_W + COL_UNITS_W + COL_LAND_W + COL_RES_W;
-    let show_units = inner_w >= MIN_NAME_AREA_W + COL_UNITS_W + COL_LAND_W;
-    let compact_land = inner_w < MIN_NAME_AREA_W + COL_LAND_W;
-    let land_w = if compact_land { COL_LAND_COMPACT_W } else { COL_LAND_W };
-    let cols_w = (if show_units { COL_UNITS_W } else { 0.0 }) + land_w + (if show_resource { COL_RES_W } else { 0.0 });
+    let show_resource = world.resources_enabled() && inner_w >= MIN_NAME_AREA_W + col_units_w + col_land_w + col_res_w;
+    let show_units = inner_w >= MIN_NAME_AREA_W + col_units_w + col_land_w;
+    let compact_land = inner_w < MIN_NAME_AREA_W + col_land_w;
+    let land_w = if compact_land { COL_LAND_COMPACT_W } else { col_land_w };
+    let cols_w = (if show_units { col_units_w } else { 0.0 }) + land_w + (if show_resource { col_res_w } else { 0.0 });
     let p = ui.painter();
     let mut right = head.right() - theme::SPACE_MD;
-    let resource_label = labels.resource.clone();
+    let resource_label = loc::label_resource(world);
     let land_label = if compact_land {
         loc::t("nation.col.land_compact", "支配率")
     } else {
-        loc::tf("nation.col.land", "支配{province}", &[("province", &labels.province)])
+        loc::tf("nation.col.land", "支配{province}", &[("province", &label_province)])
     };
     let units_label = loc::t("nation.col.units", "ユニット");
     let heads: Vec<(&str, bool, f32)> = vec![
-        (units_label.as_str(), show_units, COL_UNITS_W),
+        (units_label.as_str(), show_units, col_units_w),
         (land_label.as_str(), true, land_w),
-        (resource_label.as_str(), show_resource, COL_RES_W),
+        (resource_label.as_str(), show_resource, col_res_w),
     ];
     for (text, on, width) in heads {
         if on {
@@ -192,7 +203,7 @@ fn standings_table(
             right -= width;
         }
     }
-    widgets::paint_text_left(p, head, head.left() + theme::SPACE_MD, &labels.realm, &theme::small(), theme::TEXT_SECONDARY);
+    widgets::paint_text_left(p, head, head.left() + theme::SPACE_MD, &label_realm, &theme::small(), theme::TEXT_SECONDARY);
     let line = head.bottom() - 0.5;
     p.line_segment([Pos2::new(head.left(), line), Pos2::new(head.right(), line)], theme::CELL_STROKE);
 
@@ -232,7 +243,7 @@ fn standings_table(
         let mut right = rect.right() - theme::SPACE_MD;
         if show_units {
             widgets::paint_text_right(p, rect, right, &s.units.to_string(), &theme::mono(), fg);
-            right -= COL_UNITS_W;
+            right -= col_units_w;
         }
         let land = if compact_land {
             format_percent1(s.ratio)
@@ -585,7 +596,7 @@ pub fn nation_select(
                 None => (base_start_w, None),
             };
             let label = match choice.and_then(|c| world.realm(c)) {
-                Some(r) => loc::tf("nation.start_as", "{realm}で開始", &[("realm", &r.name)]),
+                Some(r) => loc::tf("nation.start_as", "{realm}で開始", &[("realm", &loc::realm_name_of(r))]),
                 None => loc::t("nation.start", "開始"),
             };
             let style = if choice.is_some() { ButtonStyle::PRIMARY } else { ButtonStyle::SUBTLE };
@@ -1091,11 +1102,7 @@ pub fn cost_text(world: &World, cost: &[Fixed]) -> String {
         .enumerate()
         .filter(|(_, v)| **v > Fixed::ZERO)
         .map(|(i, &v)| {
-            let name = if i == 0 {
-                world.scenario().labels.resource.clone()
-            } else {
-                world.catalog.resources.get(i).map_or_else(String::new, |r| r.name.clone())
-            };
+            let name = loc::resource_name_of(world, i).unwrap_or_default();
             format!("{name} {}", format_fixed1(v))
         })
         .collect();
@@ -1139,7 +1146,7 @@ pub fn decisions_popup(ctx: &egui::Context, world: &World, player: Option<RealmI
                     let left_days = (p.day + u64::from(ev.timeout_days)).saturating_sub(world.clock().day_index());
                     let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::NATION_ROW_H));
                     widgets::paint_bw_cell(ui.painter(), row, theme::DANGER, 1.5);
-                    let label = loc::tf("decisions.pending.left", "{title} (あと {days} 日)", &[("title", &ev.title), ("days", &left_days.to_string())]);
+                    let label = loc::tf("decisions.pending.left", "{title} (あと {days} 日)", &[("title", &loc::event_title(ev)), ("days", &left_days.to_string())]);
                     widgets::paint_text_left(ui.painter(), row, row.left() + theme::SPACE_MD, &label, &theme::body(), theme::TEXT_PRIMARY);
                     let bw = 20.0 * theme::U;
                     let b = Rect::from_min_max(Pos2::new(row.right() - bw - theme::SPACE_XS, row.top() + 4.0), Pos2::new(row.right() - theme::SPACE_XS, row.bottom() - 4.0));
@@ -1164,7 +1171,7 @@ pub fn decisions_popup(ctx: &egui::Context, world: &World, player: Option<RealmI
                 );
                 icons::paint_icon(ui.painter(), &atlas, icons::Icon::Policy, ic_r, theme::TEXT_PRIMARY);
                 let label_x = ic_r.right() + theme::SPACE_SM;
-                widgets::paint_text_left(ui.painter(), row, label_x, &d.name, &theme::body(), theme::TEXT_PRIMARY);
+                widgets::paint_text_left(ui.painter(), row, label_x, &loc::decision_name(d), &theme::body(), theme::TEXT_PRIMARY);
                 let bw = 20.0 * theme::U;
                 let b = Rect::from_min_max(Pos2::new(row.right() - bw - theme::SPACE_XS, row.top() + 4.0), Pos2::new(row.right() - theme::SPACE_XS, row.bottom() - 4.0));
                 widgets::paint_text_right(ui.painter(), row, b.left() - theme::SPACE_SM, &cost_text(world, &d.cost), &theme::mono_small(), theme::TEXT_SECONDARY);
@@ -1179,7 +1186,7 @@ pub fn decisions_popup(ctx: &egui::Context, world: &World, player: Option<RealmI
                         widgets::paint_disabled_cell(ui.painter(), b, &loc::t("decisions.unavailable", "不可"), &theme::small());
                     }
                 }
-                wrapped_text(ui, &d.desc, theme::small(), theme::TEXT_SECONDARY);
+                wrapped_text(ui, &loc::decision_desc(d), theme::small(), theme::TEXT_SECONDARY);
                 if let Err(reason) = check {
                     // コアの文言 (`国 1 の資源が足りません ... / insufficient stockpile`) をそのまま出さず、プレイヤー向けに整える。
                     let text = super::errors::decision_block_text(world, player, &d.cost, &reason);
@@ -1201,7 +1208,7 @@ pub fn event_modal(ctx: &egui::Context, world: &World, pending: gsg_core::Pendin
     let mut result = None;
     let width = modal_width(ctx, 112.0 * theme::U);
     panel(ctx, "gsg_event_modal", egui::Order::Foreground, egui::Align2::CENTER_CENTER, Vec2::ZERO, width, |ui| {
-        if header(ui, theme::HEADER_BG, theme::HEADER_FG, &ev.title, true) {
+        if header(ui, theme::HEADER_BG, theme::HEADER_FG, &loc::event_title(ev), true) {
             result = Some(EventAction::Later(pending.id));
         }
         if let Some(banner) = gfx::current(ctx).event(&ev.id) {
@@ -1218,12 +1225,12 @@ pub fn event_modal(ctx: &egui::Context, world: &World, pending: gsg_core::Pendin
             gfx::paint_cover(ui.painter(), banner, img_r, Some(theme::CELL_STROKE));
         }
         ui.add_space(theme::SPACE_SM);
-        wrapped_text(ui, &ev.desc, theme::body(), theme::TEXT_PRIMARY);
+        wrapped_text(ui, &loc::event_desc(ev), theme::body(), theme::TEXT_PRIMARY);
         let left_days = (pending.day + u64::from(ev.timeout_days)).saturating_sub(world.clock().day_index());
-        let first = ev.options.first().map_or("", |o| o.name.as_str());
+        let first = loc::event_option_name(ev, 0).unwrap_or_default();
         wrapped_text(
             ui,
-            &loc::tf("event.deadline", "あと {days} 日で期限です。期限までに決めないと「{option}」になります。", &[("days", &left_days.to_string()), ("option", first)]),
+            &loc::tf("event.deadline", "あと {days} 日で期限です。期限までに決めないと「{option}」になります。", &[("days", &left_days.to_string()), ("option", &first)]),
             theme::small(),
             theme::TEXT_SECONDARY,
         );
@@ -1232,7 +1239,7 @@ pub fn event_modal(ctx: &egui::Context, world: &World, pending: gsg_core::Pendin
             let row = widgets::full_width_rect(ui, theme::MODAL_BTN_H + theme::SPACE_XS);
             let b = row.shrink2(egui::vec2(theme::SPACE_MD, theme::SPACE_XS * 0.5));
             let style = if i == 0 { ButtonStyle::PRIMARY } else { ButtonStyle::NORMAL };
-            if widgets::button(ui, b, ("event_option", pending.id, i), &o.name, style).clicked() {
+            if widgets::button(ui, b, ("event_option", pending.id, i), &loc::event_option_name(ev, i).unwrap_or_else(|| o.name.clone()), style).clicked() {
                 result = Some(EventAction::Choose { pending: pending.id, option: i as u8 });
             }
         }

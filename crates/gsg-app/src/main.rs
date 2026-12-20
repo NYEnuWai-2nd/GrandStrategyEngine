@@ -314,7 +314,7 @@ fn event_note(world: &World, e: &gsg_core::WorldEvent, mode: UiMode) -> Option<S
             ln(mode, "note.unit_retreated", "{unit}が{from}から{to}へ退却しました", &[("unit", &unit(u)), ("from", &place(from)), ("to", &place(to))])
         }
         WorldEvent::UnitRecruited { unit: u, owner, province, cost } => {
-            let resource = &world.scenario().labels.resource;
+            let resource = &ui::loc::label_resource(world);
             match mode {
                 UiMode::Developer => format!(
                     "{}が{}で部隊 (ユニット #{u}) を編成しました ({resource} {cost} を消費)",
@@ -336,21 +336,36 @@ fn event_note(world: &World, e: &gsg_core::WorldEvent, mode: UiMode) -> Option<S
             ln(mode, "note.eliminated", "{realm}はすべての領土と部隊を失い、脱落しました", &[("realm", &realm(r))])
         }
         WorldEvent::EventFired { realm: r, event: ref id, .. } => {
-            let title = world.scripted().event_index(id).map_or(id.as_str(), |i| world.scripted().events[i].title.as_str());
-            ln(mode, "note.event_fired", "{realm}に出来事「{title}」が起きました", &[("realm", &realm(r)), ("title", title)])
+            let title = match mode {
+                UiMode::Player => world.scripted().event_index(id).map_or_else(|| id.clone(), |i| ui::loc::event_title(&world.scripted().events[i])),
+                UiMode::Developer => world.scripted().event_index(id).map_or_else(|| id.clone(), |i| world.scripted().events[i].title.clone()),
+            };
+            ln(mode, "note.event_fired", "{realm}に出来事「{title}」が起きました", &[("realm", &realm(r)), ("title", &title)])
         }
         WorldEvent::EventOptionChosen { realm: r, event: ref id, option, timeout, .. } => {
             let data = world.scripted();
             let ev = data.event_index(id).map(|i| &data.events[i]);
-            let title = ev.map_or(id.as_str(), |e| e.title.as_str());
-            let choice = ev.and_then(|e| e.options.get(usize::from(option))).map_or("?", |o| o.name.as_str());
+            let title = match (ev, mode) {
+                (Some(e), UiMode::Player) => ui::loc::event_title(e),
+                (Some(e), UiMode::Developer) => e.title.clone(),
+                (None, _) => id.clone(),
+            };
+            let choice = match (ev, mode) {
+                (Some(e), UiMode::Player) => ui::loc::event_option_name(e, usize::from(option)),
+                (Some(e), UiMode::Developer) => e.options.get(usize::from(option)).map(|o| o.name.clone()),
+                (None, _) => None,
+            }
+            .unwrap_or_else(|| "?".to_string());
             let how = if timeout { ln(mode, "note.event_timeout", "期限切れで", &[]) } else { String::new() };
-            ln(mode, "note.event_chosen", "{realm}は出来事「{title}」で{how}「{choice}」を選びました", &[("realm", &realm(r)), ("title", title), ("how", &how), ("choice", choice)])
+            ln(mode, "note.event_chosen", "{realm}は出来事「{title}」で{how}「{choice}」を選びました", &[("realm", &realm(r)), ("title", &title), ("how", &how), ("choice", &choice)])
         }
         WorldEvent::DecisionTaken { realm: r, decision: ref id } => {
             let data = world.scripted();
-            let name = data.decision_index(id).map_or(id.as_str(), |i| data.decisions[i].name.as_str());
-            ln(mode, "note.decision_taken", "{realm}は政策「{name}」を実行しました", &[("realm", &realm(r)), ("name", name)])
+            let name = match mode {
+                UiMode::Player => data.decision_index(id).map_or_else(|| id.clone(), |i| ui::loc::decision_name(&data.decisions[i])),
+                UiMode::Developer => data.decision_index(id).map_or_else(|| id.clone(), |i| data.decisions[i].name.clone()),
+            };
+            ln(mode, "note.decision_taken", "{realm}は政策「{name}」を実行しました", &[("realm", &realm(r)), ("name", &name)])
         }
         WorldEvent::ScriptEffectFailed { realm: r, ref source, ref reason } => match mode {
             UiMode::Developer => format!("{}の効果 ({source}) を飛ばしました: {reason}", realm(r)),

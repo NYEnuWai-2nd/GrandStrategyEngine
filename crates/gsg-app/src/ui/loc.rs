@@ -188,7 +188,6 @@ pub fn set_active(lang: Lang, table: &Arc<BTreeMap<String, String>>) {
 }
 
 /// このスレッドの表示言語 (文言の表を引く側が、いまの言語で分岐したいとき用)。
-#[allow(dead_code)]
 pub fn active_lang() -> Lang {
     ACTIVE.with(|a| a.borrow().lang)
 }
@@ -212,6 +211,112 @@ pub fn t(key: &str, default: &str) -> String {
 /// [`t`] の結果の `{名前}` を `args` で置き換える。
 pub fn tf(key: &str, default: &str, args: &[(&str, &str)]) -> String {
     gsg_core::loc::format_loc(&t(key, default), args)
+}
+
+// ---------------------------------------------------------------------------
+// シナリオ固有の表示名 (i18n Step 3)
+//
+// `loc/<言語>.json` の `realm.<tag>` / `state.<id>` / `province.<id>` / `terrain.<id>` / `resource.<id>` /
+// `unit_type.<id>` / `decision.<id>.name|desc` / `event.<id>.title|desc|option.<n>` / `label.*` を引く。
+// 表に無いとき (日本語を含む) は `World` に入っている元の名前をそのまま返す。
+// ---------------------------------------------------------------------------
+
+/// シナリオの「国」の呼び名 (`labels.realm`)。
+pub fn label_realm(world: &gsg_core::World) -> String {
+    t("label.realm", &world.scenario().labels.realm)
+}
+
+/// シナリオの「地方」の呼び名 (`labels.state`)。
+pub fn label_state(world: &gsg_core::World) -> String {
+    t("label.state", &world.scenario().labels.state)
+}
+
+/// シナリオの「県」の呼び名 (`labels.province`)。
+pub fn label_province(world: &gsg_core::World) -> String {
+    t("label.province", &world.scenario().labels.province)
+}
+
+/// シナリオの「資源」の呼び名 (`labels.resource`)。
+pub fn label_resource(world: &gsg_core::World) -> String {
+    t("label.resource", &world.scenario().labels.resource)
+}
+
+/// 陣営名 (`realm.<tag の小文字>`)。
+pub fn realm_name_of(r: &gsg_core::Realm) -> String {
+    t(&format!("realm.{}", r.tag.to_ascii_lowercase()), &r.name)
+}
+
+/// 陣営名。未定義の陣営は `None`。
+pub fn realm_name(world: &gsg_core::World, id: gsg_core::RealmId) -> Option<String> {
+    world.realm(id).map(realm_name_of)
+}
+
+/// 地方名 (`state.<id>`)。
+pub fn state_name_of(s: &gsg_core::State) -> String {
+    t(&format!("state.{}", s.id.0), &s.name)
+}
+
+/// 地方名。未定義の地方は `None`。
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn state_name(world: &gsg_core::World, id: gsg_core::StateId) -> Option<String> {
+    world.state(id).map(state_name_of)
+}
+
+/// 県名 (`province.<id>`)。
+pub fn province_name_of(p: &gsg_core::Province) -> String {
+    t(&format!("province.{}", p.id.0), &p.name)
+}
+
+/// 県名。未定義の県は `None`。
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn province_name(world: &gsg_core::World, id: gsg_core::ProvinceId) -> Option<String> {
+    world.province(id).map(province_name_of)
+}
+
+/// 地形名 (`terrain.<id の小文字>`)。
+pub fn terrain_name(tr: &gsg_core::catalog::Terrain) -> String {
+    t(&format!("terrain.{}", tr.id.to_ascii_lowercase()), &tr.name)
+}
+
+/// 兵科名 (`unit_type.<id の小文字>`)。
+pub fn unit_type_name(ut: &gsg_core::UnitType) -> String {
+    t(&format!("unit_type.{}", ut.id.to_ascii_lowercase()), &ut.name)
+}
+
+/// 資源の表示名。添字 0 は `resource.main` → `label.resource` → シナリオの `labels.resource`、
+/// それ以外は `resource.<id の小文字>` → カタログの名前。カタログに無い添字は `None`。
+pub fn resource_name_of(world: &gsg_core::World, index: usize) -> Option<String> {
+    if index == 0 {
+        return Some(t("resource.main", &label_resource(world)));
+    }
+    let id = u16::try_from(index).ok()?;
+    let r = world.catalog.resource(gsg_core::ResourceId(id))?;
+    Some(t(&format!("resource.{}", r.id.to_ascii_lowercase()), &r.name))
+}
+
+/// 政策名 (`decision.<id の小文字>.name`)。
+pub fn decision_name(d: &gsg_core::Decision) -> String {
+    t(&format!("decision.{}.name", d.id.to_ascii_lowercase()), &d.name)
+}
+
+/// 政策の説明 (`decision.<id の小文字>.desc`)。
+pub fn decision_desc(d: &gsg_core::Decision) -> String {
+    t(&format!("decision.{}.desc", d.id.to_ascii_lowercase()), &d.desc)
+}
+
+/// 出来事の見出し (`event.<id の小文字>.title`)。
+pub fn event_title(e: &gsg_core::ScriptedEvent) -> String {
+    t(&format!("event.{}.title", e.id.to_ascii_lowercase()), &e.title)
+}
+
+/// 出来事の本文 (`event.<id の小文字>.desc`)。
+pub fn event_desc(e: &gsg_core::ScriptedEvent) -> String {
+    t(&format!("event.{}.desc", e.id.to_ascii_lowercase()), &e.desc)
+}
+
+/// 出来事の選択肢名 (`event.<id の小文字>.option.<添字>`)。添字が範囲外なら `None`。
+pub fn event_option_name(e: &gsg_core::ScriptedEvent, idx: usize) -> Option<String> {
+    e.options.get(idx).map(|o| t(&format!("event.{}.option.{idx}", e.id.to_ascii_lowercase()), &o.name))
 }
 
 #[cfg(test)]
@@ -374,6 +479,125 @@ mod tests {
         // どの表にも無いキーは既定の文言。
         assert_eq!(t("no.such.key", "既定"), "既定");
         set_active(Lang::Ja, &empty);
+    }
+
+    // ---- シナリオ固有の表示名 (i18n Step 3) ----
+
+    fn has_cjk(text: &str) -> bool {
+        text.chars().any(|c| {
+            ('\u{3040}'..='\u{30ff}').contains(&c)
+                || ('\u{3400}'..='\u{9fff}').contains(&c)
+                || ('\u{ff00}'..='\u{ffef}').contains(&c)
+                || ('\u{3000}'..='\u{303f}').contains(&c)
+        })
+    }
+
+    fn scenario_dir(rel: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel)
+    }
+
+    const SCENARIOS: [&str; 2] = ["assets/prototype", "assets/examples/fictional_continent"];
+
+    #[test]
+    fn scenario_english_dictionaries_are_valid_and_free_of_japanese() {
+        for rel in SCENARIOS {
+            let dir = scenario_dir(rel);
+            let table = load_scenario_loc(&dir, Lang::En).unwrap_or_else(|e| panic!("{rel}: {e}"));
+            assert!(!table.is_empty(), "{rel}: loc/en.json がある");
+            validate_table(&table, rel).expect("キーと値の長さが規則どおり");
+            for (k, v) in &table {
+                assert!(!v.trim().is_empty(), "{rel}: `{k}` の値が空");
+                assert!(!has_cjk(v), "{rel}: `{k}` に日本語が残っている: {v}");
+            }
+        }
+        // 4 つの修正値の名前は埋め込みの英語の表と同じ値 (どちらを引いても同じ見た目)。
+        let proto = load_scenario_loc(&scenario_dir("assets/prototype"), Lang::En).unwrap();
+        for k in ["modifier.capital", "modifier.metropolis", "modifier.capital_lost", "modifier.temporary_capital"] {
+            assert_eq!(proto.get(k), embedded_en().get(k), "{k}");
+        }
+    }
+
+    #[test]
+    fn scenario_english_dictionaries_cover_every_player_facing_name() {
+        for rel in SCENARIOS {
+            let dir = scenario_dir(rel);
+            let world = gsg_core::load_from_dir(&dir).unwrap_or_else(|e| panic!("{rel}: {e}"));
+            let table = Arc::new(load_scenario_loc(&dir, Lang::En).unwrap());
+            let japanese_before = (world.data_hash(), world.state_hash());
+            set_active(Lang::En, &table);
+            let name = |what: &str, text: String| assert!(!text.trim().is_empty() && !has_cjk(&text), "{rel}: {what} が英語でない: {text:?}");
+            name("label.realm", label_realm(&world));
+            name("label.state", label_state(&world));
+            name("label.province", label_province(&world));
+            name("label.resource", label_resource(&world));
+            for r in world.realms.iter().filter(|r| r.id.0 != 0) {
+                name(&format!("realm {}", r.tag), realm_name_of(r));
+                assert_eq!(realm_name(&world, r.id).as_deref(), Some(realm_name_of(r).as_str()));
+            }
+            for st in world.states.iter().filter(|s| s.id.0 != 0) {
+                name(&format!("state {}", st.id.0), state_name_of(st));
+                assert_eq!(state_name(&world, st.id).as_deref(), Some(state_name_of(st).as_str()));
+            }
+            let mut provinces = 0;
+            for p in world.provinces.iter().filter(|p| p.id.0 != 0) {
+                provinces += 1;
+                name(&format!("province {}", p.id.0), province_name_of(p));
+                assert_eq!(province_name(&world, p.id).as_deref(), Some(province_name_of(p).as_str()));
+            }
+            assert!(provinces > 0);
+            if world.catalog.terrains_declared {
+                for tr in &world.catalog.terrains {
+                    name(&format!("terrain {}", tr.id), terrain_name(tr));
+                }
+            }
+            if world.catalog.unit_types_declared {
+                for ut in &world.catalog.unit_types {
+                    name(&format!("unit_type {}", ut.id), unit_type_name(ut));
+                }
+            }
+            for i in 0..world.catalog.resources.len().max(1) {
+                name(&format!("resource {i}"), resource_name_of(&world, i).expect("資源の名前"));
+            }
+            assert_eq!(resource_name_of(&world, world.catalog.resources.len().max(1) + 7), None, "範囲外の資源は None");
+            for d in &world.scripted().decisions {
+                name(&format!("decision {} name", d.id), decision_name(d));
+                name(&format!("decision {} desc", d.id), decision_desc(d));
+            }
+            for e in &world.scripted().events {
+                name(&format!("event {} title", e.id), event_title(e));
+                name(&format!("event {} desc", e.id), event_desc(e));
+                for i in 0..e.options.len() {
+                    name(&format!("event {} option {i}", e.id), event_option_name(e, i).unwrap());
+                }
+                assert_eq!(event_option_name(e, e.options.len()), None);
+            }
+            // 表示言語だけの違いで、データの指紋は変わらない。
+            assert_eq!((world.data_hash(), world.state_hash()), japanese_before, "{rel}");
+            set_active(Lang::Ja, &Arc::default());
+        }
+    }
+
+    #[test]
+    fn scenario_names_fall_back_to_the_original_japanese_without_a_table() {
+        let world = gsg_core::load_from_dir(scenario_dir("assets/prototype")).unwrap();
+        let en_table = Arc::new(load_scenario_loc(&scenario_dir("assets/prototype"), Lang::En).unwrap());
+        let ejp = world.realm_by_tag("EJP").unwrap();
+        let tokyo = world.provinces.iter().find(|p| p.name == "東京都").map(|p| p.id).expect("東京都");
+        // 日本語は日本語の表 (ja.json に項目なし) → 元の名前そのまま。
+        set_active(Lang::Ja, &Arc::default());
+        assert_eq!(realm_name(&world, ejp).as_deref(), Some("東日本連邦"));
+        assert_eq!(province_name(&world, tokyo).as_deref(), Some("東京都"));
+        assert_eq!(label_province(&world), "県");
+        assert_eq!(label_resource(&world), "物資");
+        // 英語でも表が無ければ (別シナリオの表なし) 元の名前。
+        set_active(Lang::En, &Arc::default());
+        assert_eq!(realm_name(&world, ejp).as_deref(), Some("東日本連邦"));
+        // 英語 + シナリオの表。
+        set_active(Lang::En, &en_table);
+        assert_eq!(realm_name(&world, ejp).as_deref(), Some("East Japan"));
+        assert_eq!(province_name(&world, tokyo).as_deref(), Some("Tokyo"));
+        assert_eq!((label_realm(&world), label_state(&world), label_province(&world), label_resource(&world)), ("Nation".into(), "Region".into(), "Pref.".into(), "Supplies".into()));
+        set_active(Lang::Ja, &Arc::default());
     }
 
     #[test]

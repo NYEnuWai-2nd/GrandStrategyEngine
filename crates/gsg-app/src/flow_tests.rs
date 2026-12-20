@@ -4743,3 +4743,115 @@ fn tapping_lang_toggle_on_nation_select_switches_language_and_persists() {
     let ja_screen = all_text(&ja_texts);
     assert!(ja_screen.contains("陣営を選択"), "{ja_screen}");
 }
+
+// ---- シナリオ固有の英語名 (i18n ステップ 3) ----
+
+/// JA ⇄ EN の切り替えで、国選択・右下のマップモード・県パネル・政策パネル・出来事・外交パネルのシナリオ固有の名前
+/// (陣営・県・地方・資源の呼び名・政策・出来事) が切り替わる。World の指紋 (`state_hash` / `data_hash`) は変わらない。
+#[test]
+fn switching_the_language_translates_scenario_names_on_every_screen_and_keeps_the_hashes() {
+    use crate::ui::loc::{Lang, LangPref};
+    use crate::ui::screens::MenuAction;
+    let size = egui::vec2(1280.0, 720.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = proto_app("scenario_names_lang");
+    let _cleanup = TestTempDir(app.saves_dir.clone());
+    let hashes = (app.world.state_hash(), app.world.data_hash());
+    let shipped = gsg_core::load_from_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets")).expect("assets");
+    assert_eq!(shipped.data_hash(), 0x412409b7a4d549b9, "assets/ の data_hash は変えない (loc/*.json は表示専用)");
+    app.reload_loc_table(false);
+    let mut t = 1.0;
+    let set_lang = |app: &mut GsgApp, pref| app.apply_menu_actions(vec![MenuAction::SetLang(pref)]);
+    let jp_names = ["東日本連邦", "中日本同盟", "西日本連合", "九州連合"];
+    let en_names = ["East Japan", "Central Japan", "West Japan", "Kyushu"];
+
+    // 国選択 (順位表の名前と列の見出し)。
+    let ja = all_text(&settle(&ctx, &mut app, size, &mut t));
+    for n in jp_names {
+        assert!(ja.contains(n), "日本語の国選択に `{n}`:\n{ja}");
+    }
+    assert!(ja.contains("国家"), "{ja}");
+    set_lang(&mut app, LangPref::En);
+    assert_eq!(app.lang, Lang::En);
+    let en = all_text(&settle(&ctx, &mut app, size, &mut t));
+    for n in en_names {
+        assert!(en.contains(n), "英語の国選択に `{n}`:\n{en}");
+    }
+    for n in jp_names {
+        assert!(!en.contains(n), "英語の国選択に日本語の陣営名 `{n}` が残っている:\n{en}");
+    }
+    assert!(en.contains("Nation") && en.contains("Supplies"), "{en}");
+    assert_eq!((app.world.state_hash(), app.world.data_hash()), hashes);
+
+    // 対局中 (東日本として開始)。右下のマップモード切替・県パネル。
+    let ejp = realm(&app, "EJP");
+    app.begin_match(Some(ejp));
+    let tokyo = app.world.provinces.iter().find(|p| p.name == "東京都").map(|p| p.id).unwrap();
+    app.selected = tokyo;
+    let en = settle(&ctx, &mut app, size, &mut t);
+    let en_all = all_text(&en);
+    let has = |texts: &[(String, Rect)], s: &str| texts.iter().any(|(x, _)| x == s);
+    for want in ["Nation", "Region", "Pref."] {
+        assert!(has(&en, want), "右下のマップ切替に `{want}`:\n{en_all}");
+    }
+    for want in ["Tokyo", "Kanto"] {
+        assert!(en_all.contains(want), "県パネルに `{want}`:\n{en_all}");
+    }
+    for jp in ["東京都", "関東", "国家", "地方", "東日本連邦"] {
+        assert!(!en_all.contains(jp), "英語の HUD に日本語 `{jp}` が残っている:\n{en_all}");
+    }
+
+    // 政策パネル。
+    app.decisions_open = true;
+    app.run_line("war EJP CJP");
+    let en_all = all_text(&settle(&ctx, &mut app, size, &mut t));
+    for want in ["General Mobilization", "Restore 20 strength"] {
+        assert!(en_all.contains(want), "政策パネルに `{want}`:\n{en_all}");
+    }
+    assert!(!en_all.contains("総動員令") && !en_all.contains("物資"), "{en_all}");
+    app.decisions_open = false;
+
+    // 外交パネル (相手の陣営名)。
+    let en_all = all_text(&open_diplomacy(&ctx, &mut app, size, &mut t));
+    assert!(en_all.contains("Central Japan") && !en_all.contains("中日本同盟"), "{en_all}");
+    app.diplomacy_open = false;
+
+    // 出来事の窓。
+    stage_player_event(&mut app);
+    let en_all = all_text(&settle(&ctx, &mut app, size, &mut t));
+    assert!(en_all.contains("Rising War Weariness") && en_all.contains("Calm them with propaganda"), "{en_all}");
+    assert!(!en_all.contains("厭戦気分の高まり"), "{en_all}");
+    assert_eq!(app.world.data_hash(), hashes.1, "data_hash は不変");
+    let state_hash = app.world.state_hash();
+
+    // 日本語へ戻すと、元の名前が出る。
+    set_lang(&mut app, LangPref::Ja);
+    let ja_all = all_text(&settle(&ctx, &mut app, size, &mut t));
+    assert!(ja_all.contains("厭戦気分の高まり"), "{ja_all}");
+    // 出来事の窓は日本語に戻る (英語で作った通知トーストは作ったときの文のまま)。
+    assert!(ja_all.contains("長引く戦争に国民の不満が高まっている。") && !ja_all.contains("Calm them with propaganda"), "{ja_all}");
+    assert_eq!((app.world.state_hash(), app.world.data_hash()), (state_hash, hashes.1), "言語の切り替えでは World が変わらない");
+}
+
+/// 架空の大陸も、英語では資源 (`Funds` / `Iron`)・兵科・州・地方・陣営が英語になる (単位名は `loc/en.json`)。
+#[test]
+fn fictional_continent_names_switch_to_english_including_unit_types_and_resources() {
+    use crate::ui::loc::{self, Lang};
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/examples/fictional_continent");
+    let world = gsg_core::load_from_dir(&dir).expect("架空の大陸");
+    assert_eq!(world.data_hash(), 0xb1a464a88c0645b6, "架空の大陸の data_hash は変えない");
+    let table = std::sync::Arc::new(loc::load_scenario_loc(&dir, Lang::En).expect("loc/en.json"));
+    loc::set_active(Lang::En, &table);
+    assert_eq!(loc::realm_name(&world, world.realm_by_tag("ALD").unwrap()).as_deref(), Some("Ald Kingdom"));
+    assert_eq!(loc::label_province(&world), "Prov.");
+    assert_eq!(loc::resource_name_of(&world, 0).as_deref(), Some("Funds"));
+    assert_eq!(loc::resource_name_of(&world, 1).as_deref(), Some("Iron"));
+    let ut: Vec<String> = world.catalog.unit_types.iter().map(loc::unit_type_name).collect();
+    assert_eq!(ut, ["Infantry", "Cavalry", "Artillery"]);
+    assert_eq!(crate::ui::hud::amounts_text(&world, &world.recruit_costs(world.realm_by_tag("ALD").unwrap(), gsg_core::UnitTypeId(2))), "55.0 Funds + 20.0 Iron");
+    assert_eq!(loc::tf("unit.name_typed", "第{n}{type}連隊", &[("n", "2"), ("type", &ut[1])]), "Cavalry Regiment 2");
+    loc::set_active(Lang::Ja, &std::sync::Arc::default());
+    assert_eq!(loc::label_province(&world), "州");
+    assert_eq!(world.data_hash(), 0xb1a464a88c0645b6);
+}

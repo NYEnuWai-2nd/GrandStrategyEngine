@@ -224,7 +224,7 @@ impl GsgApp {
             self.camera.reset();
         }
         let text = match self.player.and_then(|p| self.world.realm(p)) {
-            Some(r) => ui::loc::tf("session.started", "{realm}で対局を開始しました", &[("realm", &r.name)]),
+            Some(r) => ui::loc::tf("session.started", "{realm}で対局を開始しました", &[("realm", &ui::loc::realm_name_of(r))]),
             None => ui::loc::t("session.started_spectate", "観戦を開始しました (全陣営を AI が担当します)"),
         };
         // 操作ガイドを出したときは、開始の通知を履歴にだけ残す (844×390 ではトーストがカードの見出しに重なるため)。
@@ -849,7 +849,7 @@ impl GsgApp {
     /// 開発者モードのコンソールには内部 ID つきの 1 行を出す。
     fn report_peace_events(&mut self, events: &[WorldEvent]) {
         let player_involved = |app: &Self, a: RealmId, b: RealmId| app.is_player_side(a) || app.is_player_side(b);
-        let province = self.world.scenario().labels.province.clone();
+        let province = ui::loc::label_province(&self.world);
         let mut ceded: std::collections::BTreeMap<(RealmId, RealmId), usize> = std::collections::BTreeMap::new();
         let peace_in_batch = events.iter().any(|e| matches!(e, WorldEvent::WarEnded { .. }));
         // 滅んだ陣営の県が占領者へ移るのは割譲ではないので「領土になりました」と書く。同じ処理に本物の講和の割譲が
@@ -1590,7 +1590,7 @@ impl GsgApp {
         top_state.army_visible = self.army_button_active(compact);
         let strip = hud::map_mode_strip(
             ctx,
-            &MapStripState { map_mode: self.map_mode, labels: self.world.scenario().labels.clone() },
+            &MapStripState { map_mode: self.map_mode, labels: self.localized_labels() },
         );
         self.apply_hud_actions(ctx, strip);
 
@@ -2048,6 +2048,16 @@ impl GsgApp {
 
     // ---- HUD サマリー情報 ----
 
+    /// 表示言語に合わせたシナリオの呼び名 (`国` / `地方` / `県` / `資源`)。右下のマップ切替などに渡す。
+    pub(crate) fn localized_labels(&self) -> gsg_core::scenario::Labels {
+        gsg_core::scenario::Labels {
+            realm: ui::loc::label_realm(&self.world),
+            state: ui::loc::label_state(&self.world),
+            province: ui::loc::label_province(&self.world),
+            resource: ui::loc::label_resource(&self.world),
+        }
+    }
+
     pub(crate) fn player_bar(&self) -> Option<PlayerBar> {
         let p = self.player?;
         let realm = self.world.realm(p)?;
@@ -2055,7 +2065,7 @@ impl GsgApp {
         let rules = &world.scenario().rules;
         let resource = world.resources_enabled().then(|| ResourceBar {
             id: world.catalog.resource(ResourceId(0)).map_or_else(|| "main".to_string(), |x| x.id.clone()),
-            label: world.scenario().labels.resource.clone(),
+            label: ui::loc::label_resource(world),
             stockpile: ui::format_fixed1(world.stockpile(p)),
             income: format!("+{}", ui::format_fixed1(world.daily_income(p))),
             // M5a: 編成費は修正値込み。
@@ -2067,7 +2077,7 @@ impl GsgApp {
                     ui::hud::ExtraResource {
                         id: world.catalog.resource(r).map_or_else(String::new, |x| x.id.clone()),
                         resource: r,
-                        label: world.catalog.resource(r).map_or_else(String::new, |x| x.name.clone()),
+                        label: ui::loc::resource_name_of(world, i).unwrap_or_default(),
                         stockpile: ui::format_fixed1(world.stockpile_of(p, r)),
                         income: format!("+{}", ui::format_fixed1(world.daily_income_of(p, r))),
                     }
@@ -2089,7 +2099,7 @@ impl GsgApp {
             .top_realms()
             .into_iter()
             .filter(|&r| r != p && world.at_war(p, r))
-            .filter_map(|r| world.realm(r).map(|x| x.name.clone()))
+            .filter_map(|r| ui::loc::realm_name(world, r))
             .collect();
         let own_units: Vec<_> = world.units().iter().filter(|u| world.same_top_realm(p, u.owner)).collect();
         let unit_count = own_units.len();
@@ -2118,11 +2128,11 @@ impl GsgApp {
         Some(PlayerBar {
             realm: p,
             tag: realm.tag.clone(),
-            name: realm.name.clone(),
+            name: ui::loc::realm_name_of(realm),
             color: ui::realm_color(world, p),
             resource,
             land: LandBar {
-                province_label: world.scenario().labels.province.clone(),
+                province_label: ui::loc::label_province(world),
                 counts: format!("{count}/{total}"),
                 ratio: ui::format_percent1(ratio),
                 target,

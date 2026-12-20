@@ -37,10 +37,11 @@
 - **属国付け替え後の古い戦争状態の整理完了。**（DeepSeek）`SetParent` / 併合の後に `prune_war_state()` で生きていない組の `war_started` / 講和の提案を消し、`note_front_moves` で陣営組み替えイベントを数えない。
 - **他国どうしの講和トースト（音なし）完了。**（`session.rs`）`report_peace_events` で AI 同士の本物の白紙・割譲講和を `minor = false` でトースト表示する。降伏・`SetParent` / `Annex` による自動終戦は `newly_fallen` / `reorganized` ガードで履歴のみとし、効果音は鳴らさない。
 - **英語対応 Step 1（言語基盤・自動判定・メニュー切替・Web 表紙・共有カード枠組み）完了。**（Sonnet＋Muse Ember レビュー修正）`ui/loc.rs` をスレッドローカル化し、埋め込み `crates/gsg-app/assets/loc/en.json`・シナリオ `loc/<lang>.json` 読み込み（検証は `gsg-core::loc` と同規則）・`prefs.rs`（`lang=auto|ja|en`）・CLI `--lang` / Web `#en` `#ja`（完全一致トークン）・OS `sys-locale 0.3`／ブラウザ `navigator.languages` 自動判定（`ja` 系以外は英語）・メニューの言語 3 択・`index.html` の表紙＆横画面案内・手動切替時の `history.replaceState` による URL ハッシュ巻き戻り防止・共有カード枠ラベル（`fallback_headline` / `map_caption` / `standings_title`）を実装。`crates/gsg-core`・`assets/` は無変更。
-- **英語対応 Step 2（プレイヤー向け UI 本文・通知・初回ガイド・共有カード本文・陣営選択 1 タップ言語トグル）完了。**（Sonnet＋Helium＋Muse Ember レビュー修正）プレイヤー向け UI・通知・初回ガイド・終局／共有カード本文を `en.json`（649 キー）へ移し、`844×390` 目視で確認した 4 件の文言切れを短縮。陣営選択のブランド帯右上に一体型 `[日本語|EN]` セグメントトグルを追加（メニューのセグメントは未変更）。Muse 指摘に基づき、英語時の `decision_check` 理由 9 種の写像と開発者モード `"付与元"` の `loc::t` 化を反映。シナリオ固有の固有名詞（陣営名・県名・地形名・呼び名・資源名）は Step 3 で対応。
-- **`gsg-mcp` 優先修正 F1〜F3 完了。**（Helium＋Muse Ember レビュー修正、`crates/gsg-cli` / `crates/gsg-mcp`）F1 `simulate` の `data_hash` をロード時 `asset_data_hash()` に統一、F2 `gsg-cli::validate` を公開して `validate_assets` と共有化（警告・`stats`・`provinces` 整合、`report.ok`/`report.errors` を返却）、F3 `match_outcome` に `tick` / `day` を追加。`mcp_stdio.rs` は `gsg-cli` 不在時に無言スキップせずビルド・照合する。
+- **英語対応 Step 2（プレイヤー向け UI 本文・通知・初回ガイド・共有カード本文・陣営選択 1 タップ言語トグル）完了。**（Sonnet＋Helium＋Muse Ember レビュー修正）プレイヤー向け UI・通知・初回ガイド・終局／共有カード本文を `en.json`（649 キー）へ移し、`844×390` 目視で確認した 4 件の文言切れを短縮。陣営選択のブランド帯右上に一体型 `[日本語|EN]` セグメントトグルを追加（メニューのセグメントは未変更）。Muse 指摘に基づき、英語時の `decision_check` 理由 9 種の写像と開発者モード `"付与元"` の `loc::t` 化を反映。
+- **英語対応 Step 3（シナリオ `loc/en.json`・表示名ローカライズ・地図の国名ラベル英語化）完了。**（Sonnet）`assets/prototype/loc/en.json`（90 キー）と `assets/examples/fictional_continent/loc/en.json`（55 キー）を追加。`ui/loc.rs` のヘルパーでラベル・陣営・地方・県・地形・資源・兵科・政策・出来事・選択肢を英語化し、`country_labels.rs`（キャッシュ無効化＋半角空白送り `0.3`）・`screens.rs`（英語列幅 `EN_COL_*`）・`hud.income_per_day`（`+{amounts}`）を調整。`data_hash` / `state_hash` 不変。
+- **`gsg-mcp` 修正 F1〜F10 全件完了。**（Helium＋Muse Ember レビュー修正、`crates/gsg-cli` / `crates/gsg-mcp`）F1 `asset_data_hash()` 統一、F2 `gsg-cli::validate` 共有化（`report.ok`/`report.errors` 返却）、F3 `match_outcome` の `tick`/`day`、F4 終了 tick 以降の `rejected` 追加、F5 `list_decisions` 構造化詳細・`availability`（BOM 付き `events.json` 対応）、F6 `-32602` 分離（`observe` の `days`/`timeline`/`jobs` 範囲検証含む）、F7 `-32002` 初期化ガード、F8 `outputSchema` 宣言（再帰的型検証テスト済み）、F9 有効国タグ一覧（`eval` 経路含む）、F10 `README.md` の `.mcp.json` 例・`cwd` 注意。`mcp_stdio.rs` は `gsg-cli` 不在時に無言スキップせずビルド・照合する。
 - **効果音 第 2 弾 Muse Ember レビュー修正反映済み。** `event_bell_muted` の `BTreeSet` 化（複数保留・`Later` 再開・`reload_data` 対応）、Web 音声ファイル読み込み完了後の実長間隔更新（`interval_for_secs` 非有限ガード含む）、Web fetch の `Content-Length` 事前確認、パス検証の制御文字・`?`・`#`・`%` 拒否、Native スレッド切断時の理由補完、ヘッドルーム説明の正確化を反映。
-- テスト **871 件全通過**（`gsg-app` 382 件・`gsg-core` 446 件・`gsg-cli` 34 件・`gsg-mcp` 5 件・`gsg-mapgen` 4 件、2 ignored）、clippy（native / wasm32）警告なし。`crates/gsg-core`・`assets/` 無変更、`data_hash`・固定状態ハッシュ・セーブ形式（v9）は同じ。
+- テスト **885 件全通過**（`gsg-app` 389 件・`gsg-core` 446 件・`gsg-cli` 34 件・`gsg-mcp` 12 件・`gsg-mapgen` 4 件、2 ignored）、clippy（native / wasm32）警告なし。`crates/gsg-core`・`assets/*/data`・`assets/*/map` 無変更、`data_hash`・固定状態ハッシュ・セーブ形式（v9）は同じ。
 
 ## 決定済み（v0.2.0）
 
@@ -49,7 +50,7 @@
 
 ## 次の作業
 
-- **英語対応 Step 3**: 試作シナリオ・架空の大陸の `loc/en.json` 追加と、`1280×720`・`844×390` の英語画面スクリーンショット目視確認（はみ出し・国名ラベル確認）。
+- **英語 Web デモ確認（push 後）**: 公開版でブラウザ言語自動判定・`#en` / `#ja`・シナリオ `loc/en.json`・地図の英語国名ラベルを確認。
 - 効果音・AI 降伏の実機確認: Web 版の基本動作は問題なし。スピーカーでの音色調整、音声ファイル差し替えの fetch / `decodeAudioData`、iOS Safari は引き続き未確認。
 - M5c の残り: 844×390 ではメニューの「操作ガイド」行がスクロールした先にある。結果共有カードでは小さな陣営の国名は省かれる。
 - v0.2.0 後の方向（未決）: 外交（同盟・包囲網）とバランス（今の国数では効果を実感しづらいため保留）／英語対応・Mod Overlay／1 県 1 国モード（Carbon で計画）／小さな仕上げ。
@@ -73,10 +74,7 @@
 
 ## バックログ
 
-- **gsg-mcp 修正バックログ（F1〜F10、2026-12-20 調査）**:
-  - 完了: **F1** `simulate` の `data_hash` を `asset_data_hash()` に統一／**F2** `validate_assets` を `gsg-cli::validate` と共有化／**F3** `match_outcome` に決着 `tick`（と `day`）を追加。
-  - 中優先: **F4** 終了 tick 以降の未実行コマンドを `rejected` へ積む／**F5** `list_decisions` に `desc`・`cooldown_days`・`cost`・`available` 式・陣営別可否 `availability` と `events` 詳細を追加。
-  - 低〜中: **F6** 未知ツール・引数型誤りを JSON-RPC `-32602` に分離／**F7** `initialize` 前の `tools/call` を `-32002` で拒否／**F8** `tools/list` に `outputSchema` を宣言／**F9** エラー文に有効な国タグ一覧を添える／**F10** `crates/gsg-mcp/README.md` に `.mcp.json` 例と cwd 注意を追記。
+- `gsg-mcp` 修正 F1〜F10: **完了**（2026-12-20）。
 - WJP の備蓄 +20 で KYU 勝率 ~70% に跳ねる崖。時間切れの余裕が小さい（CJP 備蓄 100 で 11.7%）。`docs/balance_m5b.md`。
 - 記録のみのレビュー指摘: `docs/milestone5a_instructions.md` / `milestone5b_instructions.md` の「レビュー追補」節（`note_front_moves` と `SetParent`、属国付け替え後の `war_started` 残りは修正済み）。
 - `.exe` へのアイコン埋め込み（build-dep の判断が要る）。
