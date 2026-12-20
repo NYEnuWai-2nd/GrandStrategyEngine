@@ -13,11 +13,32 @@
 //!    `base_daily_income + province_daily_income × 支配数` を得る。`max_stockpile` で頭打ち。
 //!    陸地を 1 つも支配していない Realm は基本収入も得ない (滅亡扱い)。
 //! 2. **補充**: 兵力の回復 (`recover_units`)。費用があれば所有国の資源から払う。
-//! 3. **脱落** (M4a Step 7): 脱落 = 陣営 (最上位 Realm) が陸地を 1 つも支配せず、陣営のユニットも
-//!    1 つもないこと ([`World::is_realm_eliminated`]。判定はこの 1 か所に置き、AI・終局判定・GUI が使う)。
-//!    初めて満たした陣営について [`WorldEvent::RealmEliminated`] を 1 回だけ出し、印を
-//!    [`World::eliminated_realms`] に残す (`state_hash` と `WorldSave` の対象)。開発者コマンドなどで
-//!    陸地か部隊が戻った陣営は印を外す (イベントは出さない)。最上位でなくなった Realm の印も外す。
+//! 3. **降伏・脱落**: 画面の 1 行は「AI の陣営は陸地をすべて失うと降伏して滅び、その県は占領している
+//!    陣営のものになる（プレイヤーは部隊が残る限り戦える）」。
+//!    - **陸地を失う** = 陣営 (最上位 Realm と傀儡) が陸地 (`Land`) を 1 つも**支配**していない
+//!      (他陣営の占領地を支配していれば陸地がある)。
+//!    - **滅ぶ** (降伏): AI の陣営 (最上位 Realm が [`World::is_ai`]。判定する日の値) は陸地を失った日に、
+//!      部隊が残っていても滅ぶ。AI でない (プレイヤーの) 陣営は M4a Step 7 のまま、陸地も部隊も
+//!      無くなったとき ([`World::is_realm_eliminated`]) だけ滅ぶ。部隊が残る間は戦い続け、占領された
+//!      自領は占領のまま (奪い返せる)。
+//!    - 滅んだ陣営の後始末 (最上位陣営を `RealmId` 昇順。陣営ごとにイベントも次の順):
+//!      [`WorldEvent::RealmEliminated`] (初めてのときだけ) → 陣営の Realm (傀儡を含む) が所有し他陣営が
+//!      支配している陸地を、その支配者 (直接の Realm。割譲講和と同じ) の所有にする
+//!      (`ProvinceOwnerChanged` を州 ID 昇順 → 正規化の `StateOwnerChanged`。本来の首都も移る。滅んだ陣営の
+//!      本来の首都はその後の講和でも割譲できる [`World::is_uncedable`]) → 陣営の部隊 (傀儡の部隊を含む) を
+//!      `UnitDisbanded` で解散 (`UnitId` 昇順。AI の目標の記憶も消す) → 陣営の戦争をすべて白紙で終える
+//!      (`WarEnded`。戦争の組の昇順。停戦は作らない。開始日と講和の提案も消える) → 戦闘の整理 →
+//!      所有が移った県に取り残された (入れなくなった) 他陣営の部隊の追放 (`UnitExpelled`、行き場が無ければ
+//!      解散。ほかの土地の部隊・占領には触れない)。降伏で別の陣営の部隊が行き場なく
+//!      解散され、その陣営も滅ぶことがあるので、後始末の要る陣営が無くなるまで繰り返す。
+//!    - 傀儡は宗主と運命を共にする: 陣営の陸地には傀儡の支配地も数えるので、宗主が滅ぶとき傀儡にも陸地は
+//!      無い。傀儡の部隊は解散し、所有地は支配者へ移る。宗主関係はそのまま残す (`RealmEliminated` は
+//!      最上位陣営にだけ出す)。
+//!    - 滅んだ陣営は陸地も部隊も無いので [`World::is_realm_eliminated`] を満たす (判定はこの 1 か所に置き、
+//!      AI・終局判定・GUI が使う)。印は [`World::eliminated_realms`] に残す (`state_hash` と `WorldSave` の
+//!      対象。セーブ形式は変わらない)。開発者コマンドなどで陸地か部隊が戻った陣営は印を外す (イベントは
+//!      出さない)。ただし AI の陣営は部隊だけ戻っても陸地が無ければ、次の日次処理でまた降伏する
+//!      (部隊は解散され、`RealmEliminated` も出直す)。最上位でなくなった Realm の印も外す。滅んだ陣営は所有地を持たないので臨時首都も無い。
 //! 4. **勝敗判定** (未決着のときだけ): 最上位陣営ごとの陸地の支配率 ([`World::side_land_ratio`])
 //!    → 脱落していない陣営が 1 つだけ → `max_days` の順に判定する。決着したら `MatchEnded` を出して [`World::match_outcome`]
 //!    に記録し、以後は判定しない (シミュレーションは止めない)。
@@ -28,9 +49,11 @@
 use std::collections::BTreeSet;
 
 use crate::catalog::{ResourceId, UnitTypeId};
+use crate::cession::PeaceTerms;
 use crate::fixed::Fixed;
 use crate::types::{
-    CommandError, MatchEndReason, MatchOutcome, ProvinceId, ProvinceKind, RealmId, WorldEvent,
+    CommandError, MatchEndReason, MatchOutcome, ProvinceId, ProvinceKind, RealmId, UnitId,
+    WorldEvent,
 };
 use crate::world::World;
 
@@ -428,6 +451,9 @@ impl World {
     }
 
     /// 脱落の印を更新する (モジュール説明の 3.)。最上位陣営を `RealmId` 昇順に見る。
+    /// 先に降伏・滅亡の処理 (`capitulate`) をし、その後で印を付け直す。降伏で他の陣営の部隊が
+    /// 追放・解散されて別の陣営が滅ぶこともあるので、処理する陣営が無くなるまで繰り返す
+    /// (各陣営の処理は 1 回で終わり、他陣営の処理で仕事が戻ることはないので、陣営数 + 1 周で止まる)。
     fn update_eliminations(&mut self, events: &mut Vec<WorldEvent>) {
         let tops: Vec<RealmId> = self
             .realms
@@ -435,6 +461,23 @@ impl World {
             .filter(|r| r.id.0 != 0 && r.parent.is_none())
             .map(|r| r.id)
             .collect();
+        loop {
+            let mut any = false;
+            for &side in &tops {
+                if !self.has_fallen(side) || !self.capitulation_pending(side) {
+                    continue;
+                }
+                if !self.eliminated_realms.contains(&side) {
+                    events.push(WorldEvent::RealmEliminated { realm: side });
+                    self.eliminated_realms.insert(side);
+                }
+                self.capitulate(side, events);
+                any = true;
+            }
+            if !any {
+                break;
+            }
+        }
         let mut marks = BTreeSet::new();
         for side in tops {
             if self.is_realm_eliminated(side) {
@@ -445,6 +488,97 @@ impl World {
             }
         }
         self.eliminated_realms = marks;
+    }
+
+    /// 陣営 (最上位 Realm `side`) が陸地を 1 つも支配していない。
+    fn side_has_no_land(&self, side: RealmId) -> bool {
+        let tops = self.top_realm_table();
+        !self.provinces.iter().any(|p| {
+            p.id.0 != 0
+                && p.kind == ProvinceKind::Land
+                && p.controller.is_some_and(|c| Self::top_of(&tops, c) == side)
+        })
+    }
+
+    /// 陣営が滅んだか (モジュール説明の 3.): 陸地を 1 つも支配せず、AI の陣営なら部隊が残っていても、
+    /// AI でない (プレイヤーの) 陣営なら部隊も 1 つも無いとき。
+    fn has_fallen(&self, side: RealmId) -> bool {
+        if self.is_ai(side) {
+            self.side_has_no_land(side)
+        } else {
+            self.is_realm_eliminated(side)
+        }
+    }
+
+    /// 滅んだ陣営にまだ後始末が残っているか: 陣営の Realm が所有し他陣営が支配する陸地・陣営の部隊・
+    /// 陣営の戦争のどれかがある。
+    fn capitulation_pending(&self, side: RealmId) -> bool {
+        let tops = self.top_realm_table();
+        let top = |id: RealmId| Self::top_of(&tops, id);
+        self.wars.iter().any(|&(a, b)| top(a) == side || top(b) == side)
+            || self.units.iter().any(|u| top(u.owner) == side)
+            || self.provinces.iter().any(|p| {
+                p.id.0 != 0
+                    && p.kind == ProvinceKind::Land
+                    && p.controller.is_some_and(|c| top(c) != side)
+                    && top(self.province_owner(p.id)) == side
+            })
+    }
+
+    /// 降伏・滅亡の後始末 (モジュール説明の 3.)。イベントは次の順 (それぞれ ID 昇順):
+    /// 所有の移る県の `ProvinceOwnerChanged` → 正規化の `StateOwnerChanged` → 陣営の部隊の `UnitDisbanded`
+    /// (戦闘から外れて終わる戦闘の `BattleEnded` を含む) → 陣営の戦争ごとの `WarEnded` (白紙。停戦なし) →
+    /// 戦闘の整理・取り残された部隊の追放。
+    fn capitulate(&mut self, side: RealmId, events: &mut Vec<WorldEvent>) {
+        let tops = self.top_realm_table();
+        let top = |id: RealmId| Self::top_of(&tops, id);
+        // 1. 陣営の Realm (傀儡を含む) が所有し、他陣営が支配している陸地を、その支配者 (直接の Realm) の
+        //    所有にする (割譲講和と同じく直接の支配者へ。本来の首都も移す)。
+        let transfers: Vec<(ProvinceId, RealmId)> = self
+            .provinces
+            .iter()
+            .filter(|p| p.id.0 != 0 && p.kind == ProvinceKind::Land)
+            .filter_map(|p| {
+                let c = p.controller?;
+                (top(c) != side && top(self.province_owner(p.id)) == side).then_some((p.id, c))
+            })
+            .collect();
+        for &(p, c) in &transfers {
+            self.set_province_owner(p, c, events);
+        }
+        self.normalize_ownership(events);
+        // 2. 陣営の部隊 (傀儡の部隊を含む) を解散する (`UnitId` 昇順)。AI の目標の記憶も消す。
+        let disbanded: Vec<UnitId> = self
+            .units
+            .iter()
+            .filter(|u| top(u.owner) == side)
+            .map(|u| u.id)
+            .collect();
+        for &unit in &disbanded {
+            events.push(WorldEvent::UnitDisbanded { unit });
+            self.remove_from_all_battles(unit, None, events);
+            self.ai_orders.remove(&unit);
+        }
+        if !disbanded.is_empty() {
+            self.units.retain(|u| top(u.owner) != side);
+            self.lookup_dirty = true;
+        }
+        // 3. 陣営の戦争をすべて終える (戦争の組の昇順。白紙・停戦なし。開始日と講和の提案も消える)。
+        //    1. の後なので、戻す占領は残っていない。
+        let wars: Vec<(RealmId, RealmId)> = self
+            .wars
+            .iter()
+            .copied()
+            .filter(|&(a, b)| top(a) == side || top(b) == side)
+            .collect();
+        for key in wars {
+            self.end_war(key, PeaceTerms::White, events);
+        }
+        // 4. 戦闘を整理し、所有が移った県に取り残された (入れなくなった) 他陣営の部隊を追放する。
+        //    宗主関係は変えず、ほかの陣営どうしの占領・部隊には触れない (`normalize_occupation` は呼ばない)。
+        self.prune_battles(events);
+        let moved: BTreeSet<ProvinceId> = transfers.iter().map(|&(p, _)| p).collect();
+        self.expel_stranded_units_where(events, |p| moved.contains(&p));
     }
 
     /// 勝敗判定 (未決着かつ `victory_land_ratio` があるときだけ)。

@@ -15,16 +15,24 @@ gsg-core = { path = "../gsg-core" }
 eframe = "0.38.0"
 bytemuck = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+# 効果音の設定ファイル (`sfx.json`) の読み込みと、テスト用の試験シナリオの組み立て。gsg-core が既に使っているクレート。
+serde_json = "1"
+
+# 効果音 (Native だけ。Web は下の web-sys の Web Audio)。mp3 / flac / symphonia と録音は使わず、
+# 再生の `playback` (cpal) とシナリオ差し替え用の軽量デコーダ `hound` (WAV) / `lewton` (OGG Vorbis) だけを有効にする。
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rodio = { version = "0.23", default-features = false, features = ["playback", "hound", "lewton"] }
 
 # Web (wasm32) 版だけで使う依存。どれも eframe の Web 実行が既に使っているクレートで、Cargo.lock の版に揃える。
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4.80"
 js-sys = "0.3.107"
-web-sys = { version = "0.3.107", features = ["Window", "Document", "Element", "HtmlCanvasElement", "Location", "Response", "Storage", "console"] }
+web-sys = { version = "0.3.107", features = [
+    "Window", "Document", "Element", "HtmlCanvasElement", "Location", "Response", "Storage", "console",
+    # 効果音 (Web Audio)。最初のタップ / キーで AudioContext を作って resume する。
+    "AudioContext", "AudioContextState", "AudioBuffer", "AudioBufferSourceNode", "AudioDestinationNode", "AudioNode",
+    "AudioParam", "GainNode", "Event",
+] }
 # std::time::Instant は wasm32-unknown-unknown で panic するため。
 web-time = "1.1.0"
-
-[dev-dependencies]
-# 修正値・州タグつきの試験用シナリオを一時フォルダに組むため (テストだけ)。
-serde_json = "1"

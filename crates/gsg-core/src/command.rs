@@ -332,6 +332,8 @@ impl World {
         };
         self.realms[realm.0 as usize].parent = parent;
         self.lookup_dirty = true;
+        // 陣営が変わったので、最上位陣営の組でなくなった戦争の記録・提案を外す。
+        self.prune_war_state();
         // 陣営が変わったので、戦争中でなくなった陣営どうしの占領を所有国へ戻す。
         let mut norm_events = Vec::new();
         let (norm_restored, norm_cancelled) = self.normalize_occupation(&mut norm_events);
@@ -528,6 +530,8 @@ impl World {
         }
         self.units.retain(|u| u.owner != target);
         self.lookup_dirty = true;
+        // 陣営が変わったので、最上位陣営の組でなくなった戦争の記録・提案を外す。
+        self.prune_war_state();
         // 切り離された傀儡などが残していた、戦争中でない陣営間の占領を所有国へ戻す。
         let mut norm_events = Vec::new();
         let (norm_restored, norm_cancelled) = self.normalize_occupation(&mut norm_events);

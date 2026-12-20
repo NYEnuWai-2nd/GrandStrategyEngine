@@ -482,6 +482,16 @@ impl World {
         if self.war_started.is_empty() {
             return;
         }
+        // 陣営の組み替え (SetParent / Annex) の後では、処理時点の top_realm で写すと復帰・移譲の
+        // イベントが別の継続中の戦争の前線移動に見えてしまう。そのコマンドのイベント列は数えない。
+        if events.iter().any(|e| {
+            matches!(
+                e,
+                WorldEvent::RealmParentChanged { .. } | WorldEvent::RealmAnnexed { .. }
+            )
+        }) {
+            return;
+        }
         let today = self.clock.day_index();
         for e in events {
             if let WorldEvent::ProvinceControllerChanged {
@@ -494,11 +504,47 @@ impl World {
                     continue;
                 }
                 let key = self.war_key(old_controller, new_controller);
+                if key.0 == key.1 {
+                    continue;
+                }
                 if let Some(d) = self.war_started.get_mut(&key) {
                     d.front_moved = today;
                 }
             }
         }
+    }
+
+    /// 陣営の組み替え (SetParent / Annex) の後で、戦争の日付と保留中の講和の提案から
+    /// 「最上位陣営どうしの戦争の組」でなくなったエントリを外す (イベントなし、キー昇順)。
+    pub(crate) fn prune_war_state(&mut self) {
+        let stale_wars: Vec<(RealmId, RealmId)> = self
+            .war_started
+            .keys()
+            .copied()
+            .filter(|&(a, b)| !self.is_live_war_pair(a, b))
+            .collect();
+        for key in stale_wars {
+            self.war_started.remove(&key);
+        }
+        let stale_proposals: Vec<(RealmId, RealmId)> = self
+            .peace_proposals
+            .keys()
+            .copied()
+            .filter(|&(from, to)| !self.is_live_war_pair(from, to))
+            .collect();
+        for key in stale_proposals {
+            self.peace_proposals.remove(&key);
+        }
+    }
+
+    /// 2 つの ID がそのまま最上位陣営で、互いに戦争中か (現在の戦争の組として有効か)。
+    fn is_live_war_pair(&self, a: RealmId, b: RealmId) -> bool {
+        a.0 != 0
+            && b.0 != 0
+            && a != b
+            && self.top_realm(a) == a
+            && self.top_realm(b) == b
+            && self.at_war(a, b)
     }
 
     /// 戦争の終了: 開始日と、その組の保留中の提案を消す (イベントなし)。

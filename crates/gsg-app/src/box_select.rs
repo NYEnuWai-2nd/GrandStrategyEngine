@@ -48,6 +48,9 @@ impl GsgApp {
             .flat_map(|m| m.units.iter().copied())
             .filter(|&u| self.can_command_unit(u))
             .collect();
+        if !inside.is_empty() {
+            self.ui_sfx(crate::audio::Sfx::Select);
+        }
         if additive {
             self.selection.add_many(inside);
         } else {

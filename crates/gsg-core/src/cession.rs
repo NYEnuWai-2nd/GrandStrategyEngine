@@ -21,6 +21,7 @@
 //! 割譲できない: 対象から外し、白紙講和と同じく元の所有者の支配に戻す (その `ProvinceControllerChanged` で
 //! `on_province_controller_changed` の奪還の処理が走り、首都陥落の修正値の解除・臨時首都の消滅も
 //! 通常の奪還と同じに起きる)。臨時首都は自陣営が支配している県なので、そもそも対象にならない。
+//! 滅んだ陣営 ([`crate::economy`] の 3.) の本来の首都は、もう帰る陣営が無いので割譲できる。
 //! 対象は [`World::peace_cessions`] で事前に分かる (GUI の「占領地で講和 (N 県)」用)。
 //!
 //! 講和のイベント順 (`terms` によらず決定的):
@@ -37,7 +38,7 @@
 //! `SetParent` / `Annex` による戦争の自動終了は講和ではないので停戦を作らない。
 //!
 //! # イベントと `on_actions`
-//! 所有が県ごとに変わった県 (割譲、併合で上書きが移った県) は [`WorldEvent::ProvinceOwnerChanged`]
+//! 所有が県ごとに変わった県 (割譲、併合で上書きが移った県、滅んだ陣営の占領されていた県) は [`WorldEvent::ProvinceOwnerChanged`]
 //! `{ province, from, to }`。`on_actions.on_province_owner_changed` が旧所有者 → 新所有者の順に走り、
 //! `province` と `this` に州を束縛する。臨時首都の計算し直しのきっかけにもなる。
 //!
@@ -117,8 +118,11 @@ impl World {
     }
 
     /// 割譲講和で割譲できない県か (本来の首都。`rules.capital_tag` が無いシナリオでは常に `false`)。
+    /// 滅んだ陣営 (脱落の印のある陣営とその傀儡。[`crate::economy`] の 3.) の本来の首都は、もう帰る陣営が
+    /// 無いので割譲できる。
     pub fn is_uncedable(&self, province: ProvinceId) -> bool {
-        self.original_capital_of(province).is_some()
+        self.original_capital_of(province)
+            .is_some_and(|r| !self.eliminated_realms.contains(&self.top_realm(r)))
     }
 
     /// `a` と `b` の陣営 (最上位) が今 `CedeOccupied` で講和したら所有が移る県 (州 ID 昇順)。

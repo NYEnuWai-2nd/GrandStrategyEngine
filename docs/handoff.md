@@ -1,10 +1,10 @@
-# 引継書（2026-12-20 時点、v0.2.0 リリース直前）
+# 引継書（2026-12-20 時点、v0.2.0 公開後）
 
 次の作業者（人・エージェント）が、このファイルだけで続きを始められるようにまとめる。詳細は各 `docs/milestone*_instructions.md` を参照。
 
 ## 現在地
 
-- 公開リポジトリ（MIT OR Apache-2.0）。`main` に push すると GitHub Pages のデモが更新される。`v0.1.0` リリース公開済み。
+- 公開リポジトリ（MIT OR Apache-2.0）。`main` に push すると GitHub Pages のデモが更新される。`v0.1.0`・`v0.2.0`（`9c8039f`）リリース公開済み。タグは `v0.1.0` / `v0.2.0` のみ（試行タグ `m5c-labels-*` は削除済み）。
 - **M5a（首都と要衝）完了。** 修正値レイヤー（`data/modifiers.json`、`on_actions`）、VP と臨時首都（元の首都は元のまま。奪還で戻る）、EJP の師団 +1。
 - **M5b（割譲講和）の予定分は完了。**
   - Step 1 `55c38a0`: 県単位の所有（`owner_overrides`）、`MakePeace{White|CedeOccupied}`、停戦（`truce_days`）、save v8。元の首都は割譲不可。
@@ -32,27 +32,47 @@
   - 仕上げ `e937d48`: 地図固定の国名ラベル、スマホの丸角・ノッチ向け安全領域（`SafeInsets` / `#gsg_safe_probe`）、残り色付き縦装飾バー（`OP_BAR_W`・停止中時計の赤帯）の撤廃とブラックリスト拡大、Muse Ember レビュー指摘（狭幅 portrait 勢力表・`letterSpacing` 計測順など）修正。
   - 修正 `b6becae`: `egui::Context::move_to_top` の安定ソートにより、一度閉じたモーダル（完全占領時の `gsg_end_screen` や再表示の `gsg_confirm`）が暗幕の裏へ取り残されて操作不能になる不具合を、`set_sublayer` による暗幕直上固定（`widgets::raise_scrim_with_modal`）＋終局遷移時の即時再描画で修正（回帰テスト 4 本追加）。
   - v0.2.0 仕上げ: 講和内訳カードの `SIGN_NOTE` 折り返し調整、`docs/screenshot_prototype.png` 刷新、`README.md`・`docs/release_notes_v0.2.md`・`docs/handoff.md` 同期、Muse Ember 指摘反映（`raise_scrim_with_modal` 収束リトライ上限・コメント、`share_modal` 重ね表示テスト、2 段階リペイント収束テスト、`foreground_pos` 可視判定）。
-- テスト **772 件全通過**（`gsg-app` 294 件・`gsg-core` 396 件ほか、2 ignored）、clippy（native / wasm32）警告なし。同シードの状態ハッシュと `balance_sweep`（1..256、1001..1256）は M5b と同一。
+- **効果音（チップチューン風 SE＋音声ファイル再生、第 1 弾・第 2 弾）完了。**（2026-12-20 ユーザー承認、Sonnet＋Muse Ember レビュー修正）sfxr 風のパラメータ（`assets/sfx.json`、シナリオの `data/sfx.json` で項目単位に上書き可）から起動時に PCM を合成する。音声ファイルは同梱しない。各音は `"file"`（WAV / OGG、MP3 は見送り）で差し替え可（読めないときは合成音に戻す）。Native は `rodio`（`playback`＋`hound` / `lewton`、`gsg-core` には足さない）、Web は Web Audio（`decodeAudioData`）。自分の操作と自分に関わる出来事だけ鳴らし、観戦では無音。連打抑制とメニューの音量・オン / オフ（既定 40%、`prefs` 保存）。詳細は下の「効果音 実装メモ」。
+- **AI の降伏と県の継承完了。**（2026-12-20 ユーザー承認、Opus＋Muse Ember レビュー指摘反映）「AI の陣営は陸地をすべて失うと降伏して滅び、その県は占領している陣営のものになる（プレイヤーは部隊が残る限り戦える）」。詳細は `economy.rs` のモジュール説明の 3.、バランスは `docs/balance_m5b.md` の追記（時間切れ 8.2% → 5.9%）。画面では降伏による県の移動を「〜の領土になりました」と書き、同じ処理の講和の割譲とは分ける。
+- **属国付け替え後の古い戦争状態の整理完了。**（DeepSeek）`SetParent` / 併合の後に `prune_war_state()` で生きていない組の `war_started` / 講和の提案を消し、`note_front_moves` で陣営組み替えイベントを数えない。
+- テスト **834 件全通過**（`gsg-app` 347 件・`gsg-core` 405 件ほか、2 ignored）、clippy（native / wasm32）警告なし。`data_hash`・固定状態ハッシュ・セーブ形式（v9）は同じ。
 
-## ユーザーの確認待ち（v0.2.0 公開前）
+## 決定済み（v0.2.0）
 
-1. 勝利条件 88% のままでよいか（元は 92%）。→ 仮: 88% のまま。
-2. AI から講和提案が来たときの自動一時停止を残すか（指示外の追加）。→ 仮: 残す。
-3. 本仕上げのコミット・`origin/main` への push、`v0.2.0` タグ作成＆push（GitHub Release ドラフト生成）。
-4. リモートに載っている試行タグ `m5c-labels-cp0`〜`cp15`（16 件）を残すか削除するか。
+- 勝利条件はプロトタイプで支配率 88%（元 92%）。
+- AI から講和提案が来たときの自動一時停止は残す。
 
 ## 次の作業
 
-- **v0.2.0 リリース**: Web 版（`b6becae` 以降）で完全占領・結果共有カード・スマホ表示・操作ガイドを最終確認したうえで、`v0.2.0` タグを作成・push し、ドラフト Release を公開する。
+- 効果音の実機・ブラウザ確認と音色調整（スピーカー、Web Audio の自動再生解除、iOS Safari、音声ファイル差し替えの fetch / `decodeAudioData`）。
+- 未決: ほかの陣営どうしの講和は今は履歴だけ。トースト（音なし）で見せるかは未決。
 - M5c の残り: 844×390 ではメニューの「操作ガイド」行がスクロールした先にある。結果共有カードでは小さな陣営の国名は省かれる。
+- v0.2.0 後の方向（未決）: 外交（同盟・包囲網）とバランス／i18n・Mod Overlay／1 県 1 国モード（Carbon で計画）／小さな仕上げ。
+
+## 効果音 実装メモ（第 1 弾）
+
+- **構成**: `crates/gsg-app/src/audio/`（`synth.rs` 合成器・`params.rs` `sfx.json` 読み込み・`mod.rs` `Sfx` / `Audio`（設定・レート制限）/ `AudioBackend` / `SfxBank`・`native.rs` rodio・`web_audio.rs` Web Audio・`triggers.rs` 鳴らすきっかけ）と `crates/gsg-app/assets/sfx.json`（埋め込みの既定）。設計は `docs/architecture.md` の「効果音」。
+- **依存**: `rodio 0.23`（`default-features = false, features = ["playback"]`、wasm32 以外だけ）、`serde_json 1`（既存クレート。`[dependencies]` へ移動）、web-sys の Audio 系の機能。CI の Linux ランナーには ALSA の開発ヘッダが要るので `.github/workflows/ci.yml` に `libasound2-dev` を足した（`pages.yml` は wasm だけなので不要）。
+- **鳴らす音（12 種、`Sfx`）**: `tap`（ボタン・パネル・メニュー）/ `select`（自軍の部隊を選ぶ）/ `move_order`（移動命令）/ `refused`（`notify(.., true)` の拒否・失敗トースト）/ `battle` / `capture` / `loss`（`ProvinceControllerChanged`）/ `war` / `peace`（`WarEnded`。同じ処理の占領・喪失は重ねない）/ `bell`（講和の提案を受けた・出来事の窓が開いた）/ `victory` / `defeat`。観戦（`player == None`）では何も鳴らさない。
+- **調整は `sfx.json`**: 音色・音程・長さはすべてこのファイル。シナリオの `data/sfx.json` があれば項目単位で上書きされる（起動時に 1 度だけ読む。`reload` では読み直さない）。値の範囲は `params.rs` の `apply_field`。
+- **試聴**: `GSG_SFX_WAV_DIR=<dir> cargo test -p gsg-app export_sfx_wavs` で全効果音を WAV に書き出す。`GSG_SFX_PLAY=1 cargo test -p gsg-app audition_sfx -- --nocapture` で既定の出力デバイスから全効果音を順に鳴らす（どちらも環境変数が無ければ何もしないテスト。出力デバイスが開けなければ「無音で続けます」と出して終わる）。
+- **確認済み**: `cargo test --workspace` 804 件（`gsg-app` 326 件、うち効果音 32 件）、clippy（native / wasm32）警告なし、`--capture-dir` は無音で完走（メニューに「サウンド」の 2 行を確認）。**未確認**: 実機のスピーカーでの音色・音量の聴き比べ（開発に使った環境は既定の出力デバイスを開けず、無音へ落ちる経路だけ確認）と、ブラウザ（Web Audio の自動再生の解除・iOS Safari）での実鳴動。
+- **既知の注意**: Web で最初のタップの音は、その操作の中で `AudioContext` を作るため鳴らないことがある。844×390 ではメニューの「サウンド」もスクロールした先にある（「操作ガイド」と同じ）。
+
+### 第 2 弾（レビュー修正 + 音声ファイル再生）
+
+- **レビュー指摘の修正（9 件）**: ① Web の解除の待ち受けを window の**捕捉段階**に（`pointerdown` / `pointerup` / `touchend` / `mousedown` / `click` / `keydown`。eframe の `should_stop_propagation` は変えない）／② Web は `AudioContext` が `running` のときだけ鳴らす（止まっている間の音は捨てる）／③ Native は `Stream` のエラーコールバックで「止まった」旗を立て、以後は何も足さない。PCM は `Arc<[f32]>` を共有する自前の `Source`（複製なし）／④ Native の出力デバイスは別スレッド（`gsg-audio`）で開く。`Stream` はそのスレッドに置いたまま `Mixer` だけを UI へ渡す（`Stream` がスレッドをまたげない環境があるため）。準備中の音は捨てる。デバイスが開けない・壊れた理由は `Audio::take_note` → コンソールに 1 行／⑤ Web はマスターゲインを 1 つ（コンテキストと一緒に作る）／⑥ `audio.begin_frame` を `update_frame` の先頭へ／⑦ ロード・やり直し・対局開始の時点で待っていた出来事は `event_bell_muted` に覚え、その窓が開いてもベルを鳴らさない（`event_modal_since` を使わないのは、Space の猶予 0.3 秒を残すため）／⑧ 選ぶ音は `can_command_unit` を確かめた後だけ（`SelectProvinceUnits` は自軍の部隊があるときだけ）／⑨ `MASTER_HEADROOM` 0.65（既定の最大 3 音の最大振幅の合計 1.45 × 0.65 < 1）。
+- **音声ファイル再生**: `audio/clip.rs`（パス検証・WAV / OGG のデコード・上限）、`params.rs` の `FileSpec`、`SfxBank::build`。仕様と JSON の例は `docs/architecture.md` の「音声ファイル」。Native のデコーダは `rodio` の `hound` / `lewton` 機能（symphonia より依存が少ない。追加 crate は `hound 3.5.1` / `lewton 0.10.2` / `ogg 0.8.0` / `tinyvec 1.13.3` / `byteorder 1.5.0`）。OGG のテスト素材 `audio/testdata/sine_440_mono.ogg`（3.6 KB）は ffmpeg の `sine` フィルタを libvorbis で符号化しただけの生成音（第三者の音ではない。テストだけが読む）。
+- **BGM への土台**: ループする別チャンネルは未実装。`ClipKind` / `clip::decode` / Web の `load_clip` を使い回せる。
+- **未確認**: 実機での音声ファイルの聴き比べ、Web で実際に OGG / WAV を置いたときの fetch と `decodeAudioData`（コンパイルのみ確認）、iOS Safari。Web の fetch は大きさの上限を取得後に確かめる（巨大ファイルの取得自体は止めない）。
 
 ## バックログ
 
 - WJP の備蓄 +20 で KYU 勝率 ~70% に跳ねる崖。時間切れの余裕が小さい（CJP 備蓄 100 で 11.7%）。`docs/balance_m5b.md`。
-- 記録のみのレビュー指摘: `docs/milestone5a_instructions.md` / `milestone5b_instructions.md` の「レビュー追補」節（`note_front_moves` と `SetParent`、属国付け替え後の `war_started` 残りなど）。
+- 記録のみのレビュー指摘: `docs/milestone5a_instructions.md` / `milestone5b_instructions.md` の「レビュー追補」節（`note_front_moves` と `SetParent`、属国付け替え後の `war_started` 残りは修正済み）。
 - `.exe` へのアイコン埋め込み（build-dep の判断が要る）。
 - 1 県 1 国モード（1 県 3〜4 プロビ、計 150〜200、M7 前後）。
-- Hydrogen による UX レビュー。
+- Helium による UX レビュー（旧 Hydrogen の担当を引き継ぐ）。
 
 ## 守ること
 
@@ -78,7 +98,7 @@
 ```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy -p gsg-app --target wasm32-unknown-unknown -- -D warnings
+cargo clippy -p gsg-app -p gsg-core --target wasm32-unknown-unknown -- -D warnings
 python tools/balance_sweep.py --seeds 1..256          # held-out は 1001..1256
 cargo run -p gsg-app -- --assets assets/prototype --capture-dir <出力先>   # スクリーンショット
 ```

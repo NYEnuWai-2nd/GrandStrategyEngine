@@ -10,7 +10,7 @@ use crate::fixed::Fixed;
 use crate::save::{SaveError, WorldSave};
 use crate::test_support::assert_save_load_trajectory_eq;
 use crate::types::{CommandError, LoadError, MatchEndReason, ProvinceKind, RealmId, UnitId, WorldEvent};
-use crate::units::tests::{apply, mv, p, set_parent, spawn, war, write_strip, AAA, BBB, CCC};
+use crate::units::tests::{apply, controller, mv, p, set_parent, spawn, war, write_strip, AAA, BBB, CCC};
 use crate::world::World;
 
 const DAY: u64 = 24;
@@ -642,11 +642,12 @@ fn restoring_land_by_dev_command_or_becoming_a_puppet_clears_the_mark_without_an
     // 傀儡になった Realm は陣営ではないので印を外す (宗主の陣営で判定する)。
     set_parent(&mut w, ddd, Some(AAA));
     assert!(!w.is_realm_eliminated(ddd), "宗主 AAA の陣営として判定する");
-    steps(&mut w, DAY);
-    assert!(!w.eliminated_realms().contains(&ddd));
-    // 再び陸地を失えばもう一度だけ出る。
-    set_controller(&mut w, 7, AAA);
+    // 再び陸地を失えばもう一度だけ出る: P7 は CCC の滅亡で AAA の所有になっているので、`SetParent` の
+    // 占領の正規化 (戦争していない陣営どうしの占領を戻す) で AAA の支配に戻り、CCC はまた陸地を失う。
+    assert_eq!(w.province_owner(p(7)), AAA);
+    assert_eq!(w.province(p(7)).unwrap().controller, Some(AAA));
     assert_eq!(eliminated_events(&steps(&mut w, DAY)), vec![CCC]);
+    assert!(!w.eliminated_realms().contains(&ddd));
 }
 
 #[test]
@@ -689,4 +690,152 @@ fn realms_already_eliminated_at_load_are_marked_without_an_event() {
     w.init_stockpiles();
     assert!(w.eliminated_realms().contains(&RealmId(4)));
     assert!(eliminated_events(&steps(&mut w, DAY)).is_empty());
+}
+
+// ---- 降伏・滅亡 (陸地をすべて失った陣営の後始末) ----
+
+/// 降伏の後始末を見るための帯状マップ: AAA と CCC が BBB と戦争中で、BBB の P4・P5 を AAA、P6 を CCC が
+/// 占領している。BBB は P5 に部隊を 1 つ残している (陸地は無い)。BBB から AAA への講和の提案も保留中。
+/// 講和の AI (`peace`) を書いて戦争の開始日を記録させ、停戦 30 日を有効にする (降伏では停戦を作らない)。
+fn eco_capitulation(bbb_is_ai: bool) -> (World, UnitId) {
+    let scenario = r#"{ "rules": { "unit_speed": 500, "victory_land_ratio": 1, "truce_days": 30 },
+        "ai_profiles": { "default": { "declare_war": false, "recruit": false, "peace": {} } } }"#;
+    let mut w = World::load_from_dir(write_strip(Some(scenario), None)).unwrap();
+    war(&mut w, AAA, BBB);
+    war(&mut w, CCC, BBB);
+    for prov in [4, 5] {
+        set_controller(&mut w, prov, AAA);
+    }
+    set_controller(&mut w, 6, CCC);
+    let u = spawn(&mut w, BBB, 5);
+    apply(&mut w, SimCommand::ProposePeace { from: BBB, to: AAA, terms: crate::PeaceTerms::White });
+    if bbb_is_ai {
+        apply(&mut w, SimCommand::SetRealmAi { realm: BBB, enabled: true });
+    }
+    (w, u)
+}
+
+fn capitulation_events(events: &[WorldEvent]) -> Vec<WorldEvent> {
+    events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                WorldEvent::RealmEliminated { .. }
+                    | WorldEvent::ProvinceOwnerChanged { .. }
+                    | WorldEvent::StateOwnerChanged { .. }
+                    | WorldEvent::UnitDisbanded { .. }
+                    | WorldEvent::WarEnded { .. }
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn ai_side_without_land_capitulates_even_with_units_and_its_land_goes_to_the_occupiers() {
+    use crate::types::ProvinceId;
+    let (mut w, u) = eco_capitulation(true);
+    assert!(w.war_dates(AAA, BBB).is_some() && w.peace_proposal_between(AAA, BBB).is_some());
+    w.ai_orders.insert(u, crate::ai::AiOrder { target: p(4), attack: true, battle: None });
+    let ratio = w.side_land_ratio(AAA);
+    assert!(!w.is_realm_eliminated(BBB), "部隊が残るので M4a の脱落ではない");
+
+    let events = steps(&mut w, DAY);
+    assert_eq!(
+        capitulation_events(&events),
+        vec![
+            WorldEvent::RealmEliminated { realm: BBB },
+            WorldEvent::ProvinceOwnerChanged { province: p(4), from: BBB, to: AAA },
+            WorldEvent::ProvinceOwnerChanged { province: p(5), from: BBB, to: AAA },
+            WorldEvent::ProvinceOwnerChanged { province: p(6), from: BBB, to: CCC },
+            WorldEvent::UnitDisbanded { unit: u },
+            WorldEvent::WarEnded { a: AAA, b: BBB },
+            WorldEvent::WarEnded { a: BBB, b: CCC },
+        ],
+        "降伏 → 県の移転 (州 ID 昇順) → 部隊の解散 → 戦争の終了 (組の昇順)"
+    );
+    // 占領していた陣営で分け合う。支配は変わらない (占領のまま残る県は無い)。
+    assert_eq!([4, 5, 6].map(|i| w.province_owner(p(i))), [AAA, AAA, CCC]);
+    assert_eq!([4, 5, 6].map(|i| controller(&w, i)), [AAA, AAA, CCC]);
+    assert_eq!(w.province_owner(ProvinceId(10)), BBB, "陸地でない県は移らない");
+    assert_eq!(w.side_land_ratio(AAA), ratio, "支配率 (勝敗の基準) は変わらない");
+    // 部隊・AI の目標・戦争・開始日・講和の提案が消え、停戦は作らない。
+    assert!(w.unit(u).is_none() && w.ai_orders().is_empty());
+    assert!(w.wars.is_empty() && w.all_war_dates().is_empty() && w.peace_proposals().is_empty());
+    assert!(w.truces().is_empty());
+    assert!(w.is_realm_eliminated(BBB) && w.eliminated_realms().contains(&BBB));
+    assert!(w.match_outcome().is_none(), "AAA・CCC・DDD が残る");
+    // 翌日以降は何も起きない (1 回だけ)。
+    assert!(capitulation_events(&steps(&mut w, 2 * DAY)).is_empty());
+}
+
+#[test]
+fn player_side_keeps_fighting_while_units_remain_and_falls_with_the_last_unit() {
+    let (mut w, u) = eco_capitulation(false);
+    let events = steps(&mut w, 2 * DAY);
+    assert!(capitulation_events(&events).is_empty(), "部隊が残る間は滅びない");
+    assert_eq!([4, 5, 6].map(|i| w.province_owner(p(i))), [BBB; 3], "占領されたまま (奪い返せる)");
+    assert_eq!([4, 5, 6].map(|i| controller(&w, i)), [AAA, AAA, CCC]);
+    assert_eq!(w.wars.len(), 2);
+    assert!(w.peace_proposal_between(AAA, BBB).is_some());
+
+    // 最後の部隊を失った日に滅び、県は占領していた陣営のものになる。
+    apply(&mut w, SimCommand::DisbandUnit { unit: u });
+    let events = steps(&mut w, DAY);
+    assert_eq!(
+        capitulation_events(&events),
+        vec![
+            WorldEvent::RealmEliminated { realm: BBB },
+            WorldEvent::ProvinceOwnerChanged { province: p(4), from: BBB, to: AAA },
+            WorldEvent::ProvinceOwnerChanged { province: p(5), from: BBB, to: AAA },
+            WorldEvent::ProvinceOwnerChanged { province: p(6), from: BBB, to: CCC },
+            WorldEvent::WarEnded { a: AAA, b: BBB },
+            WorldEvent::WarEnded { a: BBB, b: CCC },
+        ]
+    );
+    assert!(w.wars.is_empty() && w.peace_proposals().is_empty());
+}
+
+#[test]
+fn puppets_share_the_fate_of_their_capitulating_overlord() {
+    // CCC は BBB の傀儡 (陣営 BBB)。陣営の陸地 (P4..P7) をすべて AAA が占領し、傀儡 CCC の部隊が残る。
+    let mut w = eco("", None);
+    set_parent(&mut w, CCC, Some(BBB));
+    war(&mut w, AAA, BBB);
+    for prov in 4..=7 {
+        set_controller(&mut w, prov, AAA);
+    }
+    let cu = spawn(&mut w, CCC, 7);
+    apply(&mut w, SimCommand::SetRealmAi { realm: BBB, enabled: true });
+    let events = steps(&mut w, DAY);
+    assert_eq!(eliminated_events(&events), vec![BBB], "印と RealmEliminated は最上位陣営だけ");
+    assert!(w.unit(cu).is_none(), "傀儡の部隊も解散する");
+    assert_eq!([4, 5, 6, 7].map(|i| w.province_owner(p(i))), [AAA; 4], "傀儡の所有地も移る");
+    assert_eq!(w.realm(CCC).unwrap().parent, Some(BBB), "宗主関係はそのまま");
+    assert!(w.wars.is_empty());
+    // ステートの陸地がすべて AAA の上書きになったので、ステートごと AAA の所有に正規化される。
+    assert!(w.owner_overrides().is_empty());
+}
+
+#[test]
+fn capitulation_survives_save_and_load() {
+    let (w, _) = eco_capitulation(true);
+    // 降伏の前にセーブ → ロード後に降伏する。
+    let events = assert_save_load_trajectory_eq(&w, |_| {}, 5, 3 * DAY);
+    assert_eq!(eliminated_events(&events), vec![BBB]);
+    // 降伏の後にセーブ → ロード後も出し直さない。
+    let events = assert_save_load_trajectory_eq(&w, |_| {}, DAY + 5, 3 * DAY);
+    assert!(capitulation_events(&events).is_empty());
+}
+
+#[test]
+fn a_fallen_realms_original_capital_can_be_ceded_later() {
+    // `capital_tag` の無い帯状マップで本来の首都を直接置いて確かめる (BBB の首都 P4)。
+    let (mut w, _) = eco_capitulation(true);
+    w.original_capitals = vec![None, None, Some(p(4)), None, None];
+    assert!(w.is_uncedable(p(4)));
+    steps(&mut w, DAY);
+    assert_eq!(w.province_owner(p(4)), AAA, "滅んだ陣営の首都も占領者へ移る");
+    assert!(!w.is_uncedable(p(4)), "帰る陣営が無いので以後の講和で割譲できる");
 }

@@ -10,6 +10,7 @@ use gsg_core::{
     WorldEvent,
 };
 
+use crate::audio::{self, AudioSettings, Sfx};
 use crate::ui::breakdown;
 use crate::ui::inspect::{self, CardAction, CardMode, InspectPage};
 use crate::ui::console::LogKind;
@@ -100,6 +101,10 @@ impl GsgApp {
 
     pub(crate) fn notify(&mut self, text: impl Into<String>, error: bool) {
         self.push_notice(text, error, false);
+        // 命令の拒否・失敗のトースト (自分の操作への返事) には低い 2 音。出来事の通知 (`push_notice`) は別の音で知らせる。
+        if error {
+            self.ui_sfx(Sfx::Refused);
+        }
     }
 
     #[cfg(test)]
@@ -189,6 +194,7 @@ impl GsgApp {
         self.start_replay();
         self.assign_player(player);
         self.phase = Phase::Playing;
+        self.mute_bell_for_restored_event();
         self.tick_driver.paused = true;
         self.selected = ProvinceId(0);
         self.selection.clear();
@@ -273,13 +279,16 @@ impl GsgApp {
             ) {
                 self.end_screen = EndScreen::Shown;
                 self.tick_driver.paused = true;
+                self.play_end_jingle();
             }
         } else if self.end_screen == EndScreen::None && self.is_player_eliminated() {
             self.end_screen = EndScreen::PlayerDefeated;
             self.tick_driver.paused = true;
             if let Some(p) = self.player {
                 let name = ui::realm_display(&self.world, p, self.ui_mode);
-                self.notify(format!("{name}はすべての領土と部隊を失い、滅亡しました"), true);
+                // 拒否の音 (`notify`) ではなく、敗北のジングルだけを鳴らす。
+                self.push_notice(format!("{name}はすべての領土と部隊を失い、滅亡しました"), true, false);
+                self.audio.play(Sfx::Defeat);
             }
         }
     }
@@ -295,6 +304,9 @@ impl GsgApp {
         if celebrate {
             self.end_screen = EndScreen::Conquest;
             self.tick_driver.paused = true;
+            if self.player.is_some() {
+                self.audio.play(Sfx::Victory);
+            }
         } else {
             self.end_screen = EndScreen::ConquestDismissed;
         }
@@ -305,6 +317,11 @@ impl GsgApp {
             || matches!(self.end_screen, EndScreen::Shown | EndScreen::PlayerDefeated | EndScreen::Conquest)
             || self.share_card.is_some()
             || self.confirm.is_some()
+    }
+
+    /// ロード・やり直し・対局開始の直後に呼ぶ: そのとき既に待っている出来事の窓では、ベルを鳴らさない。
+    pub(crate) fn mute_bell_for_restored_event(&mut self) {
+        self.event_bell_muted = self.next_player_event().map(|p| p.id);
     }
 
     /// いま答えるべき (後回しにしていない) プレイヤー宛ての出来事。
@@ -472,6 +489,7 @@ impl GsgApp {
         self.tick_driver.paused = true;
         self.player_units.clear();
         self.infer_player();
+        self.mute_bell_for_restored_event();
         self.end_screen = if self.world.match_outcome().is_some() {
             if ui::outcome::total_conqueror(&self.world).is_some() {
                 EndScreen::ConquestDismissed
@@ -518,6 +536,7 @@ impl GsgApp {
                 self.replay = None;
                 self.replay_previous = None;
                 self.events_later.clear();
+                self.mute_bell_for_restored_event();
                 self.player_units.clear();
                 self.notices.clear();
                 self.toast = None;
@@ -811,6 +830,10 @@ impl GsgApp {
         let province = self.world.scenario().labels.province.clone();
         let mut ceded: std::collections::BTreeMap<(RealmId, RealmId), usize> = std::collections::BTreeMap::new();
         let peace_in_batch = events.iter().any(|e| matches!(e, WorldEvent::WarEnded { .. }));
+        // 滅んだ陣営の県が占領者へ移るのは割譲ではないので「領土になりました」と書く。同じ処理に本物の講和の割譲が
+        // あっても混ぜないよう、その陣営の RealmEliminated より後に出た所有の移動だけを降伏による移動として数える。
+        let mut fallen: std::collections::BTreeSet<RealmId> = std::collections::BTreeSet::new();
+        let mut capitulated: std::collections::BTreeMap<(RealmId, RealmId), usize> = std::collections::BTreeMap::new();
         for e in events {
             match *e {
                 WorldEvent::PeaceProposed { from, to, terms, expires_day } => {
@@ -880,9 +903,13 @@ impl GsgApp {
                     let mine = player_involved(self, a, b);
                     self.push_notice(text, false, !mine && self.player.is_some());
                 }
-                WorldEvent::ProvinceOwnerChanged { province: p, from, to } => {
-                    let (from, to) = (self.world.top_realm(from), self.world.top_realm(to));
-                    *ceded.entry((from, to)).or_insert(0) += 1;
+                WorldEvent::RealmEliminated { realm } => {
+                    fallen.insert(realm);
+                }
+                WorldEvent::ProvinceOwnerChanged { province: p, from: raw_from, to } => {
+                    let (from, to) = (self.world.top_realm(raw_from), self.world.top_realm(to));
+                    let by_fall = fallen.contains(&raw_from) || fallen.contains(&from);
+                    *if by_fall { &mut capitulated } else { &mut ceded }.entry((from, to)).or_insert(0) += 1;
                     let place = ui::province_display(&self.world, p, UiMode::Developer);
                     let (df, dt) = (
                         ui::realm_display(&self.world, from, UiMode::Developer),
@@ -893,9 +920,10 @@ impl GsgApp {
                 _ => {}
             }
         }
-        for ((from, to), n) in ceded {
+        let transfers = ceded.into_iter().map(|(k, n)| (k, n, false)).chain(capitulated.into_iter().map(|(k, n)| (k, n, true)));
+        for ((from, to), n, by_fall) in transfers {
             let (f, t) = (ui::realm_display(&self.world, from, self.ui_mode), ui::realm_display(&self.world, to, self.ui_mode));
-            let text = if peace_in_batch {
+            let text = if peace_in_batch && !by_fall {
                 // 同じ処理の終戦の通知を上書きするので、停戦の日数はこちらに載せる。
                 let truce = ui::peace::truce_days_left(&self.world, from, to)
                     .map(|d| format!("（停戦 {d} 日）"))
@@ -951,6 +979,8 @@ impl GsgApp {
     }
 
     pub(crate) fn report_tick_events(&mut self, events: &[WorldEvent]) {
+        // 効果音 (自陣営に関わる出来事だけ。World は読むだけ)。
+        self.play_event_sounds(events);
         self.report_peace_events(events);
         for e in events {
             if let WorldEvent::ProvinceControllerChanged {
@@ -1065,6 +1095,10 @@ impl GsgApp {
     pub(crate) fn apply_hud_actions(&mut self, ctx: &egui::Context, actions: Vec<hud::HudAction>) {
         use hud::HudAction;
         for action in actions {
+            // ボタン・パネルの短いティック (ホバーのプレビューは鳴らさない)。
+            if !matches!(action, HudAction::Hover(_)) {
+                self.ui_sfx(Sfx::Tap);
+            }
             match action {
                 HudAction::SetMapMode(mode) => self.set_map_mode(mode),
                 HudAction::ToggleConsole => self.console.toggle(ctx),
@@ -1201,6 +1235,17 @@ impl GsgApp {
 
     pub(crate) fn apply_inspector_actions(&mut self, actions: Vec<InspectorAction>) {
         for action in actions {
+            // ほかのボタンは通常のティック (ホバーは鳴らさない)。部隊の選択 (少し高い音) は、命令できる部隊を選べたときだけ、
+            // 選択を更新した後ろで鳴らす (相手の部隊を見るだけのときは鳴らさない)。
+            match &action {
+                InspectorAction::Hover(_)
+                | InspectorAction::NarrowTo(_)
+                | InspectorAction::SelectAllUnits(_)
+                | InspectorAction::SelectHalf
+                | InspectorAction::ToggleUnit(_)
+                | InspectorAction::SelectProvinceUnits(_) => {}
+                _ => self.ui_sfx(Sfx::Tap),
+            }
             match action {
                 InspectorAction::CloseProvince => {
                     self.selected = ProvinceId(0);
@@ -1221,18 +1266,30 @@ impl GsgApp {
                 InspectorAction::StopUnit(unit) => self.stop_unit(unit),
                 InspectorAction::StopSelected => self.stop_selected_units(),
                 InspectorAction::NarrowTo(unit) => {
+                    if self.can_command_unit(unit) {
+                        self.ui_sfx(Sfx::Select);
+                    }
                     self.selection.set_single(unit);
                     self.move_pick = false;
                 }
                 InspectorAction::SelectAllUnits(ids) => {
+                    if ids.iter().any(|&u| self.can_command_unit(u)) {
+                        self.ui_sfx(Sfx::Select);
+                    }
                     self.selection.set_many(ids);
                     self.move_pick = false;
                 }
                 InspectorAction::SelectHalf => {
-                    self.selection.select_half();
+                    let halved = self.selection.select_half();
+                    if halved && self.selection.ids().iter().any(|&u| self.can_command_unit(u)) {
+                        self.ui_sfx(Sfx::Select);
+                    }
                     self.move_pick = false;
                 }
                 InspectorAction::ToggleUnit(unit) => {
+                    if self.can_command_unit(unit) {
+                        self.ui_sfx(Sfx::Select);
+                    }
                     self.selection.toggle(unit);
                     self.move_pick = false;
                 }
@@ -1243,6 +1300,10 @@ impl GsgApp {
                         .filter(|u| self.can_command_unit(u.id))
                         .map(|u| u.id)
                         .collect();
+                    // 選ぶ音は、命令できる (自陣営の) 部隊が 1 つでもあったときだけ。
+                    if !own.is_empty() {
+                        self.ui_sfx(Sfx::Select);
+                    }
                     let list = if own.is_empty() {
                         self.world.units_at(prov).map(|u| u.id).collect()
                     } else {
@@ -1325,8 +1386,27 @@ impl GsgApp {
         }
     }
 
+    /// 効果音の設定を変えて `prefs` に残す。
+    fn set_audio_settings(&mut self, settings: AudioSettings) {
+        self.audio.settings = settings;
+        crate::prefs::save_audio_settings(&self.saves_dir, settings);
+    }
+
     pub(crate) fn apply_menu_actions(&mut self, actions: Vec<MenuAction>) {
         for action in actions {
+            // メニューの操作は短いティック (効果音の設定は、変えたあとの設定で 1 度だけ鳴らして確かめられる)。
+            match action {
+                MenuAction::ToggleSfx => {
+                    let s = self.audio.settings;
+                    self.set_audio_settings(AudioSettings { enabled: !s.enabled, ..s });
+                }
+                MenuAction::SetSfxVolume(v) => {
+                    let s = self.audio.settings;
+                    self.set_audio_settings(AudioSettings { volume: audio::snap_volume(v), ..s });
+                }
+                _ => {}
+            }
+            self.ui_sfx(Sfx::Tap);
             match action {
                 MenuAction::QuickSave => self.quick_save(),
                 MenuAction::QuickLoad => self.quick_load(),
@@ -1351,6 +1431,8 @@ impl GsgApp {
                 MenuAction::Spectate => self.begin_match(None),
                 MenuAction::PlayAs(realm) => self.begin_match(Some(realm)),
                 MenuAction::SwitchScenario(target) => self.switch_web_scenario(target),
+                // 効果音の設定は上で反映済み。
+                MenuAction::ToggleSfx | MenuAction::SetSfxVolume(_) => {}
                 // 全画面切替は Egui コンテキストが必要なため呼び出し側の show_overlays で処理する。
                 MenuAction::ToggleFullscreen => {}
             }
@@ -1454,6 +1536,7 @@ impl GsgApp {
                 &screens::LauncherInfo { scenario_name: &scenario_name },
             );
             for a in actions {
+                self.ui_sfx(Sfx::Tap);
                 match a {
                     NationAction::Choose(r) => self.nation_choice = Some(r),
                     NationAction::Start(r) => {
@@ -1481,6 +1564,11 @@ impl GsgApp {
             Some(p) => {
                 if self.event_modal_since.is_none_or(|(id, _)| id != p.id) {
                     self.event_modal_since = Some((p.id, now));
+                    // 出来事の窓が開いた (自陣営宛ての出来事だけがここへ来る)。ロード等の前から待っていた出来事では鳴らさない。
+                    if self.event_bell_muted != Some(p.id) {
+                        self.audio.play(Sfx::Bell);
+                    }
+                    self.event_bell_muted = None;
                 }
             }
             None => self.event_modal_since = None,
@@ -1517,6 +1605,7 @@ impl GsgApp {
 
         // M4b-2: 政策ポップアップと出来事の窓。
         for a in screens::decisions_popup(ctx, &self.world, self.player, self.decisions_open && !event_shown, compact) {
+            self.ui_sfx(Sfx::Tap);
             match a {
                 DecisionAction::Close => self.decisions_open = false,
                 DecisionAction::Execute(id) => self.execute_decision(id),
@@ -1548,8 +1637,12 @@ impl GsgApp {
             ensure_scrim(ctx);
             modals.push(screens::event_modal_id());
             match screens::event_modal(ctx, &self.world, pending) {
-                Some(EventAction::Choose { pending, option }) => self.choose_event_option(pending, option),
+                Some(EventAction::Choose { pending, option }) => {
+                    self.ui_sfx(Sfx::Tap);
+                    self.choose_event_option(pending, option);
+                }
                 Some(EventAction::Later(id)) => {
+                    self.ui_sfx(Sfx::Tap);
                     self.events_later.insert(id);
                 }
                 None => {}
@@ -1591,6 +1684,7 @@ impl GsgApp {
                     has_quicksave: gsg_core::vfs::is_file(&saves::quicksave_path(&self.saves_dir)),
                     ui_scale: self.ui_scale,
                     auto_pause: self.auto_pause,
+                    sfx: self.audio.settings,
                     top_offset: theme::TR_ROW2_TOP + theme::TR_ROW_H + theme::SPACE_XS,
                     web_scenario: self.web_scenario(),
                     web_fullscreen: self.web_fullscreen(),
@@ -1604,7 +1698,11 @@ impl GsgApp {
 
         // M5c: 初回操作ガイド (非モーダル。モーダル・メニューの間は出さない)。
         if let (Some(page), false) = (self.guide.page, self.modal_active() || self.menu_open) {
-            match ui::guide::card(ctx, page, self.guide.input) {
+            let action = ui::guide::card(ctx, page, self.guide.input);
+            if action.is_some() {
+                self.ui_sfx(Sfx::Tap);
+            }
+            match action {
                 Some(GuideAction::Next) => self.guide.page = Some((page + 1).min(ui::guide::PAGES - 1)),
                 Some(GuideAction::Back) => self.guide.page = Some(page.saturating_sub(1)),
                 Some(GuideAction::Close) => self.close_guide(),
@@ -1656,6 +1754,7 @@ impl GsgApp {
                 // 確認・共有ダイアログが開いている間は、背後の終局画面の操作を受け付けない。
                 if self.confirm.is_none() && self.share_card.is_none() {
                     for a in actions {
+                        self.ui_sfx(Sfx::Tap);
                         match a {
                             EndAction::Restart => self.confirm = Some(Confirm::Restart),
                             EndAction::Continue => self.dismiss_end_screen(),
@@ -1677,6 +1776,7 @@ impl GsgApp {
                 let actions = screens::end_screen(ctx, &self.world, &shown, self.player, self.territory());
                 if self.confirm.is_none() && self.share_card.is_none() {
                     for a in actions {
+                        self.ui_sfx(Sfx::Tap);
                         match a {
                             EndAction::Restart => self.confirm = Some(Confirm::Restart),
                             EndAction::Continue => self.end_screen = EndScreen::ConquestDismissed,
@@ -1693,6 +1793,7 @@ impl GsgApp {
             let actions = screens::defeat_screen(ctx, &self.world, self.player, self.territory());
             if self.confirm.is_none() && self.share_card.is_none() {
                 for a in actions {
+                    self.ui_sfx(Sfx::Tap);
                     match a {
                         EndAction::Restart => self.confirm = Some(Confirm::Restart),
                         EndAction::Continue => self.end_screen = EndScreen::PlayerDefeatedDismissed,
@@ -1763,6 +1864,7 @@ impl GsgApp {
         let Some(confirm) = self.confirm.take() else {
             return;
         };
+        self.ui_sfx(Sfx::Tap);
         if !yes {
             return;
         }

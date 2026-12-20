@@ -561,10 +561,19 @@ impl World {
     ///
     /// 戻り値は (追放したユニット数, 解散したユニット数)。
     pub(crate) fn expel_stranded_units(&mut self, events: &mut Vec<WorldEvent>) -> (usize, usize) {
+        self.expel_stranded_units_where(events, |_| true)
+    }
+
+    /// [`World::expel_stranded_units`] を、現在地が `at` を満たすユニットだけに行う (降伏で所有が移った県など)。
+    pub(crate) fn expel_stranded_units_where(
+        &mut self,
+        events: &mut Vec<WorldEvent>,
+        at: impl Fn(ProvinceId) -> bool,
+    ) -> (usize, usize) {
         let stranded: Vec<(UnitId, RealmId, ProvinceId)> = self
             .units
             .iter()
-            .filter(|u| !self.can_enter(u.owner, u.location))
+            .filter(|u| at(u.location) && !self.can_enter(u.owner, u.location))
             .map(|u| (u.id, u.owner, u.location))
             .collect();
         let (mut expelled, mut disbanded) = (0, 0);
@@ -630,7 +639,7 @@ impl World {
     /// 戦争終了処理 (講和・自動終了で共通)。戻り値は (占領を戻したプロヴィンス数, 移動を取り消したユニット数)。
     /// M5b: `terms` が `CedeOccupied` なら、占領を戻す前に双方間の占領地を支配者の所有に移す
     /// (`WarEnded` の直後。[`crate::cession`])。
-    fn end_war(
+    pub(crate) fn end_war(
         &mut self,
         key: (RealmId, RealmId),
         terms: PeaceTerms,

@@ -36,7 +36,7 @@ Antigravity / OpenCode / Claude Code（`CLAUDE.md` から `@AGENTS.md` で参照
 | **メイン司令塔** | Orchestrator (Neon) または Opus 5.5 | `antigravity` / `gemini-pro-orchestrator-neon`、または `claudeAgent` / `claude-opus-5-5` (`effort: high`) | UI 視覚確認・複数委任統括は Orchestrator (Neon)、Core 難設計・バランス・重要リリースは Opus。 |
 | **大規模計画** | Gemini Carbon | `antigravity` / `gemini-4-carbon` (`thought_level: high`) | ユーザーが明示的に依頼した大きな計画・長期ロードマップのみ。コストが高いため実装には使わない。 |
 | **UI 引き算設計・審美評価** | Gemini Neon | `antigravity` / `gemini-4-neon` (`thought_level: high`) | 引き算デザイン、モック仕様、スクリーンショット目視での違和感・くすみ・ノイズ評価。 |
-| **広域調査・大量収集（＋RustXNG）** | Gemini Helium | `antigravity` / `gemini-helium` (`thought_level: high`) | RustXNG MCP で他ゲーム事例・UI/UX 論・競合情報を大量収集。採否はメインまたは Neon が吟味する。 |
+| **広域調査・大量収集（＋RustXNG）** | Gemini Helium | `antigravity` / `gemini-helium` (`thought_level: high`) | RustXNG MCP で他ゲーム事例・UI/UX 論・競合情報を大量収集。採否はメインまたは Neon が吟味する。旧 Hydrogen の UX 監査・安全側レビューも担当。長文の出力はできないため、結果は要点に絞らせる。 |
 | **高速・局所調査＆定型作業（＋RustXNG）** | Claude Haiku 5.5 | `claudeAgent` / `claude-haiku-5-5` (`effort: medium`) | コード横断検索、公式仕様の RustXNG 一次確認、ログ要約、1〜2 ファイルの明白な機械修正・文書同期。設計判断はさせない。 |
 | **Core / データ / バランス実装** | Claude Opus 5.5 | `claudeAgent` / `claude-opus-5-5` (`effort: high`) | `gsg-core`、決定性（`Fixed`）、セーブ形式、AI、バランス調整。 |
 | **GUI / シェーダー / Web 実装** | Claude Sonnet 5.5 | `claudeAgent` / `claude-sonnet-5-5` (`effort: high`) | `crates/gsg-app`、WGSL、Web 連携、UI テスト。指示書と UI ブラックリストを必ず明示する。 |
@@ -48,6 +48,7 @@ Antigravity / OpenCode / Claude Code（`CLAUDE.md` から `@AGENTS.md` で参照
 
 - **Claude 系（Opus / Sonnet / Haiku）は必ず `providerInstanceId: "claudeAgent"` 経由で呼ぶ。** `antigravity` 経由の Claude は 5 時間サードパーティ枠制限に当たるため使わない。
 - **RustXNG（`search` / `read_page` / `scrape_page` / `research`）を使う外部調査**は、オフラインのネイティブ `research` サブエージェントではなく、メイン自身または MCP が使える `delegate_task`（Helium＝広域・大量、Haiku＝高速・局所）で実行する。
+- **委任先のコミット**: worktree（`isolation: "worktree"`）の中ではローカルコミットまで可。共有の作業ツリーではコミットしない。push は常にメイン（司令塔）だけが、ユーザーの承認後に行う。
 - **標準の進め方**: 委任 → メインが自分でテスト・clippy（native / wasm32）・`--capture-dir` スクリーンショットを目視確認 → Muse Ember レビュー（重要変更の裏で DeepSeek も可） → 小さな指摘はメインが自分で修正 → ユーザー承認後にコミット＆プッシュ。
 
 ## 検証コマンド

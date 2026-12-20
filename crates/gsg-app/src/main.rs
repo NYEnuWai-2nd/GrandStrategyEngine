@@ -4,6 +4,7 @@
 //! その上に egui の HUD / コンソールを重ねる。
 
 mod app_command;
+mod audio;
 mod box_select;
 mod camera;
 mod capture;
@@ -315,6 +316,10 @@ fn event_note(world: &World, e: &gsg_core::WorldEvent, mode: UiMode) -> Option<S
         WorldEvent::WarDeclared { a, b } => {
             format!("{}と{}が戦争状態に入りました", realm(a), realm(b))
         }
+        // AI の陣営は陸地をすべて失った日に降伏して滅ぶ (部隊が残っていても。コアの economy.rs の 3.)。
+        WorldEvent::RealmEliminated { realm: r } if world.is_ai(r) => {
+            format!("{}は陸地をすべて失い、降伏しました", realm(r))
+        }
         WorldEvent::RealmEliminated { realm: r } => {
             format!("{}はすべての領土と部隊を失い、脱落しました", realm(r))
         }
@@ -527,8 +532,13 @@ struct GsgApp {
     inspect: ui::inspect::Inspect,
     /// 出来事の窓が出た時刻 `(出来事の ID, 時刻)`。出た直後の Space を無視する間 (`theme::EVENT_SPACE_GUARD_SECS`) の判定に使う。
     event_modal_since: Option<(u32, f64)>,
+    /// ロード・やり直し・対局開始の時点で既に待っていた出来事の ID。その窓が開いても出来事のベルは鳴らさない
+    /// (ベルは「対局中に新しく届いた」知らせ)。
+    event_bell_muted: Option<u32>,
     /// M5c: 初回操作ガイド (表示状態と既読。既読は `prefs` に残し、セーブには入れない)。
     guide: ui::guide::GuideState,
+    /// 効果音 (UI だけの状態。設定は `prefs` に残し、セーブ・`World` には入れない)。
+    audio: audio::Audio,
 }
 
 /// 起動時の引数から決まる設定。
@@ -643,6 +653,9 @@ impl GsgApp {
         #[cfg(not(target_arch = "wasm32"))]
         let coarse = false;
         let initial_input = if coarse { ui::guide::InputKind::Touch } else { ui::guide::InputKind::Pointer };
+        // 効果音: 既定 (埋め込み) + シナリオの `data/sfx.json` で起動時に 1 度だけ合成する。
+        // 画面キャプチャ (`--capture-dir`) は無音。出力先が開けなくても無音で続ける。
+        let audio = Self::new_audio(&startup, assets_dir.as_deref(), &mut console);
         let mut app = Self {
             world,
             assets_dir,
@@ -693,7 +706,9 @@ impl GsgApp {
             share_card: None,
             inspect: ui::inspect::Inspect::default(),
             event_modal_since: None,
+            event_bell_muted: None,
             guide: ui::guide::GuideState { seen: guide_seen, input: initial_input, coarse, ..Default::default() },
+            audio,
         };
         app.nation_choice = app.top_realms().first().copied();
         if let Some(tag) = startup.player_tag {
@@ -706,6 +721,43 @@ impl GsgApp {
             }
         }
         app
+    }
+
+    /// 効果音の再生口を作る (パラメータの読み込み・合成・出力先を開く)。注意書きはコンソールへ 1 行ずつ出す。
+    fn new_audio(startup: &Startup, assets_dir: Option<&Path>, console: &mut Console) -> audio::Audio {
+        // シナリオに `data/sfx.json` があれば項目ごとに上書きする (無ければ埋め込みの既定のまま)。
+        let user_json = assets_dir
+            .map(|d| d.join("data").join("sfx.json"))
+            .filter(|p| gsg_core::vfs::is_file(p))
+            .and_then(|p| match gsg_core::vfs::read_to_string(&p) {
+                Ok(text) => Some(text),
+                Err(e) => {
+                    console.push(LogKind::Error, format!("効果音: {} を読めません ({e})。既定の音を使います", p.display()));
+                    None
+                }
+            });
+        let loaded = audio::params::load(user_json.as_deref());
+        let mut log = loaded.log.clone();
+        let bank = if user_json.is_some() {
+            // 音声ファイル (`"file"`) の基準はシナリオの `data/`。読めないファイルは合成音のまま (理由が `log` に 1 行)。
+            let data_dir = assets_dir.map(|d| d.join("data"));
+            std::sync::Arc::new(audio::SfxBank::build(&loaded, data_dir.as_deref(), &mut log))
+        } else {
+            audio::SfxBank::shared_default()
+        };
+        for line in log {
+            console.push(LogKind::Info, line);
+        }
+        let backend: Box<dyn audio::AudioBackend> = if startup.capture_dir.is_some() {
+            Box::new(audio::NoopBackend)
+        } else {
+            let (backend, note) = audio::open_default_backend();
+            if let Some(note) = note {
+                console.push(LogKind::Info, note);
+            }
+            backend
+        };
+        audio::Audio::new(backend, bank, prefs::audio_settings(&startup.saves_dir))
     }
 
     fn map_size(&self) -> (u32, u32) {
@@ -953,6 +1005,9 @@ impl GsgApp {
         if chosen.is_empty() {
             return;
         }
+        if chosen.iter().any(|&u| self.can_command_unit(u)) {
+            self.ui_sfx(audio::Sfx::Select);
+        }
         if additive {
             self.selection.add_many(chosen);
         } else {
@@ -1027,6 +1082,10 @@ impl GsgApp {
                     });
                 }
             }
+        }
+        // 移動命令が 1 部隊でも通ったら、上がる 2 音 (拒否は下の `notify` が低い 2 音で知らせる)。
+        if started > 0 {
+            self.ui_sfx(audio::Sfx::MoveOrder);
         }
         // 1 部隊だけを命令した場合は、従来どおりその結果をそのまま出す。
         if ids.len() == 1 {
@@ -1440,6 +1499,13 @@ impl GsgApp {
     fn update_frame(&mut self, ui: &mut egui::Ui, now: Instant) {
         let ctx = ui.ctx().clone();
 
+        // 効果音のレート制限は UI の時間 (入力時刻) で数える。シミュレーションの時間・速度とは無関係。
+        // このフレームで最初に鳴らし得る音 (下の `notify` など) より前に、時刻と 1 フレームの上限を更新する。
+        self.audio.begin_frame(ctx.input(|i| i.time));
+        if let Some(note) = self.audio.take_note() {
+            self.console.push(LogKind::Info, note);
+        }
+
         #[cfg(target_arch = "wasm32")]
         if let Some(warn) = crate::web::take_storage_warning() {
             self.console.push(LogKind::Error, warn.clone());
@@ -1761,8 +1827,15 @@ pub(crate) mod tests {
             share_card: None,
             inspect: ui::inspect::Inspect::default(),
             event_modal_since: None,
+            event_bell_muted: None,
             // 既存のテストの邪魔をしないよう既読で始める (ガイドのテストは明示的に未読へ戻す)。
             guide: ui::guide::GuideState { seen: true, ..Default::default() },
+            // 鳴らした音を記録するだけの再生口 (テストは `app.audio.take_recorded_sfx()` で確かめる)。
+            audio: audio::Audio::new(
+                Box::new(audio::RecordingBackend::default()),
+                audio::SfxBank::shared_default(),
+                audio::AudioSettings::default(),
+            ),
         }
     }
 

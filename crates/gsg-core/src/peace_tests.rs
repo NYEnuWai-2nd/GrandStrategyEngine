@@ -7,11 +7,11 @@ use crate::cession::PeaceTerms;
 use crate::command::SimCommand;
 use crate::console_parser::{parse_console_line, ConsoleAction};
 use crate::fixed::Fixed;
-use crate::peace::{peace_acceptance, PeaceReason, PeaceVerdict};
+use crate::peace::{peace_acceptance, PeaceReason, PeaceVerdict, PendingPeace, WarDates};
 use crate::save::{SaveError, WorldSave, SAVE_FORMAT_VERSION};
 use crate::test_support::assert_save_load_trajectory_eq;
 use crate::types::{CommandError, RealmId, WorldEvent};
-use crate::units::tests::{apply, p, war, write_strip, AAA, BBB, CCC};
+use crate::units::tests::{apply, p, set_parent, war, write_strip, AAA, BBB, CCC, DDD};
 use crate::world::World;
 
 const DAY: u64 = 24;
@@ -537,4 +537,101 @@ fn v8_saves_load_without_peace_state() {
     loaded.apply_save(&WorldSave::from_json(&v.to_string()).unwrap()).unwrap();
     assert_eq!(loaded.state_hash(), w.state_hash());
     assert!(loaded.peace_proposals().is_empty() && loaded.all_war_dates().is_empty());
+}
+
+// ---- 陣営の組み替え後の記録の整理 (Step 2 レビュー追補) ----
+
+#[test]
+fn set_parent_prunes_old_top_pairs_and_keeps_the_surviving_war() {
+    let mut w = world("{}", "");
+    war(&mut w, AAA, BBB);
+    war(&mut w, AAA, CCC);
+    apply(&mut w, SimCommand::ProposePeace { from: AAA, to: BBB, terms: PeaceTerms::White });
+    apply(&mut w, SimCommand::ProposePeace { from: AAA, to: CCC, terms: PeaceTerms::CedeOccupied });
+    w.step_n(DAY as u32).unwrap();
+    occupy(&mut w, 5, AAA);
+    assert_eq!(w.war_dates(AAA, BBB).unwrap().front_moved, 1);
+    assert_eq!(w.war_dates(AAA, CCC).unwrap().front_moved, 0);
+
+    // BBB を CCC の属国にする: AAA-BBB 戦争は終わり、AAA-CCC 戦争は続く。
+    set_parent(&mut w, BBB, Some(CCC));
+    assert_eq!(w.realm(BBB).unwrap().parent, Some(CCC));
+    assert!(w.at_war(AAA, CCC) && !w.wars().contains(&(AAA, BBB)));
+    let wars: Vec<_> = w.all_war_dates().keys().copied().collect();
+    assert_eq!(wars, vec![(AAA, CCC)]);
+    assert_eq!(
+        w.all_war_dates()[&(AAA, CCC)].front_moved,
+        0,
+        "復帰イベントを継続中の AAA-CCC の前線移動に数えない"
+    );
+    let proposals = w.peace_proposals();
+    assert_eq!(proposals.len(), 1);
+    assert_eq!((proposals[0].from, proposals[0].to), (AAA, CCC));
+    assert_eq!(proposals[0].terms, PeaceTerms::CedeOccupied);
+}
+
+#[test]
+fn annex_clears_ended_war_state_and_next_war_starts_fresh() {
+    let mut w = world("{}", "");
+    war(&mut w, AAA, BBB);
+    apply(&mut w, SimCommand::ProposePeace { from: AAA, to: BBB, terms: PeaceTerms::White });
+    w.step_n(DAY as u32).unwrap();
+    apply(&mut w, SimCommand::Annex { target: BBB, by: CCC });
+    assert!(w.all_war_dates().is_empty() && w.peace_proposals().is_empty());
+    assert!(w.wars().is_empty());
+    // 併合後の新しい最上位陣営どうしの宣戦は今日から始まる。
+    war(&mut w, AAA, CCC);
+    let d = w.war_dates(AAA, CCC).unwrap();
+    assert_eq!((d.started, d.front_moved), (1, 1));
+}
+
+#[test]
+fn prune_war_state_drops_pairs_that_are_not_current_top_realm_wars() {
+    let mut w = world("{}", "");
+    war(&mut w, AAA, BBB);
+    war(&mut w, AAA, CCC);
+    apply(&mut w, SimCommand::ProposePeace { from: AAA, to: BBB, terms: PeaceTerms::White });
+    apply(&mut w, SimCommand::ProposePeace { from: AAA, to: CCC, terms: PeaceTerms::White });
+    let today = w.clock.day_index();
+    // 属国の付け替え後に古い最上位陣営の組の記録だけが残った状態を作る。
+    w.realms[BBB.0 as usize].parent = Some(CCC);
+    w.lookup_dirty = true;
+    w.war_started
+        .insert((CCC, DDD), WarDates { started: today, front_moved: today });
+    w.peace_proposals.insert(
+        (DDD, AAA),
+        PendingPeace { terms: PeaceTerms::White, expires_day: today + 5 },
+    );
+    assert!(
+        w.at_war(AAA, BBB),
+        "古い組は最上位に写すと AAA-CCC 戦争になるが、BBB 自身は最上位でない"
+    );
+    // 無関係な陣営の付け替えでも prune_war_state が走る。
+    set_parent(&mut w, DDD, Some(CCC));
+    let wars: Vec<_> = w.all_war_dates().keys().copied().collect();
+    assert_eq!(wars, vec![(AAA, CCC)]);
+    let proposals: Vec<_> = w.peace_proposals().iter().map(|p| (p.from, p.to)).collect();
+    assert_eq!(proposals, vec![(AAA, CCC)]);
+}
+
+#[test]
+fn pruned_war_state_round_trips_through_save_load() {
+    let base = world("{}", r#", "peace_proposal_days": 1"#);
+    let setup = |w: &mut World| {
+        war(w, AAA, BBB);
+        war(w, AAA, CCC);
+        apply(w, SimCommand::ProposePeace { from: AAA, to: BBB, terms: PeaceTerms::White });
+        apply(w, SimCommand::ProposePeace { from: AAA, to: CCC, terms: PeaceTerms::CedeOccupied });
+        set_parent(w, BBB, Some(CCC));
+    };
+    let events = assert_save_load_trajectory_eq(&base, setup, 1, 2 * DAY);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        WorldEvent::PeaceAnswered {
+            from,
+            to,
+            reason: PeaceReason::Expired,
+            ..
+        } if *from == AAA && *to == CCC
+    )));
 }

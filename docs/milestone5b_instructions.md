@@ -110,8 +110,8 @@ Step 3 講和 UI と再バランス (gsg-app / assets/prototype)
 ## Step 2 レビュー追補（2026-12-15、Muse Ember）
 
 - 修正済み: 陣営を `ai <realm> on` にしたとき、その陣営宛ての保留中の提案が残り続け、AI の月初の提案も止まっていた。AI 担当にした時点で期限切れ（`PeaceAnswered{accepted:false, reason:Expired}`）として外す（`withdraw_peace_proposals_to`）。
-- 記録のみ（中）: `note_front_moves` は処理時点の `top_realm` で前線の動きを数えるため、`SetParent` の後は膠着の判定がずれる。膠着の重み `stalled_per_year` は既定 0 なので現状は影響なし。重みを使うときに直す。
-- 記録のみ（低）: 属国の親を付け替えると、古い最上位陣営の組の `war_started` が残る（Step 1 の仕様を引き継いだもの）。
+- 修正済み: `note_front_moves` は処理時点の `top_realm` で前線の動きを数えるため、`SetParent` / `Annex` の後は膠着の判定がずれる → 陣営の組み替えコマンドのイベント列では数えず、古い最上位陣営の組の記録は `prune_war_state` で外す。膠着の重み `stalled_per_year` が既定 0 でも整合する。
+- 修正済み: 属国の親を付け替えると、古い最上位陣営の組の `war_started`（と `peace_proposals`）が残る → `SetParent` / `Annex` の末尾で `prune_war_state` が現在の最上位陣営どうしの戦争の組でない記録を外す（イベントなし、`state_hash`・セーブ v9 の対象）。
 
 ## Step 3 実装後のメモ（GUI 項目 1〜3、Sonnet）
 

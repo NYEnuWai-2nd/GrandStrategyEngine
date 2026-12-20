@@ -1,14 +1,21 @@
-//! M5c: GUI だけの設定 (初回操作ガイドを見たか)。`World` / `WorldSave` / `state_hash` には入れない。
+//! GUI だけの設定 (M5c: 初回操作ガイドを見たか / 効果音のオン・オフと音量)。`World` / `WorldSave` / `state_hash` には入れない。
 //!
 //! - Native: セーブフォルダの `.ui_prefs` (`key=value` の行)。
 //! - Web: `localStorage` の `gsg:prefs:<key>`。
 //!
-//! 読み書きに失敗しても無視する (ガイドがもう一度出るだけで、対局には影響しない)。
+//! 読み書きに失敗しても無視する (ガイドがもう一度出る・効果音が既定に戻るだけで、対局には影響しない)。
 
 use std::path::Path;
 
+use crate::audio::AudioSettings;
+
 /// 初回操作ガイドを閉じたことを表すキー。
 pub const GUIDE_SEEN: &str = "guide_seen";
+
+/// 効果音のオン / オフ (`1` / `0`。無ければオン)。
+pub const SFX_ON: &str = "sfx_on";
+/// 効果音の音量 (%)。無い・読めないときは既定値。
+pub const SFX_VOLUME: &str = "sfx_volume";
 
 /// Native の設定ファイル名 (セーブフォルダの中。拡張子が `json` でないのでセーブ一覧には出ない)。
 #[cfg(not(target_arch = "wasm32"))]
@@ -22,6 +29,23 @@ pub fn guide_seen(saves_dir: &Path) -> bool {
 /// 初回操作ガイドを閉じたことを記録する (失敗は無視する)。
 pub fn mark_guide_seen(saves_dir: &Path) {
     write(saves_dir, GUIDE_SEEN, "1");
+}
+
+/// 保存してある効果音の設定 (無い・壊れているときは既定。音量は選べる値にそろえる)。
+pub fn audio_settings(saves_dir: &Path) -> AudioSettings {
+    let defaults = AudioSettings::default();
+    AudioSettings {
+        enabled: read(saves_dir, SFX_ON).map_or(defaults.enabled, |v| v != "0"),
+        volume: read(saves_dir, SFX_VOLUME)
+            .and_then(|v| v.parse::<u8>().ok())
+            .map_or(defaults.volume, crate::audio::snap_volume),
+    }
+}
+
+/// 効果音の設定を残す (失敗は無視する)。
+pub fn save_audio_settings(saves_dir: &Path, settings: AudioSettings) {
+    write(saves_dir, SFX_ON, if settings.enabled { "1" } else { "0" });
+    write(saves_dir, SFX_VOLUME, &settings.volume.to_string());
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -85,6 +109,26 @@ mod tests {
         mark_guide_seen(&dir);
         assert_eq!(std::fs::read_to_string(dir.join(PREFS_FILE)).unwrap(), text, "2 回目も同じ内容");
         assert!(crate::saves::list_saves(&dir).is_empty(), "設定ファイルはセーブ一覧に出ない");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_settings_round_trip_alongside_other_keys() {
+        let dir = std::env::temp_dir().join(format!("gsg_prefs_audio_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(audio_settings(&dir), AudioSettings::default(), "ファイルが無ければ既定 (オン・40%)");
+        assert!(AudioSettings::default().enabled && AudioSettings::default().volume == 40);
+        mark_guide_seen(&dir);
+        save_audio_settings(&dir, AudioSettings { enabled: false, volume: 80 });
+        assert_eq!(audio_settings(&dir), AudioSettings { enabled: false, volume: 80 });
+        assert!(guide_seen(&dir), "ほかのキーを壊さない");
+        save_audio_settings(&dir, AudioSettings { enabled: true, volume: 20 });
+        assert_eq!(audio_settings(&dir), AudioSettings { enabled: true, volume: 20 });
+        // 手で書き換えた壊れた値は既定 / 近い選択肢に直る。
+        std::fs::write(dir.join(PREFS_FILE), "sfx_on=maybe\nsfx_volume=abc\n").unwrap();
+        assert_eq!(audio_settings(&dir), AudioSettings::default(), "volume が読めなければ既定。on は `0` 以外ならオン");
+        std::fs::write(dir.join(PREFS_FILE), "sfx_on=0\nsfx_volume=51\n").unwrap();
+        assert_eq!(audio_settings(&dir), AudioSettings { enabled: false, volume: 60 }, "選べる値へそろえる");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

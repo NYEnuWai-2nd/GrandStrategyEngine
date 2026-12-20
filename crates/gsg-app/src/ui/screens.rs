@@ -15,6 +15,7 @@ use super::outcome::{self, EndReport};
 use super::theme;
 use super::widgets::{self, ButtonStyle};
 use super::{format_fixed1, format_percent1, realm_color, UiMode, UiScale};
+use crate::audio::AudioSettings;
 use crate::saves::SaveEntry;
 
 /// Rev2 共通枠 (`#FFFFFF` + `2 px #111111` + `3×3` シャドウ) 付き中央・隅パネル。
@@ -601,6 +602,10 @@ pub enum MenuAction {
     Quit,
     SetUiScale(UiScale),
     ToggleAutoPause,
+    /// 効果音のオン / オフ。
+    ToggleSfx,
+    /// 効果音の音量 (%。`audio::VOLUME_STEPS` のどれか)。
+    SetSfxVolume(u8),
     /// 開発者モード中だけ表示する「開発者モードを終了」。
     ToggleDevMode,
     Close,
@@ -620,6 +625,8 @@ pub struct MenuCtx<'a> {
     pub has_quicksave: bool,
     pub ui_scale: UiScale,
     pub auto_pause: bool,
+    /// 効果音の設定 (オン / オフと音量 %)。
+    pub sfx: AudioSettings,
     pub top_offset: f32,
     pub web_scenario: Option<WebScenario>,
     pub web_fullscreen: bool,
@@ -673,6 +680,26 @@ fn ui_scale_segment(ui: &mut egui::Ui, current: UiScale) -> Option<UiScale> {
         let style = if s == current { ButtonStyle::PRIMARY } else { ButtonStyle::NORMAL };
         if widgets::button(ui, r, ("ui_scale", i), s.label(), style).clicked() {
             picked = Some(s);
+        }
+    }
+    picked
+}
+
+/// 効果音の音量の 5 択セグメント (高さ 32 px。選べる値は `audio::VOLUME_STEPS`)。
+fn volume_segment(ui: &mut egui::Ui, current: u8) -> Option<u8> {
+    let steps = crate::audio::VOLUME_STEPS;
+    let row = widgets::full_width_rect(ui, theme::MIN_TOUCH + 2.0 * theme::SPACE_XS);
+    let inner = row.shrink2(egui::vec2(theme::SPACE_MD, theme::SPACE_XS));
+    let gap = theme::SPACE_XS;
+    let n = steps.len() as f32;
+    let w = widgets::snap((inner.width() - (n - 1.0) * gap) / n);
+    let mut picked = None;
+    for (i, v) in steps.into_iter().enumerate() {
+        let x = inner.left() + i as f32 * (w + gap);
+        let r = Rect::from_min_size(Pos2::new(x, inner.top()), egui::vec2(w, inner.height()));
+        let style = if v == current { ButtonStyle::PRIMARY } else { ButtonStyle::NORMAL };
+        if widgets::button(ui, r, ("sfx_volume", i), &format!("{v}%"), style).clicked() {
+            picked = Some(v);
         }
     }
     picked
@@ -745,6 +772,15 @@ pub fn menu(ctx: &egui::Context, c: &MenuCtx<'_>) -> Vec<MenuAction> {
                     if menu_row(ui, "web_fullscreen", "全画面表示（横画面）", fs_hint, true, c.web_fullscreen) {
                         actions.push(MenuAction::ToggleFullscreen);
                     }
+                }
+                // 効果音: オン / オフの行 (右に音量)。下の 5 択で音量を変える (どちらも設定に残る)。
+                menu_section(ui, "サウンド");
+                let sfx_hint = if c.sfx.enabled { format!("オン  {}%", c.sfx.volume) } else { "オフ".to_string() };
+                if menu_row(ui, "sfx_toggle", "効果音", &sfx_hint, true, false) {
+                    actions.push(MenuAction::ToggleSfx);
+                }
+                if let Some(v) = volume_segment(ui, c.sfx.volume) {
+                    actions.push(MenuAction::SetSfxVolume(v));
                 }
                 menu_section(ui, "対局");
                 let ap_hint = if c.auto_pause { "オン" } else { "オフ" };
@@ -1433,6 +1469,7 @@ mod tests {
                         has_quicksave: false,
                         ui_scale: UiScale::default(),
                         auto_pause: true,
+                        sfx: AudioSettings::default(),
                         top_offset: 64.0,
                         web_scenario,
                         web_fullscreen: false,

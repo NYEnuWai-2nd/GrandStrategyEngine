@@ -1893,6 +1893,37 @@ fn realm_eliminated_event_reaches_the_defeat_screen_once_and_marks_others_in_the
 }
 
 #[test]
+fn ai_side_that_loses_all_land_capitulates_and_its_land_becomes_the_occupiers() {
+    // AI の陣営は陸地をすべて失った日に、部隊が残っていても降伏する (コアの economy.rs の 3.)。
+    let mut app = playing_as("ai_capitulation", "EJP");
+    let (ejp, wjp) = (realm(&app, "EJP"), realm(&app, "WJP"));
+    assert!(app.world.is_ai(wjp));
+    app.world.apply_command(SimCommand::DeclareWar { a: ejp, b: wjp }).unwrap();
+    let mut taken = Vec::new();
+    let mut id = 1u16;
+    while let Some(p) = app.world.province(ProvinceId(id)) {
+        if p.kind == ProvinceKind::Land && p.controller == Some(wjp) {
+            taken.push(p.id);
+        }
+        id += 1;
+    }
+    for &province in &taken {
+        app.world.apply_command(SimCommand::SetController { province, realm: ejp }).unwrap();
+    }
+    assert!(app.world.units().iter().any(|u| u.owner == wjp), "部隊は残っている");
+    let ticks = app.world.clock().ticks_to_next_day();
+    app.run_line(&format!("tick {ticks}"));
+    assert!(app.world.eliminated_realms().contains(&wjp));
+    assert!(!app.world.units().iter().any(|u| u.owner == wjp), "部隊は解散する");
+    assert!(!app.world.at_war(ejp, wjp));
+    assert!(taken.iter().all(|&p| app.world.province_owner(p) == ejp), "占領した県は EJP のものになる");
+    let texts: Vec<&str> = app.notices.iter().map(|n| n.text.as_str()).collect();
+    assert_eq!(texts.iter().filter(|t| t.contains("陸地をすべて失い、降伏しました")).count(), 1, "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains("の領土になりました") && t.contains("東日本連邦")), "{texts:?}");
+    assert!(!texts.iter().any(|t| t.contains("割譲")), "降伏は割譲講和ではない: {texts:?}");
+}
+
+#[test]
 fn stacked_marker_click_shift_click_h_key_and_army_panel_selection_buttons() {
     let ctx = egui::Context::default();
     let mut app = playing_as("multi_sel_half", "EJP");
@@ -3896,4 +3927,325 @@ fn end_screen_transition_requests_repaint_even_when_paused() {
         "モーダル収束後は即時再描画を要求しない: {:?}",
         ctx.repaint_causes()
     );
+}
+
+// ---------------------------------------------------------------------------
+// 効果音 (チップチューン風 SE): 鳴らすきっかけ・観戦・連打の抑制・設定
+// ---------------------------------------------------------------------------
+
+use crate::audio::{AudioSettings, Sfx};
+
+/// 自陣営の別の県 (`from` 以外) へ移動を命令した結果、鳴った音。
+fn order_own_unit_move(app: &mut GsgApp) -> Vec<Sfx> {
+    let own = unit_of(app, "EJP");
+    let from = app.world.unit(own).unwrap().location;
+    let ejp = realm(app, "EJP");
+    let to = app
+        .world
+        .provinces
+        .iter()
+        .find(|p| p.id != from && p.id.0 != 0 && p.kind == ProvinceKind::Land && p.controller == Some(ejp))
+        .map(|p| p.id)
+        .unwrap();
+    app.selection.set_single(own);
+    app.audio.take_recorded();
+    app.order_selected_units_move(to);
+    app.audio.take_recorded_sfx()
+}
+
+#[test]
+fn a_move_order_plays_the_rising_two_notes_and_a_refusal_plays_the_low_two() {
+    let mut app = playing_as("sfx_move", "EJP");
+    app.audio.begin_frame(1.0);
+    assert_eq!(order_own_unit_move(&mut app), vec![Sfx::MoveOrder]);
+
+    // 他国のユニットへの命令は拒否され、低い 2 音。
+    app.audio.begin_frame(2.0);
+    let enemy = unit_of(&app, "CJP");
+    app.selection.set_single(enemy);
+    app.audio.take_recorded();
+    let target = land_of(&app, "CJP");
+    app.order_selected_units_move(target);
+    assert_eq!(app.audio.take_recorded_sfx(), vec![Sfx::Refused]);
+}
+
+#[test]
+fn spectating_plays_no_event_or_command_sounds_but_player_events_do() {
+    let mut app = playing_as("sfx_spectate", "EJP");
+    let (ejp, cjp) = (realm(&app, "EJP"), realm(&app, "CJP"));
+    let war = [gsg_core::WorldEvent::WarDeclared { a: ejp, b: cjp }];
+    app.audio.begin_frame(1.0);
+    app.report_tick_events(&war);
+    assert_eq!(app.audio.take_recorded_sfx(), vec![Sfx::War], "自陣営の宣戦は重い音");
+
+    // 観戦 (開発者モード): 同じ出来事でも命令でも、何も鳴らない。
+    let mut spec = playing_as("sfx_spectate2", "EJP");
+    spec.ui_mode = UiMode::Developer;
+    spec.begin_match(None);
+    spec.audio.take_recorded();
+    spec.audio.begin_frame(1.0);
+    spec.report_tick_events(&war);
+    let own = unit_of(&spec, "EJP");
+    spec.selection.set_single(own);
+    let to = land_of(&spec, "EJP");
+    spec.order_selected_units_move(to);
+    spec.click_unit_marker(&[own], false);
+    spec.notify("観戦中のエラー", true);
+    spec.apply_hud_actions(&egui::Context::default(), vec![hud::HudAction::ToggleLog]);
+    spec.audio.begin_frame(5.0);
+    spec.check_match_end();
+    assert!(spec.audio.take_recorded().is_empty(), "観戦では何も鳴らさない");
+}
+
+#[test]
+fn only_events_involving_the_players_side_map_to_sounds() {
+    let app = playing_as("sfx_map", "EJP");
+    let (ejp, cjp, wjp) = (realm(&app, "EJP"), realm(&app, "CJP"), realm(&app, "WJP"));
+    use gsg_core::WorldEvent as E;
+    let others = land_of(&app, "WJP");
+    let sfx = |e: E| app.event_sfx(&e);
+    assert_eq!(sfx(E::WarDeclared { a: cjp, b: ejp }), Some(Sfx::War), "自陣営への宣戦");
+    assert_eq!(sfx(E::WarDeclared { a: cjp, b: wjp }), None, "他国どうしの宣戦は鳴らさない");
+    assert_eq!(sfx(E::WarEnded { a: ejp, b: cjp }), Some(Sfx::Peace));
+    assert_eq!(sfx(E::WarEnded { a: cjp, b: wjp }), None);
+    let terms = gsg_core::PeaceTerms::CedeOccupied;
+    assert_eq!(sfx(E::PeaceProposed { from: cjp, to: ejp, terms, expires_day: 9 }), Some(Sfx::Bell), "講和の提案を受けた");
+    assert_eq!(sfx(E::PeaceProposed { from: ejp, to: cjp, terms, expires_day: 9 }), None, "自分が出した提案では鳴らさない");
+    assert_eq!(sfx(E::ProvinceControllerChanged { province: others, old_controller: ejp, new_controller: cjp }), Some(Sfx::Loss));
+    assert_eq!(sfx(E::ProvinceControllerChanged { province: others, old_controller: cjp, new_controller: ejp }), Some(Sfx::Capture));
+    assert_eq!(sfx(E::ProvinceControllerChanged { province: others, old_controller: cjp, new_controller: wjp }), None);
+    assert_eq!(sfx(E::BattleStarted { battle: gsg_core::BattleId(1), province: ProvinceId(13) }), Some(Sfx::Battle));
+    assert_eq!(sfx(E::BattleStarted { battle: gsg_core::BattleId(2), province: others }), None, "自陣営に関わらない戦闘");
+}
+
+#[test]
+fn peace_plays_the_chord_without_stacking_the_returned_provinces() {
+    let mut app = playing_as("sfx_peace", "EJP");
+    let (ejp, cjp) = (realm(&app, "EJP"), realm(&app, "CJP"));
+    app.audio.begin_frame(1.0);
+    app.report_tick_events(&[
+        gsg_core::WorldEvent::WarEnded { a: ejp, b: cjp },
+        gsg_core::WorldEvent::ProvinceControllerChanged { province: ProvinceId(13), old_controller: ejp, new_controller: cjp },
+    ]);
+    assert_eq!(app.audio.take_recorded_sfx(), vec![Sfx::Peace]);
+}
+
+#[test]
+fn the_same_sfx_is_rate_limited_and_a_frame_is_capped_even_at_top_speed() {
+    let mut app = playing_as("sfx_rate", "EJP");
+    let (ejp, cjp) = (realm(&app, "EJP"), realm(&app, "CJP"));
+    let capture = gsg_core::WorldEvent::ProvinceControllerChanged { province: ProvinceId(13), old_controller: cjp, new_controller: ejp };
+    // 1 フレームに同じ占領が 10 件あっても 1 回だけ。
+    app.audio.begin_frame(1.0);
+    app.report_tick_events(&vec![capture.clone(); 10]);
+    assert_eq!(app.audio.take_recorded_sfx(), vec![Sfx::Capture]);
+    // 5 倍速で毎フレーム (約 60 fps) 占領が起きても、1.6 秒で 11 回以下。
+    let mut played = 0;
+    for frame in 0..100 {
+        app.audio.begin_frame(2.0 + frame as f64 * 0.016);
+        app.report_tick_events(std::slice::from_ref(&capture));
+        played += app.audio.take_recorded().len();
+    }
+    assert!((5..=11).contains(&played), "毎フレームの占領でも連打にならない: {played} 回");
+    // 種類が違う出来事が 1 フレームに重なっても 3 つまで。
+    app.audio.begin_frame(10.0);
+    app.report_tick_events(&[
+        gsg_core::WorldEvent::WarDeclared { a: ejp, b: cjp },
+        gsg_core::WorldEvent::BattleStarted { battle: gsg_core::BattleId(1), province: ProvinceId(13) },
+        capture,
+        gsg_core::WorldEvent::ProvinceControllerChanged { province: ProvinceId(13), old_controller: ejp, new_controller: cjp },
+    ]);
+    let rec = app.audio.take_recorded_sfx();
+    assert_eq!(rec, vec![Sfx::War, Sfx::Battle, Sfx::Capture], "1 フレームの上限は 3 つ: {rec:?}");
+}
+
+#[test]
+fn ui_taps_select_and_menu_settings_are_audible_but_only_for_own_actions() {
+    let ctx = egui::Context::default();
+    // 陣営選択のあいだは、ボタンに短いティックが鳴る。
+    let mut app = proto_app("sfx_ui");
+    app.audio.begin_frame(1.0);
+    app.ui_sfx(Sfx::Tap);
+    assert_eq!(app.audio.take_recorded_sfx(), vec![Sfx::Tap]);
+
+    let mut app = playing_as("sfx_ui2", "EJP");
+    app.audio.begin_frame(1.0);
+    app.apply_hud_actions(&ctx, vec![hud::HudAction::ToggleLog]);
+    assert_eq!(app.audio.take_recorded_sfx(), vec![Sfx::Tap]);
+    // 自軍の部隊を選ぶと高いティック、他国の部隊だけでは鳴らさない。
+    app.audio.begin_frame(2.0);
+    app.click_unit_marker(&[unit_of(&app, "EJP")], false);
+    assert_eq!(app.audio.take_recorded_sfx(), vec![Sfx::Select]);
+    app.audio.begin_frame(3.0);
+    app.click_unit_marker(&[unit_of(&app, "CJP")], false);
+    assert!(app.audio.take_recorded().is_empty(), "他国の部隊の選択は鳴らさない");
+    // ホバーのプレビューは鳴らさない (タッチ前提で、ホバーだけの情報を作らない)。
+    app.audio.begin_frame(4.0);
+    let page = crate::ui::inspect::InspectPage::Peace {
+        proposer: realm(&app, "EJP"),
+        target: realm(&app, "CJP"),
+        terms: gsg_core::PeaceTerms::CedeOccupied,
+    };
+    app.apply_hud_actions(&ctx, vec![hud::HudAction::Hover(page)]);
+    assert!(app.audio.take_recorded().is_empty());
+}
+
+#[test]
+fn the_end_of_a_match_plays_the_victory_or_defeat_jingle_once() {
+    let mut win = playing_as("sfx_win", "EJP");
+    finish_the_match_for(&mut win, "EJP");
+    win.audio.take_recorded();
+    win.audio.begin_frame(1.0);
+    win.check_match_end();
+    assert_eq!(win.end_screen, EndScreen::Shown);
+    assert_eq!(win.audio.take_recorded_sfx(), vec![Sfx::Victory]);
+    win.audio.begin_frame(5.0);
+    win.check_match_end();
+    assert!(win.audio.take_recorded().is_empty(), "同じ終局では 1 回だけ");
+
+    let mut lose = playing_as("sfx_lose", "EJP");
+    finish_the_match_for(&mut lose, "CJP");
+    lose.audio.take_recorded();
+    lose.audio.begin_frame(1.0);
+    lose.check_match_end();
+    assert_eq!(lose.audio.take_recorded_sfx(), vec![Sfx::Defeat]);
+
+    // 観戦では終局のジングルも鳴らさない。
+    let mut spec = playing_as("sfx_spec_end", "EJP");
+    spec.ui_mode = UiMode::Developer;
+    spec.begin_match(None);
+    finish_the_match_for(&mut spec, "EJP");
+    spec.audio.take_recorded();
+    spec.audio.begin_frame(1.0);
+    spec.check_match_end();
+    assert!(spec.audio.take_recorded().is_empty());
+}
+
+#[test]
+fn the_event_modal_opening_rings_the_bell_once() {
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("sfx_event", "EJP");
+    stage_player_event(&mut app);
+    app.audio.take_recorded();
+    let mut t = 1.0;
+    text_rects(&ctx, &mut app, size, vec![], t);
+    assert!(app.event_modal_since.is_some());
+    assert_eq!(app.audio.take_recorded_sfx(), vec![Sfx::Bell]);
+    t += 1.0;
+    text_rects(&ctx, &mut app, size, vec![], t);
+    assert!(app.audio.take_recorded().is_empty(), "窓が開いたままなら再び鳴らさない");
+}
+
+#[test]
+fn loading_a_save_with_a_waiting_event_does_not_ring_the_bell() {
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("sfx_event_load", "EJP");
+    let _cleanup = TestTempDir(app.saves_dir.clone());
+    let id = stage_player_event(&mut app);
+    app.quick_save();
+    app.quick_load();
+    assert_eq!(app.event_bell_muted, Some(id), "ロード時に待っていた出来事を覚える");
+    app.audio.take_recorded();
+    let mut t = 1.0;
+    text_rects(&ctx, &mut app, size, vec![], t);
+    assert!(app.event_modal_since.is_some(), "窓は開く");
+    assert!(!app.audio.take_recorded_sfx().contains(&Sfx::Bell), "ロード直後の窓ではベルを鳴らさない");
+    assert_eq!(app.event_bell_muted, None, "窓が開いたら解除する");
+    t += 1.0;
+    text_rects(&ctx, &mut app, size, vec![], t);
+    assert!(app.audio.take_recorded().is_empty());
+    // 対局の開始・やり直しでも、そのとき待っている出来事 (なければなし) で初期化する。
+    let ejp = realm(&app, "EJP");
+    app.begin_match(Some(ejp));
+    assert_eq!(app.event_bell_muted, Some(id));
+    app.begin_match(None);
+    assert_eq!(app.event_bell_muted, None, "観戦では待っている出来事がない");
+}
+
+#[test]
+fn inspector_select_sounds_play_only_for_units_the_player_can_command() {
+    let mut app = playing_as("sfx_inspector_select", "EJP");
+    let own = unit_of(&app, "EJP");
+    let foe = unit_of(&app, "CJP");
+    let foe_loc = app.world.unit(foe).unwrap().location;
+    let own_loc = app.world.unit(own).unwrap().location;
+    let mut t = 1.0;
+    let mut sounds = |app: &mut GsgApp, action: InspectorAction| {
+        t += 1.0;
+        app.audio.begin_frame(t);
+        app.audio.take_recorded();
+        app.apply_inspector_actions(vec![action]);
+        app.audio.take_recorded_sfx()
+    };
+    assert_eq!(sounds(&mut app, InspectorAction::ToggleUnit(own)), vec![Sfx::Select]);
+    assert!(sounds(&mut app, InspectorAction::ToggleUnit(foe)).is_empty(), "相手の部隊は鳴らさない");
+    assert_eq!(sounds(&mut app, InspectorAction::NarrowTo(own)), vec![Sfx::Select]);
+    assert!(sounds(&mut app, InspectorAction::NarrowTo(foe)).is_empty());
+    assert_eq!(sounds(&mut app, InspectorAction::SelectAllUnits(vec![foe, own])), vec![Sfx::Select]);
+    assert!(sounds(&mut app, InspectorAction::SelectAllUnits(vec![foe])).is_empty());
+    assert_eq!(sounds(&mut app, InspectorAction::SelectProvinceUnits(own_loc)), vec![Sfx::Select]);
+    assert!(sounds(&mut app, InspectorAction::SelectProvinceUnits(foe_loc)).is_empty(), "相手の部隊だけの県");
+    assert!(sounds(&mut app, InspectorAction::SelectProvinceUnits(ProvinceId(0))).is_empty(), "部隊のいない県");
+    // 半分に絞ると若い ID のほうが残る: 残ったのが自軍のときだけ鳴る。
+    app.selection.set_many([foe, own]);
+    let expected = if own < foe { vec![Sfx::Select] } else { vec![] };
+    assert_eq!(sounds(&mut app, InspectorAction::SelectHalf), expected);
+    assert!(sounds(&mut app, InspectorAction::SelectHalf).is_empty(), "1 つしか無ければ何も変わらない");
+    // ほかのボタンは通常のティック。
+    assert_eq!(sounds(&mut app, InspectorAction::CloseProvince), vec![Sfx::Tap]);
+}
+
+#[test]
+fn the_menu_has_sound_rows_and_changing_them_is_saved_in_the_prefs_not_the_world() {
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("sfx_menu", "EJP");
+    let hash = app.world.state_hash();
+    app.menu_open = true;
+    app.refresh_saves();
+    let mut t = 1.0;
+    let texts = settle(&ctx, &mut app, size, &mut t);
+    let have = |needle: &str| texts.iter().any(|(s, _)| s == needle);
+    for want in ["サウンド", "効果音", "オン  40%", "20%", "40%", "60%", "80%", "100%"] {
+        assert!(have(want), "メニューに `{want}` がない:\n{}", all_text(&texts));
+    }
+    // 画面上の「80%」をタップすると音量が変わり、設定ファイルに残る。
+    tap_text(&ctx, &mut app, size, "80%", 0, &mut t);
+    assert_eq!(app.audio.settings, AudioSettings { enabled: true, volume: 80 });
+    assert_eq!(crate::prefs::audio_settings(&app.saves_dir), AudioSettings { enabled: true, volume: 80 });
+    // 「効果音」の行をタップするとオフになる。以後は何も鳴らない。
+    tap_text(&ctx, &mut app, size, "効果音", 0, &mut t);
+    assert!(!app.audio.settings.enabled);
+    assert_eq!(crate::prefs::audio_settings(&app.saves_dir), AudioSettings { enabled: false, volume: 80 });
+    app.audio.take_recorded();
+    app.audio.begin_frame(100.0);
+    app.ui_sfx(Sfx::Tap);
+    assert!(app.audio.take_recorded().is_empty(), "オフなら鳴らさない");
+    assert_eq!(app.world.state_hash(), hash, "音の設定は World に入らない");
+    let _ = std::fs::remove_dir_all(&app.saves_dir);
+}
+
+#[test]
+fn a_scenario_sfx_json_overrides_the_defaults_and_bad_entries_are_logged() {
+    use crate::ui::console::Console;
+    let dir = TestTempDir::new("gsg_sfx_override");
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::write(dir.join("data/sfx.json"), r#"{ "sfx": { "tap": { "freq": 2000 }, "select": { "freq": "x" }, "nope": {} } }"#).unwrap();
+    let startup = crate::Startup {
+        saves_dir: fresh_dir("sfx_override_prefs"),
+        // キャプチャ扱いにして、実際の出力デバイスは開かない。
+        capture_dir: Some(dir.join("caps")),
+        ..Default::default()
+    };
+    let mut console = Console::default();
+    let mut audio = GsgApp::new_audio(&startup, Some(&dir), &mut console);
+    let joined = console.log_texts().join("\n");
+    assert!(joined.contains("freq") && joined.contains("nope"), "不正な項目の注意書きがコンソールに出る:\n{joined}");
+    audio.begin_frame(1.0);
+    assert!(audio.play(Sfx::Tap) && audio.take_recorded().is_empty(), "キャプチャ中の再生口は無音 (記録もしない)");
 }
