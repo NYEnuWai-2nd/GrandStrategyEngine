@@ -1494,10 +1494,14 @@ impl GsgApp {
         self.handle_shortcuts(&ctx);
 
         // 5. 時間進行 (一時停止切替の反映後。国選択・終局画面の間は進めない)。
+        let end_before = self.end_screen;
         if !self.modal_active() {
             self.step_clock(now);
         }
         self.check_match_end();
+        if self.end_screen != end_before {
+            ctx.request_repaint();
+        }
 
         // 6. マップ (時間進行で解散・移動したユニットも反映)。
         self.validate_selection();

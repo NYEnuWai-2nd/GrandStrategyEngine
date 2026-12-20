@@ -3682,3 +3682,158 @@ fn mobile_safe_insets_keep_hud_and_launcher_clear_of_corners() {
         }
     }
 }
+
+fn foreground_pos(ctx: &egui::Context, id: egui::Id) -> usize {
+    let order: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
+    order
+        .iter()
+        .position(|l| *l == egui::LayerId::new(egui::Order::Foreground, id))
+        .unwrap_or_else(|| panic!("Foreground 層 {id:?} が見つかりません: {order:?}"))
+}
+
+#[test]
+fn conquest_modal_after_victory_and_confirm_stays_above_scrim_and_clickable() {
+    use crate::ui::{screens, widgets};
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("conquest_scrim", "EJP");
+    let ejp = realm(&app, "EJP");
+    let wjp = realm(&app, "WJP");
+    let smallest = win_with_all_but_one_state(&mut app, "EJP", "WJP");
+    let mut t = 1.0;
+
+    // 1. 支配率勝利の終局画面を表示して「観戦を続ける」で閉じる。
+    settle(&ctx, &mut app, size, &mut t);
+    assert_eq!(app.end_screen, EndScreen::Shown);
+    tap_text(&ctx, &mut app, size, "観戦を続ける", 0, &mut t);
+    assert_eq!(app.end_screen, EndScreen::Dismissed);
+
+    // 2. 別モーダル (宣戦確認) を開いて閉じる。旧実装ではここで暗幕が gsg_end_screen より前面へ上がる。
+    app.confirm = Some(Confirm::DeclareWar(wjp));
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(foreground_pos(&ctx, widgets::scrim_id()) < foreground_pos(&ctx, screens::confirm_id()));
+    tap_text(&ctx, &mut app, size, "やめる", 0, &mut t);
+    assert_eq!(app.confirm, None);
+
+    // 3. 残りステートの陸プロヴィンスを所有権は敵のまま占領 (controller) して 100% 完全占領にする。
+    let remaining: Vec<_> = app
+        .world
+        .states
+        .iter()
+        .find(|s| s.id == smallest)
+        .expect("最小ステートがある")
+        .provinces
+        .iter()
+        .copied()
+        .filter(|&pid| app.world.province(pid).is_some_and(|p| p.kind == gsg_core::ProvinceKind::Land))
+        .collect();
+    assert!(!remaining.is_empty());
+    for province in remaining {
+        app.world.apply_command(SimCommand::SetController { province, realm: ejp }).unwrap();
+    }
+    assert_eq!(crate::ui::outcome::total_conqueror(&app.world), Some(ejp));
+
+    // 4. 完全制圧モーダルが暗幕の前面に出ており、「観戦を続ける」が押せること。
+    settle(&ctx, &mut app, size, &mut t);
+    assert_eq!(app.end_screen, EndScreen::Conquest);
+    assert!(
+        foreground_pos(&ctx, widgets::scrim_id()) < foreground_pos(&ctx, screens::end_screen_id()),
+        "完全制圧モーダルは暗幕の上に出る"
+    );
+    tap_text(&ctx, &mut app, size, "観戦を続ける", 0, &mut t);
+    assert_eq!(app.end_screen, EndScreen::ConquestDismissed);
+    assert!(!layer_visible(&ctx, egui::Order::Foreground, widgets::scrim_id()));
+}
+
+#[test]
+fn confirm_modal_reopened_over_end_screen_stays_above_scrim_and_end_screen() {
+    use crate::ui::{screens, widgets};
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("confirm_over_end_scrim", "EJP");
+    let wjp = realm(&app, "WJP");
+    let mut t = 1.0;
+
+    // 対局中に確認ダイアログを先に一度開閉しておく。
+    app.confirm = Some(Confirm::DeclareWar(wjp));
+    settle(&ctx, &mut app, size, &mut t);
+    tap_text(&ctx, &mut app, size, "やめる", 0, &mut t);
+    assert_eq!(app.confirm, None);
+
+    // 終局画面から「最初からやり直す」を押して確認ダイアログを重ねる。
+    win_with_all_but_one_state(&mut app, "EJP", "WJP");
+    settle(&ctx, &mut app, size, &mut t);
+    assert_eq!(app.end_screen, EndScreen::Shown);
+    tap_text(&ctx, &mut app, size, "最初からやり直す", 0, &mut t);
+    assert_eq!(app.confirm, Some(Confirm::Restart));
+    let p_end = foreground_pos(&ctx, screens::end_screen_id());
+    let p_scrim = foreground_pos(&ctx, widgets::scrim_id());
+    let p_confirm = foreground_pos(&ctx, screens::confirm_id());
+    assert!(p_end < p_scrim && p_scrim < p_confirm, "end({p_end}) < scrim({p_scrim}) < confirm({p_confirm})");
+
+    // 確認を閉じると終局画面が暗幕の上へ戻り、そのまま「観戦を続ける」を押せる。
+    tap_text(&ctx, &mut app, size, "やめる", 0, &mut t);
+    assert_eq!(app.confirm, None);
+    assert_eq!(app.end_screen, EndScreen::Shown);
+    assert!(foreground_pos(&ctx, widgets::scrim_id()) < foreground_pos(&ctx, screens::end_screen_id()));
+    tap_text(&ctx, &mut app, size, "観戦を続ける", 0, &mut t);
+    assert_eq!(app.end_screen, EndScreen::Dismissed);
+    assert!(!layer_visible(&ctx, egui::Order::Foreground, widgets::scrim_id()));
+}
+
+#[test]
+fn reopened_confirm_after_event_modal_stays_above_scrim_and_clickable() {
+    use crate::ui::{screens, widgets};
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("confirm_after_event_scrim", "EJP");
+    let wjp = realm(&app, "WJP");
+    let mut t = 1.0;
+
+    app.confirm = Some(Confirm::DeclareWar(wjp));
+    settle(&ctx, &mut app, size, &mut t);
+    tap_text(&ctx, &mut app, size, "やめる", 0, &mut t);
+    assert_eq!(app.confirm, None);
+
+    let ev_id = stage_player_event(&mut app);
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(foreground_pos(&ctx, widgets::scrim_id()) < foreground_pos(&ctx, screens::event_modal_id()));
+    app.events_later.insert(ev_id);
+    settle(&ctx, &mut app, size, &mut t);
+
+    app.confirm = Some(Confirm::DeclareWar(wjp));
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(
+        foreground_pos(&ctx, widgets::scrim_id()) < foreground_pos(&ctx, screens::confirm_id()),
+        "再表示した確認ダイアログは暗幕の上に出る"
+    );
+    tap_text(&ctx, &mut app, size, "やめる", 0, &mut t);
+    assert_eq!(app.confirm, None);
+    assert!(!layer_visible(&ctx, egui::Order::Foreground, widgets::scrim_id()));
+}
+
+#[test]
+fn end_screen_transition_requests_repaint_even_when_paused() {
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("end_repaint", "EJP");
+    win_with_all_but_one_state(&mut app, "EJP", "WJP");
+    assert_eq!(app.end_screen, EndScreen::None);
+
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+        time: Some(1.0),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| app.update_frame(ui, std::time::Instant::now()));
+    out.textures_delta.clear();
+    assert_eq!(app.end_screen, EndScreen::Shown);
+    assert!(app.tick_driver.paused);
+    let repaint_now =
+        ctx.has_requested_repaint() || out.viewport_output.values().any(|v| v.repaint_delay.is_zero());
+    assert!(repaint_now, "終局状態へ遷移したフレームでは即時再描画を要求する");
+}

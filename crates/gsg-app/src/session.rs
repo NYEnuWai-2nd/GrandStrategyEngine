@@ -1747,14 +1747,11 @@ impl GsgApp {
         if !self.modal_active() {
             self.show_toast(ctx, compact);
         }
-        // 暗幕をモーダルの背後へ: 暗幕 → 描いた順のモーダル、の順に毎フレーム最前面へ並べ直す
-        // (暗幕を押すと egui が暗幕を前へ出してしまうので、モーダルをその上へ戻す)。
+        // 暗幕を最前面のモーダルの直下へ固定する (下位モーダルや背後パネルは暗幕の背後へ沈み、
+        // 再表示・重ね表示・暗幕クリックのいずれでも最上位モーダルが必ず暗幕の上に載る)。
         let any_modal = !modals.is_empty();
-        if any_modal {
-            widgets::raise_layer(ctx, widgets::scrim_id());
-            for id in modals {
-                widgets::raise_layer(ctx, id);
-            }
+        if let Some(&top) = modals.last() {
+            widgets::raise_scrim_with_modal(ctx, top);
         }
         // 長押しで固定した小さなツールチップは、モーダルの上には出さない (暗幕の意味が無くなる)。
         if !any_modal {

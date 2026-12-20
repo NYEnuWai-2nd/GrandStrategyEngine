@@ -547,9 +547,26 @@ pub fn show_scrim(ctx: &egui::Context) {
         });
 }
 
-/// `Foreground` 層の領域 `id` を最前面へ上げる (すでに描いた領域だけ)。
-pub fn raise_layer(ctx: &egui::Context, id: egui::Id) {
-    ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground, id));
+/// 暗幕を `Foreground` 層の最前面へ上げ、最上位モーダル `modal_id` を暗幕の直上 (サブレイヤ) に固定する。
+///
+/// `egui::Context::move_to_top` は同一フレームの複数層間の相対順を変えない (真偽値の安定ソート) ため、
+/// 過去に閉じたモーダルを再表示すると暗幕の裏へ取り残される。`set_sublayer` は親 (`scrim`) の直後へ
+/// 無条件に差し込むため、再表示・重ね表示・暗幕クリックのいずれでもモーダルが必ず前面に出る。
+pub fn raise_scrim_with_modal(ctx: &egui::Context, modal_id: egui::Id) {
+    let scrim = egui::LayerId::new(egui::Order::Foreground, scrim_id());
+    let modal = egui::LayerId::new(egui::Order::Foreground, modal_id);
+    ctx.move_to_top(scrim);
+    ctx.set_sublayer(scrim, modal);
+    let settled = ctx.memory(|m| {
+        let fg: Vec<_> = m
+            .layer_ids()
+            .filter(|l| l.order == egui::Order::Foreground && m.areas().is_visible(l))
+            .collect();
+        fg.len() >= 2 && fg[fg.len() - 2] == scrim && fg[fg.len() - 1] == modal
+    });
+    if !settled {
+        ctx.request_repaint();
+    }
 }
 
 /// 直近のフレームで表示していた `order` 層の領域 `id` の矩形 (出ていなければ `None`)。
