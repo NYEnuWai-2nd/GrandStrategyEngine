@@ -518,25 +518,51 @@ pub fn nation_select(
                 let bar = widgets::full_width_rect(ui, theme::MIN_TOUCH + 2.0 * theme::SPACE_XS);
                 ui.painter().rect_filled(bar, CornerRadius::ZERO, theme::SURFACE_BG);
                 widgets::paint_edges(ui.painter(), bar, [false, false, true, false], theme::BORDER);
+                let scen_label = loc::t("nation.scenario", "シナリオ");
                 widgets::paint_text_left(
                     ui.painter(),
                     bar,
                     bar.left() + theme::SPACE_MD,
-                    &loc::t("nation.scenario", "シナリオ"),
+                    &scen_label,
                     &theme::small(),
                     theme::TEXT_SECONDARY,
                 );
+                let proto_label = loc::t("nation.scenario.prototype", "試作シナリオ");
+                let fict_label = loc::t("nation.scenario.fictional", "架空の大陸");
+                let label_w = ui
+                    .painter()
+                    .layout_no_wrap(scen_label, theme::small(), theme::TEXT_SECONDARY)
+                    .size()
+                    .x;
+                let need_w = |text: &str| {
+                    let w = ui
+                        .painter()
+                        .layout_no_wrap(text.to_string(), theme::body(), theme::TEXT_PRIMARY)
+                        .size()
+                        .x;
+                    widgets::ceil4(w + 2.0 * theme::SPACE_MD)
+                };
                 let inner = bar.shrink2(egui::vec2(theme::SPACE_MD, theme::SPACE_XS));
                 let gap = theme::SPACE_XS;
-                let max_bw = ((inner.width() - 14.0 * theme::U - gap) * 0.5).max(16.0);
-                let bw = (28.0 * theme::U).min(max_bw);
+                let avail = (inner.width() - label_w.max(14.0 * theme::U) - theme::SPACE_SM - gap).max(32.0);
+                let proto_need = (28.0 * theme::U).max(need_w(&proto_label));
+                let fict_need = (28.0 * theme::U).max(need_w(&fict_label));
+                let (proto_w, fict_w) = if proto_need.max(fict_need) * 2.0 <= avail {
+                    let bw = proto_need.max(fict_need);
+                    (bw, bw)
+                } else if proto_need + fict_need <= avail {
+                    (proto_need, fict_need)
+                } else {
+                    let half = (avail * 0.5).max(16.0);
+                    (half, half)
+                };
                 let proto_r = Rect::from_min_size(
-                    Pos2::new(inner.right() - 2.0 * bw - gap, inner.top()),
-                    egui::vec2(bw, inner.height()),
+                    Pos2::new(inner.right() - proto_w - fict_w - gap, inner.top()),
+                    egui::vec2(proto_w, inner.height()),
                 );
                 let fict_r = Rect::from_min_size(
-                    Pos2::new(inner.right() - bw, inner.top()),
-                    egui::vec2(bw, inner.height()),
+                    Pos2::new(inner.right() - fict_w, inner.top()),
+                    egui::vec2(fict_w, inner.height()),
                 );
                 let proto_style = if current == WebScenario::Prototype {
                     ButtonStyle::PRIMARY
@@ -548,12 +574,12 @@ pub fn nation_select(
                 } else {
                     ButtonStyle::NORMAL
                 };
-                if widgets::button(ui, proto_r, "nation_scen_proto", &loc::t("nation.scenario.prototype", "試作シナリオ"), proto_style).clicked()
+                if widgets::button(ui, proto_r, "nation_scen_proto", &proto_label, proto_style).clicked()
                     && current != WebScenario::Prototype
                 {
                     actions.push(NationAction::SwitchScenario(WebScenario::Prototype));
                 }
-                if widgets::button(ui, fict_r, "nation_scen_fictional", &loc::t("nation.scenario.fictional", "架空の大陸"), fict_style).clicked()
+                if widgets::button(ui, fict_r, "nation_scen_fictional", &fict_label, fict_style).clicked()
                     && current != WebScenario::Fictional
                 {
                     actions.push(NationAction::SwitchScenario(WebScenario::Fictional));
@@ -1884,6 +1910,99 @@ mod tests {
                 !toggle_rect.intersects(victory_val_rect),
                 "{screen:?}: toggle {toggle_rect:?} overlaps victory val {victory_val_rect:?}"
             );
+        }
+    }
+
+    #[test]
+    fn web_nation_select_scenario_buttons_fit_text_in_english() {
+        fn collect(shape: &egui::Shape, texts: &mut Vec<(String, Rect)>, rects: &mut Vec<Rect>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    texts.push((t.galley.text().to_string(), Rect::from_min_size(t.pos, t.galley.size())));
+                }
+                egui::Shape::Rect(r) => rects.push(r.rect),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, texts, rects)),
+                _ => {}
+            }
+        }
+        struct ResetLang;
+        impl Drop for ResetLang {
+            fn drop(&mut self) {
+                loc::set_active(Lang::Ja, &std::sync::Arc::default());
+            }
+        }
+        loc::set_active(Lang::En, &std::sync::Arc::default());
+        let _reset = ResetLang;
+        let world = World::empty([0, 0, 0]);
+        for screen in [egui::vec2(1280.0, 720.0), egui::vec2(844.0, 390.0), egui::vec2(740.0, 360.0)] {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            let raw = || egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
+                ..Default::default()
+            };
+            let mut first = ctx.run_ui(raw(), |ui| {
+                let _ = nation_select(
+                    ui.ctx(),
+                    &world,
+                    None,
+                    UiMode::Player,
+                    Some(WebScenario::Prototype),
+                    true,
+                    &LauncherInfo { scenario_name: "Prototype Scenario", lang: Lang::En },
+                );
+            });
+            first.textures_delta.clear();
+            let mut out = ctx.run_ui(raw(), |ui| {
+                let _ = nation_select(
+                    ui.ctx(),
+                    &world,
+                    None,
+                    UiMode::Player,
+                    Some(WebScenario::Prototype),
+                    true,
+                    &LauncherInfo { scenario_name: "Prototype Scenario", lang: Lang::En },
+                );
+            });
+            out.textures_delta.clear();
+
+            let mut texts = Vec::new();
+            let mut rects = Vec::new();
+            out.shapes.iter().for_each(|cs| collect(&cs.shape, &mut texts, &mut rects));
+
+            let find_text = |needle: &str| -> Rect {
+                texts
+                    .iter()
+                    .find(|(s, _)| s == needle)
+                    .map(|(_, r)| *r)
+                    .unwrap_or_else(|| panic!("missing `{needle}` on {screen:?}: {texts:?}"))
+            };
+            let scen_text = find_text("Scenario");
+            let proto_text = find_text("Prototype");
+            let fict_text = find_text("Fictional Continent");
+
+            let btn_rect = |inner: Rect| -> Rect {
+                rects
+                    .iter()
+                    .copied()
+                    .filter(|r| r.height() <= 34.0 && r.intersects(inner))
+                    .min_by(|a, b| (a.width() * a.height()).total_cmp(&(b.width() * b.height())))
+                    .unwrap_or_else(|| panic!("missing button rect for {inner:?} on {screen:?}"))
+            };
+            let proto_btn = btn_rect(proto_text);
+            let fict_btn = btn_rect(fict_text);
+
+            for (name, btn, text) in [
+                ("Prototype", proto_btn, proto_text),
+                ("Fictional Continent", fict_btn, fict_text),
+            ] {
+                assert!(
+                    btn.left() + 4.0 <= text.left() && text.right() <= btn.right() - 4.0,
+                    "{screen:?}: `{name}` text {text:?} overflows button {btn:?}"
+                );
+                assert!(!btn.intersects(scen_text), "{screen:?}: `{name}` {btn:?} overlaps Scenario {scen_text:?}");
+            }
+            assert!(!proto_btn.intersects(fict_btn), "{screen:?}: proto={proto_btn:?} fict={fict_btn:?}");
         }
     }
 
