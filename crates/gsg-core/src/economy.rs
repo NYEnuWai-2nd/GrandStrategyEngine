@@ -397,15 +397,24 @@ impl World {
 
     // ---- 日次処理 ----
 
-    /// 1 日ぶんの日次処理: 修正値の期限切れ (M5a) → 停戦の明け (M5b) → 講和の提案の期限切れ (M5b Step 2) → 収入 → 補充 → 脱落 → 勝敗判定 → NPC AI →
+    /// 1 日ぶんの日次処理: 修正値の期限切れ (M5a) → 停戦の明け (M5b) → 講和の提案の期限切れ (M5b Step 2) →
+    /// (M6) 同盟の提案の期限切れ・待ち期間の明け・包囲網の維持 → 収入 → 補充 → 脱落 → (M6) 外交の掃除 → 勝敗判定 → NPC AI →
     /// `on_monthly` (M5a、月初だけ) → イベント・ディシジョン (モジュール説明と [`crate::ai`] を参照)。
     pub(crate) fn run_daily(&mut self, events: &mut Vec<WorldEvent>) {
         self.expire_modifiers(events);
         self.expire_truces();
         self.expire_peace_proposals(events);
+        // M6: 同盟の提案の期限切れ → 待ち期間の明け → 包囲網の解散・資格の喪失。
+        self.expire_alliance_proposals(events);
+        self.expire_alliance_cooldowns();
+        self.maintain_coalitions(events);
         self.collect_income();
         self.recover_units(1);
         self.update_eliminations(events);
+        // M6: 脱落した陣営の同盟・提案・包囲網を黙って外す (外したら取り残された部隊を追放する)。
+        if self.prune_diplomacy_state() {
+            self.expel_stranded_units(events);
+        }
         self.check_victory(events);
         self.run_ai(events);
         self.run_monthly_on_actions(events);
@@ -579,6 +588,11 @@ impl World {
         self.prune_battles(events);
         let moved: BTreeSet<ProvinceId> = transfers.iter().map(|&(p, _)| p).collect();
         self.expel_stranded_units_where(events, |p| moved.contains(&p));
+        // 5. (M6) 滅んだ陣営の同盟・提案・包囲網を黙って外す (同盟は引き継がない)。外したら、友軍でなくなった
+        //    土地に取り残された部隊を追放する。外交を使わないシナリオでは何もしない。
+        if self.prune_diplomacy_state() {
+            self.expel_stranded_units(events);
+        }
     }
 
     /// 勝敗判定 (未決着かつ `victory_land_ratio` があるときだけ)。

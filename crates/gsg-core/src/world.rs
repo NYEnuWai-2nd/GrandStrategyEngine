@@ -197,6 +197,15 @@ pub struct World {
     /// M5b Step 2: `ai_profiles.<name>.peace.weariness` の式 (静的データ。プロファイル名 → 型付け済みの式)。
     /// 定義は `ai_profiles` 側で `data_hash` に入る。
     pub(crate) peace_weariness: Arc<BTreeMap<String, crate::script::Expr>>,
+    /// M6: 防衛同盟 (動的状態。最上位陣営の組 `(小さい ID, 大きい ID)`。戦争中の組とは重ならない)。
+    /// 1 件以上あるときだけ `state_hash` に書き、`WorldSave` (v10) の対象 ([`crate::diplomacy`])。
+    pub(crate) alliances: BTreeSet<(RealmId, RealmId)>,
+    /// M6: プレイヤーへの同盟の提案 (動的状態。`(提案した陣営, 相手)` → 内容。組ごとに 1 件まで)。
+    pub(crate) alliance_proposals: BTreeMap<(RealmId, RealmId), crate::diplomacy::AllianceProposal>,
+    /// M6: 同盟の提案の待ち期間 (動的状態。`(小さい ID, 大きい ID)` → この日から提案できる)。
+    pub(crate) alliance_cooldowns: BTreeMap<(RealmId, RealmId), u64>,
+    /// M6: 包囲網 (動的状態。標的 → 加盟国 (空にはならない)。1 陣営が加われる包囲網は 1 つまで)。
+    pub(crate) coalitions: BTreeMap<RealmId, BTreeSet<RealmId>>,
     /// M5a: スクリプトの診断 (デバッグ用。`state_hash` にもセーブにも入れない)。
     pub(crate) diagnostics: crate::diagnostics::Diagnostics,
 }
@@ -281,6 +290,10 @@ impl World {
             war_started: BTreeMap::new(),
             peace_proposals: BTreeMap::new(),
             peace_weariness: Arc::new(BTreeMap::new()),
+            alliances: BTreeSet::new(),
+            alliance_proposals: BTreeMap::new(),
+            alliance_cooldowns: BTreeMap::new(),
+            coalitions: BTreeMap::new(),
             diagnostics: crate::diagnostics::Diagnostics::default(),
             catalog: crate::catalog::Catalog::default(),
             province_terrain: vec![None],
@@ -352,8 +365,9 @@ impl World {
 
     /// ユニット所有者 `owner` がプロヴィンス `p` に進入できるか。
     ///
-    /// `p` が `Land` (`Impassable` は不可) で、`controller` の最上位陣営が `owner` と同じか、
-    /// `owner` と戦争中であること。中立国 (無所属 `RealmId(0)` を含む) の領土には入れない。
+    /// `p` が `Land` (`Impassable` は不可) で、`controller` が `owner` の友軍 ([`World::is_friendly`]:
+    /// 同じ陣営・M6 の同盟国・同じ標的と戦っている包囲網の仲間) か、`owner` と戦争中であること。
+    /// 中立国 (無所属 `RealmId(0)` を含む) の領土には入れない。
     /// 経路の始点 (現在地) はこの判定に関係なく可とする (呼び出し側で扱う)。
     pub fn can_enter(&self, owner: RealmId, p: ProvinceId) -> bool {
         let Some(prov) = self.province(p) else {
@@ -363,7 +377,7 @@ impl World {
             return false;
         }
         match prov.controller {
-            Some(c) => self.same_top_realm(c, owner) || self.at_war(c, owner),
+            Some(c) => self.is_friendly(c, owner) || self.at_war(c, owner),
             None => false,
         }
     }

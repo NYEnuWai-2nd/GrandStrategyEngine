@@ -162,6 +162,48 @@ pub struct Summary {
     pub decisions_taken: BTreeMap<String, u64>,
     /// M5b Step 2: 戦争の終わり方と日数。
     pub wars: WarSummary,
+    /// M6 Step 2: 外交の集計 (外交有効シナリオでは 0 件でも `Some`、無効なら `None` で出力にも出ない)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diplomacy: Option<DiplomacySummary>,
+}
+
+/// M6 Step 2: 1 局の外交イベント件数。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct DiplomacyCounts {
+    pub alliances_formed: u64,
+    /// `BreakAlliance` だけでなく三角同盟の自動解消 (`AllianceBroken`) も含む。
+    pub alliances_broken: u64,
+    pub alliance_calls_to_arms: u64,
+    pub coalitions_joined: u64,
+    pub coalitions_dissolved: u64,
+    pub coalition_wars_triggered: u64,
+}
+
+impl DiplomacyCounts {
+    pub fn is_zero(&self) -> bool {
+        self.alliances_formed == 0
+            && self.alliances_broken == 0
+            && self.alliance_calls_to_arms == 0
+            && self.coalitions_joined == 0
+            && self.coalitions_dissolved == 0
+            && self.coalition_wars_triggered == 0
+    }
+}
+
+/// M6 Step 2: 全局の外交の集計 (すべて整数。平均は ×10 切り捨て)。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct DiplomacySummary {
+    pub games_with_alliance: u64,
+    pub games_with_coalition: u64,
+    pub alliances_formed: u64,
+    pub alliances_formed_mean_x10: u64,
+    /// `BreakAlliance` だけでなく三角同盟の自動解消 (`AllianceBroken`) も含む。
+    pub alliances_broken: u64,
+    pub alliance_calls_to_arms: u64,
+    pub coalitions_joined: u64,
+    pub coalitions_joined_mean_x10: u64,
+    pub coalitions_dissolved: u64,
+    pub coalition_wars_triggered: u64,
 }
 
 /// M5b Step 2: 全局の戦争の集計。
@@ -273,6 +315,9 @@ pub struct GameReport {
     /// M5b Step 2: プレイヤーへの講和の提案の回数。
     #[serde(skip_serializing_if = "is_zero")]
     pub proposals_to_player: u64,
+    /// M6 Step 2: 外交イベントの回数 (すべて 0 なら出力に出ない)。
+    #[serde(skip_serializing_if = "DiplomacyCounts::is_zero")]
+    pub diplomacy: DiplomacyCounts,
 }
 
 /// 陸地の数の推移の 1 点。
@@ -353,7 +398,7 @@ pub fn observe(assets_dir: &Path, config: &ObserveConfig) -> Result<ObserveRepor
             ms_per_year: total_ms.saturating_mul(365) / total_days.max(1),
         }
     });
-    let summary = summarize(&games);
+    let summary = summarize(&games, base.diplomacy_rules().is_some());
     let checks = run_checks(&summary, &config.checks);
     Ok(ObserveReport {
         data_hash: format_hash(base.data_hash()),
@@ -516,6 +561,7 @@ fn run_game(
     let mut peace_terms: BTreeMap<String, u64> = BTreeMap::new();
     let mut peace_answers: BTreeMap<String, u64> = BTreeMap::new();
     let mut proposals_to_player = 0u64;
+    let mut diplomacy = DiplomacyCounts::default();
     let (mut battles, mut recruited, mut failed) = (0u64, 0u64, 0u64);
     let mut captures_by_province: BTreeMap<u16, u64> = BTreeMap::new();
     let mut script_errors = 0u64;
@@ -561,6 +607,12 @@ fn run_game(
                     let key = format!("{}:{}", if *accepted { "accept" } else { "reject" }, reason.code());
                     *peace_answers.entry(key).or_insert(0) += 1;
                 }
+                WorldEvent::AllianceFormed { .. } => diplomacy.alliances_formed += 1,
+                WorldEvent::AllianceBroken { .. } => diplomacy.alliances_broken += 1,
+                WorldEvent::AllianceCallToArms { .. } => diplomacy.alliance_calls_to_arms += 1,
+                WorldEvent::CoalitionJoined { .. } => diplomacy.coalitions_joined += 1,
+                WorldEvent::CoalitionDissolved { .. } => diplomacy.coalitions_dissolved += 1,
+                WorldEvent::CoalitionWarTriggered { .. } => diplomacy.coalition_wars_triggered += 1,
                 WorldEvent::BattleStarted { .. } => battles += 1,
                 WorldEvent::UnitRecruited { .. } => recruited += 1,
                 WorldEvent::ProvinceControllerChanged { province, .. } => {
@@ -672,6 +724,7 @@ fn run_game(
         peace_terms,
         peace_answers,
         proposals_to_player,
+        diplomacy,
     })
 }
 
@@ -706,7 +759,7 @@ fn percentile(sorted: &[u64], num: usize, den: usize) -> u64 {
     sorted[rank.min(n) - 1]
 }
 
-fn summarize(games: &[GameReport]) -> Summary {
+fn summarize(games: &[GameReport], diplomacy_enabled: bool) -> Summary {
     let mut winners = BTreeMap::new();
     let mut reasons = BTreeMap::new();
     let mut end_days = Vec::new();
@@ -717,8 +770,21 @@ fn summarize(games: &[GameReport]) -> Summary {
     let mut events_fired: BTreeMap<String, u64> = BTreeMap::new();
     let mut decisions_taken: BTreeMap<String, u64> = BTreeMap::new();
     let mut wars = WarSummary::default();
+    let mut diplomacy_sum = DiplomacySummary::default();
     let (mut ended_days, mut peace_days, mut ongoing_days) = (Vec::new(), Vec::new(), Vec::new());
     for g in games {
+        if g.diplomacy.alliances_formed > 0 {
+            diplomacy_sum.games_with_alliance += 1;
+        }
+        if g.diplomacy.coalitions_joined > 0 {
+            diplomacy_sum.games_with_coalition += 1;
+        }
+        diplomacy_sum.alliances_formed += g.diplomacy.alliances_formed;
+        diplomacy_sum.alliances_broken += g.diplomacy.alliances_broken;
+        diplomacy_sum.alliance_calls_to_arms += g.diplomacy.alliance_calls_to_arms;
+        diplomacy_sum.coalitions_joined += g.diplomacy.coalitions_joined;
+        diplomacy_sum.coalitions_dissolved += g.diplomacy.coalitions_dissolved;
+        diplomacy_sum.coalition_wars_triggered += g.diplomacy.coalition_wars_triggered;
         for w in &g.wars {
             wars.declared += 1;
             let len = w.end_day.unwrap_or(g.end_day).saturating_sub(w.day);
@@ -787,6 +853,13 @@ fn summarize(games: &[GameReport]) -> Summary {
     wars.duration = day_stats(ended_days);
     wars.peace_duration = day_stats(peace_days);
     wars.ongoing_duration = day_stats(ongoing_days);
+    let diplomacy = diplomacy_enabled.then(|| {
+        diplomacy_sum.alliances_formed_mean_x10 =
+            diplomacy_sum.alliances_formed * 10 / n.max(1);
+        diplomacy_sum.coalitions_joined_mean_x10 =
+            diplomacy_sum.coalitions_joined * 10 / n.max(1);
+        diplomacy_sum
+    });
     Summary {
         games: n,
         decided,
@@ -799,6 +872,7 @@ fn summarize(games: &[GameReport]) -> Summary {
         events_fired,
         decisions_taken,
         wars,
+        diplomacy,
     }
 }
 
@@ -873,6 +947,22 @@ pub fn format_human(r: &ObserveReport) -> String {
     }
     if w.proposals_to_player > 0 {
         let _ = writeln!(out, "  プレイヤーへの提案: {}", w.proposals_to_player);
+    }
+    if let Some(d) = &s.diplomacy {
+        let _ = writeln!(
+            out,
+            "外交: 同盟 締結 {} (発生 {} 局 / 平均 {}) / 破棄 {} / 防衛参戦 {} | 包囲網 加入 {} (発生 {} 局 / 平均 {}) / 解散 {} / 参戦 {}",
+            d.alliances_formed,
+            d.games_with_alliance,
+            x10(d.alliances_formed_mean_x10),
+            d.alliances_broken,
+            d.alliance_calls_to_arms,
+            d.coalitions_joined,
+            d.games_with_coalition,
+            x10(d.coalitions_joined_mean_x10),
+            d.coalitions_dissolved,
+            d.coalition_wars_triggered
+        );
     }
     let _ = writeln!(out, "AiCommandFailed: {}", s.ai_command_failed);
     if s.script_errors > 0 {
@@ -952,5 +1042,79 @@ mod tests {
     fn x10_formats_one_decimal() {
         assert_eq!(x10(123), "12.3");
         assert_eq!(x10(5), "0.5");
+    }
+
+    fn empty_game(seed: u64, diplomacy: DiplomacyCounts) -> GameReport {
+        GameReport {
+            seed,
+            winner: None,
+            reason: None,
+            end_day: 10,
+            start_tick: 0,
+            end_tick: 240,
+            end_state_hash: "0x0".to_string(),
+            realms: Vec::new(),
+            wars: Vec::new(),
+            battles: 0,
+            recruited: 0,
+            captures: 0,
+            captures_by_province: BTreeMap::new(),
+            ai_command_failed: 0,
+            script_errors: 0,
+            events_fired: BTreeMap::new(),
+            decisions_taken: BTreeMap::new(),
+            timeline: Vec::new(),
+            on_actions_fired: BTreeMap::new(),
+            diagnostics: Vec::new(),
+            peace_terms: BTreeMap::new(),
+            peace_answers: BTreeMap::new(),
+            proposals_to_player: 0,
+            diplomacy,
+        }
+    }
+
+    #[test]
+    fn summarize_diplomacy_presence_matches_flag() {
+        let zero = vec![empty_game(0, DiplomacyCounts::default())];
+        let disabled = summarize(&zero, false);
+        assert!(disabled.diplomacy.is_none());
+        let disabled_json = serde_json::to_value(&disabled).unwrap();
+        assert!(disabled_json.get("diplomacy").is_none());
+
+        let enabled_zero = summarize(&zero, true);
+        let d0 = enabled_zero.diplomacy.as_ref().expect("外交有効時は 0 件でも Some");
+        assert_eq!(d0.alliances_formed, 0);
+        assert_eq!(d0.games_with_alliance, 0);
+        let enabled_json = serde_json::to_value(&enabled_zero).unwrap();
+        assert!(enabled_json.get("diplomacy").is_some());
+        let game_json = serde_json::to_value(&zero[0]).unwrap();
+        assert!(game_json.get("diplomacy").is_none());
+
+        let games = vec![
+            empty_game(
+                1,
+                DiplomacyCounts {
+                    alliances_formed: 2,
+                    alliances_broken: 1,
+                    alliance_calls_to_arms: 1,
+                    coalitions_joined: 3,
+                    coalitions_dissolved: 1,
+                    coalition_wars_triggered: 2,
+                },
+            ),
+            empty_game(2, DiplomacyCounts::default()),
+        ];
+        let s = summarize(&games, true);
+        let d = s.diplomacy.expect("Some");
+        assert_eq!(d.games_with_alliance, 1);
+        assert_eq!(d.games_with_coalition, 1);
+        assert_eq!(d.alliances_formed, 2);
+        assert_eq!(d.alliances_formed_mean_x10, 10);
+        assert_eq!(d.coalitions_joined, 3);
+        assert_eq!(d.coalitions_joined_mean_x10, 15);
+        assert_eq!(d.alliances_broken, 1);
+        assert_eq!(d.alliance_calls_to_arms, 1);
+        assert_eq!(d.coalitions_dissolved, 1);
+        assert_eq!(d.coalition_wars_triggered, 2);
     }
 }

@@ -24,15 +24,12 @@ use crate::ui::screens::{
 };
 use crate::ui::{self, theme, widgets, UiMode};
 
-/// 講和の提案のトーストの末尾 (提案カードが出ているかを見て重ねないための目印にも使う)。
-const PEACE_CARD_HINT: &str = "受諾・拒否は画面下のカード";
-
 /// 終戦の通知に添える停戦の日数 (`（停戦 30 日）` / ` (truce 30 days)`)。停戦が無ければ空。
 fn truce_note(days: Option<u64>) -> String {
     days.map(|d| ui::loc::tf("peace.notice.truce_days", "（停戦 {d} 日）", &[("d", &d.to_string())])).unwrap_or_default()
 }
 
-/// [`PEACE_CARD_HINT`] の表示言語版。
+/// 講和・同盟の提案のトーストの末尾 (答えはカードで)。
 fn peace_card_hint() -> String {
     ui::loc::t("peace.card_hint", "受諾・拒否は画面下のカード")
 }
@@ -58,6 +55,8 @@ pub enum Phase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Confirm {
     DeclareWar(RealmId),
+    /// M6: 同盟の破棄 (停戦と部隊の追放を伴うので確認する)。
+    BreakAlliance(RealmId),
     Restart,
     /// 「ゲームを終了」: 承認されたら `quit_requested` を立て、`update_frame` が `ViewportCommand::Close` を送る。
     Quit,
@@ -69,6 +68,19 @@ pub struct ToastState {
     pub text: String,
     pub error: bool,
     pub expires: f64,
+    pub kind: ToastKind,
+}
+
+/// トーストの種類。提案カードと同じ内容を知らせるトーストは、カードが出ているあいだ重ねない
+/// (文面の一致ではなく、この種類で判定する)。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToastKind {
+    #[default]
+    None,
+    /// 講和の提案 (カード = `ui::peace::proposal_card`)。
+    PeaceCard,
+    /// 同盟の提案 (カード = `ui::diplomacy::proposal_card`)。
+    AllianceCard,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -92,6 +104,11 @@ impl GsgApp {
     // ---- 通知 ----
 
     pub(crate) fn push_notice(&mut self, text: impl Into<String>, error: bool, minor: bool) {
+        self.push_notice_with_kind(text, error, minor, ToastKind::None);
+    }
+
+    /// `push_notice` に、トーストの種類 (提案カードと重ねないための目印) を添えたもの。
+    pub(crate) fn push_notice_with_kind(&mut self, text: impl Into<String>, error: bool, minor: bool, kind: ToastKind) {
         let notice = Notice {
             stamp: ui::stamp(&self.world),
             text: text.into(),
@@ -104,7 +121,7 @@ impl GsgApp {
         }
         // トーストに出すのは「エラー、または自分に関わる (minor でない) 通知」だけ。
         if error || !minor {
-            self.toast_pending = Some((notice.text.clone(), error));
+            self.toast_pending = Some((notice.text.clone(), error, kind));
         }
         self.notices.push_back(notice);
     }
@@ -361,15 +378,22 @@ impl GsgApp {
         has_event && !self.modal_active() && !self.menu_open
     }
 
-    /// AI からの講和の提案カードを出さない状態か。モーダル・出来事の窓・外交 / 履歴の窓・操作ガイドの間は出さない。
-    fn peace_card_blocked(&self, event_shown: bool) -> bool {
+    /// AI からの提案カード (講和・同盟) を出さない状態か。モーダル・出来事の窓・外交 / 履歴の窓・操作ガイドの間は出さない。
+    fn proposal_card_blocked(&self, event_shown: bool) -> bool {
         self.modal_active() || event_shown || self.diplomacy_open || self.log_open || self.guide.page.is_some()
     }
 
-    /// 提案カードがいま出ているか (出ているときは同じ内容のトーストを重ねない)。
+    /// 講和の提案カードがいま出ているか (出ているときは同じ内容のトーストを重ねない)。
     pub(crate) fn peace_card_visible(&self) -> bool {
-        self.player.is_some()
-            && !self.peace_card_blocked(self.event_modal_shown(self.next_player_event().is_some()))
+        self.player.is_some_and(|p| !self.world.peace_proposals_to(p).is_empty())
+            && !self.proposal_card_blocked(self.event_modal_shown(self.next_player_event().is_some()))
+    }
+
+    /// 同盟の提案カードがいま出ているか。講和の提案が先に答えを待っているあいだは講和のカードを優先し、同盟のカードは出さない。
+    pub(crate) fn alliance_card_visible(&self) -> bool {
+        self.player
+            .is_some_and(|p| self.world.peace_proposals_to(p).is_empty() && !self.world.alliance_proposals_to(p).is_empty())
+            && !self.proposal_card_blocked(self.event_modal_shown(self.next_player_event().is_some()))
     }
 
     // ---- 初回操作ガイド (M5c) ----
@@ -703,7 +727,7 @@ impl GsgApp {
             Err(e) => {
                 self.console.push(LogKind::Error, ui::error_chain(&e));
                 let text = match &e {
-                    CommandError::Truce { .. } => ui::errors::command_error_text(&self.world, &e),
+                    CommandError::Truce { .. } | CommandError::Allied { .. } => ui::errors::command_error_text(&self.world, &e),
                     _ => ui::loc::t("war.failed", "宣戦布告できませんでした"),
                 };
                 self.notify(text, true);
@@ -747,6 +771,57 @@ impl GsgApp {
                 self.console.push(LogKind::Error, ui::error_chain(&e));
                 self.notify(ui::loc::t("peace.respond_failed", "講和の提案に答えられませんでした（期限切れかもしれません）"), true);
             }
+        }
+    }
+
+    /// M6: 外交のコマンド (同盟の提案・応答・破棄、包囲網の参加・離脱) を実行する。講和と同じ原則で、成功の結果は
+    /// 履歴 (コンソール) と出来事の通知 (`report_diplomacy_events`) に任せ、ここでは別のトーストを重ねない。
+    /// 失敗は内部 ID を出さない 1 行のトースト。
+    fn run_diplomacy_command(&mut self, command: SimCommand) {
+        match self.apply_sim(command) {
+            Ok(result) => {
+                self.console.push(LogKind::Success, result.message);
+                self.report_tick_events(&result.events);
+            }
+            Err(e) => {
+                self.console.push(LogKind::Error, ui::error_chain(&e));
+                self.notify(ui::errors::command_error_text(&self.world, &e), true);
+            }
+        }
+    }
+
+    /// M6: `target` へ同盟を提案する (1 タップ。相手が AI ならその場で答えが返り、通知に出る)。
+    pub(crate) fn propose_alliance(&mut self, target: RealmId) {
+        if let Some(player) = self.player {
+            self.run_diplomacy_command(SimCommand::ProposeAlliance { from: player, to: target });
+        }
+    }
+
+    /// M6: 相手 (`from`) からの同盟の提案に答える (提案カード・外交パネルの受諾 / 拒否)。
+    pub(crate) fn respond_alliance(&mut self, from: RealmId, accept: bool) {
+        if let Some(player) = self.player {
+            self.run_diplomacy_command(SimCommand::RespondAlliance { from, to: player, accept });
+        }
+    }
+
+    /// M6: `target` との同盟を破棄する (確認ダイアログで承認されたあと)。
+    pub(crate) fn break_alliance(&mut self, target: RealmId) {
+        if let Some(player) = self.player {
+            self.run_diplomacy_command(SimCommand::BreakAlliance { a: player, b: target });
+        }
+    }
+
+    /// M6: `target` への包囲網に加わる。
+    pub(crate) fn join_coalition(&mut self, target: RealmId) {
+        if let Some(player) = self.player {
+            self.run_diplomacy_command(SimCommand::JoinCoalition { realm: player, target });
+        }
+    }
+
+    /// M6: `target` への包囲網から抜ける。
+    pub(crate) fn leave_coalition(&mut self, target: RealmId) {
+        if let Some(player) = self.player {
+            self.run_diplomacy_command(SimCommand::LeaveCoalition { realm: player, target });
         }
     }
 
@@ -897,7 +972,7 @@ impl GsgApp {
                         let text = ui::loc::tf("peace.notice.proposed", "{name}が{terms}を提案しました（あと {days} 日。{hint}）", &[("name", &name), ("terms", &ui::peace::terms_name(terms)), ("days", &days.to_string()), ("hint", &peace_card_hint())]);
                         // 提案カードが出る状態なら、同じ内容のトーストは重ねず履歴だけに残す。
                         let card_shown = self.peace_card_visible();
-                        self.push_notice(text, false, card_shown);
+                        self.push_notice_with_kind(text, false, card_shown, ToastKind::PeaceCard);
                     }
                 }
                 WorldEvent::PeaceAnswered { from, to, terms, accepted, reason } => {
@@ -1027,6 +1102,157 @@ impl GsgApp {
         self.push_notice(text, mine && to.is_some(), !notable && self.player.is_some());
     }
 
+    /// M6 Step 3: 同盟・包囲網の通知 (9 種の出来事)。開発者モードのコンソールには全件、内部 ID つきの 1 行を出す。
+    /// プレイヤー向けの通知 (トースト・履歴):
+    /// - 自陣営への提案 (カードが出ていれば履歴だけ)・自陣営の提案への拒否 (赤)・提案の期限切れ / 取り下げ / 自分の拒否。
+    /// - 同盟の成立 (ほかの陣営どうしも)・破棄 (自陣営の同盟国が相手なら赤)・包囲網の参加 / 離脱 (自陣営に関わらなければ履歴だけ。
+    ///   標的が自陣営なら赤)・解散。
+    /// - 自動参戦 (同盟の防衛・包囲網の一斉参戦) は 1 回の処理の分を 1 つの通知にまとめる (先頭のグループがあとの通知に
+    ///   上書きされて消えないように)。自陣営に向かって参戦されるなら赤。観戦中はすべてトースト。
+    fn report_diplomacy_events(&mut self, events: &[WorldEvent]) {
+        let spectating_minor = |app: &Self, notable: bool| !notable && app.player.is_some();
+        // 自動参戦のまとめ: (守られる側, 攻められた側) ごとの同盟の参戦者 / (標的, 防衛側か) ごとの包囲網の参戦者。
+        let mut calls: std::collections::BTreeMap<(RealmId, RealmId), Vec<RealmId>> = std::collections::BTreeMap::new();
+        let mut coal_calls: std::collections::BTreeMap<(RealmId, bool), (RealmId, Vec<RealmId>)> = std::collections::BTreeMap::new();
+        let mut call_error = false;
+        let mut call_player_involved = false;
+        for e in events {
+            if !matches!(
+                e,
+                WorldEvent::AllianceProposed { .. }
+                    | WorldEvent::AllianceAnswered { .. }
+                    | WorldEvent::AllianceFormed { .. }
+                    | WorldEvent::AllianceBroken { .. }
+                    | WorldEvent::AllianceCallToArms { .. }
+                    | WorldEvent::CoalitionJoined { .. }
+                    | WorldEvent::CoalitionLeft { .. }
+                    | WorldEvent::CoalitionDissolved { .. }
+                    | WorldEvent::CoalitionWarTriggered { .. }
+            ) {
+                continue;
+            }
+            if let Some(text) = event_note(&self.world, e, UiMode::Developer) {
+                self.console.push(LogKind::Info, text);
+            }
+            let name = |app: &Self, r: RealmId| ui::realm_display(&app.world, r, app.ui_mode);
+            match *e {
+                WorldEvent::AllianceProposed { from, to, expires_day } => {
+                    if self.is_player_side(to) {
+                        let days = expires_day.saturating_sub(self.world.clock().day_index());
+                        let text = ui::loc::tf(
+                            "alliance.notice.proposed",
+                            "{name}が同盟を提案しました（あと {days} 日。{hint}）",
+                            &[("name", &name(self, from)), ("days", &days.to_string()), ("hint", &peace_card_hint())],
+                        );
+                        // 提案カードが出る状態なら、同じ内容のトーストは重ねず履歴だけに残す。
+                        let card_shown = self.alliance_card_visible();
+                        self.push_notice_with_kind(text, false, card_shown, ToastKind::AllianceCard);
+                    }
+                }
+                WorldEvent::AllianceAnswered { from, to, accepted, reason } => {
+                    let why = ui::diplomacy::reason_text(reason);
+                    if self.is_player_side(from) && !accepted {
+                        // 自分が出した提案を相手 (AI) に断られた。受諾なら直後の AllianceFormed に任せる。
+                        let text = ui::loc::tf("alliance.notice.refused", "{name}は同盟を拒否しました（{reason}）", &[("name", &name(self, to)), ("reason", &why)]);
+                        self.push_notice(text, true, false);
+                    } else if self.is_player_side(to) {
+                        let from_name = name(self, from);
+                        let text = match reason {
+                            gsg_core::AllianceReason::Expired => {
+                                Some(ui::loc::tf("alliance.notice.expired", "{name}の同盟の提案は期限切れになりました", &[("name", &from_name)]))
+                            }
+                            gsg_core::AllianceReason::Invalidated => Some(ui::loc::tf(
+                                "alliance.notice.invalidated",
+                                "{name}の同盟の提案は、条件を満たさなくなったため取り下げられました",
+                                &[("name", &from_name)],
+                            )),
+                            _ if !accepted => Some(ui::loc::tf("alliance.notice.you_refused", "{name}の同盟の提案を拒否しました", &[("name", &from_name)])),
+                            _ => None,
+                        };
+                        if let Some(text) = text {
+                            self.push_notice(text, false, false);
+                        }
+                    }
+                }
+                WorldEvent::AllianceFormed { .. } => {
+                    if let Some(text) = event_note(&self.world, e, self.ui_mode) {
+                        self.push_notice(text, false, false);
+                    }
+                }
+                WorldEvent::AllianceBroken { a, b, by } => {
+                    let other = if by == a { b } else { a };
+                    let truce = truce_note(ui::peace::truce_days_left(&self.world, a, b));
+                    if let Some(text) = event_note(&self.world, e, self.ui_mode) {
+                        self.push_notice(format!("{text}{truce}"), self.is_player_side(other), false);
+                    }
+                }
+                WorldEvent::CoalitionJoined { realm, target } | WorldEvent::CoalitionLeft { realm, target, .. } => {
+                    let involved = self.is_player_side(realm)
+                        || self.is_player_side(target)
+                        || self.player.is_some_and(|p| self.world.in_coalition(p, target));
+                    if let Some(text) = event_note(&self.world, e, self.ui_mode) {
+                        let error = matches!(e, WorldEvent::CoalitionJoined { .. }) && self.is_player_side(target);
+                        let minor = spectating_minor(self, involved);
+                        self.push_notice(text, error, minor);
+                    }
+                }
+                WorldEvent::CoalitionDissolved { .. } => {
+                    if let Some(text) = event_note(&self.world, e, self.ui_mode) {
+                        self.push_notice(text, false, false);
+                    }
+                }
+                WorldEvent::AllianceCallToArms { ally, defender, attacker } => {
+                    calls.entry((defender, attacker)).or_default().push(ally);
+                    call_error |= self.is_player_side(attacker);
+                    call_player_involved |= self.is_player_side(ally) || self.is_player_side(defender) || self.is_player_side(attacker);
+                }
+                WorldEvent::CoalitionWarTriggered { member, target, initiator, defensive } => {
+                    coal_calls.entry((target, defensive)).or_insert((initiator, Vec::new())).1.push(member);
+                    call_error |= self.is_player_side(target);
+                    call_player_involved |= self.is_player_side(member) || self.is_player_side(target) || self.is_player_side(initiator);
+                }
+                _ => {}
+            }
+        }
+        if calls.is_empty() && coal_calls.is_empty() {
+            return;
+        }
+        let sep = ui::loc::t("diplomacy.list_sep", "・");
+        let names = |app: &Self, rs: &[RealmId]| rs.iter().map(|&r| ui::realm_display(&app.world, r, app.ui_mode)).collect::<Vec<_>>().join(&sep);
+        let mut parts: Vec<String> = Vec::new();
+        for ((defender, attacker), allies) in &calls {
+            parts.push(ui::loc::tf(
+                "note.alliance.call_to_arms",
+                "{ally}が同盟国の{defender}を守るため、{attacker}に参戦しました",
+                &[
+                    ("ally", &names(self, allies)),
+                    ("defender", &ui::realm_display(&self.world, *defender, self.ui_mode)),
+                    ("attacker", &ui::realm_display(&self.world, *attacker, self.ui_mode)),
+                ],
+            ));
+        }
+        for ((target, defensive), (initiator, members)) in &coal_calls {
+            let key = if *defensive { "note.coalition.war_defensive" } else { "note.coalition.war_offensive" };
+            let ja = if *defensive {
+                "{initiator}が包囲網の加盟国に宣戦したため、{member}が包囲網として参戦しました"
+            } else {
+                "{initiator}が{target}に宣戦したため、包囲網の{member}が参戦しました"
+            };
+            parts.push(ui::loc::tf(
+                key,
+                ja,
+                &[
+                    ("member", &names(self, members)),
+                    ("target", &ui::realm_display(&self.world, *target, self.ui_mode)),
+                    ("initiator", &ui::realm_display(&self.world, *initiator, self.ui_mode)),
+                ],
+            ));
+        }
+        let minor = !call_player_involved && self.player.is_some();
+        let notice_sep = ui::loc::t("diplomacy.notice_sep", " / ");
+        self.push_notice(parts.join(&notice_sep), call_error, minor);
+    }
+
     pub(crate) fn report_tick_events(&mut self, events: &[WorldEvent]) {
         // 効果音 (自陣営に関わる出来事だけ。World は読むだけ)。
         self.play_event_sounds(events);
@@ -1113,6 +1339,7 @@ impl GsgApp {
                 self.push_notice(text, error, minor);
             }
         }
+        self.report_diplomacy_events(events);
         let should_auto_pause = self.auto_pause
             && self.phase == Phase::Playing
             && self.player.is_some()
@@ -1123,6 +1350,9 @@ impl GsgApp {
                 WorldEvent::EventFired { realm, .. } => self.is_player_side(realm),
                 // M5b: AI からの講和の提案は、考える時間のために一時停止する (カードで 1 タップで答える)。
                 WorldEvent::PeaceProposed { to, .. } => self.is_player_side(to),
+                // M6: 同盟の提案 (同じくカードで答える) と、同盟国 (AI) からの一方的な破棄。自分で破棄したときは止めない。
+                WorldEvent::AllianceProposed { to, .. } => self.is_player_side(to),
+                WorldEvent::AllianceBroken { a, b, by } => (self.is_player_side(a) || self.is_player_side(b)) && !self.is_player_side(by),
                 WorldEvent::ProvinceControllerChanged {
                     old_controller,
                     new_controller,
@@ -1304,6 +1534,11 @@ impl GsgApp {
                 InspectorAction::DeclareWar(target) => self.confirm = Some(Confirm::DeclareWar(target)),
                 InspectorAction::ProposePeace { target, terms } => self.propose_peace(target, terms),
                 InspectorAction::RespondPeace { from, accept } => self.respond_peace(from, accept),
+                InspectorAction::ProposeAlliance(target) => self.propose_alliance(target),
+                InspectorAction::RespondAlliance { from, accept } => self.respond_alliance(from, accept),
+                InspectorAction::BreakAlliance(target) => self.confirm = Some(Confirm::BreakAlliance(target)),
+                InspectorAction::JoinCoalition(target) => self.join_coalition(target),
+                InspectorAction::LeaveCoalition(target) => self.leave_coalition(target),
                 InspectorAction::PickMoveTarget => {
                     self.move_pick = self.selection.ids().iter().any(|&u| self.can_command_unit(u));
                 }
@@ -1541,17 +1776,25 @@ impl GsgApp {
     /// 一時通知トースト (新しい通知があれば開始 / 期限切れで消す / 表示中は再描画を予約)。
     fn show_toast(&mut self, ctx: &egui::Context, compact: bool) {
         let now = ctx.input(|i| i.time);
-        if let Some((text, error)) = self.toast_pending.take() {
+        if let Some((text, error, kind)) = self.toast_pending.take() {
             let secs = if error { theme::TOAST_ERROR_SECS } else { theme::TOAST_SECS };
-            self.toast = Some(ToastState { text, error, expires: now + secs });
+            self.toast = Some(ToastState { text, error, expires: now + secs, kind });
         }
         let Some(t) = self.toast.clone() else {
             return;
         };
-        // 講和の提案のトーストは、あとから提案カードが出たら重ねない (外交の窓を閉じたときなど)。
-        if (t.text.contains(PEACE_CARD_HINT) || t.text.contains(&peace_card_hint())) && self.peace_card_visible() {
-            self.toast = None;
-            return;
+        // 提案のトーストは、あとから同じ提案のカードが出たら重ねない (外交の窓を閉じたときなど)。
+        // 種類 (講和 / 同盟) で厳密に見るので、講和のカードが出ているあいだに同盟のトーストを誤って消すことはない。
+        match t.kind {
+            ToastKind::PeaceCard if self.peace_card_visible() => {
+                self.toast = None;
+                return;
+            }
+            ToastKind::AllianceCard if self.alliance_card_visible() => {
+                self.toast = None;
+                return;
+            }
+            _ => {}
         }
         if now >= t.expires {
             self.toast = None;
@@ -1686,8 +1929,15 @@ impl GsgApp {
         self.event_bell_muted.retain(|id| live.contains(id));
         // M5b: AI からの講和の提案カード (非モーダル)。モーダル・出来事の窓・外交/履歴の窓の間は出さない
         // (compact では重なる。提案は状態から作るので、窓を閉じればまた出る)。
-        if let (Some(player), false) = (self.player, self.peace_card_blocked(event_shown)) {
-            let actions = ui::peace::proposal_card(ctx, &self.world, player, self.ui_mode);
+        if let (Some(player), false) = (self.player, self.proposal_card_blocked(event_shown)) {
+            // 講和の提案が先に答えを待っているあいだは講和のカードだけ。答えたあとで同盟のカードが出る。
+            let actions = if !self.world.peace_proposals_to(player).is_empty() {
+                ui::peace::proposal_card(ctx, &self.world, player, self.ui_mode)
+            } else if !self.world.alliance_proposals_to(player).is_empty() {
+                ui::diplomacy::proposal_card(ctx, &self.world, player, self.ui_mode)
+            } else {
+                Vec::new()
+            };
             self.apply_inspector_actions(actions);
         }
         // ブロッキングなモーダル (出来事・終局・共有・確認) を描いた順に集める。背面にスクリムを敷いて並べ直すのに使う。
@@ -1787,6 +2037,13 @@ impl GsgApp {
                 InspectPage::Peace { proposer, target, .. } | InspectPage::PeaceTerm { proposer, target, .. } => {
                     world.at_war(world.top_realm(*proposer), world.top_realm(*target))
                 }
+                // M6: 同盟の見込みのページは、自陣営が AI の相手へ計算済みの見込みを出せる間だけ残す
+                // (同盟成立・戦争・停戦・待ち期間・上限などで不適格になれば閉じる)。
+                InspectPage::Alliance { proposer, target } | InspectPage::AllianceTerm { proposer, target, .. } => {
+                    self.player.is_some_and(|p| world.same_top_realm(p, *proposer))
+                        && world.is_ai(world.top_realm(*target))
+                        && ui::diplomacy::is_inspectable_verdict(&gsg_core::alliance_acceptance(world, *proposer, *target))
+                }
                 _ => true,
             });
             if self.inspect.is_open() {
@@ -1883,8 +2140,14 @@ impl GsgApp {
             let (title, message, yes, danger) = match confirm {
                 Confirm::DeclareWar(target) => (
                     ui::loc::t("hud.dip.declare_war", "宣戦布告"),
-                    ui::loc::tf("confirm.war.body", "{realm}に宣戦布告します。戦争は外交パネルの講和で終えられます{suffix}。よろしいですか？", &[("realm", &ui::realm_display(&self.world, target, self.ui_mode)), ("suffix", &ui::peace::truce_suffix(&self.world))]),
+                    ui::diplomacy::declare_war_confirm_body(&self.world, self.player, target, self.ui_mode),
                     ui::loc::t("confirm.war.yes", "宣戦する"),
+                    true,
+                ),
+                Confirm::BreakAlliance(target) => (
+                    ui::loc::t("alliance.break", "同盟を破棄"),
+                    ui::diplomacy::break_alliance_confirm_body(&self.world, target, self.ui_mode),
+                    ui::loc::t("confirm.break_alliance.yes", "破棄する"),
                     true,
                 ),
                 Confirm::Restart => (
@@ -1933,6 +2196,7 @@ impl GsgApp {
         }
         match confirm {
             Confirm::DeclareWar(target) => self.declare_war_on(target),
+            Confirm::BreakAlliance(target) => self.break_alliance(target),
             Confirm::Restart => self.restart(),
             Confirm::Quit => self.quit_requested = true,
         }

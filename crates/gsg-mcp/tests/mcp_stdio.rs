@@ -508,3 +508,22 @@ fn list_decisions_handles_utf8_bom_events_json() {
     let decisions = replies[0]["result"]["structuredContent"]["decisions"].as_array().unwrap();
     assert_eq!(decisions.len(), 3);
 }
+
+#[test]
+fn observe_japan_regions_reports_diplomacy_matching_schema() {
+    let jp = assets("japan_regions");
+    let replies = initialized_session(&[
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+        call(2, "observe", json!({ "assets": jp, "seeds": "1..1", "days": 120 })),
+    ]);
+    let tools = replies[0]["result"]["tools"].as_array().unwrap();
+    let observe_tool = tools.iter().find(|t| t["name"] == "observe").unwrap();
+    let schema = observe_tool.get("outputSchema").unwrap();
+    let content = &replies[1]["result"]["structuredContent"];
+    assert_matches_schema(content, schema, "observe");
+    assert!(
+        content["summary"].get("diplomacy").is_some_and(Value::is_object),
+        "外交有効シナリオでは summary.diplomacy が必ず返る: {}",
+        content["summary"]
+    );
+}

@@ -1077,9 +1077,21 @@ pub fn confirm_dialog(ctx: &egui::Context, title: &str, message: &str, yes_label
         if header(ui, fill, fg, title, true) {
             result = Some(ConfirmResult::No);
         }
-        let body = widgets::full_width_rect(ui, 3.0 * theme::BAR_H);
-        let galley = ui.painter().layout(message.to_owned(), theme::body(), theme::TEXT_PRIMARY, body.width() - 2.0 * theme::SPACE_MD);
-        ui.painter().galley(widgets::snap_pos(body.min + egui::vec2(theme::SPACE_MD, theme::SPACE_MD)), galley, theme::TEXT_PRIMARY);
+        // 本文の高さは文の長さに合わせて伸ばす (自動参戦の予告などで 4 行を超えてもフッターへ重ねない)。
+        // 短い文は従来の `3 * BAR_H` のまま。画面に収まらない長さのときだけ本文をスクロールにする。
+        let galley = ui.painter().layout(message.to_owned(), theme::body(), theme::TEXT_PRIMARY, ui.available_width() - 2.0 * theme::SPACE_MD);
+        let min_h = 3.0 * theme::BAR_H;
+        let body_h = widgets::ceil4((galley.size().y + 2.0 * theme::SPACE_MD).max(min_h));
+        let max_body_h = (ctx.content_rect().height() - theme::WIN_HEAD_H - theme::MODAL_BTN_H - 2.0 * theme::SPACE_SM - theme::MODAL_SCREEN_PAD).max(min_h);
+        if body_h <= max_body_h {
+            let body = widgets::full_width_rect(ui, body_h);
+            ui.painter().galley(widgets::snap_pos(body.min + egui::vec2(theme::SPACE_MD, theme::SPACE_MD)), galley, theme::TEXT_PRIMARY);
+        } else {
+            egui::ScrollArea::vertical().max_height(max_body_h).auto_shrink([false, true]).show(ui, |ui| {
+                let body = widgets::full_width_rect(ui, body_h);
+                ui.painter().galley(widgets::snap_pos(body.min + egui::vec2(theme::SPACE_MD, theme::SPACE_MD)), galley, theme::TEXT_PRIMARY);
+            });
+        }
         let foot = widgets::full_width_rect(ui, theme::MODAL_BTN_H + 2.0 * theme::SPACE_SM);
         ui.painter().rect_filled(foot, CornerRadius::ZERO, theme::SURFACE_BG);
         widgets::paint_edges(ui.painter(), foot, [true, false, false, false], theme::BORDER);

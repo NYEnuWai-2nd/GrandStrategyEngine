@@ -196,7 +196,7 @@ pub fn outlook_sentence(mark: Option<&str>, reason: &str, ok: bool) -> String {
 }
 
 /// 右端の `内訳` ボタンの幅。
-const INSPECT_STRIP_W: f32 = 12.0 * theme::U;
+pub(super) const INSPECT_STRIP_W: f32 = 12.0 * theme::U;
 
 /// 外交パネルの戦争中の相手 1 つ分: 講和の 2 行 (全幅・高さ `DIV_ROW_H`)。タップされた条件は `ProposePeace`、
 /// 内訳の入口は `Inspect` / `Hover` を `actions` に積む。
@@ -541,7 +541,7 @@ pub fn proposal_views(world: &World, player: RealmId) -> Vec<ProposalView> {
 
 /// カードの置き場所: 画面下の中央 (左パネル・右下のマップモード帯・開発者帯を避ける)。
 /// 戻り値は `(左端, 幅, 下からの余白)`。
-fn card_slot(ctx: &egui::Context) -> (f32, f32, f32) {
+pub(super) fn card_slot(ctx: &egui::Context) -> (f32, f32, f32) {
     let screen = ctx.content_rect();
     let rect_of = |id: egui::Id| widgets::visible_rect(ctx, egui::Order::Middle, id);
     let gap = theme::SPACE_XS;
@@ -559,12 +559,12 @@ fn card_slot(ctx: &egui::Context) -> (f32, f32, f32) {
 }
 
 /// `[アイコン タイトル ... 右の補助文字]` の黒地反転の見出し帯 (閉じるボタン無し)。
-fn card_header(ui: &mut egui::Ui, atlas: &PictogramAtlas, title: &str, right: &str) {
+pub(super) fn card_header(ui: &mut egui::Ui, atlas: &PictogramAtlas, icon: Picto, title: &str, right: &str) {
     let rect = widgets::snap_rect(widgets::full_width_rect(ui, theme::WIN_HEAD_H));
     let painter = ui.painter();
     painter.rect_filled(rect, egui::CornerRadius::ZERO, theme::HEADER_BG);
     let ic = Rect::from_center_size(Pos2::new(rect.left() + theme::SPACE_SM + 8.0, rect.center().y), Vec2::splat(16.0));
-    icons::paint_icon(painter, atlas, Picto::Flag, ic, theme::HEADER_FG);
+    icons::paint_icon(painter, atlas, icon, ic, theme::HEADER_FG);
     let right_w = widgets::text_width(painter, right, &theme::small());
     widgets::paint_text_right(painter, rect, rect.right() - theme::SPACE_SM, right, &theme::small(), theme::HEADER_MUTED);
     let x = ic.right() + theme::SPACE_SM;
@@ -608,7 +608,7 @@ pub fn proposal_card(ctx: &egui::Context, world: &World, player: RealmId, mode: 
             widgets::bw_panel_frame().show(ui, |ui| {
                 ui.set_width(w - 2.0 * theme::PANEL_BORDER_WIDTH);
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
-                card_header(ui, &atlas, &title, &right);
+                card_header(ui, &atlas, Picto::Flag, &title, &right);
                 let lines = [
                     (view.title(world), theme::body(), theme::TEXT_PRIMARY, theme::STRIP_H),
                     (view.detail(world), theme::small(), theme::TEXT_PRIMARY, 5.0 * theme::U),

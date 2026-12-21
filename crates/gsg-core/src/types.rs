@@ -466,6 +466,63 @@ pub enum WorldEvent {
         accepted: bool,
         reason: crate::peace::PeaceReason,
     },
+    /// M6: `from` が AI 担当でない陣営 `to` に同盟を提案した (最上位陣営)。`to` は `RespondAlliance` で答える。
+    /// `expires_day` の日次処理までに答えが無ければ `AllianceAnswered { reason: Expired }` で拒否になる
+    /// ([`crate::diplomacy`])。
+    AllianceProposed {
+        from: RealmId,
+        to: RealmId,
+        expires_day: u64,
+    },
+    /// M6: `to` が `from` の同盟の提案に答えた (AI の受諾判定・プレイヤーの応答・期限切れ・無効化)。
+    /// 受諾なら直後に `AllianceFormed` が続く。
+    AllianceAnswered {
+        from: RealmId,
+        to: RealmId,
+        accepted: bool,
+        reason: crate::diplomacy::AllianceReason,
+    },
+    /// M6: 同盟が成立した (`a < b` に正規化した最上位陣営)。
+    AllianceFormed {
+        a: RealmId,
+        b: RealmId,
+    },
+    /// M6: 同盟が解消された (`a < b`、`by` は破棄した側。三角同盟の自動参戦による解消では参戦した側)。
+    AllianceBroken {
+        a: RealmId,
+        b: RealmId,
+        by: RealmId,
+    },
+    /// M6: 防衛同盟による参戦 (`defender` が `attacker` に宣戦された。直後に `WarDeclared` が続く)。
+    AllianceCallToArms {
+        ally: RealmId,
+        defender: RealmId,
+        attacker: RealmId,
+    },
+    /// M6: `realm` が `target` への包囲網に加わった。
+    CoalitionJoined {
+        realm: RealmId,
+        target: RealmId,
+    },
+    /// M6: `realm` が `target` への包囲網から抜けた。
+    CoalitionLeft {
+        realm: RealmId,
+        target: RealmId,
+        reason: crate::diplomacy::CoalitionLeaveReason,
+    },
+    /// M6: `target` への包囲網が解散した (`LeaveCoalition`・`MakePeace`・日次維持で最後の加盟国が抜けた、
+    /// または標的の支配率が解散比率を下回った。開発用 `FormAlliance` と無音掃除では出さない)。
+    CoalitionDissolved {
+        target: RealmId,
+    },
+    /// M6: 包囲網による参戦 (`defensive` = 標的 `target` (= `initiator`) が加盟国に宣戦した反撃。
+    /// `false` = 加盟国 `initiator` が標的に宣戦した一斉参戦)。直後に `WarDeclared` が続く。
+    CoalitionWarTriggered {
+        member: RealmId,
+        target: RealmId,
+        initiator: RealmId,
+        defensive: bool,
+    },
 }
 
 /// 決着の理由 ([`WorldEvent::MatchEnded`] / [`MatchOutcome`])。
@@ -732,6 +789,32 @@ pub enum CommandError {
     /// M4b-2: 選択肢の番号が範囲の外。
     #[error("保留中のイベント {pending} に選択肢 {option} はありません / unknown event option")]
     UnknownEventOption { pending: u32, option: u8 },
+    /// M6: `rules.diplomacy` が無いシナリオでは外交コマンドを使えない。
+    #[error("このシナリオでは外交 (同盟・包囲網) が無効です / diplomacy is disabled")]
+    DiplomacyDisabled,
+    /// M6: 同盟国には宣戦できない (先に同盟を破棄する)。
+    #[error("国 {a} と国 {b} は同盟国です / realms are allied")]
+    Allied { a: RealmId, b: RealmId },
+    #[error("国 {a} と国 {b} は同盟していません / realms are not allied")]
+    NotAllied { a: RealmId, b: RealmId },
+    #[error("国 {a} と国 {b} は既に同盟しています / already allied")]
+    AlreadyAllied { a: RealmId, b: RealmId },
+    #[error("国 {realm} の同盟は上限 {max} に達しています / alliance limit reached")]
+    AllianceLimitReached { realm: RealmId, max: u8 },
+    #[error("国 {a} から国 {b} への同盟の提案が答えを待っています / an alliance proposal is already pending")]
+    AllianceProposalPending { a: RealmId, b: RealmId },
+    #[error("国 {from} から国 {to} への同盟の提案はありません / no pending alliance proposal")]
+    NoAllianceProposal { from: RealmId, to: RealmId },
+    #[error("国 {a} と国 {b} は日 {until_day} まで同盟を提案できません / alliance cooldown until day {until_day}")]
+    AllianceCooldown { a: RealmId, b: RealmId, until_day: u64 },
+    #[error("国 {0} は脱落しています / realm is eliminated")]
+    RealmEliminated(RealmId),
+    #[error("国 {realm} は国 {target} への包囲網に加われません: {reason} / not eligible for the coalition")]
+    CoalitionIneligible { realm: RealmId, target: RealmId, reason: String },
+    #[error("国 {realm} は既に国 {target} への包囲網に加わっています / already in a coalition")]
+    AlreadyInCoalition { realm: RealmId, target: RealmId },
+    #[error("国 {realm} は国 {target} への包囲網に加わっていません / not in the coalition")]
+    NotInCoalition { realm: RealmId, target: RealmId },
 }
 
 /// コンソール入力のパースエラー。

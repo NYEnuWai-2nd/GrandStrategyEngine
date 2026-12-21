@@ -1311,6 +1311,8 @@ pub fn diplomacy_popup(
                     ui.spacing_mut().item_spacing = Vec2::new(0.0, theme::SPACE_XS);
                     egui::Frame::NONE.inner_margin(egui::Margin::same(theme::SPACE_XS as i8)).show(ui, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(0.0, theme::SPACE_XS);
+                        // M6: 外交のシナリオだけ、最上部に包囲網のセクション (大国がいなければ何も描かない)。
+                        super::diplomacy::paint_coalition_section(ui, world, player, mode, &mut actions);
                         for r in world.realms.iter().filter(|r| r.id.0 != 0 && r.parent.is_none()) {
                             // 陣営の行は枠なし + 下端の極薄線 (箱を積まない)。
                             let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::NATION_ROW_H));
@@ -1319,7 +1321,15 @@ pub fn diplomacy_popup(
                             widgets::paint_realm_flag_tex(ui.painter(), flag_r, realm_color(world, r.id), r.id.0, gfx.flag(&r.tag));
                             let name = realm_display(world, r.id, mode);
                             let ratio = super::format_percent1(world.side_land_ratio(r.id));
-                            widgets::paint_text_left(ui.painter(), row, flag_r.right() + theme::SPACE_SM, &name, &theme::body(), theme::TEXT_PRIMARY);
+                            // 陣営名は支配率の手前までに収める (長い名前・英語でも右端のタグと重ねない)。
+                            {
+                                let painter = ui.painter();
+                                let ratio_w = widgets::text_width(painter, &ratio, &theme::mono_small());
+                                let x = flag_r.right() + theme::SPACE_SM;
+                                let max_w = (row.right() - theme::SPACE_XS - 24.0 * theme::U - theme::SPACE_SM - ratio_w - theme::SPACE_SM - x).max(20.0);
+                                let g = widgets::layout_truncated(painter, &name, &theme::body(), theme::TEXT_PRIMARY, max_w);
+                                painter.galley(widgets::snap_pos(Pos2::new(x, row.center().y - g.size().y * 0.5)), g, theme::TEXT_PRIMARY);
+                            }
                             // 右端の状態タグ / ボタン。状態タグ (押せない) は高さ `BADGE_H`、ボタンは行いっぱいの高さで区別する。
                             let badge_w = 24.0 * theme::U;
                             let right = row.right() - theme::SPACE_XS;
@@ -1347,6 +1357,10 @@ pub fn diplomacy_popup(
                                         .note(loc::t("hud.dip.at_war_note", "下の「白紙講和」「占領地で講和」で戦争を終えられます"));
                                     widgets::touch(ui, button_r, ("dip_war_badge", r.id.0), tip, TouchKind::Reference);
                                 }
+                                Some(p) if world.is_allied(p, r.id) => {
+                                    widgets::paint_status_dot_tag(ui.painter(), tag_r, &loc::t("hud.dip.allied", "同盟中"), theme::ACCENT);
+                                    widgets::touch(ui, button_r, ("dip_allied", r.id.0), super::diplomacy::allied_tip(&name), TouchKind::Reference);
+                                }
                                 Some(p) if super::peace::truce_days_left(world, p, r.id).is_some() => {
                                     let days = super::peace::truce_days_left(world, p, r.id).unwrap_or(0);
                                     widgets::paint_status_tag(ui.painter(), tag_r, &loc::tf("hud.dip.truce_tag", "停戦 あと{days}日", &[("days", &days.to_string())]), theme::TEXT_SECONDARY, Some(theme::SURFACE_SUNK));
@@ -1356,13 +1370,17 @@ pub fn diplomacy_popup(
                                         .line(loc::t("hud.dip.truce_line", "講和したあとしばらくは、同じ相手へ宣戦布告できません"));
                                     widgets::touch(ui, button_r, ("dip_truce", r.id.0), tip, TouchKind::Reference);
                                 }
-                                Some(_) => {
-                                    let tip = HoiTooltip::new(loc::tf("hud.dip.declare_title", "{name}へ宣戦布告", &[("name", &name)]))
+                                Some(p) => {
+                                    let mut tip = HoiTooltip::new(loc::tf("hud.dip.declare_title", "{name}へ宣戦布告", &[("name", &name)]))
                                         .icon(Picto::Swords, theme::DANGER)
                                         .summary(loc::tf("hud.dip.their_ratio", "相手の支配率 {ratio}", &[("ratio", &ratio)]), theme::DANGER)
                                         .line(loc::t("hud.dip.declare_line", "戦争状態に入り、この陣営の領土へ進軍できるようになります"))
                                         .note(loc::tf("hud.dip.declare_note", "戦争は講和で終えられます{suffix}", &[("suffix", &crate::ui::peace::truce_suffix(world))]))
                                         .hint(loc::t("hud.dip.confirm_hint", "タップで確認ダイアログを開きます"));
+                                    // M6: 同盟・包囲網で自動参戦する陣営がいれば 1 行だけ添える (詳しくは確認ダイアログ)。
+                                    if !world.preview_war_callers(p, r.id).is_empty() {
+                                        tip = tip.note(loc::t("diplomacy.war.tip_note", "宣戦すると、同盟・包囲網の陣営が自動で参戦します（確認ダイアログに表示）"));
+                                    }
                                     let t = widgets::touch(ui, button_r, ("dip_war", r.id.0), tip, TouchKind::Action);
                                     let look = widgets::cell_look(false, true, t.hovered);
                                     widgets::paint_cell(ui.painter(), button_r, look);
@@ -1373,10 +1391,14 @@ pub fn diplomacy_popup(
                                 }
                                 None => {}
                             }
+                            // M6: 同盟・包囲網の事実を 1 行 (外交のシナリオだけ)。
+                            super::diplomacy::paint_realm_ties_line(ui, world, player, r.id, mode);
                             // M5b: 戦争中の相手には講和の 2 択 (見込みと理由は常に見える)。
                             if let Some(p) = player.filter(|&p| world.at_war(p, r.id)) {
                                 super::peace::paint_option_rows(ui, world, p, r.id, mode, &mut actions);
                             }
+                            // M6: 戦争中でない相手には同盟の操作 (提案・応答・破棄)。
+                            super::diplomacy::paint_alliance_row(ui, world, player, r.id, mode, &mut actions);
                         }
                     });
                 });
@@ -1669,6 +1691,8 @@ pub enum ProvinceAction {
     Recruit { owner: RealmId, cost: Fixed, blocked: Option<String>, options: Vec<RecruitOption> },
     DeclareWar { target: RealmId },
     AtWar { with: RealmId },
+    /// M6: 同盟国の領土 (宣戦できない)。
+    Allied { with: RealmId },
     /// M5b: 講和したばかりで宣戦できない (停戦の残り日数)。
     Truce { with: RealmId, days: u64 },
 }
@@ -1754,6 +1778,8 @@ pub fn province_action(world: &World, player: Option<RealmId>, prov: ProvinceId)
     let target = world.top_realm(holder);
     if world.at_war(player, target) {
         ProvinceAction::AtWar { with: target }
+    } else if world.is_allied(player, target) {
+        ProvinceAction::Allied { with: target }
     } else if let Some(days) = super::peace::truce_days_left(world, player, target) {
         ProvinceAction::Truce { with: target, days }
     } else {
@@ -1803,6 +1829,15 @@ pub enum InspectorAction {
     ProposePeace { target: RealmId, terms: gsg_core::PeaceTerms },
     /// M5b: 相手 (`from`) からの講和の提案に答える (提案カードの受諾 / 拒否)。
     RespondPeace { from: RealmId, accept: bool },
+    /// M6: 相手へ同盟を提案する (相手が AI ならその場で答えが返る)。
+    ProposeAlliance(RealmId),
+    /// M6: 相手 (`from`) からの同盟の提案に答える (提案カード・外交パネルの受諾 / 拒否)。
+    RespondAlliance { from: RealmId, accept: bool },
+    /// M6: 同盟を破棄する (確認ダイアログを開く)。
+    BreakAlliance(RealmId),
+    /// M6: `target` への包囲網に参加 / 離脱する。
+    JoinCoalition(RealmId),
+    LeaveCoalition(RealmId),
     PickMoveTarget,
     CancelMovePick,
     StopUnit(UnitId),
@@ -2584,7 +2619,8 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                     let holder_flag = world.realm(holder).and_then(|r| gfx.flag(&r.tag));
                     widgets::paint_realm_flag_tex(painter, flag_r, realm_color(world, holder), holder.0, holder_flag);
                     let at_war = matches!(p_act, ProvinceAction::AtWar { .. });
-                    let badge_w = if at_war { 24.0 * theme::U } else { 0.0 };
+                    let allied = matches!(p_act, ProvinceAction::Allied { .. });
+                    let badge_w = if at_war || allied { 24.0 * theme::U } else { 0.0 };
                     let name_g = widgets::layout_truncated(
                         painter,
                         &own_name,
@@ -2609,6 +2645,14 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                         widgets::touch(ui, badge_r, "prov_atwar", tip, TouchKind::Reference);
                         // 押せない状態タグ (③): 枠なし。赤いドット + 赤文字だけ。
                         widgets::paint_status_dot_tag(ui.painter(), badge_r, &loc::t("hud.dip.at_war", "交戦中"), theme::DANGER);
+                    }
+                    if let ProvinceAction::Allied { with } = &p_act {
+                        let badge_r = Rect::from_center_size(
+                            Pos2::new(own_r.right() - theme::SPACE_SM - 40.0, own_r.center().y),
+                            Vec2::new(80.0, theme::BADGE_H),
+                        );
+                        widgets::touch(ui, badge_r, "prov_allied", super::diplomacy::allied_tip(&realm_display(world, *with, c.mode)), TouchKind::Reference);
+                        widgets::paint_status_dot_tag(ui.painter(), badge_r, &loc::t("hud.dip.allied", "同盟中"), theme::ACCENT);
                     }
                 }
 
@@ -2817,6 +2861,10 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                             .summary(loc::tf("hud.dip.days_left", "あと {days} 日", &[("days", &days.to_string())]), theme::TEXT_PRIMARY)
                             .line(loc::t("hud.dip.truce_line", "講和したあとしばらくは、同じ相手へ宣戦布告できません"));
                         truce_note(ui, "prov_truce", &text, tip);
+                    }
+                    ProvinceAction::Allied { with } => {
+                        let text = loc::t("hud.prov.allied_note", "同盟国の領土です（通行・補充できます）");
+                        truce_note(ui, "prov_allied_note", &text, super::diplomacy::allied_tip(&realm_display(world, with, c.mode)));
                     }
                     ProvinceAction::AtWar { .. } | ProvinceAction::None => {}
                 }

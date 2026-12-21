@@ -41,6 +41,30 @@ pub fn command_error_text(world: &World, e: &CommandError) -> String {
         CommandError::NotAtWar { .. } => loc::t("error.not_at_war", "戦争中ではありません"),
         CommandError::NoPeaceProposal { .. } => loc::t("error.no_peace_proposal", "講和の提案はありません（期限切れかもしれません）"),
         CommandError::DecisionUnavailable { reason, .. } => scrub_debug(world, reason),
+        // M6: 外交 (同盟・包囲網)。内部 ID (`国 N`) は出さず、日本語の 1 行 (英語表示では英語) にする。
+        CommandError::DiplomacyDisabled => loc::t("diplomacy.error.disabled", "このシナリオでは外交（同盟・包囲網）を使えません"),
+        CommandError::Allied { .. } => loc::t("diplomacy.error.allied", "同盟国には宣戦できません（先に同盟を破棄してください）"),
+        CommandError::NotAllied { .. } => loc::t("diplomacy.error.not_allied", "同盟していません"),
+        CommandError::AlreadyAllied { .. } => loc::t("diplomacy.error.already_allied", "すでに同盟しています"),
+        CommandError::AllianceLimitReached { realm, max } => loc::tf(
+            "diplomacy.error.limit",
+            "{name}は同盟の上限（{max}）に達しています",
+            &[("name", &super::realm_display(world, *realm, super::UiMode::Player)), ("max", &max.to_string())],
+        ),
+        CommandError::AllianceProposalPending { .. } => loc::t("diplomacy.error.proposal_pending", "すでに同盟を提案しています（返事を待っています）"),
+        CommandError::NoAllianceProposal { .. } => loc::t("diplomacy.error.no_proposal", "同盟の提案はありません（期限切れかもしれません）"),
+        CommandError::AllianceCooldown { until_day, .. } => {
+            let days = until_day.saturating_sub(world.clock().day_index());
+            loc::tf("diplomacy.error.cooldown", "同盟を提案できるまで、あと {days} 日です", &[("days", &days.to_string())])
+        }
+        CommandError::RealmEliminated(realm) => loc::tf(
+            "diplomacy.error.eliminated",
+            "{name}は脱落しています",
+            &[("name", &super::realm_display(world, *realm, super::UiMode::Player))],
+        ),
+        CommandError::CoalitionIneligible { realm, target, .. } => super::diplomacy::coalition_ineligible_reason(world, *realm, *target),
+        CommandError::AlreadyInCoalition { .. } => loc::t("diplomacy.error.already_in_coalition", "すでに包囲網に参加しています"),
+        CommandError::NotInCoalition { .. } => loc::t("diplomacy.error.not_in_coalition", "その包囲網には参加していません"),
         other => scrub_debug(world, &other.to_string()),
     }
 }
@@ -162,6 +186,31 @@ mod tests {
         // 英語の併記・ID の無い文は変えない。
         assert_eq!(scrub_debug(&world, "あと 12 日は実行できません"), "あと 12 日は実行できません");
         assert_eq!(scrub_debug(&world, "実行済みです (1 回だけ)"), "実行済みです (1 回だけ)");
+    }
+
+    #[test]
+    fn diplomacy_errors_read_in_japanese_without_internal_ids_or_an_english_tail() {
+        use gsg_core::CommandError as E;
+        let world = gsg_core::load_from_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/japan_regions")).expect("japan_regions");
+        let (a, b) = (world.realms[0].id, world.realms[1].id);
+        let errors = [
+            E::DiplomacyDisabled,
+            E::Allied { a, b },
+            E::NotAllied { a, b },
+            E::AlreadyAllied { a, b },
+            E::AllianceLimitReached { realm: a, max: 1 },
+            E::AllianceProposalPending { a, b },
+            E::NoAllianceProposal { from: a, to: b },
+            E::AllianceCooldown { a, b, until_day: 99 },
+            E::RealmEliminated(a),
+            E::CoalitionIneligible { realm: a, target: b, reason: "標的の支配率が足りません".into() },
+            E::AlreadyInCoalition { realm: a, target: b },
+            E::NotInCoalition { realm: a, target: b },
+        ];
+        for e in &errors {
+            let s = command_error_text(&world, e);
+            assert!(!s.trim().is_empty() && !s.contains("国 ") && !s.contains(" / ") && !s.contains("Error"), "{e:?}: `{s}`");
+        }
     }
 
     fn prototype() -> World {

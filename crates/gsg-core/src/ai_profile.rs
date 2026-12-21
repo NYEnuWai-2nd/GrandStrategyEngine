@@ -69,6 +69,16 @@
 //! どの陣営のプロファイルにも `peace` が無いシナリオでは、AI は講和を提案せず、戦争の開始日も記録しない
 //! (判断も `state_hash` も M5b Step 1 と同じ)。受諾判定そのもの (プレイヤーの提案への答え) は既定の重みで動く。
 //! `weariness` は陣営 (`realm`) を束縛した fixed の式で、ロード時に型を検査する。
+//!
+//! # 同盟の重み (M6)
+//! `alliance` に同盟の受諾判定 ([`crate::diplomacy::alliance_acceptance`]) の重みを書く。書かなければ
+//! [`AiAlliance::default`] で判定し、`data_hash` にも書かない。
+//!
+//! ```json
+//! "default": { "alliance": { "shared_enemy": 40, "common_threat": 25, "threat_ratio": "0.25",
+//!                            "strong_power": 30, "strong_ratio": "0.35", "neighbor": -10,
+//!                            "per_ally": 15, "threshold": 10 } }
+//! ```
 
 use std::collections::BTreeMap;
 
@@ -281,6 +291,78 @@ impl AiPeaceDef {
     }
 }
 
+/// M6: `alliance` の生表現 (モジュール説明の「同盟の重み」。省略した項目は既定値)。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AiAllianceDef {
+    /// AI から同盟を提案するか (既定 `false`。Step 1 では受諾判定だけに使い、提案はしない)。
+    pub propose: Option<bool>,
+    /// 共通の戦争相手がいるときに足す (0..=100)。
+    pub shared_enemy: Option<Fixed>,
+    /// どちらかに隣接する強国 (支配率 `threat_ratio` 以上) がいるときに足す (0..=100)。
+    pub common_threat: Option<Fixed>,
+    /// 共通の脅威とみなす支配率 (`0 < v <= 1`)。
+    pub threat_ratio: Option<Fixed>,
+    /// 自分か相手が強国 (支配率 `strong_ratio` 以上) なら引く (0..=100)。
+    pub strong_power: Option<Fixed>,
+    /// 強国とみなす支配率 (`0 < v <= 1`)。
+    pub strong_ratio: Option<Fixed>,
+    /// 相手と隣接しているときに足す (負 = 国境の対立。-100..=100)。
+    pub neighbor: Option<Fixed>,
+    /// 自分の既存の同盟 1 つごとに引く (0..=100)。
+    pub per_ally: Option<Fixed>,
+    /// 合計がこの値以上なら受諾する (-100..=100)。
+    pub threshold: Option<Fixed>,
+}
+
+impl AiAllianceDef {
+    fn fixed_entries(&self) -> [(&'static str, Option<Fixed>); 8] {
+        [
+            ("shared_enemy", self.shared_enemy),
+            ("common_threat", self.common_threat),
+            ("threat_ratio", self.threat_ratio),
+            ("strong_power", self.strong_power),
+            ("strong_ratio", self.strong_ratio),
+            ("neighbor", self.neighbor),
+            ("per_ally", self.per_ally),
+            ("threshold", self.threshold),
+        ]
+    }
+}
+
+/// M6: 解決済みの同盟の重み ([`crate::diplomacy::alliance_acceptance`])。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AiAlliance {
+    pub propose: bool,
+    pub shared_enemy: Fixed,
+    pub common_threat: Fixed,
+    pub threat_ratio: Fixed,
+    pub strong_power: Fixed,
+    pub strong_ratio: Fixed,
+    pub neighbor: Fixed,
+    pub per_ally: Fixed,
+    pub threshold: Fixed,
+}
+
+impl Default for AiAlliance {
+    fn default() -> Self {
+        Self {
+            propose: false,
+            shared_enemy: Fixed::from_int(40),
+            common_threat: Fixed::from_int(25),
+            threat_ratio: Fixed::from_milli(250),
+            strong_power: Fixed::from_int(30),
+            strong_ratio: Fixed::from_milli(350),
+            neighbor: Fixed::from_int(-10),
+            per_ally: Fixed::from_int(15),
+            threshold: Fixed::from_int(10),
+        }
+    }
+}
+
+/// 同盟の重みの上限 (`shared_enemy` など)。
+pub const MAX_AI_ALLIANCE_WEIGHT: i64 = 100;
+
 /// `province_tags.<tag>.garrison` の上限。
 pub const MAX_AI_TAG_GARRISON: i64 = 10;
 
@@ -316,6 +398,9 @@ pub struct AiProfileDef {
     /// M5b Step 2: 講和の重み (書かなければ出力にも出ない)。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peace: Option<AiPeaceDef>,
+    /// M6: 同盟の重み (書かなければ出力にも出ない)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alliance: Option<AiAllianceDef>,
 }
 
 fn is_zero_fixed(v: &Fixed) -> bool {
@@ -350,6 +435,9 @@ pub struct AiProfile {
     /// M5b Step 2: 講和の重み (`peace` を書かなければ既定値)。
     #[serde(skip)]
     pub peace: AiPeace,
+    /// M6: 同盟の重み (`alliance` を書かなければ既定値)。
+    #[serde(skip)]
+    pub alliance: AiAlliance,
 }
 
 impl AiProfile {
@@ -369,6 +457,7 @@ impl AiProfile {
             tag_weights: BTreeMap::new(),
             vp_weight: AiVpWeight::default(),
             peace: AiPeace::default(),
+            alliance: AiAlliance::default(),
         }
     }
 
@@ -473,6 +562,27 @@ impl AiProfile {
             }
             if d.weariness.is_some() {
                 w.weariness = Some(name.to_string());
+            }
+        }
+        if let Some(d) = &def.alliance {
+            let w = &mut p.alliance;
+            if let Some(v) = d.propose {
+                w.propose = v;
+            }
+            let slots: [(&mut Fixed, Option<Fixed>); 8] = [
+                (&mut w.shared_enemy, d.shared_enemy),
+                (&mut w.common_threat, d.common_threat),
+                (&mut w.threat_ratio, d.threat_ratio),
+                (&mut w.strong_power, d.strong_power),
+                (&mut w.strong_ratio, d.strong_ratio),
+                (&mut w.neighbor, d.neighbor),
+                (&mut w.per_ally, d.per_ally),
+                (&mut w.threshold, d.threshold),
+            ];
+            for (slot, value) in slots {
+                if let Some(v) = value {
+                    *slot = v;
+                }
             }
         }
     }
@@ -605,6 +715,30 @@ pub(crate) fn validate_profiles(profiles: &BTreeMap<String, AiProfileDef>) -> Re
                 return Err(invalid(name, "peace.weariness が空です / empty expression"));
             }
         }
+        if let Some(alliance) = &def.alliance {
+            let max = Fixed::from_int(MAX_AI_ALLIANCE_WEIGHT);
+            for (key, value) in alliance.fixed_entries() {
+                let Some(v) = value else { continue };
+                let ok = match key {
+                    // 比率は 0 < v <= 1。
+                    "threat_ratio" | "strong_ratio" => v > Fixed::ZERO && v <= Fixed::ONE,
+                    // 隣接と閾値は負も書ける。
+                    "neighbor" | "threshold" => v >= -max && v <= max,
+                    _ => v >= Fixed::ZERO && v <= max,
+                };
+                if !ok {
+                    let range = match key {
+                        "threat_ratio" | "strong_ratio" => "0 < v <= 1",
+                        "neighbor" | "threshold" => "-100..=100",
+                        _ => "0..=100",
+                    };
+                    return Err(invalid(
+                        name,
+                        format!("alliance.{key} {v} は {range} / out of range"),
+                    ));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -719,6 +853,21 @@ pub(crate) fn canonical_bytes(profiles: &BTreeMap<String, AiProfileDef>) -> Vec<
                 put_str(&mut out, w);
             }
             out.push(0xfc);
+        }
+        // M6: 書かれたときだけ足す。
+        if let Some(alliance) = &def.alliance {
+            put_str(&mut out, "alliance");
+            if let Some(v) = alliance.propose {
+                put_str(&mut out, "propose");
+                out.push(u8::from(v));
+            }
+            for (key, value) in alliance.fixed_entries() {
+                if let Some(v) = value {
+                    put_str(&mut out, key);
+                    out.extend_from_slice(&v.raw().to_le_bytes());
+                }
+            }
+            out.push(0xfb);
         }
         out.push(0xff);
     }

@@ -26,6 +26,12 @@ impl GsgApp {
             WorldEvent::PeaceProposed { to, .. } if side(to) => Some(Sfx::Bell),
             // 自分が出した提案を相手 (AI) に断られた。
             WorldEvent::PeaceAnswered { from, accepted: false, .. } if side(from) => Some(Sfx::Refused),
+            // M6: 同盟の提案が来た・提案を断られた (自分の拒否では鳴らさない)・同盟が成った・同盟国に破棄された・自陣営への包囲網ができた。
+            WorldEvent::AllianceProposed { to, .. } if side(to) => Some(Sfx::Bell),
+            WorldEvent::AllianceAnswered { from, accepted: false, .. } if side(from) => Some(Sfx::Refused),
+            WorldEvent::AllianceFormed { a, b } if side(a) || side(b) => Some(Sfx::Peace),
+            WorldEvent::AllianceBroken { a, b, by } if (side(a) || side(b)) && !side(by) => Some(Sfx::Refused),
+            WorldEvent::CoalitionJoined { target, .. } if side(target) => Some(Sfx::Bell),
             WorldEvent::BattleStarted { .. } if self.event_relevant(e) => Some(Sfx::Battle),
             WorldEvent::ProvinceControllerChanged { old_controller, new_controller, .. } => {
                 if side(old_controller) && !side(new_controller) && new_controller.0 != 0 {
@@ -45,11 +51,18 @@ impl GsgApp {
         if self.player.is_none() {
             return;
         }
-        let sounds: Vec<Sfx> = events.iter().filter_map(|e| self.event_sfx(e)).collect();
+        let sounds: Vec<(Sfx, bool)> = events
+            .iter()
+            .filter_map(|e| self.event_sfx(e).map(|s| (s, matches!(e, WorldEvent::AllianceBroken { .. }))))
+            .collect();
         // 講和と同じ処理で占領地が元の持ち主へ戻る音 (占領・喪失) は、和音のあとに重ねない。
-        let peace = sounds.contains(&Sfx::Peace);
-        for sfx in sounds {
-            if !(peace && matches!(sfx, Sfx::Capture | Sfx::Loss)) {
+        let peace = sounds.iter().any(|(s, _)| *s == Sfx::Peace);
+        // 三角同盟の自動参戦で同盟が解消されるときは、宣戦の角笛 (War) に低い 2 音 (Refused) を重ねない。
+        let war = sounds.iter().any(|(s, _)| *s == Sfx::War);
+        for (sfx, from_break) in sounds {
+            let covered_by_peace = peace && matches!(sfx, Sfx::Capture | Sfx::Loss);
+            let covered_by_war = war && from_break && sfx == Sfx::Refused;
+            if !covered_by_peace && !covered_by_war {
                 self.audio.play(sfx);
             }
         }

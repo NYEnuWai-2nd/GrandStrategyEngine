@@ -89,6 +89,18 @@
 //! 平時の編成の目標 (2.) の「宣戦できるとき隣接する最も弱い陣営」は、停戦中でない相手を優先する
 //! (全員と停戦中ならその中から。停戦が無いシナリオの判断は変わらない)。
 //!
+//! # 能動外交・共同戦線 (M6 Step 2)
+//! 外交有効 (`rules.diplomacy` あり) のシナリオでは、毎月 1 日に講和の直後・宣戦の直前に能動外交を検討し、
+//! [`decide_daily`] から `BreakAlliance` / `JoinCoalition` / `ProposeAlliance` を返す (`declare_war: false` の AI でも
+//! 包囲網には加入し得る。同日に外交対象とした陣営および既存包囲網加盟国への宣戦は避ける)。
+//! AI は、共に戦う敵も共通の脅威もなくなった同盟を、月初に破棄する（破棄後 90 日は停戦）。
+//! 同盟を破棄した日は、その陣営の残りの判断 (包囲網加入・同盟提案・宣戦・編成・部隊運用) を打ち切る。
+//! 宣戦の判定は防衛同盟・防衛包囲網を敵兵力に、標的へ到達可能な攻勢包囲網を味方兵力 (自陣営を除く) に合算する。
+//! `has_front` と攻撃候補・防衛戦増援・攻撃待機先は、自陣営から友軍領経由で到達できる友軍
+//! (`reachable_friends`) の支配県にも拡張する (`army_goal` と編成地点は自陣営基準を維持する)。
+//! 日次処理は外交有効時に `UnitExpelled` でも集計を作り直す。
+//! `--dump-ai` では [`AiTraceEntry::diplomacy`] に結果を出す (外交無効時・月初以外は出ない)。
+//!
 //! # 目標が無効になる条件 ([`unit_needs_orders`])
 //! 止まっている (移動の取り消し・停止・`UnitMoveBlocked`・退却・到着を含む) / 行き先に入れない /
 //! 攻撃の行き先が自陣営の支配になった / 向かっていた戦闘が終わり、行き先がもう敵地でない。
@@ -105,7 +117,7 @@
 //! 編成の場所は前線から Dijkstra で広げ、最初に条件を満たした土地で打ち切る。
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -156,6 +168,29 @@ pub struct AiTraceEntry {
     /// M5b Step 2: その日に検討した講和 (月初で `peace.propose` が真の日だけ。無ければ出力に出ない)。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub peace: Vec<AiPeaceTrace>,
+    /// M6 Step 2: その日に検討した能動外交 (外交有効かつ月初だけ。無ければ出力に出ない)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diplomacy: Option<AiDiplomacyTrace>,
+}
+
+/// M6 Step 2: 月初の能動外交の検討 (`--dump-ai`)。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct AiDiplomacyTrace {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alliance_broken: Option<String>,
+    pub coalition_joined: Option<String>,
+    pub alliance_proposed: Option<String>,
+    pub candidates: Vec<AiAllianceCandidateTrace>,
+}
+
+/// M6 Step 2: 同盟提案の候補 1 件 (`--dump-ai`)。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AiAllianceCandidateTrace {
+    pub target: String,
+    pub mine: crate::diplomacy::AllianceVerdict,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theirs: Option<crate::diplomacy::AllianceVerdict>,
+    pub action: &'static str,
 }
 
 /// M5b Step 2: 講和の検討 1 件 (`--dump-ai`)。
@@ -195,16 +230,23 @@ pub struct AiWarTrace {
     pub condition: Option<bool>,
 }
 
-/// 宣戦の候補 1 つ。`ok` は `自陣営の総兵力 >= needed`。
+/// 宣戦の候補 1 つ。`ok` は `自陣営の総兵力 + ally_strength >= needed`。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AiWarCandidate {
     pub target: String,
     pub strength: Fixed,
+    /// M6 Step 2: 攻勢包囲網で自動参戦する味方の総兵力 (外交無効時は 0 で出力にも出ない)。
+    #[serde(skip_serializing_if = "is_zero_fixed")]
+    pub ally_strength: Fixed,
     /// `required_attack_strength(strength)`。
     pub required: Fixed,
     /// `required × margin`。
     pub needed: Fixed,
     pub ok: bool,
+}
+
+fn is_zero_fixed(v: &Fixed) -> bool {
+    *v == Fixed::ZERO
 }
 
 /// 編成の検討。`reason` は編成しなかった理由 (`"recruited"` なら編成した)。
@@ -566,8 +608,8 @@ fn needs_orders(world: &World, u: &Unit, defending: bool) -> bool {
         return false; // AI 以外の命令 (または記憶なし) は経路を維持する
     };
     let controller = world.province(dest).and_then(|p| p.controller);
-    if order.attack && controller.is_some_and(|c| world.same_top_realm(c, u.owner)) {
-        return true; // 占領済み
+    if order.attack && controller.is_some_and(|c| world.is_friendly(c, u.owner)) {
+        return true; // 占領済み (M6: 友軍が取り返した土地も)
     }
     if let Some(b) = order.battle {
         let enemy_land = controller.is_some_and(|c| world.at_war(c, u.owner));
@@ -596,9 +638,11 @@ struct Ctx<'a> {
     realm: RealmId,
     /// 戦争中 (この日に宣戦する相手を含む) で陸地かユニットを持つ陣営 (昇順)。
     enemies: Vec<RealmId>,
-    /// 自陣営の土地が `enemies` の土地と陸路で接している (戦線がある)。無ければ平時と同じく
-    /// 他陣営との国境を前線として扱う。
+    /// 自陣営の土地 (外交有効時は `reachable_friends`) が `enemies` の土地と陸路で接している (戦線がある)。
+    /// 無ければ平時と同じく他陣営との国境を前線として扱う。
     has_front: bool,
+    /// M6 Step 2b: `realm` から友軍領だけを通って到達できる友軍陣営集合 (自分自身を含む)。
+    reachable_friends: BTreeSet<RealmId>,
     battles: &'a BattleIndex,
     /// この陣営の AI の調整値 (M4b-1)。
     profile: &'a AiProfile,
@@ -648,11 +692,35 @@ impl BattleIndex {
     }
 }
 
-/// `realm` の陣営の土地が `enemies` (昇順) のどれかの土地と陸路で接しているか。
-fn has_front(day: &AiDay, realm: RealmId, enemies: &[RealmId]) -> bool {
-    day.neighbor_sides
-        .get(&realm)
-        .is_some_and(|n| n.iter().any(|s| enemies.binary_search(s).is_ok()))
+/// `realm` から友軍領だけを通って到達できる友軍陣営集合 (自分自身を含む)。
+/// 陣営単位の BFS とし、飛び地の可否は最終経路の県単位 Dijkstra と `passable` に委ねる。
+fn reachable_friends(day: &AiDay, world: &World, realm: RealmId) -> BTreeSet<RealmId> {
+    let mut visited = BTreeSet::from([realm]);
+    if world.diplomacy_rules().is_none() {
+        return visited;
+    }
+    let mut q = VecDeque::from([realm]);
+    while let Some(cur) = q.pop_front() {
+        let Some(nbs) = day.neighbor_sides.get(&cur) else {
+            continue;
+        };
+        for &next in nbs {
+            // `cur` ではなく起点 `realm` との直接判定（「同盟の同盟」を含めない）。
+            if world.is_friendly(next, realm) && visited.insert(next) {
+                q.push_back(next);
+            }
+        }
+    }
+    visited
+}
+
+/// `reachable` 内のいずれかの陣営の土地が `enemies` (昇順) のどれかの土地と陸路で接しているか。
+fn has_front(day: &AiDay, reachable: &BTreeSet<RealmId>, enemies: &[RealmId]) -> bool {
+    reachable.iter().any(|s| {
+        day.neighbor_sides
+            .get(s)
+            .is_some_and(|n| n.iter().any(|e| enemies.binary_search(e).is_ok()))
+    })
 }
 
 impl Ctx<'_> {
@@ -758,10 +826,15 @@ impl Ctx<'_> {
         self.enemies.binary_search(&side).is_ok()
     }
 
-    /// 自陣営のユニットが入れる土地か (`World::can_enter` と同じ。宣戦予定の相手も敵とみなす)。
+    /// 自陣営のユニットが入れる土地か (`World::can_enter` と同じ。宣戦予定の相手も敵とみなす。
+    /// M6: 外交有効時は友軍 (同盟国など。[`World::is_friendly`]) の土地も入れる)。
     fn passable(&self, p: ProvinceId) -> bool {
         let s = self.day.side_of(p);
-        s.0 != 0 && (s == self.realm || self.is_enemy(s))
+        s.0 != 0
+            && (s == self.realm
+                || self.is_enemy(s)
+                || (self.world.diplomacy_rules().is_some()
+                    && self.world.is_friendly(s, self.realm)))
     }
 
     fn own_provinces(&self) -> &[ProvinceId] {
@@ -817,6 +890,7 @@ pub(crate) fn decide_with(
         .collect();
     enemies.sort_unstable();
     enemies.dedup();
+    let reachable = reachable_friends(day, world, realm);
 
     // M5b Step 2: 月初の講和の検討 (宣戦より先)。AI どうしで講和したら、この日の残りの判断はしない。
     let mut peace_trace = Vec::new();
@@ -838,7 +912,7 @@ pub(crate) fn decide_with(
                     profile: profile.name.clone(),
                     strength: day.side_strength(world, realm),
                     enemies: enemies.iter().map(|&e| tag_of(world, e)).collect(),
-                    has_front: has_front(day, realm, &enemies),
+                    has_front: has_front(day, &reachable, &enemies),
                     peace: peace_trace,
                     ..AiTraceEntry::default()
                 };
@@ -847,8 +921,38 @@ pub(crate) fn decide_with(
         }
     }
 
+    // M6 Step 2: 月初の能動外交 (講和成立日は上で return 済み)。同盟を破棄した日は残判断を打ち切る。
+    // それ以外の同日外交対象は宣戦から除外する。
+    let mut diplomacy_trace = None;
+    let skip_war = if world.diplomacy_rules().is_some() && world.is_month_start() {
+        let mut dt = trace.is_some().then(AiDiplomacyTrace::default);
+        let (skip, broke_alliance) =
+            plan_diplomacy(world, realm, &profile, &mut cmds, dt.as_mut());
+        diplomacy_trace = dt;
+        if broke_alliance {
+            if let Some(t) = trace {
+                *t = AiTraceEntry {
+                    tick: world.clock.tick,
+                    day: world.clock.day_index(),
+                    realm: tag_of(world, realm),
+                    profile: profile.name.clone(),
+                    strength: day.side_strength(world, realm),
+                    enemies: enemies.iter().map(|&e| tag_of(world, e)).collect(),
+                    has_front: has_front(day, &reachable, &enemies),
+                    peace: peace_trace,
+                    diplomacy: diplomacy_trace,
+                    ..AiTraceEntry::default()
+                };
+            }
+            return cmds;
+        }
+        skip
+    } else {
+        BTreeSet::new()
+    };
+
     let mut war_trace = None;
-    if profile.declare_war && !has_front(day, realm, &enemies) {
+    if profile.declare_war && !has_front(day, &reachable, &enemies) {
         let condition = world.ai_condition(realm, crate::scripted::AiCondition::DeclareWar);
         war_trace = trace.is_some().then(|| AiWarTrace {
             margin: world.ai_war_margin(realm, &profile),
@@ -859,7 +963,7 @@ pub(crate) fn decide_with(
         let target = if condition == Some(false) {
             None
         } else {
-            choose_war_target(day, world, realm, &profile, war_trace.as_mut())
+            choose_war_target(day, world, realm, &profile, &skip_war, war_trace.as_mut())
         };
         if let Some(target) = target {
             cmds.push(SimCommand::DeclareWar { a: realm, b: target });
@@ -874,7 +978,8 @@ pub(crate) fn decide_with(
         day,
         world,
         realm,
-        has_front: has_front(day, realm, &enemies),
+        has_front: has_front(day, &reachable, &enemies),
+        reachable_friends: reachable,
         enemies,
         battles,
         profile: &profile,
@@ -942,6 +1047,7 @@ pub(crate) fn decide_with(
             units: units_trace,
             choices: Vec::new(),
             peace: peace_trace,
+            diplomacy: diplomacy_trace,
         };
     }
     cmds
@@ -1017,13 +1123,188 @@ fn plan_peace(
     false
 }
 
-/// 宣戦の相手: 隣接する他の最上位陣営 (M5b: 停戦中の相手を除く) のうち、自陣営の総兵力が相手の総兵力に対する必要兵力 × 閾値以上のもので、
-/// 総兵力が最も小さいもの (同じなら ID の小さい方)。
+/// M6 Step 2: 月初の能動外交 (同盟破棄 → 包囲網参加 → 同盟提案)。
+/// 戻り値は `(skip_war, broke_alliance)`。`broke_alliance` が真なら同盟を 1 件破棄して即戻り、
+/// 呼び出し側はその日の残判断を打ち切る (旧同盟領への `MoveUnit` 失敗を構造的に防ぐ)。
+fn plan_diplomacy(
+    world: &World,
+    realm: RealmId,
+    profile: &AiProfile,
+    cmds: &mut Vec<SimCommand>,
+    mut trace: Option<&mut AiDiplomacyTrace>,
+) -> (BTreeSet<RealmId>, bool) {
+    use crate::diplomacy::{alliance_acceptance, alliance_factors};
+    let mut skip_war = BTreeSet::new();
+    let mut skip_alliance = BTreeSet::new();
+    let Some(rules) = world.diplomacy_rules() else {
+        return (skip_war, false);
+    };
+    if world.is_realm_eliminated(realm) {
+        return (skip_war, false);
+    }
+
+    // (0) 同盟破棄: 共に戦う敵も共通の脅威もなくなった同盟を月初に 1 件だけ破棄する。
+    if profile.alliance.propose {
+        for ally in world.allies_of(realm) {
+            let shared_war = world.wars().iter().any(|&(a, b)| {
+                let e = if a == realm {
+                    b
+                } else if b == realm {
+                    a
+                } else {
+                    return false;
+                };
+                e != ally && world.at_war(ally, e)
+            });
+            if shared_war {
+                continue;
+            }
+            if alliance_factors(world, ally, realm, &profile.alliance).common_threat > Fixed::ZERO {
+                continue;
+            }
+            cmds.push(SimCommand::BreakAlliance { a: realm, b: ally });
+            if let Some(dt) = trace.as_deref_mut() {
+                dt.alliance_broken = Some(tag_of(world, ally));
+            }
+            return (skip_war, true);
+        }
+    }
+
+    // (1) 包囲網参加: 外交有効なら常に検討 (新プロファイル項目なし)。
+    if world.coalition_of(realm).is_none() {
+        let rr = world.side_land_ratio(realm);
+        if rr < rules.coalition_threshold {
+            let best = world
+                .realms
+                .iter()
+                .skip(1)
+                .map(|r| r.id)
+                .filter(|&t| {
+                    t != realm
+                        && world.top_realm(t) == t
+                        && !world.is_realm_eliminated(t)
+                        && !world.at_war(realm, t)
+                        && !world.is_allied(realm, t)
+                        && world.truce_until(realm, t).is_none()
+                })
+                .filter_map(|t| {
+                    let rt = world.side_land_ratio(t);
+                    (rt >= rules.coalition_threshold && rr < rt).then_some((rt, Reverse(t)))
+                })
+                .max()
+                .map(|(_, Reverse(t))| t);
+            if let Some(t) = best {
+                cmds.push(SimCommand::JoinCoalition { realm, target: t });
+                skip_war.insert(t);
+                if let Some(ms) = world.coalitions().get(&t) {
+                    skip_war.extend(ms.iter().copied());
+                }
+                skip_alliance.insert(t);
+                if let Some(dt) = trace.as_deref_mut() {
+                    dt.coalition_joined = Some(tag_of(world, t));
+                }
+            }
+        }
+    }
+
+    // (2) 同盟提案: propose が真かつ上限未満。AI 候補を優先し、無ければ人間候補へフォールバック。
+    let max_allies = usize::from(rules.max_allies);
+    if profile.alliance.propose && world.ally_count(realm) < max_allies {
+        let mut best_ai: Option<(Fixed, Reverse<RealmId>, usize)> = None;
+        let mut best_human: Option<(Fixed, Reverse<RealmId>, usize)> = None;
+        let others: Vec<RealmId> = world
+            .realms
+            .iter()
+            .skip(1)
+            .map(|r| r.id)
+            .filter(|&other| {
+                other != realm
+                    && !skip_alliance.contains(&other)
+                    && world.top_realm(other) == other
+                    && !world.is_realm_eliminated(other)
+                    && !world.at_war(realm, other)
+                    && !world.is_allied(realm, other)
+                    && world.truce_until(realm, other).is_none()
+                    && world.alliance_cooldown_until(realm, other).is_none()
+                    && world.ally_count(other) < max_allies
+                    && !world.in_coalition(realm, other)
+                    && !world.in_coalition(other, realm)
+                    && world.alliance_proposal_between(realm, other).is_none()
+            })
+            .collect();
+        for other in others {
+            let mine = alliance_acceptance(world, other, realm);
+            if !mine.accept {
+                if let Some(dt) = trace.as_deref_mut() {
+                    dt.candidates.push(AiAllianceCandidateTrace {
+                        target: tag_of(world, other),
+                        mine,
+                        theirs: None,
+                        action: "self_rejects",
+                    });
+                }
+                continue;
+            }
+            if world.is_ai(other) {
+                let theirs = alliance_acceptance(world, realm, other);
+                let action = if theirs.accept {
+                    let key = (mine.factors.score + theirs.factors.score, Reverse(other));
+                    let idx = trace.as_ref().map_or(0, |dt| dt.candidates.len());
+                    if best_ai.is_none_or(|(s, r, _)| key > (s, r)) {
+                        best_ai = Some((key.0, key.1, idx));
+                    }
+                    "ai_candidate"
+                } else {
+                    "target_rejects"
+                };
+                if let Some(dt) = trace.as_deref_mut() {
+                    dt.candidates.push(AiAllianceCandidateTrace {
+                        target: tag_of(world, other),
+                        mine,
+                        theirs: Some(theirs),
+                        action,
+                    });
+                }
+            } else {
+                let key = (mine.factors.score, Reverse(other));
+                let idx = trace.as_ref().map_or(0, |dt| dt.candidates.len());
+                if best_human.is_none_or(|(s, r, _)| key > (s, r)) {
+                    best_human = Some((key.0, key.1, idx));
+                }
+                if let Some(dt) = trace.as_deref_mut() {
+                    dt.candidates.push(AiAllianceCandidateTrace {
+                        target: tag_of(world, other),
+                        mine,
+                        theirs: None,
+                        action: "human_candidate",
+                    });
+                }
+            }
+        }
+        if let Some((_, Reverse(best), idx)) = best_ai.or(best_human) {
+            cmds.push(SimCommand::ProposeAlliance { from: realm, to: best });
+            skip_war.insert(best);
+            if let Some(dt) = trace {
+                dt.alliance_proposed = Some(tag_of(world, best));
+                if let Some(c) = dt.candidates.get_mut(idx) {
+                    c.action = "proposed";
+                }
+            }
+        }
+    }
+
+    (skip_war, false)
+}
+
+/// 宣戦の相手: 隣接する他の最上位陣営 (M5b: 停戦中の相手を除く。M6: 同盟国・同じ包囲網の仲間・保留提案相手・同日外交対象も除く) のうち、
+/// 自陣営の総兵力 (外交有効時は標的に到達可能な攻勢包囲網の参戦兵力も合算) が敵側 (防衛同盟・防衛包囲網を合算) に対する必要兵力 × 閾値以上の
+/// もので、敵側総兵力が最も小さいもの (同じなら ID の小さい方)。
 fn choose_war_target(
     day: &AiDay,
     world: &World,
     realm: RealmId,
     profile: &AiProfile,
+    skip_war: &BTreeSet<RealmId>,
     mut trace: Option<&mut AiWarTrace>,
 ) -> Option<RealmId> {
     let neighbors = day.neighbor_sides.get(&realm)?;
@@ -1032,25 +1313,77 @@ fn choose_war_target(
         return None;
     }
     let ratio = world.ai_war_margin(realm, profile);
+    let diplomacy = world.diplomacy_rules().is_some();
     neighbors
         .iter()
         .copied()
         .filter(|&n| {
             n != realm
                 && n.0 != 0
+                && !skip_war.contains(&n)
                 && world.realm(n).is_some_and(|r| r.parent.is_none())
                 && !world.at_war(realm, n)
                 && world.truce_until(realm, n).is_none()
+                // M6: 同盟国・同じ包囲網の仲間・保留中の同盟提案相手には宣戦しない。
+                && !world.is_allied(realm, n)
+                && !world.coalition_of(realm).is_some_and(|t| world.coalition_of(n) == Some(t))
+                && world.alliance_proposal_between(realm, n).is_none()
         })
-        .map(|n| (day.side_strength(world, n), n))
-        .filter(|&(theirs, n)| {
-            let required = required_attack_strength_with(theirs, side_bonus(day, world, realm, &[n]));
+        .map(|n| {
+            if diplomacy {
+                let mut enemy_sides: BTreeSet<RealmId> = BTreeSet::new();
+                enemy_sides.insert(n);
+                let mut co_belligerents: BTreeSet<RealmId> = BTreeSet::from([realm]);
+                for c in world.preview_war_callers(realm, n) {
+                    if c.realm == realm {
+                        continue;
+                    }
+                    if c.joins_defender {
+                        enemy_sides.insert(c.realm);
+                    } else {
+                        co_belligerents.insert(c.realm);
+                    }
+                }
+                // 包囲網外の同盟国経由は数えない安全側の過小評価: 標的 `n` に直接隣接する
+                // 攻撃側参戦国を起点に `co_belligerents` 内だけで BFS し、到達可能な味方だけ合算する。
+                let mut reachable_attackers: BTreeSet<RealmId> = BTreeSet::new();
+                let mut q: VecDeque<RealmId> = VecDeque::new();
+                for &s in &co_belligerents {
+                    if day.neighbor_sides.get(&s).is_some_and(|nb| nb.contains(&n)) {
+                        reachable_attackers.insert(s);
+                        q.push_back(s);
+                    }
+                }
+                while let Some(cur) = q.pop_front() {
+                    if let Some(nb) = day.neighbor_sides.get(&cur) {
+                        for &next in nb {
+                            if co_belligerents.contains(&next) && reachable_attackers.insert(next) {
+                                q.push_back(next);
+                            }
+                        }
+                    }
+                }
+                let ally_sides: BTreeSet<RealmId> = reachable_attackers
+                    .into_iter()
+                    .filter(|&a| a != realm && !enemy_sides.contains(&a))
+                    .collect();
+                let enemy_strength: Fixed = enemy_sides.iter().map(|&e| day.side_strength(world, e)).sum();
+                let ally_strength: Fixed = ally_sides.iter().map(|&a| day.side_strength(world, a)).sum();
+                let enemy_vec: Vec<RealmId> = enemy_sides.into_iter().collect();
+                (enemy_strength, n, ally_strength, enemy_vec)
+            } else {
+                (day.side_strength(world, n), n, Fixed::ZERO, vec![n])
+            }
+        })
+        .filter(|&(enemy_strength, n, ally_strength, ref enemy_vec)| {
+            let required = required_attack_strength_with(enemy_strength, side_bonus(day, world, realm, enemy_vec));
             let needed = required * ratio;
-            let ok = mine >= needed;
+            let ok = mine + ally_strength >= needed;
             if let Some(t) = trace.as_deref_mut() {
                 t.candidates.push(AiWarCandidate {
                     target: tag_of(world, n),
-                    strength: theirs,
+                    strength: enemy_strength,
+                    ally_strength,
                     required,
                     needed,
                     ok,
@@ -1058,11 +1391,13 @@ fn choose_war_target(
             }
             ok
         })
+        .map(|(enemy_strength, n, _, _)| (enemy_strength, n))
         .min()
         .map(|(_, n)| n)
 }
 
 /// 編成する場所 (モジュール説明の 2.)。
+/// M6 Step 2: 友軍領には編成せず前線も自陣営基準を維持する (自国の防衛と兵力水準を崩さないため)。
 fn choose_recruit_site(
     ctx: &Ctx<'_>,
     scratch: &mut AiScratch,
@@ -1153,6 +1488,8 @@ fn choose_recruit_site(
 ///   同時に平時の AI どうしが際限なく増やし続けないよう領土・前線で頭打ちにする。
 ///   相手は宣戦できるとき隣接する最も弱い他陣営の総兵力に対する必要兵力 (倍率は `war_strength_ratio`)、
 ///   それ以外は 0。
+///   M6 Step 2: 同盟国を含めず自陣営単体基準を維持する (過剰編成や同盟破棄後の空白を防ぐため)。
+///   なお `ctx.has_front` 自体は到達可能な友軍前線 (`reachable_friends`) を反映する。
 fn army_goal(ctx: &Ctx<'_>, front_len: usize, own_len: usize) -> Fixed {
     let (day, world) = (ctx.day, ctx.world);
     let max_str = world.catalog.unit_types[0].max_strength;
@@ -1290,10 +1627,23 @@ fn assign_targets(
     let strength_of = |ids: &[UnitId]| -> Fixed {
         ids.iter().filter_map(|&id| world.unit(id)).map(|u| u.strength).sum()
     };
+    let diplomacy = world.diplomacy_rules().is_some();
     let mut raw: BTreeMap<ProvinceId, (u64, Fixed)> = BTreeMap::new();
     for b in world.battles() {
         let s = day.side_of(b.province);
         if s == side {
+            let need = strength_of(&b.attackers);
+            ctx.add_tagged_target(&mut raw, trace, b.province, "defend_battle", tiers.defend_battle, need, false, false);
+        } else if diplomacy
+            && ctx.reachable_friends.contains(&s)
+            && b.attackers
+                .iter()
+                .any(|&a| world.unit(a).is_some_and(|u| ctx.is_enemy(day.top(u.owner))))
+            && !b.defenders
+                .iter()
+                .any(|&d| world.unit(d).is_some_and(|u| ctx.is_enemy(day.top(u.owner))))
+        {
+            // M6 Step 2: combat.rs の防御側合流条件と一致させ、友軍防衛戦へ増援する。
             let need = strength_of(&b.attackers);
             ctx.add_tagged_target(&mut raw, trace, b.province, "defend_battle", tiers.defend_battle, need, false, false);
         } else if ctx.is_enemy(s)
@@ -1312,10 +1662,25 @@ fn assign_targets(
     // 攻撃で抑えるので、隣の自陣営の土地への脅威に数えない (防御に兵力を取られて攻め切れなくならないように)。
     let defense_at = |a: ProvinceId| get(&enemy.at, a) + get(&enemy.next, a);
     let mut attack_candidates: BTreeSet<ProvinceId> = BTreeSet::new();
-    for &p in ctx.own_provinces() {
-        for e in graph.neighbors(p) {
-            if ctx.is_enemy(day.side_of(e.to)) {
-                attack_candidates.insert(e.to);
+    if diplomacy {
+        // M6 Step 2b: 自陣営から友軍領経由で到達可能な友軍 (`reachable_friends`) に隣接する敵県のみ攻撃候補にする。
+        for &s in &ctx.reachable_friends {
+            if let Some(provs) = day.side_provinces.get(&s) {
+                for &p in provs {
+                    for e in graph.neighbors(p) {
+                        if ctx.is_enemy(day.side_of(e.to)) {
+                            attack_candidates.insert(e.to);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for &p in ctx.own_provinces() {
+            for e in graph.neighbors(p) {
+                if ctx.is_enemy(day.side_of(e.to)) {
+                    attack_candidates.insert(e.to);
+                }
             }
         }
     }
@@ -1447,8 +1812,8 @@ fn assign_targets(
     }
 
     // 行き先。必要兵力が集まらなかった攻撃 (戦闘の始まっていない敵地) には小出しに突入せず、
-    // 隣接する自陣営の土地 (ID の最小) で待つ (既に隣接する自陣営の土地にいれば留まる)。
-    let own = |q: ProvinceId| day.side_of(q) == side;
+    // 隣接する到達可能な友軍 (`reachable_friends`。外交無効時は自陣営のみ) の土地 (ID の最小) で待つ (既に隣接していれば留まる)。
+    let friendly = |q: ProvinceId| ctx.reachable_friends.contains(&day.side_of(q));
     let adjacent = |q: ProvinceId, a: ProvinceId| graph.neighbors(q).iter().any(|e| e.to == a);
     trace.assigned = assigned.len();
     for (unit, t) in assigned {
@@ -1457,9 +1822,9 @@ fn assign_targets(
         };
         let mut to = targets[t].province;
         if attack_targets.contains(&targets[t].province) && remaining[t] > Fixed::ZERO {
-            if own(u.location) && adjacent(u.location, to) {
+            if friendly(u.location) && adjacent(u.location, to) {
                 to = u.location;
-            } else if let Some(stage) = graph.neighbors(to).iter().map(|e| e.to).filter(|&q| own(q)).min() {
+            } else if let Some(stage) = graph.neighbors(to).iter().map(|e| e.to).filter(|&q| friendly(q)).min() {
                 to = stage;
             }
         }
@@ -1556,7 +1921,12 @@ impl World {
                 self.apply_ai_command(realm, cmd, events);
             }
             // M5b Step 2: 講和で支配・戦争が変わったら、残りの陣営のために集計を作り直す。
-            if events[first..].iter().any(|e| matches!(e, WorldEvent::WarEnded { .. })) {
+            // M6 Step 2: 外交有効時は追放 (`UnitExpelled`) でも部隊位置・戦闘が変わりうるため作り直す。
+            let diplomacy = self.diplomacy_rules().is_some();
+            if events[first..].iter().any(|e| {
+                matches!(e, WorldEvent::WarEnded { .. })
+                    || (diplomacy && matches!(e, WorldEvent::UnitExpelled { .. }))
+            }) {
                 day = AiDay::new(self);
                 battles = BattleIndex::new(self);
             } else if stale {
@@ -1666,6 +2036,7 @@ impl World {
             // AI は保留中の提案に答えないので、この陣営宛ての提案は期限切れとして外す
             // (残すと AI 自身の月初の講和の提案も止まる)。
             self.withdraw_peace_proposals_to(realm, &mut events);
+            self.withdraw_alliance_proposals_to(realm, &mut events);
         } else {
             self.ai_realms.remove(&realm);
             let owned: Vec<UnitId> = self

@@ -465,6 +465,16 @@ pub(crate) fn compute(world: &World) -> u64 {
         h.string("rules.peace_proposal_days");
         h.u32(v);
     }
+    // M6: 外交の規則も、あるときだけ (全項目を固定の順に)。
+    if let Some(d) = &world.scenario.rules.diplomacy {
+        h.string("rules.diplomacy");
+        h.u8(d.max_allies);
+        h.u32(d.break_truce_days);
+        h.u32(d.alliance_proposal_days);
+        h.u32(d.reject_cooldown_days);
+        h.i64(d.coalition_threshold.raw());
+        h.i64(d.coalition_dissolve_ratio.raw());
+    }
     // M5b: 県ごとの所有の上書き (動的。`states[].owner` と同じく `data_hash` にも書く。無ければ書かない)。
     if !world.owner_overrides.is_empty() {
         h.string("owner_overrides");
@@ -513,6 +523,11 @@ pub(crate) fn compute(world: &World) -> u64 {
 /// a・b・開始日・戦線が最後に動いた日)、プレイヤーへの講和の提案があるときだけ見出し `peace_proposals` (件数、`(from, to)` 昇順に
 /// from・to・条件 (白紙 0 / 割譲 1)・期限の日) を追記する。開始日は `ai_profiles` に `peace` があるシナリオだけ
 /// 記録するので、講和の AI を使わない軌跡のハッシュは M5b Step 1 と同じ。
+///
+/// M6 (版は 7 のまま): 同盟があるときだけ見出し `alliances` (件数、`(a, b)` 昇順に a・b)、同盟の提案があるときだけ
+/// `alliance_proposals` (件数、`(from, to)` 昇順に from・to・期限の日)、待ち期間があるときだけ `alliance_cooldowns`
+/// (件数、`(a, b)` 昇順に a・b・明ける日)、包囲網があるときだけ `coalitions` (件数、標的の昇順に標的・加盟国の件数・
+/// 加盟国の昇順の ID) を追記する。外交を使わない軌跡のハッシュは M5b Step 2 と同じ。
 pub const STATE_HASH_VERSION: u32 = 7;
 
 fn opt_id(h: &mut Fnv1a, id: Option<u16>) {
@@ -743,6 +758,44 @@ pub(crate) fn compute_state(world: &World) -> u64 {
                 crate::cession::PeaceTerms::CedeOccupied => 1,
             });
             h.u64(p.expires_day);
+        }
+    }
+    // M6: 同盟・同盟の提案・待ち期間・包囲網 (それぞれ 1 件以上あるときだけ)。
+    if !world.alliances.is_empty() {
+        h.string("alliances");
+        h.u64(world.alliances.len() as u64);
+        for &(a, b) in &world.alliances {
+            h.u16(a.0);
+            h.u16(b.0);
+        }
+    }
+    if !world.alliance_proposals.is_empty() {
+        h.string("alliance_proposals");
+        h.u64(world.alliance_proposals.len() as u64);
+        for p in world.alliance_proposals.values() {
+            h.u16(p.from.0);
+            h.u16(p.to.0);
+            h.u64(p.expires_day);
+        }
+    }
+    if !world.alliance_cooldowns.is_empty() {
+        h.string("alliance_cooldowns");
+        h.u64(world.alliance_cooldowns.len() as u64);
+        for (&(a, b), &until) in &world.alliance_cooldowns {
+            h.u16(a.0);
+            h.u16(b.0);
+            h.u64(until);
+        }
+    }
+    if !world.coalitions.is_empty() {
+        h.string("coalitions");
+        h.u64(world.coalitions.len() as u64);
+        for (&target, members) in &world.coalitions {
+            h.u16(target.0);
+            h.u64(members.len() as u64);
+            for &m in members {
+                h.u16(m.0);
+            }
         }
     }
 

@@ -402,6 +402,60 @@ fn event_note(world: &World, e: &gsg_core::WorldEvent, mode: UiMode) -> Option<S
                 None => ui::loc::tf("temporary_capital.lost", "{realm}は臨時首都を失いました", &[("realm", &name)]),
             }
         }
+        // M6: 外交 (同盟・包囲網)。開発者モードは日本語固定で内部 ID 入り、プレイヤーモードは表示言語の表を引く。
+        WorldEvent::AllianceProposed { from, to, expires_day } => {
+            let days = expires_day.saturating_sub(world.clock().day_index()).to_string();
+            ln(mode, "note.alliance.proposed", "{from}が{to}に同盟を提案しました（あと {days} 日）", &[("from", &realm(from)), ("to", &realm(to)), ("days", &days)])
+        }
+        WorldEvent::AllianceAnswered { from, to, accepted, reason } => {
+            let why = match mode {
+                UiMode::Developer => reason.text_ja().to_string(),
+                UiMode::Player => ui::diplomacy::reason_text(reason),
+            };
+            let args = [("from", realm(from)), ("to", realm(to)), ("reason", why)];
+            let args: Vec<(&str, &str)> = args.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            if accepted {
+                ln(mode, "note.alliance.accepted", "{to}が{from}の同盟を受諾しました（{reason}）", &args)
+            } else {
+                ln(mode, "note.alliance.refused", "{to}が{from}の同盟を拒否しました（{reason}）", &args)
+            }
+        }
+        WorldEvent::AllianceFormed { a, b } => {
+            ln(mode, "note.alliance.formed", "{a}と{b}が同盟を結びました", &[("a", &realm(a)), ("b", &realm(b))])
+        }
+        WorldEvent::AllianceBroken { a, b, by } => {
+            let other = if by == a { b } else { a };
+            ln(mode, "note.alliance.broken", "{by}が{other}との同盟を破棄しました", &[("by", &realm(by)), ("other", &realm(other))])
+        }
+        WorldEvent::AllianceCallToArms { ally, defender, attacker } => ln(
+            mode,
+            "note.alliance.call_to_arms",
+            "{ally}が同盟国の{defender}を守るため、{attacker}に参戦しました",
+            &[("ally", &realm(ally)), ("defender", &realm(defender)), ("attacker", &realm(attacker))],
+        ),
+        WorldEvent::CoalitionJoined { realm: r, target } => {
+            ln(mode, "note.coalition.joined", "{realm}が{target}への包囲網に加わりました", &[("realm", &realm(r)), ("target", &realm(target))])
+        }
+        WorldEvent::CoalitionLeft { realm: r, target, reason } => {
+            let why = match reason {
+                gsg_core::CoalitionLeaveReason::Voluntary => String::new(),
+                gsg_core::CoalitionLeaveReason::Peace => ln(mode, "note.coalition.left_peace", "（講和）", &[]),
+                gsg_core::CoalitionLeaveReason::Disqualified => ln(mode, "note.coalition.left_disqualified", "（資格喪失）", &[]),
+            };
+            ln(mode, "note.coalition.left", "{realm}が{target}への包囲網から抜けました{why}", &[("realm", &realm(r)), ("target", &realm(target)), ("why", &why)])
+        }
+        WorldEvent::CoalitionDissolved { target } => {
+            ln(mode, "note.coalition.dissolved", "{target}への包囲網が解散しました", &[("target", &realm(target))])
+        }
+        WorldEvent::CoalitionWarTriggered { member, target, initiator, defensive } => {
+            let (m, t, i) = (realm(member), realm(target), realm(initiator));
+            let args = [("member", m.as_str()), ("target", t.as_str()), ("initiator", i.as_str())];
+            if defensive {
+                ln(mode, "note.coalition.war_defensive", "{initiator}が包囲網の加盟国に宣戦したため、{member}が包囲網として参戦しました", &args)
+            } else {
+                ln(mode, "note.coalition.war_offensive", "{initiator}が{target}に宣戦したため、包囲網の{member}が参戦しました", &args)
+            }
+        }
         // AI の不具合の目印 (コアの英日併記のエラー文を含む) なので開発者モードだけ。
         WorldEvent::AiCommandFailed { realm: r, ref reason } => match mode {
             UiMode::Developer => format!("{}の AI のコマンドが拒否されました: {reason}", realm(r)),
@@ -577,7 +631,7 @@ struct GsgApp {
     /// 表示中のトースト。
     toast: Option<ToastState>,
     /// 次フレームでトーストにする通知 (本文, エラーか)。
-    toast_pending: Option<(String, bool)>,
+    toast_pending: Option<(String, bool, session::ToastKind)>,
     /// 圧縮レイアウトで左パネルに出す側 (直近にタップした方)。
     left_focus: LeftFocus,
     /// 左パネル優先側の判定に使う、直近フレームの (選択県, 選択ユニット)。

@@ -151,6 +151,33 @@ pub fn tool_definitions() -> Value {
         },
         "required": ["min", "p25", "median", "p75", "max", "mean_x10"]
     });
+    let diplomacy_schema = json!({
+        "type": "object",
+        "properties": {
+            "games_with_alliance": { "type": "integer" },
+            "games_with_coalition": { "type": "integer" },
+            "alliances_formed": { "type": "integer" },
+            "alliances_formed_mean_x10": { "type": "integer" },
+            "alliances_broken": { "type": "integer" },
+            "alliance_calls_to_arms": { "type": "integer" },
+            "coalitions_joined": { "type": "integer" },
+            "coalitions_joined_mean_x10": { "type": "integer" },
+            "coalitions_dissolved": { "type": "integer" },
+            "coalition_wars_triggered": { "type": "integer" }
+        },
+        "required": [
+            "games_with_alliance",
+            "games_with_coalition",
+            "alliances_formed",
+            "alliances_formed_mean_x10",
+            "alliances_broken",
+            "alliance_calls_to_arms",
+            "coalitions_joined",
+            "coalitions_joined_mean_x10",
+            "coalitions_dissolved",
+            "coalition_wars_triggered"
+        ]
+    });
     json!([
         {
             "name": "validate_assets",
@@ -309,7 +336,8 @@ pub fn tool_definitions() -> Value {
                             "script_errors": { "type": "integer" },
                             "events_fired": { "type": "object", "additionalProperties": { "type": "integer" } },
                             "decisions_taken": { "type": "object", "additionalProperties": { "type": "integer" } },
-                            "wars": { "type": "object" }
+                            "wars": { "type": "object" },
+                            "diplomacy": diplomacy_schema
                         },
                         "required": ["games", "decided", "winners", "reasons", "end_day", "realms", "ai_command_failed", "wars"]
                     },

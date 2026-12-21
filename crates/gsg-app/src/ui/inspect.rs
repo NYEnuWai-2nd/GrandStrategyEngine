@@ -16,6 +16,7 @@ use gsg_core::{ModifierSource, PeaceTerms, RealmId, World};
 use super::breakdown::{self, BreakdownState};
 use super::icons::{self, Icon as Picto};
 use super::loc;
+use super::diplomacy::{self, AllianceTerm};
 use super::peace::{self, PeaceTerm};
 use super::theme::{self, Icon};
 use super::widgets::{self, HoiTooltip, TouchKind};
@@ -35,6 +36,10 @@ pub enum InspectPage {
     Peace { proposer: RealmId, target: RealmId, terms: PeaceTerms },
     /// 受諾の見込みの 1 要因 (値と 1 行の決まり)。
     PeaceTerm { proposer: RealmId, target: RealmId, terms: PeaceTerms, term: PeaceTerm },
+    /// M6: 同盟の提案の受諾の見込みの内訳 (`proposer` が `target` に同盟を提案したとき)。
+    Alliance { proposer: RealmId, target: RealmId },
+    /// M6: 同盟の受諾の見込みの 1 要因 (値と 1 行の決まり)。
+    AllianceTerm { proposer: RealmId, target: RealmId, term: AllianceTerm },
 }
 
 /// 数値の損得の色分け。
@@ -123,6 +128,8 @@ pub fn build(world: &World, page: &InspectPage, mode: UiMode) -> CardView {
         InspectPage::PeaceTerm { proposer, target, terms, term } => {
             peace::term_view(world, *proposer, *target, *terms, *term, mode)
         }
+        InspectPage::Alliance { proposer, target } => diplomacy::build_view(world, *proposer, *target, mode),
+        InspectPage::AllianceTerm { proposer, target, term } => diplomacy::term_view(world, *proposer, *target, *term, mode),
     }
 }
 

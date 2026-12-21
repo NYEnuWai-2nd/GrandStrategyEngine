@@ -24,6 +24,7 @@
 //! - [`diagnostics`][]: スクリプトの構造化診断 (M5a。I/O は CLI・MCP 側)
 //! - [`capitals`][]: 勝利点と臨時首都 (M5a Step 4)
 //! - [`cession`][]: 県ごとの所有の上書き・割譲講和・停戦 (M5b Step 1)
+//! - [`diplomacy`][]: 防衛同盟と包囲網 (M6。`rules.diplomacy`)
 
 pub mod adjacency;
 pub mod ai;
@@ -37,6 +38,7 @@ pub mod command;
 pub mod console_parser;
 mod data_hash;
 pub mod diagnostics;
+pub mod diplomacy;
 mod economy;
 pub mod fixed;
 pub mod loc;
@@ -60,13 +62,17 @@ mod test_support;
 
 pub use adjacency::{AdjacencyEdge, AdjacencyEntry, AdjacencyGraph, EdgeKind, DIST_SCALE};
 pub use ai::{decide_daily, unit_needs_orders, AiOrder, AiTraceEntry};
-pub use ai_profile::{AiPriorities, AiProfile, AiProfileDef};
+pub use ai_profile::{AiAlliance, AiAllianceDef, AiPriorities, AiProfile, AiProfileDef};
 pub use clock::{
     CalendarDate, CalendarDays, CalendarError, GameClock, TickUnit, DEFAULT_MONTH_DAYS,
     DEFAULT_START_DAY, DEFAULT_START_HOUR, DEFAULT_START_MONTH, DEFAULT_START_YEAR,
     MAX_ADVANCE_TICKS, MAX_MONTHS,
 };
 pub use cession::{Cession, PeaceTerms};
+pub use diplomacy::{
+    alliance_acceptance, AllianceFactors, AllianceProposal, AllianceReason, AllianceVerdict,
+    CoalitionLeaveReason, WarCallKind, WarCallerPreview,
+};
 pub use peace::{peace_acceptance, PeaceFactors, PeaceProposal, PeaceReason, PeaceVerdict};
 pub use catalog::{Catalog, ResourceId, TerrainId, UnitType, UnitTypeId};
 pub use combat::{attack_outlook, attack_outlook_with, required_attack_strength, required_attack_strength_with, AttackOutlook};
@@ -89,13 +95,14 @@ pub use replay::{
 };
 pub use rng::SimRng;
 pub use save::{
-    SaveError, SavedAiOrder, SavedBattle, SavedMovement, SavedProvince, SavedRealm, SavedState,
+    SaveError, SavedAiOrder, SavedAlliance, SavedAllianceCooldown, SavedAllianceProposal, SavedBattle,
+    SavedCoalition, SavedMovement, SavedProvince, SavedRealm, SavedState,
     SavedModifier, SavedOwnerOverride, SavedTemporaryCapital, SavedTruce, SavedUnit, SavedValue, SavedVariable, WorldSave,
     OLDEST_SUPPORTED_SAVE_FORMAT_VERSION,
     SAVE_FORMAT_VERSION,
 };
 pub use scenario::{
-    Labels, Rules, Scenario, DEFAULT_AI_ATTACK_RATIO, DEFAULT_AI_WAR_STRENGTH_RATIO,
+    DiplomacyRules, Labels, Rules, Scenario, DEFAULT_AI_ATTACK_RATIO, DEFAULT_AI_WAR_STRENGTH_RATIO,
     DEFAULT_COMBAT_DAMAGE_RATE, DEFAULT_COMBAT_SPREAD_PERMILLE,
     DEFAULT_DEFENDER_BONUS, DEFAULT_RECOVERY_PER_DAY, DEFAULT_RESOURCE_LABEL,
     DEFAULT_RETREAT_THRESHOLD, DEFAULT_UNIT_MAX_STRENGTH, DEFAULT_UNIT_SPEED, MAX_TRUCE_DAYS,

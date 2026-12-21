@@ -343,6 +343,15 @@ fn event_kind_name(event: &WorldEvent) -> Option<&'static str> {
         WorldEvent::TemporaryCapitalChanged { .. } => Some("TemporaryCapitalChanged"),
         WorldEvent::PeaceProposed { .. } => Some("PeaceProposed"),
         WorldEvent::PeaceAnswered { .. } => Some("PeaceAnswered"),
+        WorldEvent::AllianceProposed { .. } => Some("AllianceProposed"),
+        WorldEvent::AllianceAnswered { .. } => Some("AllianceAnswered"),
+        WorldEvent::AllianceFormed { .. } => Some("AllianceFormed"),
+        WorldEvent::AllianceBroken { .. } => Some("AllianceBroken"),
+        WorldEvent::AllianceCallToArms { .. } => Some("AllianceCallToArms"),
+        WorldEvent::CoalitionJoined { .. } => Some("CoalitionJoined"),
+        WorldEvent::CoalitionLeft { .. } => Some("CoalitionLeft"),
+        WorldEvent::CoalitionDissolved { .. } => Some("CoalitionDissolved"),
+        WorldEvent::CoalitionWarTriggered { .. } => Some("CoalitionWarTriggered"),
     }
 }
 

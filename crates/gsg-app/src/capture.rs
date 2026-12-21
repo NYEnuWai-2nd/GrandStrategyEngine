@@ -110,6 +110,24 @@ const GENERIC_SHOTS: [Shot; 5] = [
     shot("09_developer_mode", Some(10), DESKTOP),
 ];
 
+/// M6 Step 3: 日本 8 地方 (外交有効シナリオ) で撮る場面。
+const DIPLOMACY_SHOTS: [Shot; 14] = [
+    shot("01_nation_select", Some(0), DESKTOP),
+    shot("01_nation_select_844x390", None, PHONE),
+    shot("02_diplomacy_panel", Some(100), DESKTOP),
+    shot("02_diplomacy_panel_844x390", None, PHONE),
+    shot("03_diplomacy_coalition", Some(101), DESKTOP),
+    shot("03_diplomacy_coalition_844x390", None, PHONE),
+    shot("04_alliance_inspect", Some(102), DESKTOP),
+    shot("04_alliance_inspect_844x390", None, PHONE),
+    shot("05_alliance_proposal_card", Some(103), DESKTOP),
+    shot("05_alliance_proposal_card_844x390", None, PHONE),
+    shot("06_declare_war_confirm_callers", Some(104), DESKTOP),
+    shot("06_declare_war_confirm_callers_844x390", None, PHONE),
+    shot("07_allied_province_panel", Some(105), DESKTOP),
+    shot("07_allied_province_panel_844x390", None, PHONE),
+];
+
 const SETTLE_FRAMES: u32 = 8;
 /// ウィンドウの大きさを合わせる試行回数の上限と、試行の間隔 (フレーム)。
 const RESIZE_TRIES: u32 = 24;
@@ -202,6 +220,8 @@ impl Capture {
         let shots: &'static [Shot] = self.shots.get_or_insert_with(|| {
             if app.find_top_realm("EJP").is_some() && app.find_top_realm("CJP").is_some() {
                 &SHOTS
+            } else if app.world.diplomacy_rules().is_some() && app.find_top_realm("KAN").is_some() {
+                &DIPLOMACY_SHOTS
             } else {
                 &GENERIC_SHOTS
             }
@@ -232,7 +252,9 @@ impl Capture {
             }
             // 圧縮レイアウトの途中のフレーム (ウィンドウの大きさ合わせの間) は、固定カードが外交パネルを閉じてしまう。
             // 広い画面の場面では、大きさが合ってから開き直して「カードが外交パネルの右に並ぶ」ところを撮る。
-            if shot.name.starts_with("31_") && !crate::ui::theme::is_compact(egui::vec2(shot.size.0, shot.size.1)) {
+            if (shot.name.starts_with("31_") || shot.name.starts_with("04_alliance_inspect"))
+                && !crate::ui::theme::is_compact(egui::vec2(shot.size.0, shot.size.1))
+            {
                 app.diplomacy_open = true;
             }
             self.frames += 1;
@@ -383,6 +405,48 @@ fn exec_ok(app: &mut GsgApp, line: &str) -> Result<(), String> {
         if last.kind == crate::ui::console::LogKind::Error {
             return Err(format!("コマンド `{line}` が失敗しました: {}", last.text));
         }
+    }
+    Ok(())
+}
+
+fn req_realm(app: &GsgApp, tag: &str) -> Result<gsg_core::RealmId, String> {
+    app.find_top_realm(tag).ok_or_else(|| format!("{tag} がありません"))
+}
+
+fn reset_diplomacy_match(app: &mut GsgApp, player_tag: &str) -> Result<(), String> {
+    app.restart();
+    app.ui_mode = crate::ui::UiMode::Player;
+    app.show_adjacency_overlay = false;
+    app.guide.seen = true;
+    app.guide.page = None;
+    let p = req_realm(app, player_tag)?;
+    app.begin_match(Some(p));
+    app.selected = ProvinceId(0);
+    app.selection.clear();
+    app.army_panel_open = false;
+    app.diplomacy_open = false;
+    app.inspect.close();
+    app.confirm = None;
+    app.toast = None;
+    app.toast_pending = None;
+    Ok(())
+}
+
+/// KAN に CHU と KIN の全ステートを移譲して支配率 30% 超の大国にした状態で `player_tag` で開始する。
+fn stage_kan_hegemony(app: &mut GsgApp, player_tag: &str) -> Result<(), String> {
+    reset_diplomacy_match(app, player_tag)?;
+    let (kan, chu, kin) = (req_realm(app, "KAN")?, req_realm(app, "CHU")?, req_realm(app, "KIN")?);
+    let states: Vec<_> = app
+        .world
+        .states
+        .iter()
+        .filter(|s| s.id.0 != 0 && s.provinces.iter().any(|&p| matches!(app.world.province_owner(p), r if r == chu || r == kin)))
+        .map(|s| s.id)
+        .collect();
+    for state in states {
+        app.world
+            .apply_command(SimCommand::SetOwner { state, realm: kan })
+            .map_err(|e| format!("SetOwner {state:?} failed: {e}"))?;
     }
     Ok(())
 }
@@ -805,6 +869,81 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
             app.toast_pending = None;
             app.diplomacy_open = true;
             app.confirm = Some(crate::session::Confirm::Restart);
+        }
+        // M6 Step 3: 日本 8 地方 (外交有効) の撮影場面 (100〜105)。
+        100 => {
+            reset_diplomacy_match(app, "KAN")?;
+            let (toh, hok) = (req_realm(app, "TOH")?, req_realm(app, "HOK")?);
+            app.apply_sim(SimCommand::FormAlliance { a: toh, b: hok })
+                .map_err(|e| format!("FormAlliance failed: {e}"))?;
+            app.toast = None;
+            app.toast_pending = None;
+            app.diplomacy_open = true;
+        }
+        101 => {
+            stage_kan_hegemony(app, "TOH")?;
+            let (kan, chg, shk) = (req_realm(app, "KAN")?, req_realm(app, "CHG")?, req_realm(app, "SHK")?);
+            for r in [chg, shk] {
+                app.apply_sim(SimCommand::JoinCoalition { realm: r, target: kan })
+                    .map_err(|e| format!("JoinCoalition failed: {e}"))?;
+            }
+            app.toast = None;
+            app.toast_pending = None;
+            app.diplomacy_open = true;
+        }
+        102 => {
+            setup(101, app, dir)?;
+            let (toh, kyu) = (req_realm(app, "TOH")?, req_realm(app, "KYU")?);
+            app.inspect.pin(crate::ui::inspect::InspectPage::Alliance { proposer: toh, target: kyu });
+        }
+        103 => {
+            setup(101, app, dir)?;
+            let (hok, toh) = (req_realm(app, "HOK")?, req_realm(app, "TOH")?);
+            app.diplomacy_open = false;
+            app.inspect.close();
+            app.apply_sim(SimCommand::ProposeAlliance { from: hok, to: toh })
+                .map_err(|e| format!("ProposeAlliance failed: {e}"))?;
+            app.toast = None;
+            app.toast_pending = None;
+        }
+        104 => {
+            stage_kan_hegemony(app, "KAN")?;
+            let (kan, toh, hok, chg) = (
+                req_realm(app, "KAN")?,
+                req_realm(app, "TOH")?,
+                req_realm(app, "HOK")?,
+                req_realm(app, "CHG")?,
+            );
+            app.apply_sim(SimCommand::FormAlliance { a: toh, b: hok })
+                .map_err(|e| format!("FormAlliance failed: {e}"))?;
+            for r in [toh, chg] {
+                app.apply_sim(SimCommand::JoinCoalition { realm: r, target: kan })
+                    .map_err(|e| format!("JoinCoalition failed: {e}"))?;
+            }
+            app.toast = None;
+            app.toast_pending = None;
+            app.confirm = Some(crate::session::Confirm::DeclareWar(toh));
+        }
+        105 => {
+            reset_diplomacy_match(app, "KAN")?;
+            let (kan, toh) = (req_realm(app, "KAN")?, req_realm(app, "TOH")?);
+            app.apply_sim(SimCommand::FormAlliance { a: kan, b: toh })
+                .map_err(|e| format!("FormAlliance failed: {e}"))?;
+            let prov = app
+                .world
+                .provinces
+                .iter()
+                .find(|p| {
+                    p.id.0 != 0
+                        && p.kind == gsg_core::ProvinceKind::Land
+                        && app.world.province_owner(p.id) == toh
+                })
+                .map(|p| p.id)
+                .ok_or_else(|| "TOH の陸地プロヴィンスがありません".to_string())?;
+            app.selected = prov;
+            app.diplomacy_open = false;
+            app.toast = None;
+            app.toast_pending = None;
         }
         // 架空の大陸などの開発者モード (内部 ID と隣接線)。
         10 => {

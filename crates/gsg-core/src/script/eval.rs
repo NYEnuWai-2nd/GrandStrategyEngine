@@ -266,6 +266,16 @@ impl Evaluator<'_> {
                 let b = self.realm(&args[1], env)?;
                 Value::Bool(a.0 != 0 && b.0 != 0 && self.world.same_top_realm(a, b))
             }
+            Func::AlliedWith => {
+                let a = self.realm(&args[0], env)?;
+                let b = self.realm(&args[1], env)?;
+                Value::Bool(a.0 != 0 && b.0 != 0 && self.world.is_allied(a, b))
+            }
+            Func::InCoalition => {
+                let a = self.realm(&args[0], env)?;
+                let b = self.realm(&args[1], env)?;
+                Value::Bool(self.world.in_coalition(a, b))
+            }
         };
         Ok(v)
     }
@@ -526,6 +536,15 @@ impl Evaluator<'_> {
             }
             Builtin::RealmIsAi => Value::Bool(w.is_ai(realm(owner)?)),
             Builtin::RealmEliminated => Value::Bool(w.is_realm_eliminated(realm(owner)?)),
+            Builtin::RealmAllyCount => {
+                // 最上位でない Realm (属国) と無所属は 0。
+                let r = realm(owner)?;
+                let n = if r.0 != 0 && w.top_realm(r) == r { w.ally_count(r) } else { 0 };
+                fx(n as i64)
+            }
+            Builtin::RealmCoalitionTarget => {
+                Value::Realm(w.coalition_of(realm(owner)?).unwrap_or(RealmId(0)))
+            }
             Builtin::RealmWarCount => {
                 let top = w.top_realm(realm(owner)?);
                 fx(w.wars().iter().filter(|(a, b)| *a == top || *b == top).count() as i64)

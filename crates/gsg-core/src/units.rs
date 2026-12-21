@@ -173,8 +173,8 @@ impl World {
 
     /// `owner` のユニットが `p` に入った直後の占領判定。
     ///
-    /// `p` の controller が `owner` と戦争中なら、所有国が `owner` と同じ陣営なら所有国へ戻し (解放)、
-    /// そうでなければ `owner` が占領する。
+    /// `p` の controller が `owner` と戦争中なら、所有国が `owner` の友軍 ([`World::is_friendly`]: 同じ陣営・
+    /// M6 の同盟国・同じ標的と戦っている包囲網の仲間) なら所有国へ戻し (解放)、そうでなければ `owner` が占領する。
     fn occupy(&mut self, owner: RealmId, p: ProvinceId, events: &mut Vec<WorldEvent>) {
         let Some(old) = self.province(p).and_then(|prov| prov.controller) else {
             return;
@@ -183,7 +183,7 @@ impl World {
             return;
         }
         let prov_owner = self.province_owner(p);
-        let new = if self.same_top_realm(prov_owner, owner) {
+        let new = if self.is_friendly(prov_owner, owner) {
             prov_owner
         } else {
             owner
@@ -397,18 +397,29 @@ impl World {
         if self.wars.contains(&key) {
             return Err(CommandError::AlreadyAtWar { a: key.0, b: key.1 });
         }
+        // M6: 同盟国には宣戦できない。
+        if self.is_allied(a, b) {
+            return Err(CommandError::Allied { a: key.0, b: key.1 });
+        }
         // M5b: 停戦中は宣戦できない。
         self.check_truce(a, b)?;
-        self.wars.insert(key);
-        // M5b Step 2: 講和の AI を使うシナリオだけ開始日を記録する。
-        self.record_war_start(key);
+        // M5b Step 2: 講和の AI を使うシナリオだけ開始日を記録する (`apply_war_declaration` の中)。
+        // M6: 同盟・包囲網による自動参戦も続けて適用する ([`crate::diplomacy`])。
+        let (ta, tb) = (self.top_realm(a), self.top_realm(b));
+        let mut events = Vec::new();
+        let joined = self.apply_war_declaration(ta, tb, &mut events);
         Ok((
             format!(
-                "{} と {} が戦争状態に入りました",
+                "{} と {} が戦争状態に入りました{}",
                 self.realm_label(key.0),
-                self.realm_label(key.1)
+                self.realm_label(key.1),
+                if joined > 0 {
+                    format!(" (自動参戦 {joined})")
+                } else {
+                    String::new()
+                }
             ),
-            vec![WorldEvent::WarDeclared { a: key.0, b: key.1 }],
+            events,
         ))
     }
 
@@ -432,6 +443,8 @@ impl World {
         }
         let mut events = Vec::new();
         let (mut restored, mut cancelled) = self.end_war(key, terms, &mut events);
+        // M6: 講和した 2 陣営の一方が他方への包囲網の加盟国なら抜ける (自動終了では抜けない)。
+        self.leave_coalitions_after_peace(key, &mut events);
         let ceded = events
             .iter()
             .filter(|e| matches!(e, WorldEvent::ProvinceOwnerChanged { .. }))

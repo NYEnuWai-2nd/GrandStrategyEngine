@@ -17,6 +17,9 @@
 //! - `move <unit_id> <province_id>` / `stop <unit_id>` / `disband <unit_id>` (ユニット操作)
 //! - `war <tag> <tag>` / `peace <tag> <tag> [cede]` (宣戦・講和。M5b: `cede` で割譲講和)
 //! - `propose <from> <to> [cede]` / `respond <from> <to> <yes|no>` (M5b Step 2: 講和の提案と応答)
+//! - `ally <tag> <tag>` / `form_alliance` (M6 開発者用: 同盟を結ばせる)、`propose_ally <from> <to>` /
+//!   `respond_ally <from> <to> <yes|no>` (同盟の提案と応答)、`unally <tag> <tag>` / `break_alliance` (同盟の破棄)
+//! - `coalition <tag> <target>` / `join_coalition`、`leave_coalition <tag> <target>` (M6: 包囲網)
 //! - `units [realm_tag]` (問い合わせ: ユニット一覧)
 //! - `battles` (問い合わせ: 進行中の戦闘の一覧)
 //! - `setstrength <unit_id> <value>` / `set_strength` (デバッグ: 兵力の設定)
@@ -76,22 +79,27 @@ pub enum ConsoleAction {
 const COMMAND_NAMES: &[&str] = &[
     "adj",
     "ai",
+    "ally",
     "annex",
     "battles",
     "choose",
+    "coalition",
     "decide",
     "decisions",
     "disband",
     "eval",
     "hash",
     "info",
+    "leave_coalition",
     "move",
     "path",
     "peace",
     "propose",
+    "propose_ally",
     "realms",
     "recruit",
     "respond",
+    "respond_ally",
     "setcontroller",
     "setowner",
     "setparent",
@@ -99,6 +107,7 @@ const COMMAND_NAMES: &[&str] = &[
     "setvar",
     "spawn",
     "stop",
+    "unally",
     "units",
     "war",
 ];
@@ -131,6 +140,12 @@ fn canonical_command(name: &str) -> Option<&'static str> {
         "peace" => Some("peace"),
         "propose" | "propose_peace" => Some("propose"),
         "respond" | "respond_peace" => Some("respond"),
+        "ally" | "form_alliance" => Some("ally"),
+        "propose_ally" | "propose_alliance" => Some("propose_ally"),
+        "respond_ally" | "respond_alliance" => Some("respond_ally"),
+        "unally" | "break_alliance" => Some("unally"),
+        "coalition" | "join_coalition" => Some("coalition"),
+        "leave_coalition" => Some("leave_coalition"),
         "units" => Some("units"),
         "battles" => Some("battles"),
         "setstrength" | "set_strength" => Some("setstrength"),
@@ -163,6 +178,10 @@ fn arg_kind(command: &str, idx: usize) -> Option<ArgKind> {
         }
         ("spawn" | "recruit" | "ai" | "decide" | "choose" | "decisions", 0)
         | ("war" | "peace" | "propose" | "respond", 0 | 1)
+        | (
+            "ally" | "propose_ally" | "respond_ally" | "unally" | "coalition" | "leave_coalition",
+            0 | 1,
+        )
         | ("units", 0) => Some(ArgKind::Realm),
         ("setcontroller", 0) | ("info", 0) | ("adj", 0) | ("spawn" | "move" | "recruit", 1) => {
             Some(ArgKind::ProvinceId)
@@ -195,6 +214,12 @@ pub fn help_text() -> &'static str {
      \x20 peace <TAG> <TAG> [cede]            講和 (占領を解除。cede で占領地を割譲、首都は除く) / make peace\n\
      \x20 propose <FROM> <TO> [cede]         講和を提案 (AI はその場で判定、プレイヤーには保留) / propose peace\n\
      \x20 respond <FROM> <TO> <yes|no>       FROM からの講和の提案に TO が答える / answer a peace proposal\n\
+     \x20 ally <TAG> <TAG>                    同盟を結ばせる (開発者用。条件を飛ばす) / form an alliance (debug)\n\
+     \x20 propose_ally <FROM> <TO>            同盟を提案 (AI はその場で判定、プレイヤーには保留) / propose an alliance\n\
+     \x20 respond_ally <FROM> <TO> <yes|no>   FROM からの同盟の提案に TO が答える / answer an alliance proposal\n\
+     \x20 unally <TAG> <TAG>                  同盟を破棄 (停戦が始まる) / break an alliance\n\
+     \x20 coalition <TAG> <TARGET>            TARGET への包囲網に加わる / join a coalition\n\
+     \x20 leave_coalition <TAG> <TARGET>      TARGET への包囲網から抜ける / leave a coalition\n\
      \x20 units [TAG]                         ユニット一覧 (兵力つき) / list units\n\
      \x20 battles                             進行中の戦闘の一覧 / list ongoing battles\n\
      \x20 setstrength <unit_id> <value>       兵力を設定 (デバッグ) / set unit strength\n\
@@ -509,6 +534,42 @@ pub fn parse_console_line(world: &World, input: &str) -> Result<ConsoleAction, P
             };
             Ok(ConsoleAction::Sim(SimCommand::RespondPeace { from, to, accept }))
         }
+        "ally" | "unally" | "propose_ally" | "coalition" | "leave_coalition" => {
+            // M6: 2 つの陣営をとるコマンド。
+            expect_max(command, &args, 2)?;
+            let a = realm_arg(world, command, &args, 0, "realm_tag")?;
+            let b = realm_arg(world, command, &args, 1, "realm_tag")?;
+            Ok(ConsoleAction::Sim(match command {
+                "ally" => SimCommand::FormAlliance { a, b },
+                "unally" => SimCommand::BreakAlliance { a, b },
+                "propose_ally" => SimCommand::ProposeAlliance { from: a, to: b },
+                "coalition" => SimCommand::JoinCoalition { realm: a, target: b },
+                _ => SimCommand::LeaveCoalition { realm: a, target: b },
+            }))
+        }
+        "respond_ally" => {
+            // M6: `respond_ally <FROM> <TO> <yes|no>` (TO が FROM の同盟の提案に答える)。
+            expect_max(command, &args, 3)?;
+            let from = realm_arg(world, command, &args, 0, "from_tag")?;
+            let to = realm_arg(world, command, &args, 1, "to_tag")?;
+            let accept = match args.get(2).map(|t| t.to_ascii_lowercase()) {
+                Some(t) if matches!(t.as_str(), "yes" | "y" | "accept") => true,
+                Some(t) if matches!(t.as_str(), "no" | "n" | "reject") => false,
+                Some(_) => {
+                    return Err(ParseError::UnknownOption {
+                        command: command.to_string(),
+                        option: args[2].to_string(),
+                    })
+                }
+                None => {
+                    return Err(ParseError::MissingArgument {
+                        command: command.to_string(),
+                        argument: "yes|no",
+                    })
+                }
+            };
+            Ok(ConsoleAction::Sim(SimCommand::RespondAlliance { from, to, accept }))
+        }
         "units" => {
             expect_max(command, &args, 1)?;
             match args.first() {
@@ -705,7 +766,7 @@ pub fn autocomplete_candidates(world: &World, prefix: &str) -> Vec<String> {
 
     let command = canonical_command(&done[0].to_lowercase());
     let base = format!("{} ", done.join(" "));
-    if command == Some("respond") && done.len() == 3 {
+    if matches!(command, Some("respond" | "respond_ally")) && done.len() == 3 {
         out.extend(
             PEACE_ANSWERS
                 .iter()
@@ -908,10 +969,10 @@ mod tests {
         assert_eq!(
             autocomplete_candidates(&w, ""),
             vec![
-                "adj", "ai", "annex", "battles", "choose", "decide", "decisions", "disband", "eval",
-                "hash", "info", "move", "path",
-                "peace", "propose", "realms", "recruit", "respond", "setcontroller", "setowner", "setparent",
-                "setstrength", "setvar", "spawn", "stop", "units", "war"
+                "adj", "ai", "ally", "annex", "battles", "choose", "coalition", "decide", "decisions",
+                "disband", "eval", "hash", "info", "leave_coalition", "move", "path", "peace", "propose",
+                "propose_ally", "realms", "recruit", "respond", "respond_ally", "setcontroller", "setowner",
+                "setparent", "setstrength", "setvar", "spawn", "stop", "unally", "units", "war"
             ]
         );
         assert_eq!(
@@ -1049,8 +1110,8 @@ mod tests {
     #[test]
     fn autocompletes_adj_and_path() {
         let w = sample_world();
-        assert_eq!(autocomplete_candidates(&w, "a"), vec!["adj", "ai", "annex"]);
-        assert_eq!(autocomplete_candidates(&w, "p"), vec!["path", "peace", "propose"]);
+        assert_eq!(autocomplete_candidates(&w, "a"), vec!["adj", "ai", "ally", "annex"]);
+        assert_eq!(autocomplete_candidates(&w, "p"), vec!["path", "peace", "propose", "propose_ally"]);
         assert_eq!(
             autocomplete_candidates(&w, "adj "),
             vec!["adj 1", "adj 2", "adj 3"]
@@ -1274,7 +1335,7 @@ mod tests {
         assert!(autocomplete_candidates(&w, "units AAA ").is_empty());
         assert!(autocomplete_candidates(&w, "stop 1 ").is_empty());
         assert_eq!(autocomplete_candidates(&w, "w"), vec!["war"]);
-        assert_eq!(autocomplete_candidates(&w, "u"), vec!["units"]);
+        assert_eq!(autocomplete_candidates(&w, "u"), vec!["unally", "units"]);
         assert_eq!(
             autocomplete_candidates(&w, "d"),
             vec!["decide", "decisions", "disband"]

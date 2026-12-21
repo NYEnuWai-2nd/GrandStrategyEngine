@@ -569,8 +569,8 @@ impl World {
         }
     }
 
-    /// 防御側の退却先: 戦場の隣接プロヴィンスのうち、自陣営が支配していて敵対ユニットのいない陸
-    /// プロヴィンス (`ProvinceId` 昇順の最初)。
+    /// 防御側の退却先: 戦場の隣接プロヴィンスのうち、自陣営か友軍 (M6 の同盟国など。[`World::is_friendly`]) が
+    /// 支配していて敵対ユニットのいない陸プロヴィンス (`ProvinceId` 昇順の最初)。
     fn retreat_target(&self, unit: UnitId, battlefield: ProvinceId) -> Option<ProvinceId> {
         let owner = self.unit(unit)?.owner;
         self.adjacency
@@ -581,7 +581,7 @@ impl World {
                 q != battlefield
                     && self.province(q).is_some_and(|p| {
                         p.kind == ProvinceKind::Land
-                            && p.controller.is_some_and(|c| self.same_top_realm(c, owner))
+                            && p.controller.is_some_and(|c| self.is_friendly(c, owner))
                     })
                     && !self.has_hostile_unit(owner, q)
             })
@@ -596,7 +596,8 @@ impl World {
         }
     }
 
-    /// (4) 兵力の回復 (補充): 戦闘に参加しておらず、自陣営が支配するプロヴィンスにいるユニットの兵力を
+    /// (4) 兵力の回復 (補充): 戦闘に参加しておらず、自陣営か友軍 (M6。[`World::is_friendly`]) が支配する
+    /// プロヴィンスにいるユニットの兵力を
     /// `recovery_per_day × days` だけ回復する (上限 `unit_max_strength`)。イベントは出さない。
     /// M5a: 1 日の回復量は所有者の `reinforce_rate` を合成した値 ([`World::reinforce_rate`])。
     ///
@@ -638,7 +639,7 @@ impl World {
             let own = self
                 .province(u.location)
                 .and_then(|p| p.controller)
-                .is_some_and(|c| self.same_top_realm(c, u.owner));
+                .is_some_and(|c| self.is_friendly(c, u.owner));
             if !own {
                 continue;
             }

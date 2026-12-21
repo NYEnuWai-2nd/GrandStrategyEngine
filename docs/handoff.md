@@ -1,4 +1,4 @@
-# 引継書（2026-12-20 時点、v0.2.0 公開後）
+# 引継書（2026-12-21 時点、v0.2.0 公開後・M6 完了）
 
 次の作業者（人・エージェント）が、このファイルだけで続きを始められるようにまとめる。詳細は各 `docs/milestone*_instructions.md` を参照。
 
@@ -41,8 +41,12 @@
 - **英語対応 Step 3（シナリオ `loc/en.json`・表示名ローカライズ・地図の国名ラベル英語化）完了。**（Sonnet）`assets/prototype/loc/en.json`（90 キー）と `assets/examples/fictional_continent/loc/en.json`（55 キー）を追加。`ui/loc.rs` のヘルパーでラベル・陣営・地方・県・地形・資源・兵科・政策・出来事・選択肢を英語化し、`country_labels.rs`（キャッシュ無効化＋半角空白送り `0.3`）・`screens.rs`（英語列幅 `EN_COL_*`）・`hud.income_per_day`（`+{amounts}`）を調整。`data_hash` / `state_hash` 不変。
 - **`gsg-mcp` 修正 F1〜F10 全件完了。**（Helium＋Muse Ember レビュー修正、`crates/gsg-cli` / `crates/gsg-mcp`）F1 `asset_data_hash()` 統一、F2 `gsg-cli::validate` 共有化（`report.ok`/`report.errors` 返却）、F3 `match_outcome` の `tick`/`day`、F4 終了 tick 以降の `rejected` 追加、F5 `list_decisions` 構造化詳細・`availability`（BOM 付き `events.json` 対応）、F6 `-32602` 分離（`observe` の `days`/`timeline`/`jobs` 範囲検証含む）、F7 `-32002` 初期化ガード、F8 `outputSchema` 宣言（再帰的型検証テスト済み）、F9 有効国タグ一覧（`eval` 経路含む）、F10 `README.md` の `.mcp.json` 例・`cwd` 注意。`mcp_stdio.rs` は `gsg-cli` 不在時に無言スキップせずビルド・照合する。
 - **効果音 第 2 弾 Muse Ember レビュー修正反映済み。** `event_bell_muted` の `BTreeSet` 化（複数保留・`Later` 再開・`reload_data` 対応）、Web 音声ファイル読み込み完了後の実長間隔更新（`interval_for_secs` 非有限ガード含む）、Web fetch の `Content-Length` 事前確認、パス検証の制御文字・`?`・`#`・`%` 拒否、Native スレッド切断時の理由補完、ヘッドルーム説明の正確化を反映。
-- **日本 8 地方シナリオ（`assets/japan_regions/`）＋北海道 7 振興局分割＋外洋航路 6 本＋3 シナリオ切替（既存 4 陣営のシンプルモード化）実装・検証・Muse Ember レビュー修正完了。**（2026-12-20、Opus 5.5＋Sonnet 5.5＋Muse Ember 1.1＋司令塔検証）`tools/make_japan_regions.py`（`--check` 可・冪等）で `assets/prototype/`（無変更）から生成。**57 県・8 地方・8 陣営**（`HOK`/`TOH`/`KAN`/`CHU`/`KIN`/`CHG`/`SHK`/`KYU`、北海道を振興局単位で 7 分割し他 50 県は 0 px 差分）、外洋航路 6 本（`38↔44`, `30↔36`, `39↔45`, `12↔54`, `17↔52`, `17↔32`）、192×128 幾何学旗 8 枚、`loc/ja.json`・`loc/en.json`（98 キー、CJK ゼロ）、`data_hash = 0xcca6c6d2b7f04588`。勝率バランスは `victory_land_ratio: 0.75`・`max_days: 1200`・HOK/KYU 初期 1 部隊＋他 2 部隊・備蓄調整で training `1..256` **8.2%–19.5%**（時間切れ 4.3%）・held-out `1001..1256` **9.4%–20.7%**（時間切れ 3.9%）・参考 `1257..2000` **8.9%–18.5%**（時間切れ 7.3%）、エラー 0（詳細 `docs/balance_japan_regions.md`）。`hud::compute_strait_coasts` を「水（`Sea`/`Lake`）に 4 近傍で接する海岸画素」優先（陸封県のみ県境フォールバック）に直し、6 本すべて海のみを通ることを回帰テスト・目視で確認。UI は `WebScenario` を 3 択（`#regions` 既定・`#simple`［旧 `#prototype` 互換］・`#fictional`）へ拡張し、既存 `assets/prototype` は「シンプルモード / Simple Mode」に改称。`index.html`（4 リンク・日英説明文）・`share.rs`・`outcome.rs`・`tools/build_web.sh`（LF 改行、`assets/japan_regions` 同梱）を更新し、`tools/subset_web_font.py` が `assets/**/*.json` を再帰スキャン済みであることを確認。Muse Ember 指摘を反映済み（`web.rs` の `#dev`/`#webgl` 完全一致＋優先順コメント、`hud.rs` の `Sea|Lake` 限定、`outcome::bundled_scenario` による判定統一、`make_japan_regions.py` の旗サイズ説明と `Tokachi-Kushiro-Nemuro` 修正、`README.md` 同期）。`crates/gsg-core`・`assets/prototype`・`assets/examples/fictional_continent` 無変更。
-- テスト **888 件全通過**（`gsg-app` 392 件・`gsg-core` 446 件・`gsg-cli` 34 件・`gsg-mcp` 12 件・`gsg-mapgen` 4 件、2 ignored）、clippy（native / wasm32）警告なし。`crates/gsg-core`・`assets/prototype`・`assets/data`・`assets/map`・`assets/examples/fictional_continent` 無変更、`data_hash`（`assets/` `0x412409b7a4d549b9`・`fictional_continent` `0xb1a464a88c0645b6`）・固定状態ハッシュ・セーブ形式（v9）は同じ。
+- **日本 8 地方シナリオ（`assets/japan_regions/`）＋北海道 7 振興局分割＋外洋航路 6 本＋3 シナリオ切替（既存 4 陣営のシンプルモード化）実装・検証・Muse Ember レビュー修正完了。**（2026-12-20、`6a1c72e` として push 済み）`tools/make_japan_regions.py`（`--check` 可・冪等）で `assets/prototype/`（無変更）から生成。**57 県・8 地方・8 陣営**（`HOK`/`TOH`/`KAN`/`CHU`/`KIN`/`CHG`/`SHK`/`KYU`、北海道を振興局単位で 7 分割し他 50 県は 0 px 差分）、外洋航路 6 本（`38↔44`, `30↔36`, `39↔45`, `12↔54`, `17↔52`, `17↔32`）、192×128 幾何学旗 8 枚、`loc/ja.json`・`loc/en.json`（98 キー、CJK ゼロ）。`hud::compute_strait_coasts` を「水（`Sea`/`Lake`）に 4 近傍で接する海岸画素」優先（陸封県のみ県境フォールバック）に直し、6 本すべて海のみを通ることを回帰テスト・目視で確認。UI は `WebScenario` を 3 択（`#regions` 既定・`#simple`［旧 `#prototype` 互換］・`#fictional`）へ拡張し、既存 `assets/prototype` は「シンプルモード / Simple Mode」に改称。`index.html`（4 リンク・日英説明文）・`share.rs`・`outcome.rs`・`tools/build_web.sh`・`README.md` 同期済み。M6 導入前のバランス・`data_hash` は `docs/balance_japan_regions.md` 参照（M6 で再調整済み）。
+- **M6（外交拡張：防衛同盟と包囲網）Step 1〜3 完了。**（2026-12-21）`rules.diplomacy` を持つシナリオだけで有効になり、`diplomacy: None` のシナリオ（`assets/prototype`・`assets/examples/fictional_continent`）は `data_hash`・`state_hash`・AI・UI とも完全非干渉。
+  - **Step 1（Core 外交基盤）**（Opus 5.5＋Muse Ember 事前/事後レビュー）: `gsg-core/src/diplomacy.rs` を新設。防衛同盟（`max_allies: 1`、停戦破棄して防衛参戦）・包囲網（`coalition_threshold: 0.30` / `coalition_dissolve_ratio: 0.20`、一斉参戦・攻勢側は停戦尊重）・統一友軍判定 `World::is_friendly`（通行・退却・補充・解放）・非再帰スナップショット自動参戦・`SimCommand` 6 種・セーブ形式 **v10**（v5〜v9 後方互換、`check_diplomacy_invariants` は `eliminated_realms` 標記を参照して日境界前セーブに対応）・`STATE_HASH_VERSION = 7`（条件節 4 つ）・式／コンソール対応。
+  - **Step 2 / 2b（AI 能動外交・`observe`・`gsg-mcp`・日本 8 地方再調整）**（Gemini Helium＋Opus 5.5 レビュー/再チェック＋Muse Ember 事前チェック）: `World::preview_war_callers`・`reachable_friends` BFS・月初 AI `BreakAlliance`（共通の敵・共通の脅威がともに無いとき破棄して同日早期 return）・`observe` / `gsg-mcp` の外交統計と `outputSchema` 更新。日本 8 地方再調整後の **`data_hash = 0x1972eceb8378d5cf`**（`ALLIANCE_PROFILE`: `threshold: 50, threat_ratio: 0.40, strong_ratio: 0.20, neighbor: -10`、備蓄 `KAN: 80, KYU: 75`）：training `1..256` 最大 **23.0%** / 最小 **5.9%** / 時間切れ **9.0%**（同盟 78.1%、包囲網 256/256）、held-out `1001..1256` 最大 **23.4%** / 最小 **3.9%** / 時間切れ **12.9%**、参考 `1257..2000` 最大 **23.0%** / 最小 **4.4%** / 時間切れ **12.0%**、エラー 0（詳細 `docs/balance_japan_regions.md`）。
+  - **Step 3（外交 GUI・通知・効果音・英語対応）**（Claude Sonnet 5.5＋Muse Ember 事前/事後レビュー）: `ui/diplomacy.rs` を新設し、包囲網セクション（大国出現時のみ）・陣営行 ties 行・同盟操作行（提案・受諾/拒否・破棄確認・見込み・`内訳` インスペクトカード）・AI 同盟提案カード（講和優先、`ToastKind` で厳密に重複抑止）・宣戦確認の自動参戦予告（攻勢包囲網では破棄注記なし、動的拡張＋スクロール）・県パネル `ProvinceAction::Allied`・外交イベント 9 種通知（自動参戦のバッチ統合・`minor` 統一）＆効果音（`AllianceAnswered` は `side(from)` のみ、三角同盟解消時は `War` に `Refused` を重ねない）・外交 `CommandError` 12 種・`en.json` 英語対応（`alliance.threshold` は `"Threshold (at or above)"`）・`capture.rs` `DIPLOMACY_SHOTS` 14 場面（日英 28 PNG 目視確認済み）。
+- テスト **954 件全通過**（`gsg-app` 407 件・`gsg-core` 495 件［454+41］・`gsg-cli` 35 件・`gsg-mcp` 13 件・`gsg-mapgen` 4 件、2 ignored）、clippy（native / wasm32）警告なし。`assets/prototype`・`assets/examples/fictional_continent`・`Cargo.lock` 無変更、`data_hash`（`assets/` `0x412409b7a4d549b9`・`fictional_continent` `0xb1a464a88c0645b6`）・`diplomacy: None` の状態ハッシュは同じ、セーブ形式は **v10**（v5〜v9 互換）。
 
 ## 決定済み（v0.2.0）
 
@@ -51,10 +55,10 @@
 
 ## 次の作業
 
-- **Web デモ確認（push 後）**: 公開版で日本 8 地方（既定 `#regions`）・シンプルモード（`#simple` / 旧 `#prototype`）・架空の大陸（`#fictional`）の 3 シナリオ切替、北海道 7 振興局分割と外洋航路 6 本、ブラウザ言語自動判定・`#en` / `#ja`・シナリオ `loc/en.json`・地図の英語国名ラベル、および `844×390` レイアウトを確認。
+- **Web デモでの M6 外交実機確認（push 後）**: 公開版の日本 8 地方（既定 `#regions`）で、防衛同盟（提案・内訳・破棄確認・AI 提案カード）・包囲網（大国出現時の参加/離脱）・宣戦確認ダイアログの自動参戦予告・`844×390` レイアウト（日英）を確認。あわせてシンプルモード（`#simple` / 旧 `#prototype`）・架空の大陸（`#fictional`）への切替と非干渉も確認。
 - 効果音・AI 降伏の実機確認: Web 版の基本動作は問題なし。スピーカーでの音色調整、音声ファイル差し替えの fetch / `decodeAudioData`、iOS Safari は引き続き未確認。
 - M5c の残り: 844×390 ではメニューの「操作ガイド」行がスクロールした先にある。結果共有カードでは小さな陣営の国名は省かれる。
-- 次の候補: 日本 8 地方（8 陣営）上での外交拡張（同盟・包囲網）／英語対応・Mod Overlay の残り／844×390 日本語陣営選択の 5 文字陣営名（`北海道...`・`西日本...` 等）の列幅見直し／1 県 1 国モード（Carbon で計画）／v0.3.0 リリース仕上げ。
+- 次の候補: 英語対応・Mod Overlay の残り／844×390 日本語陣営選択の 5 文字陣営名（`北海道...`・`西日本...` 等）の列幅見直し／1 県 1 国モード（Carbon で計画）／v0.3.0 リリース仕上げ。
 
 ## 効果音 実装メモ（第 1 弾）
 
@@ -75,6 +79,10 @@
 
 ## バックログ
 
+- **M6 Step 2b 引き継ぎ（Opus 5.5 軽微指摘）**:
+  - 本州中央（`KIN` / `CHU` / `CHG`）の最小勝率（3.9〜5.9%）の調整。
+  - `diplomacy::alliance_factors` が毎回 `side_neighbors` を再計算している点（8 陣営では軽微。1 県 1 国モード実装時にキャッシュ化）。
+  - `max_allies >= 2` の汎用シナリオで三角同盟宣戦当日に AI の `enemies` が 1 日遅れる点（日本 8 地方は `max_allies == 1` のため発生しない）。
 - `gsg-mcp` 修正 F1〜F10: **完了**（2026-12-20）。
 - WJP の備蓄 +20 で KYU 勝率 ~70% に跳ねる崖。時間切れの余裕が小さい（CJP 備蓄 100 で 11.7%）。`docs/balance_m5b.md`。
 - 記録のみのレビュー指摘: `docs/milestone5a_instructions.md` / `milestone5b_instructions.md` の「レビュー追補」節（`note_front_moves` と `SetParent`、属国付け替え後の `war_started` 残りは修正済み）。

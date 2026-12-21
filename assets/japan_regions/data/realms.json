@@ -27,7 +27,7 @@
       64,
       64
     ],
-    "stockpile": 50
+    "stockpile": 80
   },
   {
     "tag": "CHU",
@@ -77,6 +77,6 @@
       158,
       74
     ],
-    "stockpile": 105
+    "stockpile": 75
   }
 ]

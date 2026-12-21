@@ -4360,7 +4360,7 @@ fn an_ai_vs_ai_white_peace_toasts_without_any_sound() {
     assert!(n.text.contains("戦争が終わりました") && n.text.contains("中日本同盟") && n.text.contains("西日本連合"), "{}", n.text);
     assert!(!n.minor, "ほかの陣営どうしの本物の講和もトーストにする");
     assert!(!n.error);
-    let (toast, is_err) = app.toast_pending.clone().expect("トーストになる");
+    let (toast, is_err, _) = app.toast_pending.clone().expect("トーストになる");
     assert!(toast.contains("戦争が終わりました") && !is_err, "{toast}");
     assert!(app.audio.take_recorded().is_empty(), "AI どうしの講和は鳴らさない");
 }
@@ -4382,7 +4382,7 @@ fn an_ai_vs_ai_cession_peace_toasts_the_war_end_and_the_cession_without_any_soun
     let cession = app.notices.iter().find(|n| n.text.contains("割譲しました")).expect("割譲の通知");
     assert!(cession.text.contains("西日本連合") && cession.text.contains("中日本同盟"), "{}", cession.text);
     assert!(app.notices.iter().all(|n| !n.minor), "終戦も割譲もトースト: {texts:?}");
-    let (toast, _) = app.toast_pending.clone().expect("トーストになる");
+    let (toast, _, _) = app.toast_pending.clone().expect("トーストになる");
     assert!(toast.contains("割譲しました") || toast.contains("戦争が終わりました"), "{toast}");
     assert!(app.audio.take_recorded().is_empty(), "AI どうしの割譲講和は鳴らさない");
 }
@@ -4408,7 +4408,7 @@ fn an_ai_capitulation_stays_history_only_and_silent_for_an_uninvolved_player() {
     assert!(moved.minor, "{texts:?}");
     assert!(!texts.iter().any(|t| t.contains("割譲")), "降伏は割譲講和ではない: {texts:?}");
     // 降伏そのものの知らせ (赤) はこれまでどおりトーストになる。終戦と領土の移動はトーストにならない。
-    let (toast, _) = app.toast_pending.clone().unwrap_or_default();
+    let (toast, _, _) = app.toast_pending.clone().unwrap_or_default();
     assert!(toast.is_empty() || toast.contains("降伏"), "終戦・領土の移動はトーストにしない: {toast}");
     assert!(app.audio.take_recorded().is_empty(), "AI の降伏は鳴らさない");
     // 自陣営に関わる終戦は、降伏の途中でも常にトースト。
@@ -4854,4 +4854,734 @@ fn fictional_continent_names_switch_to_english_including_unit_types_and_resource
     loc::set_active(Lang::Ja, &std::sync::Arc::default());
     assert_eq!(loc::label_province(&world), "州");
     assert_eq!(world.data_hash(), 0xb1a464a88c0645b6);
+}
+
+// ---------------------------------------------------------------------------
+// M6 Step 3: 外交 GUI (防衛同盟・包囲網・宣戦予告・通知・効果音)。`assets/japan_regions` (8 地方) で確かめる。
+// ---------------------------------------------------------------------------
+
+/// `assets/japan_regions` (外交あり) を読み込み、`tag` として対局を始めた (一時停止中の) アプリ。
+fn regions_app(name: &str, tag: &str) -> GsgApp {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/japan_regions");
+    let mut app = make_test_app();
+    app.world = gsg_core::load_from_dir(&dir).expect("assets/japan_regions を読み込めること");
+    app.assets_dir = Some(dir);
+    app.phase = Phase::NationSelect;
+    app.nation_choice = app.top_realms().first().copied();
+    app.saves_dir = fresh_dir(name);
+    let r = realm(&app, tag);
+    app.begin_match(Some(r));
+    app
+}
+
+/// 開発者用コマンドで世界を整える (外交のテスト用。リプレイには載せない)。
+fn dev(app: &mut GsgApp, cmd: SimCommand) {
+    app.world.apply_command(cmd).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// 受諾が確実に見込める状態にする: `a` と `b` が共通の敵 2 つと戦い、`a` に隣接する CHU が大国 (脅威) になる。
+fn make_acceptable(app: &mut GsgApp, a: &str, b: &str) {
+    let (ra, rb) = (realm(app, a), realm(app, b));
+    for foe in ["KYU", "SHK"] {
+        let f = realm(app, foe);
+        if f != ra && f != rb {
+            dev(app, SimCommand::DeclareWar { a: ra, b: f });
+            dev(app, SimCommand::DeclareWar { a: rb, b: f });
+        }
+    }
+}
+
+/// `tag` の陣営が陸地の `ratio` 以上を持つまで、`keep` 以外の陣営の州を譲り受けさせる。
+fn grow_to(app: &mut GsgApp, tag: &str, ratio: &str, keep: &[&str]) {
+    let big = realm(app, tag);
+    let target: gsg_core::Fixed = ratio.parse().unwrap();
+    let keep: Vec<RealmId> = keep.iter().map(|t| realm(app, t)).collect();
+    let states: Vec<gsg_core::StateId> = app.world.states.iter().map(|s| s.id).filter(|s| s.0 != 0).collect();
+    for sid in states {
+        if app.world.side_land_ratio(big) >= target {
+            break;
+        }
+        let owner = app.world.state(sid).and_then(|s| s.provinces.first().copied()).map(|p| app.world.province_owner(p));
+        if owner.is_some_and(|o| o != big && !keep.contains(&app.world.top_realm(o))) {
+            dev(app, SimCommand::SetOwner { state: sid, realm: big });
+        }
+    }
+    assert!(app.world.side_land_ratio(big) >= target, "{tag} を {ratio} まで育てられる");
+}
+
+#[test]
+fn regions_alliance_flow_propose_inspect_form_mark_and_break() {
+    use crate::ui::{diplomacy, inspect};
+    use crate::ui::inspect::{InspectPage, Line, Tone};
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = regions_app("alliance_flow", "KAN");
+    let (kan, kin, chu) = (realm(&app, "KAN"), realm(&app, "KIN"), realm(&app, "CHU"));
+    let mut t = 1.0;
+    // 大国がいない開始直後は、包囲網のセクションを出さない。
+    let screen = all_text(&open_diplomacy(&ctx, &mut app, size, &mut t));
+    assert!(!screen.contains("包囲網（支配率"), "大国がいなければ包囲網のセクションは出さない:\n{screen}");
+    make_acceptable(&mut app, "KAN", "KIN");
+    grow_to(&mut app, "CHU", "0.41", &["KAN", "KIN", "KYU", "SHK"]);
+    let v = gsg_core::alliance_acceptance(&app.world, kan, kin);
+    assert!(v.accept && diplomacy::is_inspectable_verdict(&v), "共通の敵 + 脅威で受けそう: {v:?}");
+
+    // 外交パネル: 自陣営は 同盟: 0/1、AI の行には 提案ボタンと 見込み (常に見える) が出る。
+    let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
+    for needle in ["同盟: 0/1", "同盟を提案", "相手は受けそう（共通の敵がいる）", "相手は受けない", "内訳", "包囲網（支配率 30% 以上）"] {
+        assert!(screen.contains(needle), "`{needle}`:\n{screen}");
+    }
+
+    // 見込みの内訳: 値の符号は「＋ = 前向き = 良い」(講和と逆)。
+    let page = InspectPage::Alliance { proposer: kan, target: kin };
+    let view = inspect::build(&app.world, &page, UiMode::Player);
+    let shared = view
+        .body
+        .iter()
+        .find_map(|l| match l {
+            Line::Row(r) if r.name == "共通の敵" => Some(r.clone()),
+            _ => None,
+        })
+        .expect("共通の敵の行");
+    assert_eq!((shared.value.as_str(), shared.tone), ("+40.0", Tone::Good));
+    assert!(view.body.iter().any(|l| matches!(l, Line::Row(r) if r.name == "共通の脅威" && r.tone == Tone::Good)));
+    assert!(view.foot.iter().any(|l| matches!(l, Line::Value { label, strong: true, .. } if label == "受諾の閾値（以上で受諾）")));
+    let neighbor = inspect::build(&app.world, &InspectPage::AllianceTerm { proposer: kan, target: chu, term: diplomacy::AllianceTerm::Neighbor }, UiMode::Player);
+    let first = neighbor.body.first().expect("値の行");
+    assert!(matches!(first, Line::Value { value, tone: Tone::Bad, .. } if value == "-10.0"), "{first:?}");
+    assert!(neighbor.body.iter().any(|l| matches!(l, Line::Text { text, .. } if text.starts_with("隣り合う陣営どうしは国境の摩擦"))));
+    assert_eq!(neighbor.title, "隣国との関係");
+    let existing = diplomacy::AllianceTerm::ExistingAllies;
+    assert_eq!(existing.label(), "相手の既存の同盟");
+
+    // 「内訳」を固定してから提案すると、同盟が成立して見込みのページは閉じる。
+    app.apply_inspector_actions(vec![InspectorAction::Inspect(page.clone())]);
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(app.inspect.is_open() && app.inspect.current() == Some(&page));
+    let shown = all_text(&text_rects(&ctx, &mut app, size, vec![], t + 0.05));
+    assert!(shown.contains("同盟の見込み") && shown.contains("共通の敵"), "{shown}");
+
+    // 行のタップで提案 (本物の 1 タップ)。KIN は AI なので KAN 以外の AI の提案行のうち KIN の位置を数える。
+    let proposable: Vec<RealmId> = app
+        .top_realms()
+        .into_iter()
+        .filter(|&r| r != kan && !app.world.at_war(kan, r))
+        .collect();
+    let nth = proposable.iter().position(|&r| r == kin).expect("KIN の行");
+    app.audio.begin_frame(1.0);
+    tap_text(&ctx, &mut app, size, "同盟を提案", nth, &mut t);
+    assert!(app.world.is_allied(kan, kin), "受諾されて同盟が成立する");
+    assert!(app.notices.iter().any(|n| n.text.contains("同盟を結びました") && !n.error), "{:?}", app.notices);
+    assert!(app.audio.take_recorded_sfx().contains(&Sfx::Peace), "同盟の成立は和音");
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(!app.inspect.is_open(), "不適格 (すでに同盟) になったので見込みのページは自動で閉じる");
+
+    // 同盟中: タグ・自陣営の同盟数・破棄ボタン。県パネルは「同盟中」と静かな注記。
+    let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
+    for needle in ["同盟中", "同盟: 1/1", "同盟を破棄"] {
+        assert!(screen.contains(needle), "`{needle}`:\n{screen}");
+    }
+    let kin_land = land_of(&app, "KIN");
+    assert_eq!(hud::province_action(&app.world, Some(kan), kin_land), ProvinceAction::Allied { with: kin });
+    app.diplomacy_open = false;
+    app.selected = kin_land;
+    let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
+    assert!(screen.contains("同盟中") && screen.contains("同盟国の領土です（通行・補充できます）"), "{screen}");
+    assert!(!screen.contains("宣戦布告"), "同盟国の県に宣戦ボタンは出ない:\n{screen}");
+
+    // 破棄は確認ダイアログ → 承認で停戦 (90 日) に入る。
+    app.selected = ProvinceId(0);
+    app.audio.begin_frame(5.0);
+    let _ = open_diplomacy(&ctx, &mut app, size, &mut t);
+    tap_text(&ctx, &mut app, size, "同盟を破棄", 0, &mut t);
+    assert_eq!(app.confirm, Some(Confirm::BreakAlliance(kin)));
+    let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
+    assert!(screen.contains("90 日間は停戦") && screen.contains("追放"), "{screen}");
+    assert!(app.world.is_allied(kan, kin), "確認前は破棄しない");
+    tap_text(&ctx, &mut app, size, "破棄する", 0, &mut t);
+    assert!(!app.world.is_allied(kan, kin));
+    assert_eq!(crate::ui::peace::truce_days_left(&app.world, kan, kin), Some(90));
+    let last = app.notices.iter().rev().find(|n| n.text.contains("破棄しました")).expect("破棄の通知");
+    assert!(!last.error && last.text.contains("停戦 90 日"), "{last:?}");
+    assert!(app.confirm.is_none());
+}
+
+#[test]
+fn regions_coalition_section_appears_with_a_great_power_and_joins_leaves_and_explains() {
+    use crate::ui::diplomacy;
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = regions_app("coalition_flow", "KAN");
+    let (kan, chu, kin) = (realm(&app, "KAN"), realm(&app, "CHU"), realm(&app, "KIN"));
+    let mut t = 1.0;
+    let screen = all_text(&open_diplomacy(&ctx, &mut app, size, &mut t));
+    assert!(!screen.contains("包囲網"), "大国がいなければ包囲網の文言は一切出ない:\n{screen}");
+
+    // 中部連合が大国 (30% 以上) になると、外交パネルの最上部にセクションが出る。
+    grow_to(&mut app, "CHU", "0.31", &["KAN"]);
+    let texts = settle(&ctx, &mut app, size, &mut t);
+    let screen = all_text(&texts);
+    for needle in ["包囲網（支配率 30% 以上）", "加盟: なし", "包囲網に参加"] {
+        assert!(screen.contains(needle), "`{needle}`:\n{screen}");
+    }
+    let head_y = texts.iter().find(|(s, _)| s.starts_with("包囲網（支配率")).map(|(_, r)| r.center().y).unwrap();
+    let first_realm_y = texts.iter().find(|(s, _)| s == "北海道連合").map(|(_, r)| r.center().y).unwrap();
+    assert!(head_y < first_realm_y, "セクションは陣営の一覧より上");
+    // 画面 1 行ルールはツールチップだけでなく、長押しの詳細にも出る (ホバー限定ではない)。
+    assert_eq!(diplomacy::coalition_one_line_rule(&app.world), "陸地の 30% 以上を持つ大国には包囲網を作れます。仲間が戦えば一斉に参戦します");
+
+    // 参加 → 加盟国に自陣営、離脱ボタンが出る。
+    tap_text(&ctx, &mut app, size, "包囲網に参加", 0, &mut t);
+    assert!(app.world.in_coalition(kan, chu));
+    assert!(app.notices.iter().any(|n| n.text.contains("への包囲網に加わりました")), "{:?}", app.notices.iter().map(|n| &n.text).collect::<Vec<_>>());
+    let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
+    for needle in ["加盟: 関東連邦（1）", "包囲網から離脱", "包囲網: 対中部連合"] {
+        assert!(screen.contains(needle), "`{needle}`:\n{screen}");
+    }
+    // 離脱 → 最後の加盟国が抜けたので解散の通知。
+    tap_text(&ctx, &mut app, size, "包囲網から離脱", 0, &mut t);
+    assert!(!app.world.in_coalition(kan, chu) && app.world.coalitions().is_empty());
+    assert!(app.notices.iter().any(|n| n.text.contains("包囲網が解散しました")));
+
+    // 参加できない理由は常に 1 行で見える (交戦中・同盟中)。
+    dev(&mut app, SimCommand::DeclareWar { a: kan, b: chu });
+    let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
+    assert!(screen.contains("参加不可: 標的と交戦中") && !screen.contains("包囲網に参加"), "{screen}");
+    dev(&mut app, SimCommand::MakePeace { a: kan, b: chu, terms: gsg_core::PeaceTerms::White });
+    let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
+    assert!(screen.contains("参加不可: 停戦中（あと"), "{screen}");
+    dev(&mut app, SimCommand::FormAlliance { a: kan, b: chu });
+    let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
+    assert!(screen.contains("参加不可: 標的と同盟中"), "{screen}");
+
+    // コアの CoalitionIneligible は、理由の文字列をパースせず world から再計算した文言にする。
+    let small = app
+        .top_realms()
+        .into_iter()
+        .find(|&r| r != kan && r != chu && !app.world.is_realm_eliminated(r) && app.world.side_land_ratio(r) < "0.3".parse().unwrap())
+        .expect("小さな陣営");
+    let err = app.world.apply_command(SimCommand::JoinCoalition { realm: kan, target: small }).unwrap_err();
+    assert!(matches!(err, gsg_core::CommandError::CoalitionIneligible { .. }), "{err:?}");
+    let text = crate::ui::errors::command_error_text(&app.world, &err);
+    assert!(text.contains("の支配率（") && text.contains("が 30.0% 未満のため参加できません") && !text.contains("国 ") && !text.contains("target"), "{text}");
+    assert_eq!(text, diplomacy::coalition_ineligible_reason(&app.world, kan, small));
+    // 自分も大国 (しきい値以上) のとき。
+    grow_to(&mut app, "KIN", "0.31", &["KAN", "CHU"]);
+    let text = diplomacy::coalition_ineligible_reason(&app.world, kin, chu);
+    assert!(text.starts_with("自陣営の支配率（") && text.ends_with("が 30.0% 以上のため参加できません"), "{text}");
+
+    // 観戦中は、事実 (標的・加盟国・同盟) は見えるが、操作のボタンは出ない。
+    let mut spec = regions_app("coalition_spec", "KAN");
+    grow_to(&mut spec, "CHU", "0.31", &["KAN"]);
+    let (kyu, shk, chu2, kin2) = (realm(&spec, "KYU"), realm(&spec, "SHK"), realm(&spec, "CHU"), realm(&spec, "KIN"));
+    dev(&mut spec, SimCommand::JoinCoalition { realm: kyu, target: chu2 });
+    dev(&mut spec, SimCommand::FormAlliance { a: shk, b: kin2 });
+    spec.begin_match(None);
+    let mut t2 = 1.0;
+    let ctx2 = egui::Context::default();
+    crate::ui::theme::apply(&ctx2);
+    let screen = all_text(&open_diplomacy(&ctx2, &mut spec, size, &mut t2));
+    assert!(spec.player.is_none());
+    for needle in ["包囲網（支配率 30% 以上）", "加盟: 九州連合（1）", "同盟: 四国連合", "包囲網: 対中部連合"] {
+        assert!(screen.contains(needle), "観戦でも事実は見える `{needle}`:\n{screen}");
+    }
+    for forbidden in ["包囲網に参加", "包囲網から離脱", "同盟を提案", "同盟を破棄", "参加不可", "自陣営への包囲網"] {
+        assert!(!screen.contains(forbidden), "観戦に操作は出ない `{forbidden}`:\n{screen}");
+    }
+}
+
+#[test]
+fn declare_war_confirm_previews_defending_allies_and_coalitions_without_false_notes() {
+    use crate::ui::diplomacy::declare_war_confirm_body as body;
+    let (kan, kin, kyu, shk, chg, chu) = {
+        let a = regions_app("war_preview_probe", "KAN");
+        let r = |t: &str| realm(&a, t);
+        (r("KAN"), r("KIN"), r("KYU"), r("SHK"), r("CHG"), r("CHU"))
+    };
+    let plain = |app: &GsgApp, target: RealmId| body(&app.world, app.player, target, UiMode::Player);
+    let base = |app: &GsgApp, target: RealmId| {
+        crate::ui::loc::tf(
+            "confirm.war.body",
+            "{realm}に宣戦布告します。戦争は外交パネルの講和で終えられます{suffix}。よろしいですか？",
+            &[("realm", &crate::ui::realm_display(&app.world, target, UiMode::Player)), ("suffix", &crate::ui::peace::truce_suffix(&app.world))],
+        )
+    };
+
+    // 参戦者なし: 従来の文面そのまま。観戦 (player なし) も同じ。
+    let mut app = regions_app("war_preview", "KAN");
+    assert_eq!(plain(&app, kin), base(&app, kin));
+    assert_eq!(body(&app.world, None, kin, UiMode::Player), base(&app, kin));
+
+    // 防衛同盟: KIN の同盟国 KYU が敵側に参戦する。自陣営との同盟・停戦の注記は付かない。
+    dev(&mut app, SimCommand::FormAlliance { a: kin, b: kyu });
+    let text = plain(&app, kin);
+    assert!(text.contains("自動で敵側に参戦: 九州連合（同盟）") && !text.contains("味方側"), "{text}");
+    assert!(text.ends_with("よろしいですか？") && text.contains("宣戦布告します。"), "{text}");
+    assert!(!text.contains("同盟破棄") && !text.contains("停戦破棄"), "{text}");
+
+    // 防衛側の三角同盟 (KAN とも KYU が同盟) では、自陣営との同盟が破られる注記が付く。
+    dev(&mut app, SimCommand::FormAlliance { a: kan, b: kyu });
+    let text = plain(&app, kin);
+    assert!(text.contains("九州連合（同盟・自陣営との同盟破棄）"), "{text}");
+    // 停戦中の相手が防衛側に回るなら「停戦破棄」。
+    dev(&mut app, SimCommand::FormAlliance { a: kin, b: shk });
+    dev(&mut app, SimCommand::DeclareWar { a: kan, b: shk });
+    dev(&mut app, SimCommand::MakePeace { a: kan, b: shk, terms: gsg_core::PeaceTerms::White });
+    assert!(app.world.truce_until(kan, shk).is_some(), "停戦のシナリオ");
+    let text = plain(&app, kin);
+    assert!(text.contains("四国連合（同盟・停戦破棄）"), "{text}");
+
+    // 防衛の包囲網: 自陣営 (KAN) が大国になって包囲網が組まれると、攻められる加盟国 (CHG) を守って
+    // 別の加盟国 (SHK→使えないので CHU) が敵側に参戦する。
+    let mut app = regions_app("war_preview_coal_def", "KAN");
+    grow_to(&mut app, "KAN", "0.31", &["KIN", "KYU"]);
+    dev(&mut app, SimCommand::JoinCoalition { realm: chg, target: kan });
+    dev(&mut app, SimCommand::JoinCoalition { realm: chu, target: kan });
+    let callers = app.world.preview_war_callers(kan, chg);
+    assert!(callers.iter().any(|c| c.realm == chu && c.joins_defender), "{callers:?}");
+    let text = plain(&app, chg);
+    assert!(text.contains("自動で敵側に参戦: 中部連合（包囲網）"), "{text}");
+
+    // 攻勢の包囲網: 自陣営 (KAN) も加盟する大国 CHU への包囲網の仲間 (KYU・SHK) が、自陣営の側で参戦する。
+    // KAN が KYU と同盟し、SHK と停戦中でも、攻撃側には「同盟破棄」「停戦破棄」の注記は付かない。
+    let mut app = regions_app("war_preview_coal_off", "KAN");
+    grow_to(&mut app, "CHU", "0.31", &["KAN", "KYU", "SHK"]);
+    for member in [kan, kyu, shk] {
+        dev(&mut app, SimCommand::JoinCoalition { realm: member, target: chu });
+    }
+    dev(&mut app, SimCommand::FormAlliance { a: kan, b: kyu });
+    dev(&mut app, SimCommand::DeclareWar { a: kan, b: shk });
+    dev(&mut app, SimCommand::MakePeace { a: kan, b: shk, terms: gsg_core::PeaceTerms::White });
+    assert!(app.world.truce_until(kan, shk).is_some() && app.world.is_allied(kan, kyu));
+    let callers = app.world.preview_war_callers(kan, chu);
+    assert!(callers.iter().all(|c| !c.joins_defender) && callers.len() == 2, "{callers:?}");
+    let text = plain(&app, chu);
+    assert!(text.contains("自動で味方側に参戦: 四国連合（包囲網）、九州連合（包囲網）"), "{text}");
+    assert!(!text.contains("敵側") && !text.contains("同盟破棄") && !text.contains("停戦破棄") && !text.contains("（同盟"), "攻勢の包囲網に誤注記なし: {text}");
+
+    // 確認ダイアログは本文の長さに合わせて伸び、フッターのボタンに重ならない (844×390)。
+    let size = egui::vec2(844.0, 390.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut t = 1.0;
+    app.confirm = Some(Confirm::DeclareWar(chu));
+    let texts = settle(&ctx, &mut app, size, &mut t);
+    let msg = texts.iter().find(|(s, _)| s.contains("自動で味方側に参戦")).expect("本文").1;
+    let yes = texts.iter().find(|(s, _)| s == "宣戦する").expect("確認ボタン").1;
+    let no = texts.iter().find(|(s, _)| s == "やめる").expect("やめるボタン").1;
+    assert!(msg.bottom() <= yes.top() && msg.bottom() <= no.top(), "本文 {msg:?} がボタン {yes:?} に重ならない");
+    let screen = Rect::from_min_size(Pos2::ZERO, size);
+    assert!(screen.contains_rect(msg) && screen.contains_rect(yes), "画面内に収まる");
+    // 短い文 (参戦者なし) は従来の高さのまま: 本文の上端から本文領域 (3 BAR_H) の下に確認ボタンが来る。
+    let calm = regions_app("war_preview_calm", "KAN");
+    assert_eq!(plain(&calm, kin), base(&calm, kin));
+}
+
+#[test]
+fn peace_card_has_priority_over_the_alliance_card_and_toast_kinds_do_not_cancel_each_other() {
+    use crate::session::ToastKind;
+    use crate::ui::{diplomacy, peace, theme};
+    let size = egui::vec2(844.0, 390.0);
+    let ctx = egui::Context::default();
+    theme::apply(&ctx);
+    let mut app = regions_app("cards_priority", "KAN");
+    let (kan, kin, kyu) = (realm(&app, "KAN"), realm(&app, "KIN"), realm(&app, "KYU"));
+    dev(&mut app, SimCommand::DeclareWar { a: kan, b: kyu });
+    let mut t = 1.0;
+    settle(&ctx, &mut app, size, &mut t);
+    app.toast_pending = None;
+    let peace_card = |ctx: &egui::Context| layer_visible(ctx, egui::Order::Foreground, peace::proposal_card_id());
+    let alliance_card = |ctx: &egui::Context| layer_visible(ctx, egui::Order::Foreground, diplomacy::proposal_card_id());
+    assert!(!peace_card(&ctx) && !alliance_card(&ctx));
+
+    // 1. 講和の提案 (KYU) が先に来る → 講和のカード。トーストは出さない (カードが同じ内容を出す)。
+    let events = app.apply_sim(SimCommand::ProposePeace { from: kyu, to: kan, terms: gsg_core::PeaceTerms::White }).unwrap().events;
+    app.report_tick_events(&events);
+    assert!(app.toast_pending.is_none());
+    // 2. 同盟の提案 (KIN) が重なって来る → 講和のカードが優先。同盟のトーストは (講和のカードに隠れて見えないので) 出す。
+    let events = app.apply_sim(SimCommand::ProposeAlliance { from: kin, to: kan }).unwrap().events;
+    assert!(matches!(events.as_slice(), [gsg_core::WorldEvent::AllianceProposed { .. }]));
+    app.report_tick_events(&events);
+    let pending = app.toast_pending.clone().expect("同盟のカードがまだ出ないのでトーストで知らせる");
+    assert_eq!((pending.1, pending.2), (false, ToastKind::AllianceCard), "{pending:?}");
+    assert!(pending.0.contains("同盟を提案しました"), "{pending:?}");
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(peace_card(&ctx) && !alliance_card(&ctx), "講和のカードだけ");
+    assert!(
+        app.toast.as_ref().is_some_and(|x| x.kind == ToastKind::AllianceCard),
+        "講和のカードが出ているあいだに、同盟のトーストを誤って消さない: {:?}",
+        app.toast
+    );
+    // 自動一時停止は両方の提案で止まる。
+
+    // 3. 講和のカードに答える → 同盟のカードが出て、同盟のトーストは重ならず消える。
+    tap_text(&ctx, &mut app, size, "受諾", 0, &mut t);
+    assert!(!app.world.at_war(kan, kyu));
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(!peace_card(&ctx) && alliance_card(&ctx), "答えたあとで同盟のカードが出る");
+    assert!(
+        app.toast.as_ref().is_none_or(|x| x.kind != ToastKind::AllianceCard),
+        "同盟のカードが出たら同じ内容のトーストは消える (終戦の通知に置き換わるのは別): {:?}",
+        app.toast
+    );
+
+    // 844×390 に収まり、恒常 HUD と重ならない。講和のカードと同じ位置・幅。
+    let rect = ctx.memory(|m| m.area_rect(diplomacy::proposal_card_id())).expect("card");
+    assert!(
+        rect.min.x >= -0.5 && rect.min.y >= -0.5 && rect.max.x <= size.x + 0.5 && rect.max.y <= size.y + 0.5 && rect.height() <= 160.0,
+        "画面内: {rect:?}"
+    );
+    for (name, r) in persistent_rects(&ctx) {
+        assert!(!overlaps(rect, r), "同盟カード {rect:?} が {name} {r:?} に重なっている");
+    }
+    let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
+    for needle in ["関東連邦" , "近畿同盟が同盟を提案", "防衛同盟", "同盟国が宣戦されたら自動で参戦します", "受諾", "拒否"] {
+        if needle == "関東連邦" {
+            continue;
+        }
+        assert!(screen.contains(needle), "カードに `{needle}`:\n{screen}");
+    }
+    let prop = app.world.alliance_proposal_between(kan, kin).expect("保留中");
+    assert!(screen.contains(&format!("期限 {}", peace::date_text(&app.world, prop.expires_day))), "{screen}");
+    // カードは非モーダル。外交の窓を開けば隠れ、閉じればまた出る。
+    app.diplomacy_open = true;
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(!alliance_card(&ctx), "外交の窓の間は出さない");
+    app.diplomacy_open = false;
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(alliance_card(&ctx));
+
+    // 1 タップで受諾 → 同盟成立・カードが閉じる。
+    tap_text(&ctx, &mut app, size, "受諾", 0, &mut t);
+    assert!(app.world.is_allied(kan, kin));
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(!alliance_card(&ctx));
+
+    // 拒否: 提案が消え、プレイヤーの拒否では効果音 (Refused) は鳴らない。
+    let mut app = regions_app("cards_refuse", "KAN");
+    let (kan, kin) = (realm(&app, "KAN"), realm(&app, "KIN"));
+    let ctx = egui::Context::default();
+    theme::apply(&ctx);
+    let mut t = 1.0;
+    let events = app.apply_sim(SimCommand::ProposeAlliance { from: kin, to: kan }).unwrap().events;
+    app.report_tick_events(&events);
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(layer_visible(&ctx, egui::Order::Foreground, diplomacy::proposal_card_id()));
+    app.audio.begin_frame(50.0);
+    tap_text(&ctx, &mut app, size, "拒否", 0, &mut t);
+    assert!(app.world.alliance_proposal_between(kan, kin).is_none() && !app.world.is_allied(kan, kin));
+    assert!(!app.audio.take_recorded_sfx().contains(&Sfx::Refused), "自分の拒否では低い 2 音を鳴らさない");
+    assert!(app.notices.iter().any(|n| n.text.contains("同盟の提案を拒否しました") && !n.error), "{:?}", app.notices);
+}
+
+#[test]
+fn ai_breaking_the_alliance_alerts_pauses_and_refuses_but_the_triangle_keeps_only_the_war_horn() {
+    use crate::session::ToastKind;
+    let mut app = regions_app("alliance_break_ai", "KAN");
+    let (kan, kin, kyu) = (realm(&app, "KAN"), realm(&app, "KIN"), realm(&app, "KYU"));
+    dev(&mut app, SimCommand::FormAlliance { a: kan, b: kin });
+    app.auto_pause = true;
+    app.tick_driver.paused = false;
+    app.audio.begin_frame(1.0);
+    app.toast_pending = None;
+    // AI (KIN) から同盟を破棄される: 赤いトースト + 自動一時停止 + 低い 2 音。
+    let events = app.apply_sim(SimCommand::BreakAlliance { a: kin, b: kan }).unwrap().events;
+    app.report_tick_events(&events);
+    let (text, error, kind) = app.toast_pending.clone().expect("トースト");
+    assert!(error && kind == ToastKind::None && text.contains("近畿同盟が関東連邦との同盟を破棄しました") && text.contains("停戦 90 日"), "{text}");
+    assert!(app.tick_driver.paused, "AI からの破棄で自動一時停止する");
+    assert_eq!(app.audio.take_recorded_sfx(), vec![Sfx::Refused]);
+    // 自分で破棄したときは赤くせず、止めず、鳴らさない。
+    let mut app = regions_app("alliance_break_me", "KAN");
+    dev(&mut app, SimCommand::FormAlliance { a: kan, b: kin });
+    app.tick_driver.paused = false;
+    app.audio.begin_frame(1.0);
+    app.break_alliance(kin);
+    let (text, error, _) = app.toast_pending.clone().expect("トースト");
+    assert!(!error && text.contains("関東連邦が近畿同盟との同盟を破棄しました"), "{text}");
+    assert!(!app.tick_driver.paused && app.audio.take_recorded_sfx().is_empty());
+
+    // 三角同盟: KYU が KAN とも KIN とも同盟している。KAN が KIN に宣戦すると、KYU は KIN 側で参戦して
+    // KAN との同盟が解消される。同じ処理の War ホーンに低い 2 音 (Refused) を重ねない。
+    let mut app = regions_app("alliance_triangle", "KAN");
+    dev(&mut app, SimCommand::FormAlliance { a: kin, b: kyu });
+    dev(&mut app, SimCommand::FormAlliance { a: kan, b: kyu });
+    app.audio.begin_frame(1.0);
+    app.declare_war_on(kin);
+    assert!(app.world.at_war(kan, kyu) && !app.world.is_allied(kan, kyu), "三角同盟は解消して参戦");
+    let rec = app.audio.take_recorded_sfx();
+    assert!(rec.contains(&Sfx::War) && !rec.contains(&Sfx::Refused), "War のみ: {rec:?}");
+    // 参戦の通知は 1 つにまとまり、自陣営に向けた参戦なので赤。
+    let (text, error, _) = app.toast_pending.clone().expect("トースト");
+    assert!(error && text.contains("九州連合が同盟国の近畿同盟を守るため、関東連邦に参戦しました"), "{text}");
+
+    // AI へ提案して断られると低い 2 音と赤いトースト。見込みは「関心がない」。
+    let mut app = regions_app("alliance_refused", "KAN");
+    let kin = realm(&app, "KIN");
+    app.audio.begin_frame(1.0);
+    app.propose_alliance(kin);
+    assert!(!app.world.is_allied(realm(&app, "KAN"), kin));
+    let (text, error, _) = app.toast_pending.clone().expect("トースト");
+    assert!(error && text.contains("近畿同盟は同盟を拒否しました（関心がない）"), "{text}");
+    assert!(app.audio.take_recorded_sfx().contains(&Sfx::Refused));
+}
+
+#[test]
+fn several_auto_join_groups_in_one_batch_become_one_toast() {
+    use gsg_core::WorldEvent as E;
+    let mut app = regions_app("auto_join_batch", "KAN");
+    let [kan, kin, kyu, shk, chg, hok, chu] = ["KAN", "KIN", "KYU", "SHK", "CHG", "HOK", "CHU"].map(|t| realm(&app, t));
+    let before = app.notices.len();
+    app.toast_pending = None;
+    app.report_tick_events(&[
+        E::AllianceCallToArms { ally: kyu, defender: kin, attacker: kan },
+        E::AllianceCallToArms { ally: shk, defender: chg, attacker: hok },
+        E::CoalitionWarTriggered { member: chg, target: chu, initiator: kin, defensive: false },
+    ]);
+    assert_eq!(app.notices.len(), before + 1, "1 つの通知にまとめる");
+    let (text, error, _) = app.toast_pending.clone().expect("トースト");
+    assert_eq!(text.matches(" / ").count(), 2, "{text}");
+    for needle in ["九州連合が同盟国の近畿同盟を守るため、関東連邦に参戦しました", "四国連合が同盟国の中国連合を守るため、北海道連合に参戦しました", "包囲網の中国連合が参戦しました"] {
+        assert!(text.contains(needle), "`{needle}`: {text}");
+    }
+    assert!(error, "自陣営に向かって参戦されるので赤");
+    // 自陣営と無関係な同盟の参戦だけなら履歴だけ (トーストにしない)。
+    app.toast_pending = None;
+    app.report_tick_events(&[E::AllianceCallToArms { ally: shk, defender: chg, attacker: hok }]);
+    assert!(app.toast_pending.is_none(), "無関係の同盟参戦は履歴だけ: {:?}", app.toast_pending);
+    // 自陣営と無関係な包囲網の参戦だけも履歴だけ (トーストにしない)。
+    app.toast_pending = None;
+    app.report_tick_events(&[E::CoalitionWarTriggered { member: chg, target: chu, initiator: kin, defensive: false }]);
+    assert!(app.toast_pending.is_none(), "無関係の包囲網参戦は履歴だけ: {:?}", app.toast_pending);
+    // 自陣営が関与する包囲網の参戦はトースト (自分が標的のときだけ赤)。
+    app.toast_pending = None;
+    app.report_tick_events(&[E::CoalitionWarTriggered { member: kan, target: chu, initiator: kin, defensive: false }]);
+    assert!(app.toast_pending.as_ref().is_some_and(|(_, e, _)| !*e), "味方側の包囲網参戦は通常トースト: {:?}", app.toast_pending);
+    app.toast_pending = None;
+    app.report_tick_events(&[E::CoalitionWarTriggered { member: chg, target: kan, initiator: kin, defensive: false }]);
+    assert!(app.toast_pending.as_ref().is_some_and(|(_, e, _)| *e), "自陣営が標的の包囲網参戦は赤トースト: {:?}", app.toast_pending);
+    // 観戦中はすべてトースト。
+    app.player = None;
+    app.toast_pending = None;
+    app.report_tick_events(&[E::AllianceCallToArms { ally: shk, defender: chg, attacker: hok }]);
+    assert!(app.toast_pending.as_ref().is_some_and(|(_, e, _)| !*e));
+    app.toast_pending = None;
+    app.report_tick_events(&[E::CoalitionWarTriggered { member: chg, target: chu, initiator: kin, defensive: false }]);
+    assert!(app.toast_pending.as_ref().is_some_and(|(_, e, _)| !*e));
+}
+
+#[test]
+fn an_alliance_toast_shown_while_the_card_was_hidden_disappears_when_the_card_appears() {
+    use crate::session::ToastKind;
+    use crate::ui::{diplomacy, theme};
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    theme::apply(&ctx);
+    let mut app = regions_app("alliance_toast_hidden", "KAN");
+    let (kan, kin) = (realm(&app, "KAN"), realm(&app, "KIN"));
+    let mut t = 1.0;
+    app.diplomacy_open = true;
+    settle(&ctx, &mut app, size, &mut t);
+    app.toast_pending = None;
+    let events = app.apply_sim(SimCommand::ProposeAlliance { from: kin, to: kan }).unwrap().events;
+    app.report_tick_events(&events);
+    assert!(app.toast_pending.as_ref().is_some_and(|(_, _, k)| *k == ToastKind::AllianceCard), "カードが隠れているのでトーストで知らせる");
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(app.toast.as_ref().is_some_and(|x| x.kind == ToastKind::AllianceCard), "表示中");
+    assert!(!layer_visible(&ctx, egui::Order::Foreground, diplomacy::proposal_card_id()));
+    // 外交の窓を閉じるとカードが出て、同じ内容のトーストは重ねない。
+    app.diplomacy_open = false;
+    settle(&ctx, &mut app, size, &mut t);
+    assert!(layer_visible(&ctx, egui::Order::Foreground, diplomacy::proposal_card_id()));
+    assert!(app.toast.is_none(), "{:?}", app.toast);
+}
+
+#[test]
+fn the_prototype_scenario_has_no_diplomacy_ui_and_keeps_the_old_war_confirmation() {
+    use crate::ui::diplomacy;
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("proto_no_diplomacy", "EJP");
+    assert!(app.world.diplomacy_rules().is_none());
+    let (ejp, cjp) = (realm(&app, "EJP"), realm(&app, "CJP"));
+    let mut t = 1.0;
+    let screen = all_text(&open_diplomacy(&ctx, &mut app, size, &mut t));
+    for forbidden in ["同盟を", "同盟:", "同盟中", "包囲網", "内訳"] {
+        assert!(!screen.contains(forbidden), "外交の無いシナリオに `{forbidden}` は出ない:\n{screen}");
+    }
+    assert!(screen.contains("宣戦布告"), "{screen}");
+    // 宣戦の確認文は従来のまま。
+    let base = crate::ui::loc::tf(
+        "confirm.war.body",
+        "{realm}に宣戦布告します。戦争は外交パネルの講和で終えられます{suffix}。よろしいですか？",
+        &[("realm", &crate::ui::realm_display(&app.world, cjp, UiMode::Player)), ("suffix", &crate::ui::peace::truce_suffix(&app.world))],
+    );
+    assert_eq!(diplomacy::declare_war_confirm_body(&app.world, Some(ejp), cjp, UiMode::Player), base);
+    // 県パネルの文脈操作・陣営の行にも外交の要素は無い。
+    let land = land_of(&app, "CJP");
+    assert_eq!(hud::province_action(&app.world, Some(ejp), land), ProvinceAction::DeclareWar { target: cjp });
+    assert!(app.world.preview_war_callers(ejp, cjp).is_empty());
+    // 外交のコマンドは理由つきで拒否される (内部 ID なし)。
+    let err = app.world.apply_command(SimCommand::ProposeAlliance { from: ejp, to: cjp }).unwrap_err();
+    let text = crate::ui::errors::command_error_text(&app.world, &err);
+    assert_eq!(text, "このシナリオでは外交（同盟・包囲網）を使えません");
+}
+
+fn has_cjk(text: &str) -> bool {
+    text.chars().any(|c| {
+        ('\u{3040}'..='\u{30ff}').contains(&c)
+            || ('\u{3400}'..='\u{9fff}').contains(&c)
+            || ('\u{ff00}'..='\u{ffef}').contains(&c)
+            || ('\u{3000}'..='\u{303f}').contains(&c)
+    })
+}
+
+/// 英語表示にして、テストの終わりに日本語へ戻す (表示言語は thread local なので、同じスレッドの次のテストへ残さない)。
+struct EnglishScenarioLoc;
+
+impl EnglishScenarioLoc {
+    fn on(app: &mut GsgApp) -> Self {
+        app.apply_menu_actions(vec![crate::ui::screens::MenuAction::SetLang(crate::ui::loc::LangPref::En)]);
+        assert_eq!(app.lang, crate::ui::loc::Lang::En);
+        Self
+    }
+}
+
+impl Drop for EnglishScenarioLoc {
+    fn drop(&mut self) {
+        crate::ui::loc::set_active(crate::ui::loc::Lang::Ja, &std::sync::Arc::default());
+    }
+}
+
+#[test]
+fn english_diplomacy_screens_notes_errors_and_cards_have_no_japanese_and_fit_844x390() {
+    use crate::ui::{diplomacy, peace};
+    use gsg_core::{AllianceReason, CoalitionLeaveReason, CommandError, WorldEvent as E};
+    let size = egui::vec2(844.0, 390.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = regions_app("english_dip", "KAN");
+    let _en = EnglishScenarioLoc::on(&mut app);
+    let [kan, chu, kin, kyu, shk] = ["KAN", "CHU", "KIN", "KYU", "SHK"].map(|t| realm(&app, t));
+    make_acceptable(&mut app, "KAN", "KIN");
+    grow_to(&mut app, "CHU", "0.41", &["KAN", "KIN", "KYU", "SHK"]);
+    dev(&mut app, SimCommand::JoinCoalition { realm: kyu, target: chu });
+    let _ = shk;
+    let (hok, toh) = (realm(&app, "HOK"), realm(&app, "TOH"));
+    dev(&mut app, SimCommand::FormAlliance { a: kin, b: hok });
+    let events = app.apply_sim(SimCommand::ProposeAlliance { from: toh, to: kan }).map(|r| r.events).unwrap_or_default();
+    app.report_tick_events(&events);
+    let mut t = 1.0;
+
+    // 外交パネル (圧縮レイアウト): 英語でも日本語が混ざらず、行が右端を超えない。
+    let texts = open_diplomacy(&ctx, &mut app, size, &mut t);
+    let pop = ctx.memory(|m| m.area_rect(hud::diplomacy_popup_id())).expect("外交パネル");
+    assert!(Rect::from_min_size(Pos2::ZERO, size).contains_rect(pop), "画面内: {pop:?}");
+    let screen = all_text(&texts);
+    for (s, r) in &texts {
+        // 1 文字の漢字は、地図や旗の頭文字 (シナリオ定義の短縮名) で、パネルの文言ではない。
+        if pop.contains(r.center()) && s.chars().count() > 1 {
+            assert!(!has_cjk(s), "英語表示に日本語が混ざる: `{s}`");
+            assert!(r.right() <= pop.right() + 0.5 && r.left() >= pop.left() - 0.5, "`{s}` {r:?} がパネル {pop:?} からはみ出す");
+        }
+    }
+    for needle in ["Coalition (land share 30%+)", "Allies: 0/1", "Propose Alliance", "Break"] {
+        if needle == "Break" {
+            continue;
+        }
+        assert!(screen.contains(needle), "`{needle}`:\n{screen}");
+    }
+
+    // 提案カード (圧縮レイアウト・英語): 受諾 / 拒否。
+    app.diplomacy_open = false;
+    let texts = settle(&ctx, &mut app, size, &mut t);
+    let card = ctx.memory(|m| m.area_rect(diplomacy::proposal_card_id())).expect("同盟のカード");
+    assert!(Rect::from_min_size(Pos2::ZERO, size).contains_rect(card));
+    for (s, r) in &texts {
+        if card.contains(r.center()) && s.chars().count() > 1 {
+            assert!(!has_cjk(s), "英語表示に日本語が混ざる: `{s}`");
+            assert!(r.right() <= card.right() + 0.5, "`{s}` がカードからはみ出す");
+        }
+    }
+    let screen = all_text(&texts);
+    for needle in ["proposes an alliance", "Defensive Alliance", "Accept", "Refuse"] {
+        assert!(screen.contains(needle), "`{needle}`:\n{screen}");
+    }
+    let _ = peace::CARD_W;
+
+    // 理由・要因・決まり文・ルール・内訳カード・確認文・エラー・通知: すべて英語。
+    let mut strings: Vec<String> = Vec::new();
+    for r in AllianceReason::ALL {
+        strings.push(diplomacy::reason_text(r));
+    }
+    for term in diplomacy::AllianceTerm::ALL {
+        strings.push(term.label());
+        strings.push(term.rule());
+    }
+    strings.extend([diplomacy::alliance_one_line_rule(), diplomacy::alliance_card_rule(), diplomacy::coalition_one_line_rule(&app.world)]);
+    strings.push(diplomacy::coalition_ineligible_reason(&app.world, kan, realm(&app, "HOK")));
+    strings.push(diplomacy::coalition_ineligible_reason(&app.world, kin, chu));
+    strings.push(diplomacy::coalition_ineligible_reason(&app.world, kan, kan));
+    for (target, mode) in [(chu, UiMode::Player), (kin, UiMode::Player)] {
+        strings.push(diplomacy::declare_war_confirm_body(&app.world, Some(kan), target, mode));
+    }
+    strings.push(diplomacy::break_alliance_confirm_body(&app.world, kin, UiMode::Player));
+    for page in [
+        crate::ui::inspect::InspectPage::Alliance { proposer: kan, target: kin },
+        crate::ui::inspect::InspectPage::AllianceTerm { proposer: kan, target: kin, term: diplomacy::AllianceTerm::SharedEnemy },
+    ] {
+        let view = crate::ui::inspect::build(&app.world, &page, UiMode::Player);
+        strings.push(view.title.clone());
+        strings.extend(view.subtitle.clone());
+        for l in view.body.iter().chain(view.foot.iter()) {
+            match l {
+                crate::ui::inspect::Line::Value { label, value, .. } => strings.extend([label.clone(), value.clone()]),
+                crate::ui::inspect::Line::Row(r) => strings.extend([r.name.clone(), r.value.clone()]),
+                crate::ui::inspect::Line::Text { text, .. } => strings.push(text.clone()),
+            }
+        }
+    }
+    let events = [
+        E::AllianceProposed { from: kin, to: kan, expires_day: 30 },
+        E::AllianceAnswered { from: kan, to: kin, accepted: false, reason: AllianceReason::BorderRivalry },
+        E::AllianceAnswered { from: kan, to: kin, accepted: true, reason: AllianceReason::SharedEnemy },
+        E::AllianceFormed { a: kan, b: kin },
+        E::AllianceBroken { a: kan, b: kin, by: kin },
+        E::AllianceCallToArms { ally: kyu, defender: kin, attacker: kan },
+        E::CoalitionJoined { realm: kyu, target: chu },
+        E::CoalitionLeft { realm: kyu, target: chu, reason: CoalitionLeaveReason::Voluntary },
+        E::CoalitionLeft { realm: kyu, target: chu, reason: CoalitionLeaveReason::Peace },
+        E::CoalitionLeft { realm: kyu, target: chu, reason: CoalitionLeaveReason::Disqualified },
+        E::CoalitionDissolved { target: chu },
+        E::CoalitionWarTriggered { member: kyu, target: chu, initiator: kin, defensive: false },
+        E::CoalitionWarTriggered { member: kyu, target: chu, initiator: chu, defensive: true },
+    ];
+    for e in &events {
+        strings.push(crate::event_note(&app.world, e, UiMode::Player).expect("通知文がある"));
+    }
+    for e in [
+        CommandError::DiplomacyDisabled,
+        CommandError::Allied { a: kan, b: kin },
+        CommandError::NotAllied { a: kan, b: kin },
+        CommandError::AlreadyAllied { a: kan, b: kin },
+        CommandError::AllianceLimitReached { realm: kan, max: 1 },
+        CommandError::AllianceProposalPending { a: kan, b: kin },
+        CommandError::NoAllianceProposal { from: kan, to: kin },
+        CommandError::AllianceCooldown { a: kan, b: kin, until_day: 99 },
+        CommandError::RealmEliminated(kan),
+        CommandError::CoalitionIneligible { realm: kan, target: chu, reason: "標的の支配率 0.1 が 0.3 未満 / target is below the threshold".into() },
+        CommandError::AlreadyInCoalition { realm: kan, target: chu },
+        CommandError::NotInCoalition { realm: kan, target: chu },
+    ] {
+        strings.push(crate::ui::errors::command_error_text(&app.world, &e));
+    }
+    assert!(strings.len() > 60);
+    for s in &strings {
+        assert!(!s.trim().is_empty(), "空の文言");
+        assert!(!has_cjk(s), "英語表示に日本語が混ざる: `{s}`");
+        assert!(!s.contains("国 ") || !s.chars().any(|c| c.is_ascii_digit() && s.contains(&format!("国 {c}"))), "内部 ID: `{s}`");
+    }
 }

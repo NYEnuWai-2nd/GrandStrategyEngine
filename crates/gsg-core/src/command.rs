@@ -137,6 +137,40 @@ pub enum SimCommand {
         pending: u32,
         option: u8,
     },
+    /// M6 (開発者用): `a` と `b` の陣営に同盟を結ばせる (上限・停戦・待ち期間・受諾判定を飛ばす。
+    /// [`crate::diplomacy`])。`{"kind":"form_alliance","a":1,"b":2}`。
+    FormAlliance {
+        a: RealmId,
+        b: RealmId,
+    },
+    /// M6: `from` の陣営が `to` の陣営に同盟を提案する (相手が AI ならその場で判定し、プレイヤーなら保留)。
+    /// `{"kind":"propose_alliance","from":1,"to":2}`。
+    ProposeAlliance {
+        from: RealmId,
+        to: RealmId,
+    },
+    /// M6: `to` の陣営が `from` の陣営の保留中の同盟の提案に答える。
+    /// `{"kind":"respond_alliance","from":2,"to":1,"accept":true}`。
+    RespondAlliance {
+        from: RealmId,
+        to: RealmId,
+        accept: bool,
+    },
+    /// M6: `a` の陣営が `b` の陣営との同盟を破棄する (停戦が始まる)。`{"kind":"break_alliance","a":1,"b":2}`。
+    BreakAlliance {
+        a: RealmId,
+        b: RealmId,
+    },
+    /// M6: `realm` の陣営が `target` の陣営への包囲網に加わる。`{"kind":"join_coalition","realm":3,"target":1}`。
+    JoinCoalition {
+        realm: RealmId,
+        target: RealmId,
+    },
+    /// M6: `realm` の陣営が `target` の陣営への包囲網から抜ける。`{"kind":"leave_coalition","realm":3,"target":1}`。
+    LeaveCoalition {
+        realm: RealmId,
+        target: RealmId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -265,6 +299,20 @@ impl World {
                 pending,
                 option,
             } => Self::wrap(self.cmd_choose_event_option(realm, pending, option)),
+            SimCommand::FormAlliance { a, b } => Self::wrap(self.cmd_form_alliance(a, b)),
+            SimCommand::ProposeAlliance { from, to } => {
+                Self::wrap(self.cmd_propose_alliance(from, to))
+            }
+            SimCommand::RespondAlliance { from, to, accept } => {
+                Self::wrap(self.cmd_respond_alliance(from, to, accept))
+            }
+            SimCommand::BreakAlliance { a, b } => Self::wrap(self.cmd_break_alliance(a, b)),
+            SimCommand::JoinCoalition { realm, target } => {
+                Self::wrap(self.cmd_join_coalition(realm, target))
+            }
+            SimCommand::LeaveCoalition { realm, target } => {
+                Self::wrap(self.cmd_leave_coalition(realm, target))
+            }
         }
     }
 
@@ -334,6 +382,8 @@ impl World {
         self.lookup_dirty = true;
         // 陣営が変わったので、最上位陣営の組でなくなった戦争の記録・提案を外す。
         self.prune_war_state();
+        // M6: 最上位でなくなった陣営の同盟・提案・包囲網を黙って外す (下の追放が取り残された部隊を移す)。
+        self.prune_diplomacy_state();
         // 陣営が変わったので、戦争中でなくなった陣営どうしの占領を所有国へ戻す。
         let mut norm_events = Vec::new();
         let (norm_restored, norm_cancelled) = self.normalize_occupation(&mut norm_events);
@@ -532,6 +582,8 @@ impl World {
         self.lookup_dirty = true;
         // 陣営が変わったので、最上位陣営の組でなくなった戦争の記録・提案を外す。
         self.prune_war_state();
+        // M6: 滅んだ陣営の同盟・提案・包囲網を黙って外す (下の追放が取り残された部隊を移す)。
+        self.prune_diplomacy_state();
         // 切り離された傀儡などが残していた、戦争中でない陣営間の占領を所有国へ戻す。
         let mut norm_events = Vec::new();
         let (norm_restored, norm_cancelled) = self.normalize_occupation(&mut norm_events);

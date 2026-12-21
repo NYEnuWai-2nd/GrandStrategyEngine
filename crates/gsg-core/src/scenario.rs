@@ -42,6 +42,9 @@
 //! M5b Step 2 の `peace_proposal_days` (任意。既定 30) はプレイヤーへの講和の提案が答えを待つ日数で、
 //! 指定したときだけ `data_hash` に書く ([`crate::peace`])。
 //!
+//! M6 の `diplomacy` (任意) は防衛同盟と包囲網の規則 ([`DiplomacyRules`]、[`crate::diplomacy`])。
+//! 書いたときだけ外交の仕組みが動き、`data_hash` に書く。
+//!
 //! `seed` (任意。既定 `0`) は **実行パラメータ** 扱いで `data_hash` に含めない
 //! (リプレイログ側に記録する)。`World::reseed` / CLI の `--seed` で上書きできる。
 
@@ -145,6 +148,91 @@ pub struct Rules {
     /// M5b Step 2: プレイヤーへの講和の提案の期限 (1..=[`MAX_PEACE_PROPOSAL_DAYS`] 日。省略時は
     /// [`DEFAULT_PEACE_PROPOSAL_DAYS`])。提案した日 + この日数の日次処理で答えが無ければ拒否とみなす。
     pub peace_proposal_days: Option<u32>,
+    /// M6: 防衛同盟と包囲網 ([`crate::diplomacy`])。省略時は外交の仕組みを使わない (外交コマンドはすべて
+    /// [`CommandError::DiplomacyDisabled`](crate::CommandError::DiplomacyDisabled)、`data_hash` にも書かない)。
+    pub diplomacy: Option<DiplomacyRules>,
+}
+
+/// M6: `rules.diplomacy` (省略した項目は既定値。[`crate::diplomacy`])。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DiplomacyRules {
+    /// 1 陣営が結べる同盟の数の上限 (0..=16。既定 1)。
+    pub max_allies: u8,
+    /// 同盟を破棄した組の停戦の日数 (1..=[`MAX_TRUCE_DAYS`]。既定 90)。
+    pub break_truce_days: u32,
+    /// プレイヤーへの同盟の提案の期限 (1..=[`MAX_PEACE_PROPOSAL_DAYS`] 日。既定 30)。
+    pub alliance_proposal_days: u32,
+    /// 拒否・期限切れの後に同じ組で提案できない日数 (0..=[`MAX_TRUCE_DAYS`]。0 = 待たない。既定 180)。
+    pub reject_cooldown_days: u32,
+    /// 包囲網の標的になれる陸地の支配率 (`0 < v <= 1`。既定 0.30)。
+    pub coalition_threshold: Fixed,
+    /// 標的の支配率がこれを下回ると包囲網が解散する (`0 <= v < coalition_threshold`。既定 0.20)。
+    pub coalition_dissolve_ratio: Fixed,
+}
+
+/// M6: `rules.diplomacy` の既定値。
+pub const DEFAULT_MAX_ALLIES: u8 = 1;
+pub const MAX_MAX_ALLIES: u8 = 16;
+pub const DEFAULT_BREAK_TRUCE_DAYS: u32 = 90;
+pub const DEFAULT_ALLIANCE_PROPOSAL_DAYS: u32 = 30;
+pub const DEFAULT_REJECT_COOLDOWN_DAYS: u32 = 180;
+pub const DEFAULT_COALITION_THRESHOLD: Fixed = Fixed::from_milli(300);
+pub const DEFAULT_COALITION_DISSOLVE_RATIO: Fixed = Fixed::from_milli(200);
+
+impl Default for DiplomacyRules {
+    fn default() -> Self {
+        Self {
+            max_allies: DEFAULT_MAX_ALLIES,
+            break_truce_days: DEFAULT_BREAK_TRUCE_DAYS,
+            alliance_proposal_days: DEFAULT_ALLIANCE_PROPOSAL_DAYS,
+            reject_cooldown_days: DEFAULT_REJECT_COOLDOWN_DAYS,
+            coalition_threshold: DEFAULT_COALITION_THRESHOLD,
+            coalition_dissolve_ratio: DEFAULT_COALITION_DISSOLVE_RATIO,
+        }
+    }
+}
+
+impl DiplomacyRules {
+    /// 値域の検証 (ロード時)。
+    fn validate(&self) -> Result<(), LoadError> {
+        let bad = |key: &'static str, value: String, expected: &'static str| {
+            Err(LoadError::InvalidRule { key, value, expected })
+        };
+        if self.max_allies > MAX_MAX_ALLIES {
+            return bad("diplomacy.max_allies", self.max_allies.to_string(), "0..=16");
+        }
+        if self.break_truce_days == 0 || self.break_truce_days > MAX_TRUCE_DAYS {
+            return bad("diplomacy.break_truce_days", self.break_truce_days.to_string(), "1..=36500");
+        }
+        if self.alliance_proposal_days == 0 || self.alliance_proposal_days > MAX_PEACE_PROPOSAL_DAYS {
+            return bad(
+                "diplomacy.alliance_proposal_days",
+                self.alliance_proposal_days.to_string(),
+                "1..=3650",
+            );
+        }
+        if self.reject_cooldown_days > MAX_TRUCE_DAYS {
+            return bad(
+                "diplomacy.reject_cooldown_days",
+                self.reject_cooldown_days.to_string(),
+                "0..=36500",
+            );
+        }
+        let t = self.coalition_threshold;
+        if t <= Fixed::ZERO || t > Fixed::ONE {
+            return bad("diplomacy.coalition_threshold", t.to_string(), "0 < v <= 1");
+        }
+        let d = self.coalition_dissolve_ratio;
+        if d < Fixed::ZERO || d >= t {
+            return bad(
+                "diplomacy.coalition_dissolve_ratio",
+                d.to_string(),
+                "0 <= v < coalition_threshold",
+            );
+        }
+        Ok(())
+    }
 }
 
 /// M5b: `rules.truce_days` の上限。
@@ -372,6 +460,9 @@ impl Rules {
             if v == 0 || v > MAX_PEACE_PROPOSAL_DAYS {
                 return bad("peace_proposal_days", v.to_string(), "1..=3650");
             }
+        }
+        if let Some(d) = &self.diplomacy {
+            d.validate()?;
         }
         if let Some(tag) = &self.capital_tag {
             if !crate::catalog::is_valid_id(tag) {

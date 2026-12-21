@@ -433,6 +433,46 @@ mod tests {
         }
     }
 
+    /// 外交 (M6 Step 3) の文言の鍵が、すべて en.json にあり、日本語を含まない。
+    #[test]
+    fn diplomacy_keys_are_all_in_en_json_without_japanese() {
+        let table: BTreeMap<String, String> = serde_json::from_str(EMBEDDED_EN_JSON).expect("assets/loc/en.json は JSON");
+        for r in gsg_core::AllianceReason::ALL {
+            assert!(table.contains_key(&format!("alliance.reason.{}", r.code())), "alliance.reason.{}", r.code());
+        }
+        for t in crate::ui::diplomacy::AllianceTerm::ALL {
+            let k = t.key();
+            assert!(table.contains_key(&format!("alliance.factor.{k}")), "alliance.factor.{k}");
+            assert!(table.contains_key(&format!("alliance.factor.{k}.rule")), "alliance.factor.{k}.rule");
+        }
+        // ソースの中の `"alliance.…"` 等の文字列リテラルを走査する (テスト部より前だけ)。
+        let prefixes = [
+            "alliance.", "coalition.", "diplomacy.", "note.alliance.", "note.coalition.", "confirm.break_alliance.", "hud.dip.allied", "hud.prov.allied_note",
+        ];
+        let sources = [
+            include_str!("diplomacy.rs"),
+            include_str!("hud.rs"),
+            include_str!("errors.rs"),
+            include_str!("../session.rs"),
+            include_str!("../main.rs"),
+        ];
+        let mut seen = 0;
+        for src in sources {
+            let body = src.split("#[cfg(test)]").next().unwrap_or(src);
+            for piece in body.split('"').skip(1).step_by(2) {
+                let is_key = prefixes.iter().any(|p| piece.starts_with(p))
+                    && piece.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '_');
+                if !is_key || piece.ends_with('.') {
+                    continue;
+                }
+                seen += 1;
+                let v = table.get(piece).unwrap_or_else(|| panic!("en.json に `{piece}` がない"));
+                assert!(!v.trim().is_empty() && !v.chars().any(|c| c as u32 > 0x2fff), "`{piece}`: `{v}`");
+            }
+        }
+        assert!(seen > 60, "走査した鍵が少なすぎる: {seen}");
+    }
+
     #[test]
     fn scenario_loc_loads_validates_and_tolerates_a_missing_file() {
         let dir = crate::tests::TestTempDir::new("gsg_app_loc_scenario");

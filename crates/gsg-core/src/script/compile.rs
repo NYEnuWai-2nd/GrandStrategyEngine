@@ -56,6 +56,10 @@ pub(crate) enum Func {
     Ceil,
     AtWar,
     SameSide,
+    /// M6: `allied_with(a, b)` (同盟しているか。最上位に射影)。
+    AlliedWith,
+    /// M6: `in_coalition(a, target)` (`a` が `target` への包囲網に加わっているか。最上位に射影)。
+    InCoalition,
 }
 
 /// 束縛名 (式の中で値を持つ名前)。
@@ -364,6 +368,16 @@ impl Compiler<'_> {
             ),
             "same_side" => (
                 Func::SameSide,
+                &[ValueType::Realm, ValueType::Realm],
+                ValueType::Bool,
+            ),
+            "allied_with" => (
+                Func::AlliedWith,
+                &[ValueType::Realm, ValueType::Realm],
+                ValueType::Bool,
+            ),
+            "in_coalition" => (
+                Func::InCoalition,
                 &[ValueType::Realm, ValueType::Realm],
                 ValueType::Bool,
             ),

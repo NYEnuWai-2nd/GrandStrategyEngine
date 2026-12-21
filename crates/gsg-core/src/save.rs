@@ -58,7 +58,14 @@
 //!   (どちらも無ければ書かない。v7 は「上書き・停戦なし」として読む)
 //! v8 → v9 (M5b Step 2): war_started (戦争の開始日) と peace_proposals (プレイヤーへの講和の提案) を追加
 //!   (どちらも無ければ書かない。v8 は「どちらも無し」として読む)
+//! v9 → v10 (M6): alliances (同盟)・alliance_proposals (同盟の提案)・alliance_cooldowns (提案の待ち期間)・
+//!   coalitions (包囲網) を追加 (どれも無ければ書かない。v9 は「どれも無し」として読む。`rules.diplomacy` の
+//!   無いシナリオのセーブにあれば拒否する)
 //! ```
+//!
+//! `alliances` の 1 件は `{ "a": 1, "b": 2 }`、`alliance_proposals` の 1 件は `{ "from": 2, "to": 1, "expires_day": 150 }`、
+//! `alliance_cooldowns` の 1 件は `{ "a": 1, "b": 3, "until_day": 300 }`、`coalitions` の 1 件は
+//! `{ "target": 1, "members": [3, 4] }` ([`crate::diplomacy`])。
 //!
 //! `war_started` の 1 件は `{ "a": 1, "b": 2, "day": 120, "front_moved": 180 }` (戦争中の組だけ。
 //! `front_moved` は戦線が最後に動いた日)、`peace_proposals` の 1 件は
@@ -104,7 +111,8 @@ use crate::world::World;
 /// v5: M4b-1 (`variables`)。v6: M5a (`modifiers`。動的な修正値)。
 /// v7: M5a Step 4 (`temporary_capitals` と `ai_war_jitter`)。v8: M5b Step 1 (`owner_overrides` と `truces`)。
 /// v9: M5b Step 2 (`war_started` と `peace_proposals`)。
-pub const SAVE_FORMAT_VERSION: u32 = 9;
+/// v10: M6 (`alliances`・`alliance_proposals`・`alliance_cooldowns`・`coalitions`)。
+pub const SAVE_FORMAT_VERSION: u32 = 10;
 /// 読める最も古いセーブ形式 (v5 は「動的な修正値なし」として読む)。
 pub const OLDEST_SUPPORTED_SAVE_FORMAT_VERSION: u32 = 5;
 
@@ -294,6 +302,52 @@ pub struct WorldSave {
     /// M5b Step 2 (v9): プレイヤーへの講和の提案 (`(from, to)` 昇順。無ければ書かない)。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peace_proposals: Vec<SavedPeaceProposal>,
+    /// M6 (v10): 同盟 (`(a, b)` 昇順。無ければ書かない)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alliances: Vec<SavedAlliance>,
+    /// M6 (v10): プレイヤーへの同盟の提案 (`(from, to)` 昇順。無ければ書かない)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alliance_proposals: Vec<SavedAllianceProposal>,
+    /// M6 (v10): 同盟の提案の待ち期間 (`(a, b)` 昇順。無ければ書かない)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alliance_cooldowns: Vec<SavedAllianceCooldown>,
+    /// M6 (v10): 包囲網 (標的の昇順。無ければ書かない)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coalitions: Vec<SavedCoalition>,
+}
+
+/// セーブの同盟 1 件 (`a < b` の最上位陣営の組)。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedAlliance {
+    pub a: RealmId,
+    pub b: RealmId,
+}
+
+/// セーブの同盟の提案 1 件。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedAllianceProposal {
+    pub from: RealmId,
+    pub to: RealmId,
+    pub expires_day: u64,
+}
+
+/// セーブの同盟の提案の待ち期間 1 件 (`a < b`。`until_day` から提案できる)。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedAllianceCooldown {
+    pub a: RealmId,
+    pub b: RealmId,
+    pub until_day: u64,
+}
+
+/// セーブの包囲網 1 件 (加盟国は ID 昇順で空でない)。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedCoalition {
+    pub target: RealmId,
+    pub members: Vec<RealmId>,
 }
 
 /// セーブの戦争の開始日 1 件 (`a < b` の最上位陣営の組)。
@@ -617,6 +671,33 @@ impl World {
                     to,
                     terms: p.terms,
                     expires_day: p.expires_day,
+                })
+                .collect(),
+            alliances: self
+                .alliances
+                .iter()
+                .map(|&(a, b)| SavedAlliance { a, b })
+                .collect(),
+            alliance_proposals: self
+                .alliance_proposals
+                .values()
+                .map(|p| SavedAllianceProposal {
+                    from: p.from,
+                    to: p.to,
+                    expires_day: p.expires_day,
+                })
+                .collect(),
+            alliance_cooldowns: self
+                .alliance_cooldowns
+                .iter()
+                .map(|(&(a, b), &until_day)| SavedAllianceCooldown { a, b, until_day })
+                .collect(),
+            coalitions: self
+                .coalitions
+                .iter()
+                .map(|(&target, members)| SavedCoalition {
+                    target,
+                    members: members.iter().copied().collect(),
                 })
                 .collect(),
         }
@@ -1139,6 +1220,153 @@ impl World {
             }
         }
         self.ai_war_jitter = save.ai_war_jitter.clone();
+        self.restore_diplomacy(save, realm_ok)
+    }
+
+    /// M6 (v10): 外交の状態を読む (形・昇順・重複・ID の範囲だけ。陣営の意味の検査は
+    /// [`World::check_diplomacy_invariants`])。
+    fn restore_diplomacy(&mut self, save: &WorldSave, realm_ok: impl Fn(RealmId) -> bool) -> Result<(), String> {
+        let any = !save.alliances.is_empty()
+            || !save.alliance_proposals.is_empty()
+            || !save.alliance_cooldowns.is_empty()
+            || !save.coalitions.is_empty();
+        if any && save.save_format_version < 10 {
+            return invalid("v9 以前のセーブに alliances / alliance_proposals / alliance_cooldowns / coalitions があります");
+        }
+        if any && self.scenario.rules.diplomacy.is_none() {
+            return invalid("外交 (rules.diplomacy) が無いシナリオのセーブに同盟・包囲網があります");
+        }
+        let pair_ok = |a: RealmId, b: RealmId| a.0 != 0 && b.0 != 0 && realm_ok(a) && realm_ok(b) && a < b;
+        let mut alliances = BTreeSet::new();
+        for (i, al) in save.alliances.iter().enumerate() {
+            if !pair_ok(al.a, al.b) {
+                return invalid(format!("alliances[{i}] の陣営の組 ({}, {}) が不正です", al.a, al.b));
+            }
+            if alliances.last().is_some_and(|&k| k >= (al.a, al.b)) {
+                return invalid(format!("alliances[{i}] が昇順でない (または重複している) です"));
+            }
+            alliances.insert((al.a, al.b));
+        }
+        let mut proposals = std::collections::BTreeMap::new();
+        for (i, p) in save.alliance_proposals.iter().enumerate() {
+            if p.from.0 == 0 || p.to.0 == 0 || !realm_ok(p.from) || !realm_ok(p.to) || p.from == p.to {
+                return invalid(format!("alliance_proposals[{i}] の陣営の組 ({}, {}) が不正です", p.from, p.to));
+            }
+            if proposals.keys().next_back().is_some_and(|&k| k >= (p.from, p.to)) {
+                return invalid(format!("alliance_proposals[{i}] が昇順でない (または重複している) です"));
+            }
+            if proposals.contains_key(&(p.to, p.from)) {
+                return invalid(format!("alliance_proposals[{i}] と同じ組の提案が既にあります"));
+            }
+            proposals.insert(
+                (p.from, p.to),
+                crate::diplomacy::AllianceProposal {
+                    from: p.from,
+                    to: p.to,
+                    expires_day: p.expires_day,
+                },
+            );
+        }
+        let mut cooldowns = std::collections::BTreeMap::new();
+        for (i, c) in save.alliance_cooldowns.iter().enumerate() {
+            if !pair_ok(c.a, c.b) {
+                return invalid(format!("alliance_cooldowns[{i}] の陣営の組 ({}, {}) が不正です", c.a, c.b));
+            }
+            if cooldowns.keys().next_back().is_some_and(|&k| k >= (c.a, c.b)) {
+                return invalid(format!("alliance_cooldowns[{i}] が昇順でない (または重複している) です"));
+            }
+            cooldowns.insert((c.a, c.b), c.until_day);
+        }
+        let mut coalitions = std::collections::BTreeMap::new();
+        for (i, c) in save.coalitions.iter().enumerate() {
+            if c.target.0 == 0 || !realm_ok(c.target) {
+                return invalid(format!("coalitions[{i}].target {} は不正な Realm です", c.target));
+            }
+            if coalitions.keys().next_back().is_some_and(|&k| k >= c.target) {
+                return invalid(format!("coalitions[{i}] が標的の昇順でない (または重複している) です"));
+            }
+            if c.members.is_empty() {
+                return invalid(format!("coalitions[{i}] の加盟国が空です"));
+            }
+            if c.members.windows(2).any(|w| w[0] >= w[1]) {
+                return invalid(format!("coalitions[{i}] の加盟国が昇順でない (または重複している) です"));
+            }
+            if let Some(m) = c.members.iter().find(|&&m| m.0 == 0 || !realm_ok(m)) {
+                return invalid(format!("coalitions[{i}] の加盟国 {m} は不正な Realm です"));
+            }
+            coalitions.insert(c.target, c.members.iter().copied().collect::<BTreeSet<RealmId>>());
+        }
+        self.alliances = alliances;
+        self.alliance_proposals = proposals;
+        self.alliance_cooldowns = cooldowns;
+        self.coalitions = coalitions;
+        Ok(())
+    }
+
+    /// M6: 外交の状態の不変条件 (`check_save_invariants` から。宗主・戦争・停戦を反映した後)。
+    ///
+    /// 強制: 有効な最上位陣営・同盟と提案と包囲網は脱落の印 (`eliminated_realms`) が無い陣営だけ・
+    /// 同盟は戦争中の組と重ならない・提案は戦争中でも同盟済みでもない組で期限が今日より後・待ち期間は
+    /// 今日より後に明ける・包囲網の加盟国は標的と別で同盟していない・1 陣営が加わる包囲網は 1 つまで。
+    /// 拒否しない (正当に共存しうる): 日次処理前の陸地・部隊ゼロ (印が付く前)・待ち期間と戦争・停戦・
+    /// 脱落した陣営、加盟国と標的の戦争、その日の支配率。
+    fn check_diplomacy_invariants(&self) -> Result<(), String> {
+        let today = self.clock.day_index();
+        let top = |r: RealmId| r.0 != 0 && self.realm(r).is_some_and(|realm| realm.parent.is_none());
+        let live = |r: RealmId| top(r) && !self.eliminated_realms.contains(&r);
+        for &(a, b) in &self.alliances {
+            if !live(a) || !live(b) {
+                return invalid(format!("同盟 ({a}, {b}) に最上位でない・脱落した陣営があります"));
+            }
+            if self.wars.contains(&(a, b)) {
+                return invalid(format!("同盟 ({a}, {b}) の 2 陣営が戦争中です"));
+            }
+        }
+        for p in self.alliance_proposals.values() {
+            if !live(p.from) || !live(p.to) {
+                return invalid(format!(
+                    "同盟の提案 ({}, {}) に最上位でない・脱落した陣営があります",
+                    p.from, p.to
+                ));
+            }
+            if self.at_war(p.from, p.to) || self.is_allied(p.from, p.to) {
+                return invalid(format!(
+                    "同盟の提案 ({}, {}) の 2 陣営が戦争中か同盟済みです",
+                    p.from, p.to
+                ));
+            }
+            if p.expires_day <= today {
+                return invalid(format!("同盟の提案 ({}, {}) の期限 {} が過ぎています", p.from, p.to, p.expires_day));
+            }
+        }
+        for (&(a, b), &until) in &self.alliance_cooldowns {
+            if !top(a) || !top(b) {
+                return invalid(format!("同盟の待ち期間 ({a}, {b}) に最上位でない陣営があります"));
+            }
+            if until <= today {
+                return invalid(format!("同盟の待ち期間 ({a}, {b}) の明ける日 {until} が過ぎています"));
+            }
+        }
+        let mut seen: BTreeSet<RealmId> = BTreeSet::new();
+        for (&target, members) in &self.coalitions {
+            if !live(target) {
+                return invalid(format!("包囲網の標的 {target} は最上位でないか脱落しています"));
+            }
+            for &m in members {
+                if !live(m) {
+                    return invalid(format!("包囲網 {target} の加盟国 {m} は最上位でないか脱落しています"));
+                }
+                if m == target {
+                    return invalid(format!("包囲網 {target} の加盟国に標的自身がいます"));
+                }
+                if self.is_allied(m, target) {
+                    return invalid(format!("包囲網 {target} の加盟国 {m} が標的と同盟しています"));
+                }
+                if !seen.insert(m) {
+                    return invalid(format!("陣営 {m} が複数の包囲網に加わっています"));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1159,6 +1387,8 @@ impl World {
         if !self.ownership_is_normalized() {
             return invalid("owner_overrides が正規化されていません (ステートの所有者と同じ、またはステート全体の上書き)");
         }
+        // M6: 外交の状態。
+        self.check_diplomacy_invariants()?;
         let realm_count = self.realms.len();
         for (i, _) in self.realms.iter().enumerate() {
             let mut cur = RealmId(i as u16);

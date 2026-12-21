@@ -504,7 +504,7 @@ fn capital_fall_and_recapture_notify_the_player_with_a_red_then_normal_toast() {
         events.iter().any(|e| matches!(e, WorldEvent::ModifierAdded { realm, modifier, .. } if *realm == ejp && modifier == "capital_lost")),
         "データ駆動の on_actions で首都陥落の修正値が付く: {events:?}"
     );
-    let (text, error) = fx.app.toast_pending.clone().expect("自陣営の首都陥落はトーストになる");
+    let (text, error, _) = fx.app.toast_pending.clone().expect("自陣営の首都陥落はトーストになる");
     assert!(error, "自陣営に不利な知らせは赤");
     assert!(text.contains("東日本連邦") && text.contains("90日間"), "{text}");
     assert_eq!(fx.app.last_notice().map(|n| (n.error, n.minor)), Some((true, false)));
@@ -522,7 +522,7 @@ fn capital_fall_and_recapture_notify_the_player_with_a_red_then_normal_toast() {
     fx.app.toast_pending = None;
     let events = fall_of(&mut fx.app, cap, "EJP");
     assert!(events.iter().any(|e| matches!(e, WorldEvent::ModifierRemoved { realm, modifier, .. } if *realm == ejp && modifier == "capital_lost")));
-    let (text, error) = fx.app.toast_pending.clone().expect("奪還もトースト");
+    let (text, error, _) = fx.app.toast_pending.clone().expect("奪還もトースト");
     assert!(!error, "自陣営に有利な知らせは赤くない");
     assert!(text.contains("解除"), "{text}");
 }
@@ -543,7 +543,7 @@ fn other_realms_capital_falls_are_history_only_unless_they_are_at_war_with_the_p
     fx.app.run_line("war EJP CJP");
     fx.app.toast_pending = None;
     fall_of(&mut fx.app, cjp_cap, "EJP");
-    let (_, error) = fx.app.toast_pending.clone().expect("交戦相手の首都陥落はトースト");
+    let (_, error, _) = fx.app.toast_pending.clone().expect("交戦相手の首都陥落はトースト");
     assert!(!error, "相手の不幸は赤くしない");
 }
 
@@ -773,7 +773,7 @@ fn relocation_and_recapture_notify_the_player_and_enemies_at_war_only() {
     assert!(n.error && !n.minor, "自陣営の遷都は赤いトースト: {n:?}");
     fx.app.toast_pending = None;
     fx.app.report_tick_events(&[tc_event(ejp, None, Some(temp))]);
-    let (text, error) = fx.app.toast_pending.clone().expect("トーストになる");
+    let (text, error, _) = fx.app.toast_pending.clone().expect("トーストになる");
     assert!(error && text.contains("遷都"), "{text}");
 
     // 奪還: 赤くないトースト。
@@ -784,7 +784,7 @@ fn relocation_and_recapture_notify_the_player_and_enemies_at_war_only() {
     assert!(!n.error && !n.minor, "{n:?}");
     fx.app.toast_pending = None;
     fx.app.report_tick_events(&[tc_event(ejp, Some(temp), None)]);
-    let (text, error) = fx.app.toast_pending.clone().expect("奪還もトースト");
+    let (text, error, _) = fx.app.toast_pending.clone().expect("奪還もトースト");
     assert!(!error && text.contains("奪還"), "{text}");
 
     // 全土を失って臨時首都が消えた (本来の首都は敵のまま) ときは「奪還」と言わない。
@@ -807,7 +807,7 @@ fn relocation_and_recapture_notify_the_player_and_enemies_at_war_only() {
     fx.app.run_line("war EJP CJP");
     fx.app.toast_pending = None;
     fx.app.report_tick_events(&[tc_event(cjp, None, Some(other))]);
-    let (text, error) = fx.app.toast_pending.clone().expect("交戦相手の遷都はトースト");
+    let (text, error, _) = fx.app.toast_pending.clone().expect("交戦相手の遷都はトースト");
     assert!(!error && text.contains("中日本") || text.contains("遷都"), "{text}");
     assert!(!error, "相手の遷都は赤くしない");
     // 相手の奪還も同じ (履歴 + トースト)。

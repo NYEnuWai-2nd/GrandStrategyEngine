@@ -99,12 +99,12 @@ CUTS = [
 REALMS = [
     ("HOK", "北海道連合", "Hokkaido", (64, 132, 204), (104, 160, 222), 1, "北海道", "Hokkaido", 80),
     ("TOH", "東北同盟", "Tohoku", (104, 88, 168), (136, 122, 192), 2, "東北", "Tohoku", 110),
-    ("KAN", "関東連邦", "Kanto", (204, 64, 64), (224, 104, 100), 3, "関東", "Kanto", 50),
+    ("KAN", "関東連邦", "Kanto", (204, 64, 64), (224, 104, 100), 3, "関東", "Kanto", 80),
     ("CHU", "中部連合", "Chubu", (226, 160, 44), (236, 184, 92), 4, "中部", "Chubu", 25),
     ("KIN", "近畿同盟", "Kinki", (164, 72, 150), (188, 112, 176), 5, "近畿", "Kinki", 80),
     ("CHG", "中国連合", "Chugoku", (36, 150, 168), (84, 176, 190), 6, "中国", "Chugoku", 150),
     ("SHK", "四国連合", "Shikoku", (236, 114, 64), (244, 148, 108), 7, "四国", "Shikoku", 65),
-    ("KYU", "九州連合", "Kyushu", (104, 158, 74), (138, 182, 110), 8, "九州・沖縄", "Kyushu-Okinawa", 105),
+    ("KYU", "九州連合", "Kyushu", (104, 158, 74), (138, 182, 110), 8, "九州・沖縄", "Kyushu-Okinawa", 75),
 ]
 
 # 県 id -> 地方 id (北海道以外はプロトタイプのまま)。首都・大都市のタグはここで付け直す。
@@ -138,6 +138,29 @@ SEA_ROUTES = [
 RULE_OVERRIDES = {
     "victory_land_ratio": 0.75,
     "max_days": 1200,
+    "diplomacy": {
+        "max_allies": 1,
+        "break_truce_days": 90,
+        "alliance_proposal_days": 30,
+        "reject_cooldown_days": 180,
+        "coalition_threshold": 0.30,
+        "coalition_dissolve_ratio": 0.20,
+    },
+}
+
+# AI 同盟プロファイル (ai_profiles.default.alliance)。
+# 共通の敵と戦い、支配率 40% 以上 (23 県〜) の大国に直面する小国同士 (20% 未満 = 11 県以下) が同盟する
+# (隣国同士も可: 40 + 25 - 10 = 55 >= 50)。共通の敵も脅威もなくなれば AI が月初に破棄する (90 日停戦)。
+ALLIANCE_PROFILE = {
+    "propose": True,
+    "shared_enemy": 40,
+    "common_threat": 25,
+    "threat_ratio": 0.40,
+    "strong_power": 30,
+    "strong_ratio": 0.20,
+    "neighbor": -10,
+    "per_ally": 15,
+    "threshold": 50,
 }
 
 # 英語の文言 (表示専用)。陣営・地方・北海道はこの上の表から足す。
@@ -473,6 +496,7 @@ def build_data(provinces: list[dict]) -> dict[str, bytes]:
     files["data/adjacencies.json"] = dump_json(adj)
     scen = read_json(SRC / "data" / "scenario.json")
     scen["rules"].update(RULE_OVERRIDES)
+    scen["ai_profiles"]["default"]["alliance"] = ALLIANCE_PROFILE
     files["data/scenario.json"] = dump_json(scen)
 
     en_src = read_json(SRC / "loc" / "en.json")

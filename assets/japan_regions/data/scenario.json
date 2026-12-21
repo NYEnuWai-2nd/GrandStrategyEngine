@@ -51,7 +51,15 @@
     "ai_attack_ratio": 1.0,
     "ai_reserve_stockpile": 15,
     "capital_tag": "capital",
-    "truce_days": 90
+    "truce_days": 90,
+    "diplomacy": {
+      "max_allies": 1,
+      "break_truce_days": 90,
+      "alliance_proposal_days": 30,
+      "reject_cooldown_days": 180,
+      "coalition_threshold": 0.3,
+      "coalition_dissolve_ratio": 0.2
+    }
   },
   "ai_profiles": {
     "default": {
@@ -70,6 +78,17 @@
         "metropolis": {
           "attack": 1
         }
+      },
+      "alliance": {
+        "propose": true,
+        "shared_enemy": 40,
+        "common_threat": 25,
+        "threat_ratio": 0.4,
+        "strong_power": 30,
+        "strong_ratio": 0.2,
+        "neighbor": -10,
+        "per_ally": 15,
+        "threshold": 50
       }
     }
   }

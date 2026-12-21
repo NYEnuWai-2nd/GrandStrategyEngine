@@ -492,7 +492,7 @@ fn pending_proposals_survive_save_load() {
     setup(&mut w);
     let save = w.to_save();
     assert_eq!(save.save_format_version, SAVE_FORMAT_VERSION);
-    assert_eq!(SAVE_FORMAT_VERSION, 9);
+    assert_eq!(SAVE_FORMAT_VERSION, 10);
     let text = save.to_json_pretty();
     assert!(text.contains("\"peace_proposals\"") && text.contains("\"war_started\""), "{text}");
 
