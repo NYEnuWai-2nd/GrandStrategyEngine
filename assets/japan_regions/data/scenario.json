@@ -1,0 +1,76 @@
+{
+  "start": {
+    "year": 1936,
+    "month": 1,
+    "day": 1,
+    "hour": 0
+  },
+  "tick_unit": "hour",
+  "calendar": {
+    "month_days": [
+      31,
+      28,
+      31,
+      30,
+      31,
+      30,
+      31,
+      31,
+      30,
+      31,
+      30,
+      31
+    ],
+    "month_names": null
+  },
+  "labels": {
+    "realm": "国家",
+    "state": "地方",
+    "province": "県",
+    "resource": "物資"
+  },
+  "rules": {
+    "unit_speed": 3,
+    "unit_max_strength": 100,
+    "combat_damage_rate": 0.011,
+    "defender_bonus": 1.5,
+    "combat_spread_permille": 950,
+    "retreat_threshold": 0.45,
+    "recovery_per_day": 8,
+    "initial_stockpile": 80,
+    "max_stockpile": 240,
+    "base_daily_income": 1.2,
+    "province_daily_income": 0.15,
+    "reinforce_cost_per_strength": 0.5,
+    "recruit_cost": 60,
+    "recruit_initial_strength": 55,
+    "victory_land_ratio": 0.75,
+    "max_days": 1200,
+    "ai_declare_war": true,
+    "ai_war_strength_ratio": 0.9,
+    "ai_attack_ratio": 1.0,
+    "ai_reserve_stockpile": 15,
+    "capital_tag": "capital",
+    "truce_days": 90
+  },
+  "ai_profiles": {
+    "default": {
+      "war_margin_jitter": 0.3,
+      "peace": {
+        "propose": true,
+        "per_year": 0.5,
+        "min_days": 120
+      },
+      "province_tags": {
+        "capital": {
+          "attack": 2,
+          "defend": 1,
+          "garrison": 2
+        },
+        "metropolis": {
+          "attack": 1
+        }
+      }
+    }
+  }
+}

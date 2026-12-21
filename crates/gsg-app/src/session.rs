@@ -1382,15 +1382,7 @@ impl GsgApp {
     pub(crate) fn web_scenario(&self) -> Option<WebScenario> {
         #[cfg(target_arch = "wasm32")]
         {
-            let fictional = self
-                .assets_dir
-                .as_deref()
-                .is_some_and(|p| p.to_string_lossy().contains("fictional_continent"));
-            Some(if fictional {
-                WebScenario::Fictional
-            } else {
-                WebScenario::Prototype
-            })
+            Some(crate::ui::outcome::bundled_scenario(self.assets_dir.as_deref()).unwrap_or(WebScenario::Simple))
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1401,7 +1393,7 @@ impl GsgApp {
     pub(crate) fn switch_web_scenario(&mut self, target: WebScenario) {
         #[cfg(target_arch = "wasm32")]
         {
-            crate::web::switch_scenario(target == WebScenario::Fictional, self.lang_override.is_some());
+            crate::web::switch_scenario(target, self.lang_override.is_some());
         }
         #[cfg(not(target_arch = "wasm32"))]
         {

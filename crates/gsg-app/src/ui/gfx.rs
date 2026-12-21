@@ -304,6 +304,21 @@ mod tests {
             assert!(fc.icon(i).is_some(), "missing icon {i}");
         }
 
+        // 日本 8 地方: 8 陣営ぶんの旗 (192×128) と、イベント・アイコンを読み込める。
+        let jr_dir = repo_root().join("assets/japan_regions");
+        sync_root(&ctx, Some(&jr_dir), 0);
+        let jr = current(&ctx);
+        assert_eq!(jr.counts(), (2, 8, 0, 3));
+        for tag in ["HOK", "TOH", "KAN", "CHU", "KIN", "CHG", "SHK", "KYU"] {
+            let flag = jr.flag(tag).unwrap_or_else(|| panic!("missing flag {tag}"));
+            assert_eq!(flag.resolution(), [192, 128], "{tag} の旗は 192×128");
+        }
+        assert!(jr.flag("hok").is_some(), "タグの大小は問わない");
+        assert!(jr.event("homeland_defense").is_some() && jr.event("war_weariness").is_some());
+        for i in ["unit_infantry", "res_main", "decision_policy"] {
+            assert!(jr.icon(i).is_some(), "missing icon {i}");
+        }
+
         let legacy_dir = repo_root().join("assets");
         sync_root(&ctx, Some(&legacy_dir), 0);
         assert_eq!(current(&ctx).counts(), (0, 0, 0, 0));

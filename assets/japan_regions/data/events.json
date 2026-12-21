@@ -1,0 +1,104 @@
+{
+  "scripted_effects": {
+    "raise_weariness": [
+      { "effect": "set_variable", "variable": "realm.war_weariness",
+        "value": "min(100, realm.war_weariness + 15)" }
+    ]
+  },
+  "decisions": [
+    {
+      "id": "mobilization",
+      "name": "総動員令",
+      "desc": "全部隊の兵力を 20 回復する。厭戦気分が 15 上がる。",
+      "available": "realm.war_count > 0",
+      "cost": 40,
+      "cooldown_days": 60,
+      "effects": [
+        { "effect": "reinforce_units", "amount": "20" },
+        { "effect": "call", "name": "raise_weariness" }
+      ],
+      "ai_weight": "if(realm.war_weariness < 60, 2, 0)"
+    },
+    {
+      "id": "war_bonds",
+      "name": "戦時国債",
+      "desc": "物資を 50 得る。厭戦気分が 15 上がる。",
+      "available": "realm.war_count > 0 && realm.resource.main < 60",
+      "cost": 0,
+      "cooldown_days": 90,
+      "effects": [
+        { "effect": "add_resource", "amount": "50" },
+        { "effect": "call", "name": "raise_weariness" }
+      ],
+      "ai_weight": "if(realm.war_weariness < 45, 1, 0)"
+    },
+    {
+      "id": "demobilization",
+      "name": "復員と休養",
+      "desc": "平時に限り、物資 20 で厭戦気分を 30 下げる。",
+      "available": "realm.war_count == 0 && realm.war_weariness > 0",
+      "cost": 20,
+      "cooldown_days": 30,
+      "effects": [
+        { "effect": "set_variable", "variable": "realm.war_weariness",
+          "value": "max(0, realm.war_weariness - 30)" }
+      ],
+      "ai_weight": "1"
+    }
+  ],
+  "events": [
+    {
+      "id": "homeland_defense",
+      "title": "祖国防衛の呼びかけ",
+      "desc": "領土の多くを失い、国民が防衛のために立ち上がった。",
+      "trigger": "realm.war_count > 0 && realm.land_count > 0 && realm.land_count <= 4",
+      "once": false,
+      "cooldown_days": 150,
+      "timeout_days": 10,
+      "options": [
+        { "name": "義勇兵を部隊に編成する",
+          "effects": [ { "effect": "if", "limit": "realm.free_land_count > 0",
+                         "then": [ { "effect": "spawn_units", "count": 1 } ] } ],
+          "ai_weight": "2" },
+        { "name": "物資の供出を求める",
+          "effects": [ { "effect": "add_resource", "amount": "80" } ],
+          "ai_weight": "if(realm.unit_count >= 4, 3, 1)" }
+      ]
+    },
+    {
+      "id": "war_weariness",
+      "title": "厭戦気分の高まり",
+      "desc": "長引く戦争に国民の不満が高まっている。",
+      "trigger": "realm.war_weariness >= 50",
+      "once": false,
+      "cooldown_days": 60,
+      "timeout_days": 10,
+      "options": [
+        { "name": "宣伝で抑える (物資 -40、厭戦 -25)",
+          "effects": [
+            { "effect": "add_resource", "amount": "-40" },
+            { "effect": "set_variable", "variable": "realm.war_weariness",
+              "value": "max(0, realm.war_weariness - 25)" }
+          ],
+          "ai_weight": "if(realm.resource.main >= 40, 2, 0)" },
+        { "name": "放っておく",
+          "ai_weight": "1" }
+      ]
+    }
+  ],
+  "on_actions": {
+    "on_province_controller_changed": [
+      { "effect": "if",
+        "limit": "province.tag.capital && province.owner == realm && province.controller != realm",
+        "then": [ { "effect": "add_modifier", "id": "capital_lost", "days": 90 } ] },
+      { "effect": "if",
+        "limit": "province.tag.capital && province.owner == realm && province.controller == realm",
+        "then": [ { "effect": "remove_modifier", "id": "capital_lost" } ] }
+    ]
+  },
+  "ai_conditions": {
+    "default": {
+      "declare_war": "realm.resource.main >= 30 && realm.war_weariness < 70"
+    }
+  }
+}

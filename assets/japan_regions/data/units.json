@@ -1,0 +1,72 @@
+[
+  {
+    "owner": "HOK",
+    "province": 1,
+    "strength": 100
+  },
+  {
+    "owner": "TOH",
+    "province": 4,
+    "strength": 100
+  },
+  {
+    "owner": "TOH",
+    "province": 7,
+    "strength": 100
+  },
+  {
+    "owner": "KAN",
+    "province": 13,
+    "strength": 100
+  },
+  {
+    "owner": "KAN",
+    "province": 10,
+    "strength": 100
+  },
+  {
+    "owner": "CHU",
+    "province": 23,
+    "strength": 100
+  },
+  {
+    "owner": "CHU",
+    "province": 20,
+    "strength": 100
+  },
+  {
+    "owner": "KIN",
+    "province": 27,
+    "strength": 100
+  },
+  {
+    "owner": "KIN",
+    "province": 26,
+    "strength": 100
+  },
+  {
+    "owner": "CHG",
+    "province": 34,
+    "strength": 100
+  },
+  {
+    "owner": "CHG",
+    "province": 35,
+    "strength": 100
+  },
+  {
+    "owner": "SHK",
+    "province": 37,
+    "strength": 100
+  },
+  {
+    "owner": "SHK",
+    "province": 38,
+    "strength": 100
+  },
+  {
+    "owner": "KYU",
+    "province": 40,
+    "strength": 100
+  }
+]

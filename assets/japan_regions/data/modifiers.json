@@ -1,0 +1,15 @@
+{
+  "modifiers": [
+    { "id": "capital",
+      "effects": [ { "target": "resource_income", "add": 0.6 } ] },
+    { "id": "metropolis",
+      "effects": [ { "target": "resource_income", "add": 0.2 } ] },
+    { "id": "temporary_capital",
+      "effects": [ { "target": "resource_income", "add": 0.3 } ] },
+    { "id": "capital_lost",
+      "effects": [ { "target": "unit_attack", "mult": -0.15 },
+                   { "target": "unit_defense", "mult": -0.15 } ] }
+  ],
+  "province_tags": { "capital": ["capital"], "metropolis": ["metropolis"],
+                     "@temporary_capital": ["temporary_capital"] }
+}

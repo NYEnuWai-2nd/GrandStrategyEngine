@@ -2965,7 +2965,7 @@ fn strait_coast_points(
     links
 }
 
-/// 海峡でつながる 2 県について、互いにいちばん近い海岸の画素 (隣が別の県か海の画素) を総当たりで探す。
+/// 海峡でつながる 2 県について、互いにいちばん近い海岸の画素 (水に接する画素。無い県だけ隣県との境の画素) を総当たりで探す。
 /// 海岸画素が多いときは間引いて計算量を抑える (線の端が数画素ずれるだけ)。
 fn compute_strait_coasts(world: &World) -> CoastMap {
     use std::collections::{BTreeMap, BTreeSet};
@@ -2983,7 +2983,13 @@ fn compute_strait_coasts(world: &World) -> CoastMap {
         return out;
     }
     let wanted: BTreeSet<u16> = pairs.iter().flat_map(|&(a, b)| [a.0, b.0]).collect();
+    // 海 (id 0) や湖などの水の画素か。範囲外は水に数えない。
+    let is_water = |id: u16| {
+        id == 0 || world.province(ProvinceId(id)).is_some_and(|p| matches!(p.kind, ProvinceKind::Sea | ProvinceKind::Lake))
+    };
+    // 海岸画素 (水に 4 近傍で接する画素) を優先し、県境 (別の県に接する画素) はフォールバック用に分けて集める。
     let mut coast: BTreeMap<u16, Vec<(i32, i32)>> = BTreeMap::new();
+    let mut border: BTreeMap<u16, Vec<(i32, i32)>> = BTreeMap::new();
     let grid = &world.id_grid;
     for y in 0..h {
         for x in 0..w {
@@ -2991,18 +2997,31 @@ fn compute_strait_coasts(world: &World) -> CoastMap {
             if !wanted.contains(&id) {
                 continue;
             }
-            let edge = x == 0
-                || y == 0
-                || x + 1 == w
-                || y + 1 == h
-                || grid[y * w + x - 1] != id
-                || grid[y * w + x + 1] != id
-                || grid[(y - 1) * w + x] != id
-                || grid[(y + 1) * w + x] != id;
-            if edge {
+            let mut neighbors = [None; 4];
+            if x > 0 {
+                neighbors[0] = Some(grid[y * w + x - 1]);
+            }
+            if x + 1 < w {
+                neighbors[1] = Some(grid[y * w + x + 1]);
+            }
+            if y > 0 {
+                neighbors[2] = Some(grid[(y - 1) * w + x]);
+            }
+            if y + 1 < h {
+                neighbors[3] = Some(grid[(y + 1) * w + x]);
+            }
+            if neighbors.iter().flatten().any(|&n| n != id && is_water(n)) {
                 coast.entry(id).or_default().push((x as i32, y as i32));
             }
+            let edge = x == 0 || y == 0 || x + 1 == w || y + 1 == h || neighbors.iter().flatten().any(|&n| n != id);
+            if edge {
+                border.entry(id).or_default().push((x as i32, y as i32));
+            }
         }
+    }
+    // 海岸画素が 1 つも無い県 (陸封の合成テストなど) だけ、従来どおり県境の画素から選ぶ。
+    for (id, pixels) in border {
+        coast.entry(id).or_insert(pixels);
     }
     const MAX_PAIRS: usize = 2_000_000;
     for (a, b) in pairs {
@@ -3128,6 +3147,33 @@ mod icon_policy_tests {
             assert_eq!(world.pick_province_uv(pb[0], pb[1]), b, "{b:?} 側の端点は {b:?} の画素上");
             let (ca, cb) = (centroid(&world, a).unwrap(), centroid(&world, b).unwrap());
             assert!(dist(pa, pb) < dist(ca, cb), "{a:?}-{b:?}: 海岸どうしの距離が重心どうしより短い");
+        }
+    }
+
+    /// `assets/japan_regions` の追加航路 6 本は、端点が海に接する海岸画素なので、
+    /// 結ぶ直線が第三者の陸の画素を 1 つも横切らない (県境の内陸を端点にして本州を縦断しない)。
+    #[test]
+    fn japan_regions_straits_cross_only_sea_between_coasts() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/japan_regions");
+        let world = gsg_core::load_from_dir(&root).expect("assets/japan_regions を読み込めること");
+        let coasts = compute_strait_coasts(&world);
+        let (w, h) = (world.map_width as f32, world.map_height as f32);
+        let wanted = [(38, 44), (30, 36), (39, 45), (12, 54), (17, 52), (17, 32)];
+        for (a, b) in wanted {
+            let (a, b) = (ProvinceId(a), ProvinceId(b));
+            let &(pa, pb) = coasts.get(&(a, b)).unwrap_or_else(|| panic!("{a:?}-{b:?} の端点がある"));
+            assert_eq!(world.pick_province_uv(pa[0], pa[1]), a, "{a:?} 側の端点は {a:?} の画素上");
+            assert_eq!(world.pick_province_uv(pb[0], pb[1]), b, "{b:?} 側の端点は {b:?} の画素上");
+            let (x0, y0, x1, y1) = (pa[0] * w, pa[1] * h, pb[0] * w, pb[1] * h);
+            let len = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
+            let steps = (len * 4.0).ceil().max(1.0) as u32;
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                let (u, v) = ((x0 + (x1 - x0) * t) / w, (y0 + (y1 - y0) * t) / h);
+                let id = world.pick_province_uv(u, v);
+                let land = id.0 != 0 && world.province(id).is_some_and(|p| p.kind == ProvinceKind::Land);
+                assert!(!land || id == a || id == b, "{a:?}-{b:?}: 直線が第三者の陸 {id:?} を横切る (t={t:.3})");
+            }
         }
     }
 

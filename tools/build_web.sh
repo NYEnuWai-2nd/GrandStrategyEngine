@@ -47,7 +47,7 @@ cp "$font" "$out/fonts/ja.otf"
 if [ -f "$root/fonts/LICENSE-NotoSansCJK.txt" ]; then
   cp "$root/fonts/LICENSE-NotoSansCJK.txt" "$out/fonts/LICENSE-NotoSansCJK.txt"
 fi
-for scen in assets/prototype assets/examples/fictional_continent; do
+for scen in assets/japan_regions assets/prototype assets/examples/fictional_continent; do
   mkdir -p "$out/$scen"
   cp -r "$root/$scen/." "$out/$scen/"
 done

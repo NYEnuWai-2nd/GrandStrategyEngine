@@ -1,0 +1,82 @@
+[
+  {
+    "tag": "HOK",
+    "name": "北海道連合",
+    "color": [
+      64,
+      132,
+      204
+    ],
+    "stockpile": 80
+  },
+  {
+    "tag": "TOH",
+    "name": "東北同盟",
+    "color": [
+      104,
+      88,
+      168
+    ],
+    "stockpile": 110
+  },
+  {
+    "tag": "KAN",
+    "name": "関東連邦",
+    "color": [
+      204,
+      64,
+      64
+    ],
+    "stockpile": 50
+  },
+  {
+    "tag": "CHU",
+    "name": "中部連合",
+    "color": [
+      226,
+      160,
+      44
+    ],
+    "stockpile": 25
+  },
+  {
+    "tag": "KIN",
+    "name": "近畿同盟",
+    "color": [
+      164,
+      72,
+      150
+    ],
+    "stockpile": 80
+  },
+  {
+    "tag": "CHG",
+    "name": "中国連合",
+    "color": [
+      36,
+      150,
+      168
+    ],
+    "stockpile": 150
+  },
+  {
+    "tag": "SHK",
+    "name": "四国連合",
+    "color": [
+      236,
+      114,
+      64
+    ],
+    "stockpile": 65
+  },
+  {
+    "tag": "KYU",
+    "name": "九州連合",
+    "color": [
+      104,
+      158,
+      74
+    ],
+    "stockpile": 105
+  }
+]

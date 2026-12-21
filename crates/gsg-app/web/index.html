@@ -8,10 +8,10 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#111111">
 <title>GrandStrategyEngine — Web デモ</title>
-<meta name="description" content="GrandStrategyEngine の Web デモ版。Rust と WebAssembly で動く決定論的 2D グランドストラテジーエンジン。日本を 4 陣営に分けた試作シナリオと架空の大陸シナリオをブラウザで試遊できます。">
+<meta name="description" content="GrandStrategyEngine の Web デモ版。Rust と WebAssembly で動く決定論的 2D グランドストラテジーエンジン。日本 8 地方モード、シンプルモード（日本 4 陣営）、架空の大陸をブラウザで試遊できます。">
 <meta property="og:type" content="website">
 <meta property="og:title" content="GrandStrategyEngine — Web デモ">
-<meta property="og:description" content="Rust と WebAssembly で動く決定論的 2D グランドストラテジーエンジン。日本を 4 陣営に分けた試作シナリオと架空の大陸シナリオをブラウザで試遊できます。">
+<meta property="og:description" content="Rust と WebAssembly で動く決定論的 2D グランドストラテジーエンジン。日本 8 地方モード、シンプルモード（日本 4 陣営）、架空の大陸をブラウザで試遊できます。">
 <meta property="og:url" content="https://nyenuwai-2nd.github.io/GrandStrategyEngine/">
 <meta property="og:image" content="https://nyenuwai-2nd.github.io/GrandStrategyEngine/ogp.png">
 <meta name="twitter:card" content="summary_large_image">
@@ -61,7 +61,7 @@ html,body{margin:0;width:100%;height:100%;height:100dvh;overflow:hidden;backgrou
   <div id="gsg_progress" role="progressbar" aria-label="読み込み" data-i18n-aria="progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="gsg_progress_fill"></i></div>
   <p id="gsg_status">読み込んでいます</p>
   <p class="gsg-note" data-i18n="note">技術デモです。勝敗のバランスは未調整です。</p>
-  <nav><a href="#prototype" data-i18n="nav_prototype" data-scenario="prototype">試作シナリオ</a><a href="#fictional" data-i18n="nav_fictional" data-scenario="fictional">架空の大陸</a><a href="#webgl" data-i18n="nav_webgl" data-scenario="webgl">WebGL2 で描く</a></nav>
+  <nav><a href="#regions" data-i18n="nav_regions" data-scenario="regions">日本 8 地方</a><a href="#simple" data-i18n="nav_simple" data-scenario="simple">シンプルモード</a><a href="#fictional" data-i18n="nav_fictional" data-scenario="fictional">架空の大陸</a><a href="#webgl" data-i18n="nav_webgl" data-scenario="webgl">WebGL2 で描く</a></nav>
 </div>
 <div id="gsg_rotate_prompt" role="dialog" aria-modal="true" aria-label="横画面の案内" data-i18n-aria="rotate_label">
   <div class="gsg-rotate-card">
@@ -86,11 +86,12 @@ window.__gsgI18n = (function () {
   const TEXT = {
     ja: {
       title: "GrandStrategyEngine — Web デモ",
-      description: "GrandStrategyEngine の Web デモ版。Rust と WebAssembly で動く決定論的 2D グランドストラテジーエンジン。日本を 4 陣営に分けた試作シナリオと架空の大陸シナリオをブラウザで試遊できます。",
+      description: "GrandStrategyEngine の Web デモ版。Rust と WebAssembly で動く決定論的 2D グランドストラテジーエンジン。日本 8 地方モード、シンプルモード（日本 4 陣営）、架空の大陸をブラウザで試遊できます。",
       progress: "読み込み",
       status: "読み込んでいます",
       note: "技術デモです。勝敗のバランスは未調整です。",
-      nav_prototype: "試作シナリオ",
+      nav_regions: "日本 8 地方",
+      nav_simple: "シンプルモード",
       nav_fictional: "架空の大陸",
       nav_webgl: "WebGL2 で描く",
       rotate_label: "横画面の案内",
@@ -103,11 +104,12 @@ window.__gsgI18n = (function () {
     },
     en: {
       title: "GrandStrategyEngine — Web Demo",
-      description: "The web demo of GrandStrategyEngine, a deterministic 2D grand strategy engine built with Rust and WebAssembly. Play a prototype scenario that splits Japan into 4 realms, or a fictional continent, right in your browser.",
+      description: "The web demo of GrandStrategyEngine, a deterministic 2D grand strategy engine built with Rust and WebAssembly. Play the Japan 8 Regions mode, Simple Mode (Japan in 4 realms), or a fictional continent right in your browser.",
       progress: "Loading",
       status: "Loading",
       note: "This is a tech demo. Win/lose balance has not been tuned.",
-      nav_prototype: "Prototype scenario",
+      nav_regions: "Japan 8 Regions",
+      nav_simple: "Simple Mode",
       nav_fictional: "Fictional continent",
       nav_webgl: "Render with WebGL2",
       rotate_label: "Landscape orientation notice",

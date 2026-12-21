@@ -1,0 +1,5 @@
+[
+  { "id": "plains", "name": "平地", "defender_bonus": 1.5, "move_cost": 1, "color": [196, 206, 150] },
+  { "id": "mountains", "name": "山地", "defender_bonus": 1.9, "move_cost": 1.5, "color": [150, 136, 120] },
+  { "id": "island", "name": "島", "defender_bonus": 2.0, "move_cost": 1, "color": [214, 196, 140] }
+]

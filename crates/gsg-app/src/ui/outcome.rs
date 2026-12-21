@@ -102,7 +102,7 @@ pub fn territory_label(assets_dir: Option<&Path>) -> String {
     let name = assets_dir.and_then(|p| p.file_name()).and_then(|s| s.to_str());
     let in_examples = assets_dir.is_some_and(|p| p.to_string_lossy().contains("examples"));
     match name {
-        Some("prototype" | "assets") if !in_examples => loc::t("outcome.territory.japan", "日本全土"),
+        Some("prototype" | "assets" | "japan_regions") if !in_examples => loc::t("outcome.territory.japan", "日本全土"),
         _ => loc::t("outcome.territory.all", "全土"),
     }
 }
@@ -152,14 +152,30 @@ pub fn victory_condition(world: &World) -> String {
     }
 }
 
+/// アセットのフォルダ名から同梱 3 シナリオを完全一致で判定する (`examples` 配下は `fictional_continent` だけ)。
+pub fn bundled_scenario(assets_dir: Option<&Path>) -> Option<super::screens::WebScenario> {
+    use super::screens::WebScenario;
+    let name = assets_dir.and_then(|p| p.file_name()).and_then(|s| s.to_str());
+    let in_examples = assets_dir.is_some_and(|p| p.to_string_lossy().contains("examples"));
+    match name {
+        Some("fictional_continent") => Some(WebScenario::Fictional),
+        Some("japan_regions") if !in_examples => Some(WebScenario::JapanRegions),
+        None | Some("prototype" | "assets" | ".") if !in_examples => Some(WebScenario::Simple),
+        _ => None,
+    }
+}
+
 /// シナリオの表示名 (アセットのフォルダから)。結果共有カードと起動ランチャーで同じ名前を使う。
 pub fn scenario_name(assets_dir: Option<&Path>) -> String {
-    if assets_dir.is_some_and(|p| p.to_string_lossy().contains("fictional_continent")) {
-        return loc::t("outcome.scenario.fictional", "架空の大陸");
-    }
-    match assets_dir.and_then(|p| p.file_name()).and_then(|s| s.to_str()) {
-        None | Some("prototype" | "assets" | ".") => loc::t("outcome.scenario.prototype", "試作シナリオ"),
-        Some(other) => other.to_string(),
+    match bundled_scenario(assets_dir) {
+        Some(super::screens::WebScenario::Fictional) => loc::t("outcome.scenario.fictional", "架空の大陸"),
+        Some(super::screens::WebScenario::JapanRegions) => loc::t("outcome.scenario.regions", "日本 8 地方"),
+        Some(super::screens::WebScenario::Simple) => loc::t("outcome.scenario.prototype", "シンプルモード"),
+        None => assets_dir
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string(),
     }
 }
 
@@ -474,11 +490,19 @@ mod tests {
 
     #[test]
     fn scenario_name_follows_the_asset_folder() {
+        use super::super::screens::WebScenario;
         use std::path::Path;
-        assert_eq!(scenario_name(None), "試作シナリオ");
-        assert_eq!(scenario_name(Some(Path::new("assets/prototype"))), "試作シナリオ");
+        assert_eq!(scenario_name(None), "シンプルモード");
+        assert_eq!(scenario_name(Some(Path::new("assets/prototype"))), "シンプルモード");
+        assert_eq!(scenario_name(Some(Path::new("assets/japan_regions"))), "日本 8 地方");
         assert_eq!(scenario_name(Some(Path::new("assets/examples/fictional_continent"))), "架空の大陸");
         assert_eq!(scenario_name(Some(Path::new("mods/my_world"))), "my_world");
+        assert_eq!(bundled_scenario(Some(Path::new("mods/japan_regions_backup"))), None);
+        assert_eq!(scenario_name(Some(Path::new("mods/japan_regions_backup"))), "japan_regions_backup");
+        assert_eq!(bundled_scenario(Some(Path::new("assets/japan_regions"))), Some(WebScenario::JapanRegions));
+        assert_eq!(bundled_scenario(Some(Path::new("assets/examples/japan_regions"))), None);
+        assert_eq!(bundled_scenario(Some(Path::new("assets/examples/prototype"))), None);
+        assert_eq!(bundled_scenario(Some(Path::new("assets/examples/fictional_continent"))), Some(WebScenario::Fictional));
     }
 
     #[test]
@@ -586,6 +610,7 @@ mod tests {
     #[test]
     fn territory_label_names_japan_only_for_the_japan_scenarios() {
         assert_eq!(territory_label(Some(Path::new("assets/prototype"))), "日本全土");
+        assert_eq!(territory_label(Some(Path::new("assets/japan_regions"))), "日本全土");
         assert_eq!(territory_label(Some(Path::new("assets"))), "日本全土");
         assert_eq!(territory_label(Some(Path::new("assets/examples/fictional_continent"))), "全土");
         assert_eq!(territory_label(Some(Path::new("assets/examples/prototype"))), "全土");

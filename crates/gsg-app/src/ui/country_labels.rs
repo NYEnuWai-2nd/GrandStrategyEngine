@@ -1498,7 +1498,7 @@ mod tests {
 
     #[test]
     fn every_realm_gets_one_label_on_its_own_land_on_a_desktop_screen() {
-        for dir in ["assets/prototype", "assets", "assets/examples/fictional_continent"] {
+        for dir in ["assets/prototype", "assets", "assets/examples/fictional_continent", "assets/japan_regions"] {
             let world = load(dir);
             let terr = build_territory(&world, &holder_table(&world)).expect("領土");
             let layout = compute_layout(&world, &terr, canonical_scale(&world), Options { max_px: f64::from(MAX_PX) });
@@ -1510,6 +1510,9 @@ mod tests {
             if dir == "assets/prototype" {
                 assert_eq!(layout.labels.len(), realms_with_land(&world).len(), "{dir}: 4 国とも陸の上に出る");
             }
+            if dir == "assets/japan_regions" {
+                assert_eq!(layout.labels.len(), 8, "{dir}: 8 陣営とも国名が出る");
+            }
         }
     }
 
@@ -1518,7 +1521,7 @@ mod tests {
     #[test]
     fn english_realm_names_sit_on_own_land_apart_and_switching_language_rebuilds_the_cache() {
         use super::super::loc::{self, Lang};
-        for dir in ["assets/prototype", "assets/examples/fictional_continent"] {
+        for dir in ["assets/prototype", "assets/examples/fictional_continent", "assets/japan_regions"] {
             let world = load(dir);
             let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(dir);
             let table = Arc::new(loc::load_scenario_loc(&root, Lang::En).expect("loc/en.json"));
@@ -1537,6 +1540,9 @@ mod tests {
             assert!(!layout.labels.is_empty(), "{dir}: 英語でもラベルが出る");
             if dir == "assets/prototype" {
                 assert_eq!(layout.labels.len(), realms_with_land(&world).len(), "{dir}: 英語でも 4 国とも陸の上に出る");
+            }
+            if dir == "assets/japan_regions" {
+                assert_eq!(layout.labels.len(), 8, "{dir}: 英語でも 8 陣営とも国名が出る");
             }
             for l in &layout.labels {
                 assert!(l.name.is_ascii() && l.name.chars().all(|c| c.is_ascii_alphabetic() || c == ' '), "{dir}: {}", l.name);

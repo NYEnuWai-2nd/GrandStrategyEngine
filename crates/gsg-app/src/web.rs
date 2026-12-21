@@ -6,7 +6,9 @@
 //! 2. ブラウザの localStorage にある過去のセーブ (`gsg:saves/...`) を表へ戻し、
 //!    以後のセーブ・リプレイの書き込みを localStorage へ写す。
 //! 3. URL の `#` 以降でシナリオと起動モードを選び、`eframe::WebRunner` でキャンバスに描く。
-//!    - `#fictional` を含む: 架空の大陸 (`assets/examples/fictional_continent`)。無ければ試作シナリオ。
+//!    - `#fictional` を含む: 架空の大陸 (`assets/examples/fictional_continent`)。
+//!    - `#simple` (旧 `#prototype`) を含む: シンプルモード (`assets/prototype`、既存の 4 陣営)。
+//!    - それ以外 (`#regions` やハッシュなし): 日本 8 地方 (`assets/japan_regions`)。
 //!    - `#dev` を含む: 開発者モード。`#webgl` を含む: WebGPU を使わず WebGL2 で描く。
 //!    - コンマ区切りの語が `en` / `ja` (完全一致): 表示言語を指定する (保存した設定・ブラウザの言語より優先)。
 //!      `index.html` の表紙も同じ順 (URL → `localStorage` の `gsg:prefs:lang` → `navigator.languages`) で言語を決める。
@@ -440,10 +442,10 @@ fn hash() -> String {
 
 /// URL ハッシュを切り替えてシナリオを再読み込みする (`index.html` の `hashchange` で再起動)。
 /// `keep_hash_lang` が偽 (手動で言語を選んだ後) なら、ハッシュの `en` / `ja` を落として保存済み設定を優先させる。
-pub fn switch_scenario(fictional: bool, keep_hash_lang: bool) {
+pub fn switch_scenario(target: crate::ui::screens::WebScenario, keep_hash_lang: bool) {
     let cur = hash();
     let base = if keep_hash_lang { cur } else { crate::ui::screens::strip_hash_lang(&cur) };
-    let next = crate::ui::screens::build_web_scenario_hash(&base, fictional);
+    let next = crate::ui::screens::build_web_scenario_hash(&base, target);
     if let Some(w) = web_sys::window() {
         let _ = w.location().set_hash(&next);
     }
@@ -480,13 +482,18 @@ async fn run() -> Result<(), String> {
     ));
 
     let h = hash();
-    let root = if h.contains("fictional") {
+    let tokens = crate::ui::screens::hash_tokens(&h);
+    let has = |word: &str| tokens.iter().any(|t| t == word);
+    // 優先順: fictional > simple / prototype > 既定の japan_regions。
+    let root = if has("fictional") {
         PathBuf::from("assets/examples/fictional_continent")
-    } else {
+    } else if has("simple") || has("prototype") {
         PathBuf::from("assets/prototype")
+    } else {
+        PathBuf::from("assets/japan_regions")
     };
     let assets = find_assets_dir(Some(&root), Path::new("."), None);
-    let ui_mode = if h.contains("dev") { UiMode::Developer } else { UiMode::Player };
+    let ui_mode = if has("dev") { UiMode::Developer } else { UiMode::Player };
     let startup = Startup {
         player_tag: None,
         saves_dir: PathBuf::from(SAVES_DIR),
@@ -496,7 +503,7 @@ async fn run() -> Result<(), String> {
     };
 
     let mut options = eframe::WebOptions::default();
-    if h.contains("webgl") {
+    if has("webgl") {
         if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
             setup.instance_descriptor.backends = eframe::wgpu::Backends::GL;
         }

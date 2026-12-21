@@ -1,0 +1,5 @@
+{
+  "variables": [
+    { "name": "realm.war_weariness", "type": "fixed", "default": 0, "min": 0, "max": 100 }
+  ]
+}

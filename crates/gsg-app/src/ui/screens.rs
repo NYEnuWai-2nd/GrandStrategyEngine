@@ -267,8 +267,24 @@ fn standings_table(
 /// Web 版で切り替え可能な同梱シナリオ。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WebScenario {
-    Prototype,
+    /// `assets/japan_regions` (日本 8 地方・57 県。Web の既定)。
+    JapanRegions,
+    /// `assets/prototype` (既存の 4 陣営。「シンプルモード」)。
+    Simple,
+    /// `assets/examples/fictional_continent`。
     Fictional,
+}
+
+impl WebScenario {
+    /// URL ハッシュに置くシナリオの語。
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    fn hash_token(self) -> &'static str {
+        match self {
+            WebScenario::JapanRegions => "regions",
+            WebScenario::Simple => "simple",
+            WebScenario::Fictional => "fictional",
+        }
+    }
 }
 
 /// URL ハッシュをコンマ区切りの語に分ける (先頭の `#` を除き、前後の空白を落として小文字にする。空の語は捨てる)。
@@ -305,9 +321,9 @@ pub fn strip_hash_lang(hash: &str) -> String {
 
 /// Web 版の URL ハッシュを切り替える（`dev` / `webgl` フラグと `en` / `ja` の言語指定は保持する）。
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-pub fn build_web_scenario_hash(current_hash: &str, fictional: bool) -> String {
+pub fn build_web_scenario_hash(current_hash: &str, target: WebScenario) -> String {
     let tokens = hash_tokens(current_hash);
-    let mut parts = vec![if fictional { "fictional" } else { "prototype" }];
+    let mut parts = vec![target.hash_token()];
     if tokens.iter().any(|t| t == "dev") {
         parts.push("dev");
     }
@@ -469,6 +485,27 @@ fn launcher_band(ui: &mut egui::Ui, world: &World, info: &LauncherInfo<'_>, comp
     picked
 }
 
+/// 陣営選択のシナリオ切替 3 ボタンの幅 (左から順)。`avail` はボタン 3 つと間 2 つに使える幅。
+/// 文字の幅に左右 16 px の余白を足した幅で並べ、入らなければ余白を 8 px に詰め、それでも入らない狭い画面だけ 3 等分にする。
+fn scenario_button_widths(avail: f32, text_w: [f32; 3]) -> [f32; 3] {
+    let gaps = 2.0 * theme::SPACE_XS;
+    let fit = |pad: f32| text_w.map(|w| widgets::ceil4(w + 2.0 * pad));
+    let total = |ws: [f32; 3]| ws.iter().sum::<f32>() + gaps;
+    // 余裕があれば 3 つとも同じ幅 (最小 28 単位) にそろえる。
+    let widest = fit(theme::SPACE_MD).into_iter().fold(24.0 * theme::U, f32::max);
+    if widest * 3.0 + gaps <= avail {
+        return [widest; 3];
+    }
+    for pad in [theme::SPACE_MD, theme::SPACE_SM] {
+        let ws = fit(pad);
+        if total(ws) <= avail {
+            return ws;
+        }
+    }
+    let each = ((avail - gaps) / 3.0).floor().max(16.0);
+    [each; 3]
+}
+
 /// 陣営選択のランチャー。地図を隠さないよう左に寄せ、上部にブランド・シナリオ名・勝利条件を出す。
 pub fn nation_select(
     ctx: &egui::Context,
@@ -527,62 +564,33 @@ pub fn nation_select(
                     &theme::small(),
                     theme::TEXT_SECONDARY,
                 );
-                let proto_label = loc::t("nation.scenario.prototype", "試作シナリオ");
-                let fict_label = loc::t("nation.scenario.fictional", "架空の大陸");
+                let labels = [
+                    (WebScenario::JapanRegions, "nation_scen_regions", loc::t("nation.scenario.regions", "日本 8 地方")),
+                    (WebScenario::Simple, "nation_scen_proto", loc::t("nation.scenario.prototype", "シンプル")),
+                    (WebScenario::Fictional, "nation_scen_fictional", loc::t("nation.scenario.fictional", "架空の大陸")),
+                ];
                 let label_w = ui
                     .painter()
                     .layout_no_wrap(scen_label, theme::small(), theme::TEXT_SECONDARY)
                     .size()
                     .x;
-                let need_w = |text: &str| {
-                    let w = ui
-                        .painter()
-                        .layout_no_wrap(text.to_string(), theme::body(), theme::TEXT_PRIMARY)
+                let text_w = labels.clone().map(|(_, _, text)| {
+                    ui.painter()
+                        .layout_no_wrap(text, theme::body(), theme::TEXT_PRIMARY)
                         .size()
-                        .x;
-                    widgets::ceil4(w + 2.0 * theme::SPACE_MD)
-                };
+                        .x
+                });
                 let inner = bar.shrink2(egui::vec2(theme::SPACE_MD, theme::SPACE_XS));
-                let gap = theme::SPACE_XS;
-                let avail = (inner.width() - label_w.max(14.0 * theme::U) - theme::SPACE_SM - gap).max(32.0);
-                let proto_need = (28.0 * theme::U).max(need_w(&proto_label));
-                let fict_need = (28.0 * theme::U).max(need_w(&fict_label));
-                let (proto_w, fict_w) = if proto_need.max(fict_need) * 2.0 <= avail {
-                    let bw = proto_need.max(fict_need);
-                    (bw, bw)
-                } else if proto_need + fict_need <= avail {
-                    (proto_need, fict_need)
-                } else {
-                    let half = (avail * 0.5).max(16.0);
-                    (half, half)
-                };
-                let proto_r = Rect::from_min_size(
-                    Pos2::new(inner.right() - proto_w - fict_w - gap, inner.top()),
-                    egui::vec2(proto_w, inner.height()),
-                );
-                let fict_r = Rect::from_min_size(
-                    Pos2::new(inner.right() - fict_w, inner.top()),
-                    egui::vec2(fict_w, inner.height()),
-                );
-                let proto_style = if current == WebScenario::Prototype {
-                    ButtonStyle::PRIMARY
-                } else {
-                    ButtonStyle::NORMAL
-                };
-                let fict_style = if current == WebScenario::Fictional {
-                    ButtonStyle::PRIMARY
-                } else {
-                    ButtonStyle::NORMAL
-                };
-                if widgets::button(ui, proto_r, "nation_scen_proto", &proto_label, proto_style).clicked()
-                    && current != WebScenario::Prototype
-                {
-                    actions.push(NationAction::SwitchScenario(WebScenario::Prototype));
-                }
-                if widgets::button(ui, fict_r, "nation_scen_fictional", &fict_label, fict_style).clicked()
-                    && current != WebScenario::Fictional
-                {
-                    actions.push(NationAction::SwitchScenario(WebScenario::Fictional));
+                let avail = (inner.width() - label_w - theme::SPACE_SM).max(48.0);
+                let widths = scenario_button_widths(avail, text_w);
+                let mut right = inner.right();
+                for ((target, id, text), w) in labels.iter().zip(widths).rev() {
+                    let r = Rect::from_min_size(Pos2::new(right - w, inner.top()), egui::vec2(w, inner.height()));
+                    right = r.left() - theme::SPACE_XS;
+                    let style = if current == *target { ButtonStyle::PRIMARY } else { ButtonStyle::NORMAL };
+                    if widgets::button(ui, r, id, text, style).clicked() && current != *target {
+                        actions.push(NationAction::SwitchScenario(*target));
+                    }
                 }
             }
             if rows.is_empty() {
@@ -1009,25 +1017,26 @@ pub fn menu(ctx: &egui::Context, c: &MenuCtx<'_>) -> Vec<MenuAction> {
                     menu_section(ui, &loc::t("menu.section.scenario", "シナリオ"));
                     let (selected, switch) =
                         (loc::t("menu.scenario.selected", "選択中"), loc::t("menu.scenario.switch", "切替"));
-                    if menu_row(
-                        ui,
-                        "web_scen_prototype",
-                        &loc::t("menu.scenario.prototype", "試作シナリオ（日本）"),
-                        if current == WebScenario::Prototype { &selected } else { &switch },
-                        current != WebScenario::Prototype,
-                        current == WebScenario::Prototype,
-                    ) {
-                        actions.push(MenuAction::SwitchScenario(WebScenario::Prototype));
-                    }
-                    if menu_row(
-                        ui,
-                        "web_scen_fictional",
-                        &loc::t("menu.scenario.fictional", "架空の大陸"),
-                        if current == WebScenario::Fictional { &selected } else { &switch },
-                        current != WebScenario::Fictional,
-                        current == WebScenario::Fictional,
-                    ) {
-                        actions.push(MenuAction::SwitchScenario(WebScenario::Fictional));
+                    let rows = [
+                        (WebScenario::JapanRegions, "web_scen_regions", loc::t("menu.scenario.regions", "日本 8 地方")),
+                        (
+                            WebScenario::Simple,
+                            "web_scen_prototype",
+                            loc::t("menu.scenario.prototype", "シンプルモード（日本 4 陣営）"),
+                        ),
+                        (WebScenario::Fictional, "web_scen_fictional", loc::t("menu.scenario.fictional", "架空の大陸")),
+                    ];
+                    for (target, id, label) in rows {
+                        if menu_row(
+                            ui,
+                            id,
+                            &label,
+                            if current == target { &selected } else { &switch },
+                            current != target,
+                            current == target,
+                        ) {
+                            actions.push(MenuAction::SwitchScenario(target));
+                        }
                     }
                 }
                 if c.mode.is_developer() {
@@ -1627,6 +1636,15 @@ mod tests {
     // 結果共有モーダル用の純粋関数テストは下にまとめて置く。
     // ---------------------------------------------------------------------------
 
+    /// 描画した文字列とその矩形を集める。
+    fn collect_text_rects(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            egui::Shape::Text(t) => out.push((t.galley.text().to_string(), Rect::from_min_size(t.pos, t.galley.size()))),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| collect_text_rects(s, out)),
+            _ => {}
+        }
+    }
+
     fn render_texts(ctx: &egui::Context, draw: impl FnMut(&egui::Context)) -> String {
         fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
             match shape {
@@ -1651,24 +1669,31 @@ mod tests {
 
     #[test]
     fn build_web_scenario_hash_preserves_flags() {
-        assert_eq!(build_web_scenario_hash("", true), "fictional");
-        assert_eq!(build_web_scenario_hash("", false), "prototype");
-        assert_eq!(build_web_scenario_hash("#fictional", false), "prototype");
-        assert_eq!(build_web_scenario_hash("#webgl", true), "fictional,webgl");
-        assert_eq!(build_web_scenario_hash("#fictional,dev,webgl", false), "prototype,dev,webgl");
+        use WebScenario::{Fictional, JapanRegions, Simple};
+        assert_eq!(build_web_scenario_hash("", Fictional), "fictional");
+        assert_eq!(build_web_scenario_hash("", Simple), "simple");
+        assert_eq!(build_web_scenario_hash("", JapanRegions), "regions");
+        assert_eq!(build_web_scenario_hash("#fictional", Simple), "simple");
+        assert_eq!(build_web_scenario_hash("#simple", JapanRegions), "regions");
+        assert_eq!(build_web_scenario_hash("#webgl", Fictional), "fictional,webgl");
+        assert_eq!(build_web_scenario_hash("#fictional,dev,webgl", Simple), "simple,dev,webgl");
+        assert_eq!(build_web_scenario_hash("#prototype,dev", JapanRegions), "regions,dev");
     }
 
     #[test]
     fn build_web_scenario_hash_preserves_exact_language_tokens() {
-        assert_eq!(build_web_scenario_hash("#en", true), "fictional,en");
-        assert_eq!(build_web_scenario_hash("#fictional,ja", false), "prototype,ja");
-        assert_eq!(build_web_scenario_hash("#EN,Dev,WebGL", true), "fictional,dev,webgl,en");
-        assert_eq!(build_web_scenario_hash("#webgl,en", false), "prototype,webgl,en");
+        use WebScenario::{Fictional, JapanRegions, Simple};
+        assert_eq!(build_web_scenario_hash("#en", Fictional), "fictional,en");
+        assert_eq!(build_web_scenario_hash("#fictional,ja", Simple), "simple,ja");
+        assert_eq!(build_web_scenario_hash("#EN,Dev,WebGL", Fictional), "fictional,dev,webgl,en");
+        assert_eq!(build_web_scenario_hash("#webgl,en", Simple), "simple,webgl,en");
+        assert_eq!(build_web_scenario_hash("#simple,ja,webgl", JapanRegions), "regions,webgl,ja");
         // 語の一部に en / ja / dev が入っていても言語指定・フラグとは見なさない。
-        assert_eq!(build_web_scenario_hash("#fictional", true), "fictional");
-        assert_eq!(build_web_scenario_hash("#fictional", false), "prototype");
-        assert_eq!(build_web_scenario_hash("#fictionalen,devx,webglja", false), "prototype");
-        assert_eq!(build_web_scenario_hash("#en,ja", true), "fictional,en", "両方あれば先に書いた方");
+        assert_eq!(build_web_scenario_hash("#fictional", Fictional), "fictional");
+        assert_eq!(build_web_scenario_hash("#fictional", Simple), "simple");
+        assert_eq!(build_web_scenario_hash("#fictionalen,devx,webglja", Simple), "simple");
+        assert_eq!(build_web_scenario_hash("#regionsen,simpleja", JapanRegions), "regions");
+        assert_eq!(build_web_scenario_hash("#en,ja", Fictional), "fictional,en", "両方あれば先に書いた方");
     }
 
     #[test]
@@ -1682,10 +1707,13 @@ mod tests {
         assert_eq!(hash_lang("#ja,en"), Some(Lang::Ja));
         assert_eq!(hash_lang("#fictional"), None, "fictional に en は含まれない扱い");
         assert_eq!(hash_lang("#prototype,webgl,dev"), None);
+        assert_eq!(hash_lang("#regions,simple,fictional"), None);
         assert_eq!(hash_lang("#english"), None);
         assert_eq!(hash_lang("#en-US"), None);
         assert_eq!(hash_tokens("#a,,b ,"), vec!["a".to_string(), "b".to_string()]);
         assert_eq!(strip_hash_lang("#fictional,en,dev"), "fictional,dev");
+        assert_eq!(strip_hash_lang("#regions,ja,webgl"), "regions,webgl");
+        assert_eq!(strip_hash_lang("#simple,EN"), "simple");
         assert_eq!(strip_hash_lang("#ja,webgl"), "webgl");
         assert_eq!(strip_hash_lang("#en"), "");
         assert_eq!(strip_hash_lang("##fictional,EN,ja"), "fictional");
@@ -1718,12 +1746,13 @@ mod tests {
             })
         };
 
-        let web_text = run_menu(Some(WebScenario::Prototype));
+        let web_text = run_menu(Some(WebScenario::Simple));
         assert!(!web_text.contains("ゲームを終了"), "Web メニューに終了は出さない:\n{web_text}");
         assert!(web_text.contains("※F5はブラウザ更新のためここから保存"), "{web_text}");
         assert!(web_text.contains("全画面表示（横画面）"), "{web_text}");
+        assert!(web_text.contains("日本 8 地方"), "{web_text}");
         assert!(web_text.contains("架空の大陸"), "{web_text}");
-        assert!(web_text.contains("試作シナリオ（日本）"), "{web_text}");
+        assert!(web_text.contains("シンプルモード（日本 4 陣営）"), "{web_text}");
 
         let native_text = run_menu(None);
         assert!(native_text.contains("ゲームを終了"), "{native_text}");
@@ -1767,15 +1796,15 @@ mod tests {
             assert!(ja.contains(want), "日本語のメニューに `{want}` がない:\n{ja}");
         }
 
-        let en = run_menu(Lang::En, LangPref::En, Some(WebScenario::Prototype));
+        let en = run_menu(Lang::En, LangPref::En, Some(WebScenario::Simple));
         for want in [
             "Menu", "Language", "Auto", "日本語", "English", "UI Scale", "Display", "Sound", "Quick Save", "How to Play",
-            "Restart from Beginning", "Scenario", "Prototype Scenario (Japan)", "Fictional Continent", "Selected", "Switch",
+            "Restart from Beginning", "Scenario", "Japan 8 Regions", "Simple Mode (Japan 4)", "Fictional Continent", "Selected", "Switch",
             "Fullscreen (landscape)", "F5 reloads the browser, so save from here",
         ] {
             assert!(en.contains(want), "英語のメニューに `{want}` がない:\n{en}");
         }
-        for gone in ["メニュー", "言語", "UI 倍率", "クイックセーブ", "操作ガイド", "試作シナリオ", "架空の大陸"] {
+        for gone in ["メニュー", "言語", "UI 倍率", "クイックセーブ", "操作ガイド", "試作シナリオ", "架空の大陸", "日本 8 地方", "シンプル"] {
             assert!(!en.contains(gone), "英語のメニューに日本語 `{gone}` が残っている:\n{en}");
         }
         let en_native = run_menu(Lang::En, LangPref::Auto, None);
@@ -1796,14 +1825,15 @@ mod tests {
                     UiMode::Player,
                     web_scenario,
                     false,
-                    &LauncherInfo { scenario_name: "試作シナリオ", lang: Lang::Ja },
+                    &LauncherInfo { scenario_name: "シンプルモード", lang: Lang::Ja },
                 );
             })
         };
 
-        let web_text = run_select(Some(WebScenario::Prototype));
+        let web_text = run_select(Some(WebScenario::Simple));
         assert!(web_text.contains("シナリオ"), "{web_text}");
-        assert!(web_text.contains("試作シナリオ"), "{web_text}");
+        assert!(web_text.contains("日本 8 地方"), "{web_text}");
+        assert!(web_text.contains("シンプル"), "{web_text}");
         assert!(web_text.contains("架空の大陸"), "{web_text}");
         assert!(web_text.contains("全画面表示"), "{web_text}");
 
@@ -1913,8 +1943,9 @@ mod tests {
         }
     }
 
+    /// シナリオ切替の 3 ボタンは、日英どの言語・どの画面でも文字が切れず、ラベルとも互いにも重ならない。
     #[test]
-    fn web_nation_select_scenario_buttons_fit_text_in_english() {
+    fn web_nation_select_scenario_buttons_fit_text_in_both_languages() {
         fn collect(shape: &egui::Shape, texts: &mut Vec<(String, Rect)>, rects: &mut Vec<Rect>) {
             match shape {
                 egui::Shape::Text(t) => {
@@ -1931,78 +1962,129 @@ mod tests {
                 loc::set_active(Lang::Ja, &std::sync::Arc::default());
             }
         }
-        loc::set_active(Lang::En, &std::sync::Arc::default());
         let _reset = ResetLang;
         let world = World::empty([0, 0, 0]);
-        for screen in [egui::vec2(1280.0, 720.0), egui::vec2(844.0, 390.0), egui::vec2(740.0, 360.0)] {
+        let cases = [
+            (Lang::En, "Scenario", ["8 Regions", "Simple", "Fictional"]),
+            (Lang::Ja, "シナリオ", ["日本 8 地方", "シンプル", "架空の大陸"]),
+        ];
+        for (lang, scen_label, names) in cases {
+            loc::set_active(lang, &std::sync::Arc::default());
+            for screen in [egui::vec2(1280.0, 720.0), egui::vec2(844.0, 390.0), egui::vec2(740.0, 360.0)] {
+                for current in [WebScenario::JapanRegions, WebScenario::Simple, WebScenario::Fictional] {
+                    let ctx = egui::Context::default();
+                    theme::apply(&ctx);
+                    let raw = || egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
+                        ..Default::default()
+                    };
+                    let run = |ctx: &egui::Context| {
+                        ctx.run_ui(raw(), |ui| {
+                            let _ = nation_select(
+                                ui.ctx(),
+                                &world,
+                                None,
+                                UiMode::Player,
+                                Some(current),
+                                true,
+                                &LauncherInfo { scenario_name: "Launcher Scenario Name", lang },
+                            );
+                        })
+                    };
+                    let mut first = run(&ctx);
+                    first.textures_delta.clear();
+                    let mut out = run(&ctx);
+                    out.textures_delta.clear();
+
+                    let mut texts = Vec::new();
+                    let mut rects = Vec::new();
+                    out.shapes.iter().for_each(|cs| collect(&cs.shape, &mut texts, &mut rects));
+
+                    let find_text = |needle: &str| -> Rect {
+                        texts
+                            .iter()
+                            .find(|(s, _)| s == needle)
+                            .map(|(_, r)| *r)
+                            .unwrap_or_else(|| panic!("missing `{needle}` on {screen:?} {lang:?}: {texts:?}"))
+                    };
+                    let scen_text = find_text(scen_label);
+                    let btn_rect = |inner: Rect| -> Rect {
+                        rects
+                            .iter()
+                            .copied()
+                            .filter(|r| r.height() <= 34.0 && r.contains_rect(inner))
+                            .min_by(|a, b| (a.width() * a.height()).total_cmp(&(b.width() * b.height())))
+                            .unwrap_or_else(|| panic!("missing button rect for {inner:?} on {screen:?} {lang:?}"))
+                    };
+                    let mut btns = Vec::new();
+                    for name in names {
+                        let text = find_text(name);
+                        let btn = btn_rect(text);
+                        assert!(
+                            btn.left() + 4.0 <= text.left() && text.right() <= btn.right() - 4.0,
+                            "{screen:?} {lang:?}: `{name}` text {text:?} overflows button {btn:?}"
+                        );
+                        assert!(
+                            !btn.intersects(scen_text),
+                            "{screen:?} {lang:?}: `{name}` {btn:?} overlaps {scen_label} {scen_text:?}"
+                        );
+                        assert!(btn.right() <= screen.x && btn.left() >= 0.0, "{screen:?} {lang:?}: `{name}` {btn:?} off screen");
+                        btns.push(btn);
+                    }
+                    // 左から 地方 → シンプル → 架空。どの 2 つも重ならない。
+                    assert!(btns[0].right() <= btns[1].left() && btns[1].right() <= btns[2].left(), "{screen:?} {lang:?}: {btns:?}");
+                }
+            }
+        }
+    }
+
+    /// 8 陣営の順位表は `844×390` でもパネルの見出し・開始ボタンを画面の外へ押し出さず (表がスクロールする)、
+    /// 先頭の陣営から表示される。
+    #[test]
+    fn nation_select_with_eight_realms_keeps_header_and_footer_on_844x390() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/japan_regions");
+        let world = gsg_core::load_from_dir(&root).expect("assets/japan_regions を読み込めること");
+        let rows = standings(&world);
+        assert_eq!(rows.len(), 8, "8 陣営");
+        for screen in [egui::vec2(844.0, 390.0), egui::vec2(740.0, 360.0)] {
             let ctx = egui::Context::default();
             theme::apply(&ctx);
             let raw = || egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
                 ..Default::default()
             };
-            let mut first = ctx.run_ui(raw(), |ui| {
-                let _ = nation_select(
-                    ui.ctx(),
-                    &world,
-                    None,
-                    UiMode::Player,
-                    Some(WebScenario::Prototype),
-                    true,
-                    &LauncherInfo { scenario_name: "Prototype Scenario", lang: Lang::En },
-                );
-            });
+            let run = |ctx: &egui::Context| {
+                ctx.run_ui(raw(), |ui| {
+                    let _ = nation_select(
+                        ui.ctx(),
+                        &world,
+                        None,
+                        UiMode::Player,
+                        Some(WebScenario::JapanRegions),
+                        false,
+                        &LauncherInfo { scenario_name: "日本 8 地方", lang: Lang::Ja },
+                    );
+                })
+            };
+            let mut first = run(&ctx);
             first.textures_delta.clear();
-            let mut out = ctx.run_ui(raw(), |ui| {
-                let _ = nation_select(
-                    ui.ctx(),
-                    &world,
-                    None,
-                    UiMode::Player,
-                    Some(WebScenario::Prototype),
-                    true,
-                    &LauncherInfo { scenario_name: "Prototype Scenario", lang: Lang::En },
-                );
-            });
+            let mut out = run(&ctx);
             out.textures_delta.clear();
-
             let mut texts = Vec::new();
-            let mut rects = Vec::new();
-            out.shapes.iter().for_each(|cs| collect(&cs.shape, &mut texts, &mut rects));
-
-            let find_text = |needle: &str| -> Rect {
+            out.shapes.iter().for_each(|cs| collect_text_rects(&cs.shape, &mut texts));
+            let find = |needle: &str| {
                 texts
                     .iter()
                     .find(|(s, _)| s == needle)
                     .map(|(_, r)| *r)
                     .unwrap_or_else(|| panic!("missing `{needle}` on {screen:?}: {texts:?}"))
             };
-            let scen_text = find_text("Scenario");
-            let proto_text = find_text("Prototype");
-            let fict_text = find_text("Fictional Continent");
-
-            let btn_rect = |inner: Rect| -> Rect {
-                rects
-                    .iter()
-                    .copied()
-                    .filter(|r| r.height() <= 34.0 && r.intersects(inner))
-                    .min_by(|a, b| (a.width() * a.height()).total_cmp(&(b.width() * b.height())))
-                    .unwrap_or_else(|| panic!("missing button rect for {inner:?} on {screen:?}"))
-            };
-            let proto_btn = btn_rect(proto_text);
-            let fict_btn = btn_rect(fict_text);
-
-            for (name, btn, text) in [
-                ("Prototype", proto_btn, proto_text),
-                ("Fictional Continent", fict_btn, fict_text),
-            ] {
-                assert!(
-                    btn.left() + 4.0 <= text.left() && text.right() <= btn.right() - 4.0,
-                    "{screen:?}: `{name}` text {text:?} overflows button {btn:?}"
-                );
-                assert!(!btn.intersects(scen_text), "{screen:?}: `{name}` {btn:?} overlaps Scenario {scen_text:?}");
-            }
-            assert!(!proto_btn.intersects(fict_btn), "{screen:?}: proto={proto_btn:?} fict={fict_btn:?}");
+            let head = find("陣営を選択");
+            let start = find("開始");
+            let first_realm = find(&rows[0].name);
+            assert!(head.top() >= 0.0, "{screen:?}: 見出しが画面の上へはみ出す {head:?}");
+            assert!(start.bottom() <= screen.y, "{screen:?}: 開始ボタンが画面の下へはみ出す {start:?}");
+            assert!(head.bottom() <= first_realm.top() && first_realm.bottom() <= start.top(), "{screen:?}: 表が見出し・フッターに重なる");
         }
     }
 

@@ -402,7 +402,7 @@ mod tests {
             // ステップ 1 の画面 (メニュー・共有カード) と、既存の `t` / `tf` のキー。
             "menu.title", "menu.language", "menu.ui_scale", "menu.lang.auto", "menu.quit", "menu.restart", "menu.guide",
             "menu.auto_pause", "menu.section.save", "menu.section.display", "menu.section.sound", "menu.section.match",
-            "menu.section.scenario", "menu.scenario.prototype", "menu.scenario.fictional", "menu.note.f5",
+            "menu.section.scenario", "menu.scenario.regions", "menu.scenario.prototype", "menu.scenario.fictional", "menu.note.f5",
             "share.standings_title", "share.map_caption", "share.fallback_headline",
             "temporary_capital.moved", "temporary_capital.restored", "temporary_capital.lost", "temporary_capital.rule",
             "modifier.source.active", "modifier.rule.active", "modifier.rule.province_tag", "breakdown.income.rule",
@@ -496,7 +496,7 @@ mod tests {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel)
     }
 
-    const SCENARIOS: [&str; 2] = ["assets/prototype", "assets/examples/fictional_continent"];
+    const SCENARIOS: [&str; 3] = ["assets/prototype", "assets/examples/fictional_continent", "assets/japan_regions"];
 
     #[test]
     fn scenario_english_dictionaries_are_valid_and_free_of_japanese() {
