@@ -84,14 +84,12 @@ pub fn is_inspectable_verdict(v: &AllianceVerdict) -> bool {
     )
 }
 
-/// 包囲網に加われない理由の 1 行。コアの理由文字列はパースせず、`cmd_join_coalition` と同じ順序で `world` から
-/// 再計算して文言の表へ写す (`CommandError::CoalitionIneligible` と外交パネルが共有する)。
-pub fn coalition_ineligible_reason(world: &World, realm: RealmId, target: RealmId) -> String {
+/// 包囲網に加われない理由の 1 行 (`rr` / `rt` は呼び出し側で計算済みの支配率)。
+fn coalition_ineligible_reason_for(world: &World, target: RealmId, rr: Fixed, rt: Fixed) -> String {
     let Some(rules) = world.diplomacy_rules() else {
         return loc::t("coalition.ineligible.generic", "この陣営への包囲網には参加できません");
     };
     let threshold = rules.coalition_threshold;
-    let (rr, rt) = (world.side_land_ratio(realm), world.side_land_ratio(target));
     if rt < threshold {
         loc::tf(
             "coalition.ineligible.target_small",
@@ -117,6 +115,17 @@ pub fn coalition_ineligible_reason(world: &World, realm: RealmId, target: RealmI
     } else {
         loc::t("coalition.ineligible.generic", "この陣営への包囲網には参加できません")
     }
+}
+
+/// 包囲網に加われない理由の 1 行。コアの理由文字列はパースせず、`cmd_join_coalition` と同じ順序で `world` から
+/// 再計算して文言の表へ写す (`CommandError::CoalitionIneligible` と外交パネルが共有する)。
+pub fn coalition_ineligible_reason(world: &World, realm: RealmId, target: RealmId) -> String {
+    coalition_ineligible_reason_for(
+        world,
+        target,
+        world.side_land_ratio(realm),
+        world.side_land_ratio(target),
+    )
 }
 
 /// 外交パネルの右端タグ「同盟中」の詳細 (タップ・長押しで固定)。
@@ -193,6 +202,7 @@ fn text_tip(title: &str, text: &str) -> HoiTooltip {
 pub fn paint_coalition_section(
     ui: &mut egui::Ui,
     world: &World,
+    snap: &gsg_core::DiplomacySnapshot,
     player: Option<RealmId>,
     mode: UiMode,
     actions: &mut Vec<InspectorAction>,
@@ -204,11 +214,11 @@ pub fn paint_coalition_section(
     let mut targets: BTreeSet<RealmId> = world
         .realms
         .iter()
-        .filter(|r| r.id.0 != 0 && r.parent.is_none() && !world.is_realm_eliminated(r.id) && world.side_land_ratio(r.id) >= threshold)
+        .filter(|r| r.id.0 != 0 && r.parent.is_none() && !snap.is_realm_eliminated(r.id) && snap.side_land_ratio(r.id) >= threshold)
         .map(|r| r.id)
         .collect();
     targets.extend(world.coalitions().keys().copied());
-    targets.retain(|&t| !world.is_realm_eliminated(t));
+    targets.retain(|&t| !snap.is_realm_eliminated(t));
     if targets.is_empty() {
         return;
     }
@@ -238,10 +248,10 @@ pub fn paint_coalition_section(
         widgets::paint_row_divider(painter, head);
     }
 
-    let me = player.filter(|&p| !world.is_realm_eliminated(p));
+    let me = player.filter(|&p| !snap.is_realm_eliminated(p));
     for &t in &targets {
         let name = realm_display(world, t, mode);
-        let ratio = format_percent1(world.side_land_ratio(t));
+        let ratio = format_percent1(snap.side_land_ratio(t));
         // 1 行目: 旗 + 標的 + 支配率。
         let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::STRIP_H));
         {
@@ -296,9 +306,9 @@ pub fn paint_coalition_section(
                 actions.push(InspectorAction::LeaveCoalition(t));
             }
         } else {
-            let (rr, rt) = (world.side_land_ratio(p), world.side_land_ratio(t));
+            let (rr, rt) = (snap.side_land_ratio(p), snap.side_land_ratio(t));
             let blocked: Option<String> = if rt < threshold || rr >= threshold || rr >= rt {
-                Some(coalition_ineligible_reason(world, p, t))
+                Some(coalition_ineligible_reason_for(world, t, rr, rt))
             } else if world.at_war(p, t) {
                 Some(loc::t("coalition.blocked.at_war", "参加不可: 標的と交戦中"))
             } else if world.is_allied(p, t) {
@@ -396,6 +406,7 @@ pub fn paint_realm_ties_line(ui: &mut egui::Ui, world: &World, player: Option<Re
 pub fn paint_alliance_row(
     ui: &mut egui::Ui,
     world: &World,
+    snap: &gsg_core::DiplomacySnapshot,
     player: Option<RealmId>,
     r: RealmId,
     mode: UiMode,
@@ -407,7 +418,7 @@ pub fn paint_alliance_row(
     let Some(p) = player else {
         return;
     };
-    if world.same_top_realm(p, r) || world.at_war(p, r) || world.is_realm_eliminated(p) || world.is_realm_eliminated(r) {
+    if world.same_top_realm(p, r) || world.at_war(p, r) || snap.is_realm_eliminated(p) || snap.is_realm_eliminated(r) {
         return;
     }
     let name = realm_display(world, r, mode);
@@ -483,7 +494,7 @@ pub fn paint_alliance_row(
     }
     // 7. 提案できる: 講和の行と同じ作りの 2 行 (1 行目: 操作、2 行目: 受諾の見込み)。
     let is_ai = world.is_ai(world.top_realm(r));
-    let verdict = is_ai.then(|| gsg_core::alliance_acceptance(world, p, r));
+    let verdict = is_ai.then(|| gsg_core::alliance_acceptance_with(world, snap, p, r));
     let inspectable = verdict.as_ref().is_some_and(is_inspectable_verdict);
     let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::DIV_ROW_H));
     let strip = Rect::from_min_max(Pos2::new(row.right() - INSPECT_STRIP_W, row.top()), row.max);

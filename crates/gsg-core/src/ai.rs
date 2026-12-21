@@ -317,6 +317,8 @@ pub(crate) struct AiDay {
     first_new_unit: u32,
     /// 陸地どうしの辺コストの平均 (1 以上)。優先度の段階を距離に換算する単位。
     step_cost: u64,
+    /// 外交計算用のスナップショット (外交有効時のみ遅延構築する)。
+    diplomacy: std::cell::OnceCell<crate::diplomacy::DiplomacySnapshot>,
 }
 
 impl AiDay {
@@ -371,7 +373,13 @@ impl AiDay {
             units_by_side,
             first_new_unit: world.next_unit_id(),
             step_cost,
+            diplomacy: std::cell::OnceCell::new(),
         }
+    }
+
+    fn diplomacy_snapshot(&self, world: &World) -> &crate::diplomacy::DiplomacySnapshot {
+        self.diplomacy
+            .get_or_init(|| crate::diplomacy::DiplomacySnapshot::new(world))
     }
 
     fn top(&self, r: RealmId) -> RealmId {
@@ -927,7 +935,7 @@ pub(crate) fn decide_with(
     let skip_war = if world.diplomacy_rules().is_some() && world.is_month_start() {
         let mut dt = trace.is_some().then(AiDiplomacyTrace::default);
         let (skip, broke_alliance) =
-            plan_diplomacy(world, realm, &profile, &mut cmds, dt.as_mut());
+            plan_diplomacy(day, world, realm, &profile, &mut cmds, dt.as_mut());
         diplomacy_trace = dt;
         if broke_alliance {
             if let Some(t) = trace {
@@ -1127,19 +1135,21 @@ fn plan_peace(
 /// 戻り値は `(skip_war, broke_alliance)`。`broke_alliance` が真なら同盟を 1 件破棄して即戻り、
 /// 呼び出し側はその日の残判断を打ち切る (旧同盟領への `MoveUnit` 失敗を構造的に防ぐ)。
 fn plan_diplomacy(
+    day: &AiDay,
     world: &World,
     realm: RealmId,
     profile: &AiProfile,
     cmds: &mut Vec<SimCommand>,
     mut trace: Option<&mut AiDiplomacyTrace>,
 ) -> (BTreeSet<RealmId>, bool) {
-    use crate::diplomacy::{alliance_acceptance, alliance_factors};
+    use crate::diplomacy::{alliance_acceptance_with, alliance_factors_with};
     let mut skip_war = BTreeSet::new();
     let mut skip_alliance = BTreeSet::new();
     let Some(rules) = world.diplomacy_rules() else {
         return (skip_war, false);
     };
-    if world.is_realm_eliminated(realm) {
+    let snap = day.diplomacy_snapshot(world);
+    if snap.is_realm_eliminated(realm) {
         return (skip_war, false);
     }
 
@@ -1159,7 +1169,7 @@ fn plan_diplomacy(
             if shared_war {
                 continue;
             }
-            if alliance_factors(world, ally, realm, &profile.alliance).common_threat > Fixed::ZERO {
+            if alliance_factors_with(world, snap, ally, realm, &profile.alliance).common_threat > Fixed::ZERO {
                 continue;
             }
             cmds.push(SimCommand::BreakAlliance { a: realm, b: ally });
@@ -1172,7 +1182,7 @@ fn plan_diplomacy(
 
     // (1) 包囲網参加: 外交有効なら常に検討 (新プロファイル項目なし)。
     if world.coalition_of(realm).is_none() {
-        let rr = world.side_land_ratio(realm);
+        let rr = snap.side_land_ratio(realm);
         if rr < rules.coalition_threshold {
             let best = world
                 .realms
@@ -1182,13 +1192,13 @@ fn plan_diplomacy(
                 .filter(|&t| {
                     t != realm
                         && world.top_realm(t) == t
-                        && !world.is_realm_eliminated(t)
+                        && !snap.is_realm_eliminated(t)
                         && !world.at_war(realm, t)
                         && !world.is_allied(realm, t)
                         && world.truce_until(realm, t).is_none()
                 })
                 .filter_map(|t| {
-                    let rt = world.side_land_ratio(t);
+                    let rt = snap.side_land_ratio(t);
                     (rt >= rules.coalition_threshold && rr < rt).then_some((rt, Reverse(t)))
                 })
                 .max()
@@ -1221,7 +1231,7 @@ fn plan_diplomacy(
                 other != realm
                     && !skip_alliance.contains(&other)
                     && world.top_realm(other) == other
-                    && !world.is_realm_eliminated(other)
+                    && !snap.is_realm_eliminated(other)
                     && !world.at_war(realm, other)
                     && !world.is_allied(realm, other)
                     && world.truce_until(realm, other).is_none()
@@ -1233,7 +1243,7 @@ fn plan_diplomacy(
             })
             .collect();
         for other in others {
-            let mine = alliance_acceptance(world, other, realm);
+            let mine = alliance_acceptance_with(world, snap, other, realm);
             if !mine.accept {
                 if let Some(dt) = trace.as_deref_mut() {
                     dt.candidates.push(AiAllianceCandidateTrace {
@@ -1246,7 +1256,7 @@ fn plan_diplomacy(
                 continue;
             }
             if world.is_ai(other) {
-                let theirs = alliance_acceptance(world, realm, other);
+                let theirs = alliance_acceptance_with(world, snap, realm, other);
                 let action = if theirs.accept {
                     let key = (mine.factors.score + theirs.factors.score, Reverse(other));
                     let idx = trace.as_ref().map_or(0, |dt| dt.candidates.len());
@@ -1334,7 +1344,7 @@ fn choose_war_target(
                 let mut enemy_sides: BTreeSet<RealmId> = BTreeSet::new();
                 enemy_sides.insert(n);
                 let mut co_belligerents: BTreeSet<RealmId> = BTreeSet::from([realm]);
-                for c in world.preview_war_callers(realm, n) {
+                for c in world.preview_war_callers_with(day.diplomacy_snapshot(world), realm, n) {
                     if c.realm == realm {
                         continue;
                     }
@@ -1922,10 +1932,18 @@ impl World {
             }
             // M5b Step 2: 講和で支配・戦争が変わったら、残りの陣営のために集計を作り直す。
             // M6 Step 2: 外交有効時は追放 (`UnitExpelled`) でも部隊位置・戦闘が変わりうるため作り直す。
+            // `UnitRecruited` は陸地支配 (>= 1) を前提とするため `is_realm_eliminated` が反転せず再構築不要。
             let diplomacy = self.diplomacy_rules().is_some();
             if events[first..].iter().any(|e| {
-                matches!(e, WorldEvent::WarEnded { .. })
-                    || (diplomacy && matches!(e, WorldEvent::UnitExpelled { .. }))
+                matches!(
+                    e,
+                    WorldEvent::WarEnded { .. }
+                        | WorldEvent::ProvinceControllerChanged { .. }
+                        | WorldEvent::RealmParentChanged { .. }
+                        | WorldEvent::RealmAnnexed { .. }
+                        | WorldEvent::RealmEliminated { .. }
+                        | WorldEvent::UnitDisbanded { .. }
+                ) || (diplomacy && matches!(e, WorldEvent::UnitExpelled { .. }))
             }) {
                 day = AiDay::new(self);
                 battles = BattleIndex::new(self);

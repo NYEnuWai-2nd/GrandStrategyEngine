@@ -192,6 +192,11 @@ pub fn active_lang() -> Lang {
     ACTIVE.with(|a| a.borrow().lang)
 }
 
+/// 現在アクティブなシナリオ文言テーブルのポインタ識別子 (キャッシュ同一性チェック用)。
+pub fn active_table_ptr() -> usize {
+    ACTIVE.with(|a| Arc::as_ptr(&a.borrow().scenario) as usize)
+}
+
 /// キー `key` の文言 (シナリオの表 → 英語なら埋め込みの英語の表 → `default` の順)。
 pub fn t(key: &str, default: &str) -> String {
     ACTIVE.with(|a| {

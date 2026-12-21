@@ -239,39 +239,137 @@ pub struct AllianceProposal {
     pub expires_day: u64,
 }
 
-/// 最上位陣営どうしの隣接 (支配している陸地が陸路・海峡・運河でつながっている)。
-fn side_neighbors(world: &World) -> BTreeMap<RealmId, BTreeSet<RealmId>> {
-    let tops = world.top_realm_table();
-    let side_of = |p: crate::types::ProvinceId| -> RealmId {
-        world
-            .province(p)
-            .filter(|prov| prov.id.0 != 0 && prov.kind == ProvinceKind::Land)
-            .and_then(|prov| prov.controller)
-            .map_or(RealmId(0), |c| World::top_of(&tops, c))
-    };
-    let mut out: BTreeMap<RealmId, BTreeSet<RealmId>> = BTreeMap::new();
-    for prov in world.provinces.iter().skip(1) {
-        let s = side_of(prov.id);
-        if s.0 == 0 {
-            continue;
-        }
-        for e in world.adjacency.neighbors(prov.id) {
-            if e.kind == EdgeKind::Blocked {
-                continue;
-            }
-            let t = side_of(e.to);
-            if t.0 != 0 && t != s {
-                out.entry(s).or_default().insert(t);
-            }
-        }
-    }
-    out
+/// 外交計算用の読み取り専用スナップショット。
+/// 陸地支配数・支配率・ユニット有無・陣営間の隣接関係を 1 回だけ集計して共有する。
+pub struct DiplomacySnapshot {
+    tops: Vec<RealmId>,
+    side_land_counts: Vec<u32>,
+    side_land_ratios: Vec<Fixed>,
+    side_has_units: Vec<bool>,
+    /// `AdjacencyGraph` が無向グラフであることを前提に、各最上位陣営に隣接する最上位陣営を持つ。
+    side_neighbors: Vec<BTreeSet<RealmId>>,
 }
 
-/// 同盟の受諾スコアの内訳を計算する (`p`, `t` は `top_realm` 射影済み前提)。
+impl DiplomacySnapshot {
+    /// 現在の `world` からスナップショットを構築する。
+    /// ロード検証を迂回した範囲外 ID 等があっても panic しないよう、すべて `.get` / `.get_mut` 経由で扱う。
+    pub fn new(world: &World) -> Self {
+        let tops = world.top_realm_table();
+        let n_realms = world.realms.len();
+        let mut side_of = vec![RealmId(0); world.provinces.len()];
+        let mut side_land_counts = vec![0u32; n_realms];
+        let mut total_land_usize = 0usize;
+        for (idx, prov) in world.provinces.iter().enumerate() {
+            if prov.id.0 == 0 || prov.kind != ProvinceKind::Land {
+                continue;
+            }
+            total_land_usize += 1;
+            if let Some(c) = prov.controller {
+                let s = World::top_of(&tops, c);
+                if s.0 != 0 {
+                    if let Some(slot) = side_of.get_mut(idx) {
+                        *slot = s;
+                    }
+                    if let Some(slot) = side_land_counts.get_mut(usize::from(s.0)) {
+                        *slot += 1;
+                    }
+                }
+            }
+        }
+        let total_land = u32::try_from(total_land_usize).unwrap_or(u32::MAX);
+        // `AdjacencyGraph` が無向グラフであることを前提に、各陸プロヴィンスの隣接先から陣営間の隣接を構築する。
+        let mut side_neighbors = vec![BTreeSet::new(); n_realms];
+        for (idx, prov) in world.provinces.iter().enumerate().skip(1) {
+            let s = side_of.get(idx).copied().unwrap_or(RealmId(0));
+            if s.0 == 0 {
+                continue;
+            }
+            for e in world.adjacency.neighbors(prov.id) {
+                if e.kind == EdgeKind::Blocked {
+                    continue;
+                }
+                let t = side_of.get(usize::from(e.to.0)).copied().unwrap_or(RealmId(0));
+                if t.0 != 0 && t != s {
+                    if let Some(set) = side_neighbors.get_mut(usize::from(s.0)) {
+                        set.insert(t);
+                    }
+                }
+            }
+        }
+        let mut side_has_units = vec![false; n_realms];
+        for u in world.units() {
+            let s = World::top_of(&tops, u.owner);
+            if let Some(slot) = side_has_units.get_mut(usize::from(s.0)) {
+                *slot = true;
+            }
+        }
+        let side_land_ratios: Vec<Fixed> = side_land_counts
+            .iter()
+            .map(|&c| Fixed::checked_ratio(i64::from(c), i64::from(total_land)).unwrap_or(Fixed::ZERO))
+            .collect();
+        Self {
+            tops,
+            side_land_counts,
+            side_land_ratios,
+            side_has_units,
+            side_neighbors,
+        }
+    }
+
+    /// 陣営 (`realm` を最上位へ射影) が脱落しているか (`World::is_realm_eliminated` と同値)。
+    pub fn is_realm_eliminated(&self, realm: RealmId) -> bool {
+        let side = World::top_of(&self.tops, realm);
+        let i = usize::from(side.0);
+        if i == 0 {
+            return false;
+        }
+        match (self.side_land_counts.get(i), self.side_has_units.get(i)) {
+            (Some(&land), Some(&has_u)) => land == 0 && !has_u,
+            _ => false,
+        }
+    }
+
+    /// 陣営 (`side` を最上位へ射影) の陸地の支配率 (`World::side_land_ratio` と同値)。
+    pub fn side_land_ratio(&self, side: RealmId) -> Fixed {
+        let top = World::top_of(&self.tops, side);
+        self.side_land_ratios
+            .get(usize::from(top.0))
+            .copied()
+            .unwrap_or(Fixed::ZERO)
+    }
+
+    /// 両引数を最上位陣営へ射影して隣接判定する (`Blocked` を除く陸路・海峡・運河)。
+    pub fn are_neighbors(&self, a: RealmId, b: RealmId) -> bool {
+        let (ta, tb) = (World::top_of(&self.tops, a), World::top_of(&self.tops, b));
+        self.side_neighbors
+            .get(usize::from(ta.0))
+            .is_some_and(|n| n.contains(&tb))
+    }
+
+    /// `side` (最上位陣営) に隣接する最上位陣営のイテレータ。
+    /// `AdjacencyGraph` が無向グラフであることを前提とする。
+    pub(crate) fn neighbors_of(&self, side: RealmId) -> impl Iterator<Item = RealmId> + '_ {
+        self.side_neighbors
+            .get(usize::from(side.0))
+            .into_iter()
+            .flat_map(|s| s.iter().copied())
+    }
+}
+
+fn default_threshold(world: &World, target: RealmId) -> Fixed {
+    let t = world.top_realm(target);
+    if t.0 != 0 && world.realm(t).is_some() {
+        world.ai_profile(t).alliance.threshold
+    } else {
+        crate::ai_profile::AiAlliance::default().threshold
+    }
+}
+
+/// 同盟の受諾スコアの内訳を `snap` を使って計算する (`p`, `t` は `top_realm` 射影済み前提)。
 /// 適格性ガードを通さないため、AI の同盟破棄判定でもそのまま使う。
-pub(crate) fn alliance_factors(
+pub(crate) fn alliance_factors_with(
     world: &World,
+    snap: &DiplomacySnapshot,
     p: RealmId,
     t: RealmId,
     w: &crate::ai_profile::AiAlliance,
@@ -294,27 +392,23 @@ pub(crate) fn alliance_factors(
     if shared {
         f.shared_enemy = w.shared_enemy;
     }
-    let neighbors = side_neighbors(world);
-    let adjacent = |x: RealmId, y: RealmId| neighbors.get(&x).is_some_and(|n| n.contains(&y));
     // 共通の脅威: p / t 以外の、どちらとも同盟していない未脱落の最上位陣営で、支配率が threat_ratio 以上かつ
-    // p か t に隣接するもの。
-    let threat = world
-        .realms
-        .iter()
-        .skip(1)
-        .map(|r| r.id)
-        .filter(|&x| x != p && x != t && world.top_realm(x) == x)
+    // p か t に隣接するもの。無向グラフの対称性により `snap.neighbors_of(p).chain(snap.neighbors_of(t))` と
+    // `adjacent(x, p) || adjacent(x, t)` は同値。
+    let threat = snap
+        .neighbors_of(p)
+        .chain(snap.neighbors_of(t))
+        .filter(|&x| x != p && x != t && World::top_of(&snap.tops, x) == x)
         .filter(|&x| !world.is_allied(x, p) && !world.is_allied(x, t))
-        .filter(|&x| adjacent(x, p) || adjacent(x, t))
-        .filter(|&x| world.side_land_ratio(x) >= w.threat_ratio)
-        .any(|x| !world.is_realm_eliminated(x));
+        .filter(|&x| snap.side_land_ratio(x) >= w.threat_ratio)
+        .any(|x| !snap.is_realm_eliminated(x));
     if threat {
         f.common_threat = w.common_threat;
     }
-    if world.side_land_ratio(t) >= w.strong_ratio || world.side_land_ratio(p) >= w.strong_ratio {
+    if snap.side_land_ratio(t) >= w.strong_ratio || snap.side_land_ratio(p) >= w.strong_ratio {
         f.strong_power = -w.strong_power;
     }
-    if adjacent(p, t) {
+    if snap.are_neighbors(p, t) {
         f.neighbor = w.neighbor;
     }
     f.existing_allies = -w.per_ally.mul_int(world.ally_count(t) as i64);
@@ -322,22 +416,30 @@ pub(crate) fn alliance_factors(
     f
 }
 
-/// `target` の陣営が `proposer` の陣営からの同盟の提案を受けるか (モジュール説明・指示書の表)。
+/// 同盟の受諾スコアの内訳を計算する (`p`, `t` は `top_realm` 射影済み前提)。
+#[cfg(test)]
+pub(crate) fn alliance_factors(
+    world: &World,
+    p: RealmId,
+    t: RealmId,
+    w: &crate::ai_profile::AiAlliance,
+) -> AllianceFactors {
+    alliance_factors_with(world, &DiplomacySnapshot::new(world), p, t, w)
+}
+
+/// `target` の陣営が `proposer` の陣営からの同盟の提案を受けるか (`snap` 再利用版)。
 /// 純粋関数 (`Fixed` と整数だけ。状態は変えない)。重みは `target` の陣営の AI プロファイルの `alliance`。
-pub fn alliance_acceptance(world: &World, proposer: RealmId, target: RealmId) -> AllianceVerdict {
-    let default_threshold = {
-        let t = world.top_realm(target);
-        if t.0 != 0 && world.realm(t).is_some() {
-            world.ai_profile(t).alliance.threshold
-        } else {
-            crate::ai_profile::AiAlliance::default().threshold
-        }
-    };
+pub fn alliance_acceptance_with(
+    world: &World,
+    snap: &DiplomacySnapshot,
+    proposer: RealmId,
+    target: RealmId,
+) -> AllianceVerdict {
     let reject = |reason| AllianceVerdict {
         accept: false,
         reason,
         factors: AllianceFactors {
-            threshold: default_threshold,
+            threshold: default_threshold(world, target),
             ..AllianceFactors::default()
         },
     };
@@ -350,8 +452,8 @@ pub fn alliance_acceptance(world: &World, proposer: RealmId, target: RealmId) ->
         || p == t
         || world.realm(p).is_none()
         || world.realm(t).is_none()
-        || world.is_realm_eliminated(p)
-        || world.is_realm_eliminated(t)
+        || snap.is_realm_eliminated(p)
+        || snap.is_realm_eliminated(t)
     {
         return reject(AllianceReason::InvalidTarget);
     }
@@ -376,7 +478,7 @@ pub fn alliance_acceptance(world: &World, proposer: RealmId, target: RealmId) ->
     }
 
     let w = world.ai_profile(t).alliance;
-    let f = alliance_factors(world, p, t, &w);
+    let f = alliance_factors_with(world, snap, p, t, &w);
     let accept = f.score >= f.threshold;
     let reason = if accept {
         let candidates = [
@@ -410,6 +512,22 @@ pub fn alliance_acceptance(world: &World, proposer: RealmId, target: RealmId) ->
         reason,
         factors: f,
     }
+}
+
+/// `target` の陣営が `proposer` の陣営からの同盟の提案を受けるか (モジュール説明・指示書の表)。
+/// 純粋関数 (`Fixed` と整数だけ。状態は変えない)。重みは `target` の陣営の AI プロファイルの `alliance`。
+pub fn alliance_acceptance(world: &World, proposer: RealmId, target: RealmId) -> AllianceVerdict {
+    if world.diplomacy_rules().is_none() {
+        return AllianceVerdict {
+            accept: false,
+            reason: AllianceReason::DiplomacyDisabled,
+            factors: AllianceFactors {
+                threshold: default_threshold(world, target),
+                ..AllianceFactors::default()
+            },
+        };
+    }
+    alliance_acceptance_with(world, &DiplomacySnapshot::new(world), proposer, target)
 }
 
 /// [`World::preview_war_callers`] における自動参戦の種別 (M6 Step 2)。
@@ -599,8 +717,27 @@ impl World {
     }
 
     /// `attacker` が `defender` に宣戦したときに自動参戦する陣営を、宣戦前の状態から予測する。
-    /// 内部で `DeclareWar` と同じ [`Self::collect_calls_to_arms`] を呼び、条件を完全に一致させる。
+    /// 内部で `DeclareWar` と同じ [`Self::collect_calls_to_arms_with`] を呼び、条件を完全に一致させる。
     pub fn preview_war_callers(&self, attacker: RealmId, defender: RealmId) -> Vec<WarCallerPreview> {
+        self.preview_war_callers_inner(None, attacker, defender)
+    }
+
+    /// [`Self::preview_war_callers`] のスナップショット再利用版。
+    pub fn preview_war_callers_with(
+        &self,
+        snap: &DiplomacySnapshot,
+        attacker: RealmId,
+        defender: RealmId,
+    ) -> Vec<WarCallerPreview> {
+        self.preview_war_callers_inner(Some(snap), attacker, defender)
+    }
+
+    fn preview_war_callers_inner(
+        &self,
+        snap: Option<&DiplomacySnapshot>,
+        attacker: RealmId,
+        defender: RealmId,
+    ) -> Vec<WarCallerPreview> {
         if self.diplomacy_rules().is_none() || attacker.0 == 0 || defender.0 == 0 {
             return Vec::new();
         }
@@ -608,7 +745,7 @@ impl World {
         if ta.0 == 0 || tb.0 == 0 || ta == tb {
             return Vec::new();
         }
-        self.collect_calls_to_arms(ta, tb)
+        self.collect_calls_to_arms_with(snap, ta, tb)
             .into_iter()
             .map(|call| {
                 let (joins_defender, kind) = match call.cause {
@@ -619,7 +756,7 @@ impl World {
                     WorldEvent::CoalitionWarTriggered {
                         defensive: false, ..
                     } => (false, WarCallKind::CoalitionOffense),
-                    _ => unreachable!("collect_calls_to_arms only emits call-to-arms events"),
+                    _ => unreachable!("collect_calls_to_arms_with only emits call-to-arms events"),
                 };
                 WarCallerPreview {
                     realm: call.joiner,
@@ -997,16 +1134,24 @@ impl World {
     }
 
     /// `DeclareWar` の自動参戦を、宣戦前の状態から集める (モジュール説明の「自動参戦」。1 段だけ)。
-    fn collect_calls_to_arms(&self, ta: RealmId, tb: RealmId) -> Vec<CallToArms> {
+    fn collect_calls_to_arms_with(
+        &self,
+        snap: Option<&DiplomacySnapshot>,
+        ta: RealmId,
+        tb: RealmId,
+    ) -> Vec<CallToArms> {
         let mut out = Vec::new();
         if self.alliances.is_empty() && self.coalitions.is_empty() {
             return out;
         }
+        let eliminated = |c: RealmId| {
+            snap.map_or_else(|| self.is_realm_eliminated(c), |s| s.is_realm_eliminated(c))
+        };
         let mut seen: BTreeSet<(RealmId, RealmId)> = BTreeSet::new();
         seen.insert(norm(ta, tb));
         // 1. 防衛同盟。
         for c in self.allies_of(tb) {
-            if c == ta || self.is_realm_eliminated(c) || self.at_war(ta, c) {
+            if c == ta || eliminated(c) || self.at_war(ta, c) {
                 continue;
             }
             let key = norm(ta, c);
@@ -1026,7 +1171,7 @@ impl World {
         // 2. 防衛包囲網 (`tb` が `ta` への包囲網の加盟国)。
         if let Some(members) = self.coalitions.get(&ta).filter(|m| m.contains(&tb)) {
             for &c in members {
-                if c == tb || c == ta || self.is_realm_eliminated(c) || self.at_war(ta, c) {
+                if c == tb || c == ta || eliminated(c) || self.at_war(ta, c) {
                     continue;
                 }
                 let key = norm(ta, c);
@@ -1050,7 +1195,7 @@ impl World {
             for &c in members {
                 if c == ta
                     || c == tb
-                    || self.is_realm_eliminated(c)
+                    || eliminated(c)
                     || self.at_war(c, tb)
                     || self.at_war(c, ta)
                     || self.is_allied(c, tb)
@@ -1084,7 +1229,7 @@ impl World {
         tb: RealmId,
         events: &mut Vec<WorldEvent>,
     ) -> usize {
-        let calls = self.collect_calls_to_arms(ta, tb);
+        let calls = self.collect_calls_to_arms_with(None, ta, tb);
         let primary = norm(ta, tb);
         self.drop_alliance_proposals(ta, tb);
         self.wars.insert(primary);

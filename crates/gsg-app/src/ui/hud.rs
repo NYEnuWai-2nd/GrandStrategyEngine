@@ -1311,8 +1311,9 @@ pub fn diplomacy_popup(
                     ui.spacing_mut().item_spacing = Vec2::new(0.0, theme::SPACE_XS);
                     egui::Frame::NONE.inner_margin(egui::Margin::same(theme::SPACE_XS as i8)).show(ui, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(0.0, theme::SPACE_XS);
+                        let dip_snap = gsg_core::DiplomacySnapshot::new(world);
                         // M6: 外交のシナリオだけ、最上部に包囲網のセクション (大国がいなければ何も描かない)。
-                        super::diplomacy::paint_coalition_section(ui, world, player, mode, &mut actions);
+                        super::diplomacy::paint_coalition_section(ui, world, &dip_snap, player, mode, &mut actions);
                         for r in world.realms.iter().filter(|r| r.id.0 != 0 && r.parent.is_none()) {
                             // 陣営の行は枠なし + 下端の極薄線 (箱を積まない)。
                             let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::NATION_ROW_H));
@@ -1320,7 +1321,7 @@ pub fn diplomacy_popup(
                             let flag_r = Rect::from_center_size(Pos2::new(row.left() + 20.0, row.center().y), Vec2::new(24.0, 16.0));
                             widgets::paint_realm_flag_tex(ui.painter(), flag_r, realm_color(world, r.id), r.id.0, gfx.flag(&r.tag));
                             let name = realm_display(world, r.id, mode);
-                            let ratio = super::format_percent1(world.side_land_ratio(r.id));
+                            let ratio = super::format_percent1(dip_snap.side_land_ratio(r.id));
                             // 陣営名は支配率の手前までに収める (長い名前・英語でも右端のタグと重ねない)。
                             {
                                 let painter = ui.painter();
@@ -1378,7 +1379,7 @@ pub fn diplomacy_popup(
                                         .note(loc::tf("hud.dip.declare_note", "戦争は講和で終えられます{suffix}", &[("suffix", &crate::ui::peace::truce_suffix(world))]))
                                         .hint(loc::t("hud.dip.confirm_hint", "タップで確認ダイアログを開きます"));
                                     // M6: 同盟・包囲網で自動参戦する陣営がいれば 1 行だけ添える (詳しくは確認ダイアログ)。
-                                    if !world.preview_war_callers(p, r.id).is_empty() {
+                                    if !world.preview_war_callers_with(&dip_snap, p, r.id).is_empty() {
                                         tip = tip.note(loc::t("diplomacy.war.tip_note", "宣戦すると、同盟・包囲網の陣営が自動で参戦します（確認ダイアログに表示）"));
                                     }
                                     let t = widgets::touch(ui, button_r, ("dip_war", r.id.0), tip, TouchKind::Action);
@@ -1398,7 +1399,7 @@ pub fn diplomacy_popup(
                                 super::peace::paint_option_rows(ui, world, p, r.id, mode, &mut actions);
                             }
                             // M6: 戦争中でない相手には同盟の操作 (提案・応答・破棄)。
-                            super::diplomacy::paint_alliance_row(ui, world, player, r.id, mode, &mut actions);
+                            super::diplomacy::paint_alliance_row(ui, world, &dip_snap, player, r.id, mode, &mut actions);
                         }
                     });
                 });

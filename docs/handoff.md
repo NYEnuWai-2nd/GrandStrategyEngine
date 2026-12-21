@@ -1,4 +1,4 @@
-# 引継書（2026-12-21 時点、v0.2.0 公開後・M6 完了）
+# 引継書（2026-12-21 時点、v0.2.0 公開後・M6 完了・Wave 1 最適化完了）
 
 次の作業者（人・エージェント）が、このファイルだけで続きを始められるようにまとめる。詳細は各 `docs/milestone*_instructions.md` を参照。
 
@@ -46,7 +46,10 @@
   - **Step 1（Core 外交基盤）**（Opus 5.5＋Muse Ember 事前/事後レビュー）: `gsg-core/src/diplomacy.rs` を新設。防衛同盟（`max_allies: 1`、停戦破棄して防衛参戦）・包囲網（`coalition_threshold: 0.30` / `coalition_dissolve_ratio: 0.20`、一斉参戦・攻勢側は停戦尊重）・統一友軍判定 `World::is_friendly`（通行・退却・補充・解放）・非再帰スナップショット自動参戦・`SimCommand` 6 種・セーブ形式 **v10**（v5〜v9 後方互換、`check_diplomacy_invariants` は `eliminated_realms` 標記を参照して日境界前セーブに対応）・`STATE_HASH_VERSION = 7`（条件節 4 つ）・式／コンソール対応。
   - **Step 2 / 2b（AI 能動外交・`observe`・`gsg-mcp`・日本 8 地方再調整）**（Gemini Helium＋Opus 5.5 レビュー/再チェック＋Muse Ember 事前チェック）: `World::preview_war_callers`・`reachable_friends` BFS・月初 AI `BreakAlliance`（共通の敵・共通の脅威がともに無いとき破棄して同日早期 return）・`observe` / `gsg-mcp` の外交統計と `outputSchema` 更新。日本 8 地方再調整後の **`data_hash = 0x1972eceb8378d5cf`**（`ALLIANCE_PROFILE`: `threshold: 50, threat_ratio: 0.40, strong_ratio: 0.20, neighbor: -10`、備蓄 `KAN: 80, KYU: 75`）：training `1..256` 最大 **23.0%** / 最小 **5.9%** / 時間切れ **9.0%**（同盟 78.1%、包囲網 256/256）、held-out `1001..1256` 最大 **23.4%** / 最小 **3.9%** / 時間切れ **12.9%**、参考 `1257..2000` 最大 **23.0%** / 最小 **4.4%** / 時間切れ **12.0%**、エラー 0（詳細 `docs/balance_japan_regions.md`）。
   - **Step 3（外交 GUI・通知・効果音・英語対応）**（Claude Sonnet 5.5＋Muse Ember 事前/事後レビュー）: `ui/diplomacy.rs` を新設し、包囲網セクション（大国出現時のみ）・陣営行 ties 行・同盟操作行（提案・受諾/拒否・破棄確認・見込み・`内訳` インスペクトカード）・AI 同盟提案カード（講和優先、`ToastKind` で厳密に重複抑止）・宣戦確認の自動参戦予告（攻勢包囲網では破棄注記なし、動的拡張＋スクロール）・県パネル `ProvinceAction::Allied`・外交イベント 9 種通知（自動参戦のバッチ統合・`minor` 統一）＆効果音（`AllianceAnswered` は `side(from)` のみ、三角同盟解消時は `War` に `Refused` を重ねない）・外交 `CommandError` 12 種・`en.json` 英語対応（`alliance.threshold` は `"Threshold (at or above)"`）・`capture.rs` `DIPLOMACY_SHOTS` 14 場面（日英 28 PNG 目視確認済み）。
-- テスト **954 件全通過**（`gsg-app` 407 件・`gsg-core` 495 件［454+41］・`gsg-cli` 35 件・`gsg-mcp` 13 件・`gsg-mapgen` 4 件、2 ignored）、clippy（native / wasm32）警告なし。`assets/prototype`・`assets/examples/fictional_continent`・`Cargo.lock` 無変更、`data_hash`（`assets/` `0x412409b7a4d549b9`・`fictional_continent` `0xb1a464a88c0645b6`）・`diplomacy: None` の状態ハッシュは同じ、セーブ形式は **v10**（v5〜v9 互換）。
+- **Wave 1 性能最適化（Step 1-A `DiplomacySnapshot`＋Step 1-B `country_labels` ビット等価高速化＆再生中間引き）完了（2026-12-21）。**
+  - **Step 1-A（`DiplomacySnapshot`）**（Helium＋Muse Ember 事前/事後レビュー）: `gsg-core` に非 panic 防御形の `DiplomacySnapshot`・`alliance_acceptance_with`・`preview_war_callers_with` を追加し、`AiDay`（`OnceCell` 遅延構築、支配変化／`UnitDisbanded` 時に破棄・再構築）と `ui/diplomacy.rs` で共有。T4（10,032 県・80 国）外交 ON 365 日は `25.04 s → 4.63 s`（**5.41×**、ON/OFF 比 `1.81× → 0.97×`）、外交パネル展開（Day 10）は `53.95 ms → 0.54 ms`（**100×**）。全 66 シードの `end_state_hash` 100% 一致。
+  - **Step 1-B（`country_labels`）**（Helium＋Muse Ember 事前/事後レビュー）: `ui/country_labels.rs`（`Obb` 軸/AABB 事前計算、背骨到達域 `shape_bounds`＋`f64` 周期交差判定、`Spine` 単調前進＋二分探索 `width_at`、`OnceLock` 候補順、`try_place` ゼロアロケーション、`search_part` 枝刈り＋2 ゲート証人再利用、`0.25 s` 再生中間引き・一時停止時即時反映、`loc::active_table_ptr` によるキャッシュ識別）。T4 day 0 で `10.67 ms → 2.26 ms`（4.7×、`compute_layout` 16.0×）、`japan_regions` で `6.62 ms → 2.58 ms`（2.6×）。全 7 公開シナリオ×言語の配置ビット完全一致ゴールデンテスト（`canonical_layout_matches_bit_golden`）を追加。詳細は `docs/stress_test_large_map.md`。
+- テスト **963 件全通過**（`gsg-app` 412 件・`gsg-core` 499 件［458+41］・`gsg-cli` 35 件・`gsg-mcp` 13 件・`gsg-mapgen` 4 件、2 ignored）、clippy（native / wasm32）警告なし。`assets/prototype`・`assets/examples/fictional_continent`・`Cargo.lock` 無変更、`data_hash`（`assets/` `0x412409b7a4d549b9`・`fictional_continent` `0xb1a464a88c0645b6`）・`diplomacy: None` の状態ハッシュは同じ、セーブ形式は **v10**（v5〜v9 互換）。
 
 ## 決定済み（v0.2.0）
 
@@ -55,6 +58,7 @@
 
 ## 次の作業
 
+- **Wave 2（開発者導線・文書同期・CI/Web ガード）**: Step 2-A（`README.md` の Linux `libasound2-dev` 修正＆M6/Wave 1 同期、`docs/architecture.md` ロードマップ同期、Web `index.html`・共有カードの GitHub リポジトリリンク、CI `wasm-opt` 後サイズ出力と 3.5 MB 警告、`render.rs`/`main.rs` の `max_texture_dimension_2d` 超過警告）→ Step 2-B（英語 README `README.en.md`・30 分シナリオ作成チュートリアル・M5b/M6 データ形式リファレンス）。各ステップ前に Muse Ember 事前チェックを実施。
 - **Web デモでの M6 外交実機確認（push 後）**: 公開版の日本 8 地方（既定 `#regions`）で、防衛同盟（提案・内訳・破棄確認・AI 提案カード）・包囲網（大国出現時の参加/離脱）・宣戦確認ダイアログの自動参戦予告・`844×390` レイアウト（日英）を確認。あわせてシンプルモード（`#simple` / 旧 `#prototype`）・架空の大陸（`#fictional`）への切替と非干渉も確認。
 - 効果音・AI 降伏の実機確認: Web 版の基本動作は問題なし。スピーカーでの音色調整、音声ファイル差し替えの fetch / `decodeAudioData`、iOS Safari は引き続き未確認。
 - M5c の残り: 844×390 ではメニューの「操作ガイド」行がスクロールした先にある。結果共有カードでは小さな陣営の国名は省かれる。
@@ -81,7 +85,6 @@
 
 - **M6 Step 2b 引き継ぎ（Opus 5.5 軽微指摘）**:
   - 本州中央（`KIN` / `CHU` / `CHG`）の最小勝率（3.9〜5.9%）の調整。
-  - `diplomacy::alliance_factors` が毎回 `side_neighbors` を再計算している点（8 陣営では軽微。1 県 1 国モード実装時にキャッシュ化）。
   - `max_allies >= 2` の汎用シナリオで三角同盟宣戦当日に AI の `enemies` が 1 日遅れる点（日本 8 地方は `max_allies == 1` のため発生しない）。
 - `gsg-mcp` 修正 F1〜F10: **完了**（2026-12-20）。
 - WJP の備蓄 +20 で KYU 勝率 ~70% に跳ねる崖。時間切れの余裕が小さい（CJP 備蓄 100 で 11.7%）。`docs/balance_m5b.md`。

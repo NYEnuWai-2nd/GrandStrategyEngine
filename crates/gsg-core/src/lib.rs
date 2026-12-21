@@ -70,8 +70,9 @@ pub use clock::{
 };
 pub use cession::{Cession, PeaceTerms};
 pub use diplomacy::{
-    alliance_acceptance, AllianceFactors, AllianceProposal, AllianceReason, AllianceVerdict,
-    CoalitionLeaveReason, WarCallKind, WarCallerPreview,
+    alliance_acceptance, alliance_acceptance_with, AllianceFactors, AllianceProposal,
+    AllianceReason, AllianceVerdict, CoalitionLeaveReason, DiplomacySnapshot, WarCallKind,
+    WarCallerPreview,
 };
 pub use peace::{peace_acceptance, PeaceFactors, PeaceProposal, PeaceReason, PeaceVerdict};
 pub use catalog::{Catalog, ResourceId, TerrainId, UnitType, UnitTypeId};

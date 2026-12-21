@@ -1834,3 +1834,137 @@ fn break_alliance_on_month_start_when_no_shared_enemy_or_threat_and_respects_con
     let cmds_two = crate::ai::decide_daily(&w_two, BBB);
     assert_eq!(cmds_two, vec![SimCommand::BreakAlliance { a: BBB, b: EEE }]);
 }
+
+// ---- Wave 1 Step 1-A: DiplomacySnapshot 回帰テスト ----
+
+#[test]
+fn diplomacy_snapshot_matches_world_methods_across_all_pairs() {
+    use crate::diplomacy::{
+        alliance_acceptance_with, alliance_factors, alliance_factors_with, DiplomacySnapshot,
+    };
+
+    // 傀儡 (DDD -> BBB)・同盟 (BBB-CCC)・包囲網 (FFF -> AAA)・戦争 (AAA-FFF)・脱落 (EEE) を含む状態。
+    let mut w = world(r#"{ "max_allies": 2 }"#);
+    apply(
+        &mut w,
+        SimCommand::SetParent {
+            realm: DDD,
+            parent: Some(BBB),
+        },
+    );
+    control(&mut w, 17..=18, FFF); // EEE は陸地 0・部隊 0 で脱落
+    form(&mut w, BBB, CCC);
+    join(&mut w, FFF, AAA);
+    war(&mut w, AAA, FFF);
+
+    let snap = DiplomacySnapshot::new(&w);
+    let ids = [NONE, AAA, BBB, CCC, DDD, EEE, FFF, RealmId(99)];
+
+    // 単体判定: 範囲外 ID・RealmId(0)・傀儡・脱落陣営を含めて完全一致。
+    for &r in &ids {
+        assert_eq!(
+            snap.is_realm_eliminated(r),
+            w.is_realm_eliminated(r),
+            "is_realm_eliminated mismatch for {r:?}"
+        );
+        assert_eq!(
+            snap.side_land_ratio(r),
+            w.side_land_ratio(r),
+            "side_land_ratio mismatch for {r:?}"
+        );
+    }
+    // 独立オラクル: 20x1 帯状マップ (DDD は BBB の傀儡、P17-P18 は FFF が支配し EEE は脱落) の期待隣接。
+    assert!(snap.are_neighbors(AAA, BBB));
+    assert!(snap.are_neighbors(BBB, AAA));
+    assert!(snap.are_neighbors(BBB, CCC));
+    assert!(snap.are_neighbors(BBB, FFF)); // 傀儡 DDD (P16) と FFF (P17) が隣接
+    assert!(snap.are_neighbors(DDD, CCC)); // 傀儡 ID も最上位 BBB へ射影される
+    assert!(!snap.are_neighbors(AAA, CCC));
+    assert!(!snap.are_neighbors(AAA, FFF));
+    assert!(!snap.are_neighbors(CCC, FFF));
+    assert!(!snap.are_neighbors(EEE, FFF));
+    assert!(!snap.are_neighbors(AAA, EEE));
+
+    // 全ペア: RealmId(0)・傀儡・最上位を含む。
+    let in_world_ids = [NONE, AAA, BBB, CCC, DDD, EEE, FFF];
+    for &a in &in_world_ids {
+        for &b in &in_world_ids {
+            assert_eq!(
+                alliance_acceptance_with(&w, &snap, a, b),
+                alliance_acceptance(&w, a, b),
+                "alliance_acceptance mismatch for ({a:?}, {b:?})"
+            );
+            assert_eq!(
+                w.preview_war_callers_with(&snap, a, b),
+                w.preview_war_callers(a, b),
+                "preview_war_callers mismatch for ({a:?}, {b:?})"
+            );
+            let (ta, tb) = (w.top_realm(a), w.top_realm(b));
+            if ta.0 != 0 && tb.0 != 0 && w.realm(ta).is_some() && w.realm(tb).is_some() {
+                let prof = w.ai_profile(tb).alliance;
+                assert_eq!(
+                    alliance_factors_with(&w, &snap, ta, tb, &prof),
+                    alliance_factors(&w, ta, tb, &prof),
+                    "alliance_factors mismatch for ({ta:?}, {tb:?}) from ({a:?}, {b:?})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn diplomacy_disabled_keeps_threshold_for_custom_default_and_missing_targets() {
+    use crate::ai_profile::AiAlliance;
+    use crate::diplomacy::{alliance_acceptance_with, DiplomacySnapshot};
+
+    let w = load(
+        &scenario(None, None, r#", "picky": { "alliance": { "threshold": 42 } }"#),
+        Some("picky"),
+    );
+    let snap = DiplomacySnapshot::new(&w);
+    let cases = [
+        (FFF, Fixed::from_int(42)),
+        (BBB, AiAlliance::default().threshold),
+        (RealmId(99), AiAlliance::default().threshold),
+        (NONE, AiAlliance::default().threshold),
+    ];
+    for (target, expected_threshold) in cases {
+        let v1 = alliance_acceptance(&w, EEE, target);
+        let v2 = alliance_acceptance_with(&w, &snap, EEE, target);
+        assert_eq!(v1, v2, "target={target:?}");
+        assert!(!v1.accept, "target={target:?}");
+        assert_eq!(v1.reason, AllianceReason::DiplomacyDisabled, "target={target:?}");
+        assert_eq!(v1.factors.threshold, expected_threshold, "target={target:?}");
+    }
+}
+
+#[test]
+fn diplomacy_snapshot_does_not_panic_on_out_of_range_ids() {
+    use crate::diplomacy::{alliance_acceptance_with, DiplomacySnapshot};
+
+    let mut w = world("{}");
+    spawn(&mut w, BBB, 9);
+    // ロード検証を迂回して壊れた ID を直接書き込む。
+    if let Some(prov) = w.provinces.get_mut(1) {
+        prov.controller = Some(RealmId(99));
+    }
+    if let Some(realm) = w.realms.get_mut(usize::from(DDD.0)) {
+        realm.parent = Some(RealmId(88));
+    }
+    if let Some(unit) = w.units.get_mut(0) {
+        unit.owner = RealmId(77);
+    }
+
+    let snap = DiplomacySnapshot::new(&w);
+    let oob = RealmId(123);
+    for r in [NONE, AAA, BBB, DDD, RealmId(77), RealmId(88), RealmId(99), oob] {
+        let _ = snap.is_realm_eliminated(r);
+        let _ = snap.side_land_ratio(r);
+        let _ = snap.are_neighbors(r, BBB);
+        let _ = snap.are_neighbors(BBB, r);
+        let _ = alliance_acceptance_with(&w, &snap, r, BBB);
+        let _ = alliance_acceptance_with(&w, &snap, BBB, r);
+        let _ = w.preview_war_callers_with(&snap, r, BBB);
+        let _ = w.preview_war_callers_with(&snap, BBB, r);
+    }
+}

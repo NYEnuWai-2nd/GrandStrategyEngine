@@ -241,6 +241,9 @@ struct Spine {
     max_width: f64,
     /// 曲がりの係数 (1, 0.5, 0) ごとの弧長表 `(u, s)`。
     arcs: [Vec<(f64, f64)>; 3],
+    /// `u0` / `u1` における弧長 `s` (`build_arcs` で事前計算)。
+    s_u0: [f64; 3],
+    s_u1: [f64; 3],
 }
 
 const CURVE_FACTORS: [f64; 3] = [1.0, 0.5, 0.0];
@@ -270,12 +273,24 @@ impl Spine {
         ty.atan2(tx)
     }
 
-    /// `u` の位置の陸の幅 (いちばん近い帯)。
+    /// `u` の位置の陸の幅 (いちばん近い帯。`bins` は `u` 昇順である前提)。
     fn width_at(&self, u: f64) -> f64 {
-        self.bins
-            .iter()
-            .min_by(|a, b| (a.0 - u).abs().total_cmp(&(b.0 - u).abs()))
-            .map_or(0.0, |b| b.1)
+        if self.bins.is_empty() {
+            return 0.0;
+        }
+        if !u.is_finite() {
+            return self.bins[0].1;
+        }
+        let i = self.bins.partition_point(|b| b.0 < u);
+        if i == 0 {
+            self.bins[0].1
+        } else if i >= self.bins.len() {
+            self.bins[self.bins.len() - 1].1
+        } else {
+            let dl = (self.bins[i - 1].0 - u).abs();
+            let dr = (self.bins[i].0 - u).abs();
+            if dl <= dr { self.bins[i - 1].1 } else { self.bins[i].1 }
+        }
     }
 
     fn build_arcs(&mut self) {
@@ -294,6 +309,10 @@ impl Spine {
                 table.push((u, s));
             }
             self.arcs[k] = table;
+        }
+        for k in 0..3 {
+            self.s_u0[k] = self.s_at(k, self.u0);
+            self.s_u1[k] = self.s_at(k, self.u1);
         }
     }
 
@@ -314,6 +333,19 @@ impl Spine {
         let (u1, s1) = t[i];
         u0 + (u1 - u0) * (s - s0) / (s1 - s0).max(1e-9)
     }
+
+    /// 弧長表で `s → u` (呼出し列 `s` が非減少で、`*idx` を初回 `1` で初期化する前提のもと、`idx` を前進させて二分探索を省く)。
+    fn u_at_from(&self, k: usize, s: f64, idx: &mut usize) -> f64 {
+        let t = &self.arcs[k];
+        let last = t.len() - 1;
+        while *idx < last && t[*idx].1 < s {
+            *idx += 1;
+        }
+        let i = (*idx).clamp(1, last);
+        let (u0, s0) = t[i - 1];
+        let (u1, s1) = t[i];
+        u0 + (u1 - u0) * (s - s0) / (s1 - s0).max(1e-9)
+    }
 }
 
 /// 陣営の陸の塊 1 つ。
@@ -321,8 +353,6 @@ impl Spine {
 struct Part {
     area: usize,
     spines: Vec<Spine>,
-    /// 国名が出うる範囲を見積もる点 (セル座標): 重心と岸のセルの間引き。重心に近い順。
-    samples: Vec<(f64, f64)>,
 }
 
 /// 1 陣営の、ラベルを置く候補。
@@ -629,6 +659,8 @@ fn spine_along(pixels: &[(i32, i32)], (mx, my): (f64, f64), e: (f64, f64)) -> Op
         bins: bins.iter().flatten().map(|b| (b.0, b.2)).collect(),
         max_width,
         arcs: [Vec::new(), Vec::new(), Vec::new()],
+        s_u0: [0.0; 3],
+        s_u1: [0.0; 3],
     };
     spine.build_arcs();
     Some(spine)
@@ -668,25 +700,6 @@ fn part_spines(pixels: &[(i32, i32)]) -> Vec<Spine> {
     out
 }
 
-/// 塊の重心と、岸のセル (4 近傍のどれかが塊の外) を `SAMPLES` 個ほどに間引いたもの。重心に近い順。
-fn part_samples(pixels: &[(i32, i32)]) -> Vec<(f64, f64)> {
-    const SAMPLES: usize = 40;
-    let mut sorted = pixels.to_vec();
-    sorted.sort_unstable();
-    let has = |p: (i32, i32)| sorted.binary_search(&p).is_ok();
-    let n = pixels.len() as f64;
-    let (mx, my) = pixels.iter().fold((0.0, 0.0), |(sx, sy), &(x, y)| (sx + f64::from(x), sy + f64::from(y)));
-    let (mx, my) = (mx / n, my / n);
-    let coast: Vec<(i32, i32)> =
-        sorted.iter().copied().filter(|&(x, y)| [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)].iter().any(|&q| !has(q))).collect();
-    let stride = coast.len().div_ceil(SAMPLES).max(1);
-    let mut out: Vec<(f64, f64)> = vec![(mx, my)];
-    out.extend(coast.iter().step_by(stride).map(|&(x, y)| (f64::from(x), f64::from(y))));
-    let d = |p: &(f64, f64)| (p.0 - mx).powi(2) + (p.1 - my).powi(2);
-    out.sort_by(|a, b| d(a).total_cmp(&d(b)).then(a.0.total_cmp(&b.0)).then(a.1.total_cmp(&b.1)));
-    out
-}
-
 fn build_territory(world: &World, table: &[RealmId]) -> Option<Territory> {
     let grid = Grid::build(world, table)?;
     let mut shapes = Vec::new();
@@ -700,7 +713,7 @@ fn build_territory(world: &World, table: &[RealmId]) -> Option<Territory> {
         let advances = chars.iter().map(|&c| advance_of(c)).collect();
         let parts = pixel_parts
             .iter()
-            .map(|px| Part { area: px.len(), spines: part_spines(px), samples: part_samples(px) })
+            .map(|px| Part { area: px.len(), spines: part_spines(px) })
             .filter(|p| !p.spines.is_empty())
             .collect::<Vec<_>>();
         if parts.is_empty() {
@@ -774,21 +787,26 @@ impl Env<'_> {
 
     /// 先に置いた国名 (避ける) に、字の回した箱が重なるか。
     fn hits_placed(&self, g: &PlacedGlyph, h: f32) -> bool {
+        if self.placed.is_empty() {
+            return false;
+        }
         let o = Obb::of(g, h);
-        let r = o.aabb();
-        self.shifted(r).any(|t| {
-            let moved = Obb { c: o.c + (t.center() - r.center()), ..o };
-            self.placed.iter().any(|p| p.aabb().intersects(t) && p.overlaps(&moved))
-        })
-    }
-
-    /// 周期のある軸では、地図 1 周分ずらした写しも返す。
-    fn shifted(&self, r: Rect) -> impl Iterator<Item = Rect> + '_ {
+        let r = o.aabb;
+        let nr = self.normalize(r);
+        let (mx, my) = self.map_px;
         let shifts_x: &[f64] = if self.grid.wrap_x { &[0.0, -1.0, 1.0] } else { &[0.0] };
         let shifts_y: &[f64] = if self.grid.wrap_y { &[0.0, -1.0, 1.0] } else { &[0.0] };
-        let r = self.normalize(r);
-        let (mx, my) = self.map_px;
-        shifts_x.iter().flat_map(move |&kx| shifts_y.iter().map(move |&ky| r.translate(egui::vec2((kx * mx) as f32, (ky * my) as f32))))
+        for &kx in shifts_x {
+            for &ky in shifts_y {
+                let t = nr.translate(egui::vec2((kx * mx) as f32, (ky * my) as f32));
+                let delta = t.center() - r.center();
+                let moved = o.translated(delta);
+                if self.placed.iter().any(|p| p.aabb.intersects(t) && p.overlaps(&moved)) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// 周期のある軸で、箱の中心を地図の範囲へ戻す。
@@ -809,30 +827,32 @@ struct Obb {
     c: Pos2,
     hx: f32,
     hy: f32,
-    angle: f32,
+    axes: [egui::Vec2; 2],
+    aabb: Rect,
 }
 
 impl Obb {
     fn of(g: &PlacedGlyph, h: f32) -> Self {
-        Obb { c: Pos2::new(g.pos[0], g.pos[1]), hx: 0.5 * g.w + GLYPH_PAD, hy: 0.5 * h + GLYPH_PAD, angle: g.angle }
+        let c = Pos2::new(g.pos[0], g.pos[1]);
+        let hx = 0.5 * g.w + GLYPH_PAD;
+        let hy = 0.5 * h + GLYPH_PAD;
+        let (s, cs) = g.angle.sin_cos();
+        let axes = [egui::vec2(cs, s), egui::vec2(-s, cs)];
+        let ex = hx * cs.abs() + hy * s.abs();
+        let ey = hx * s.abs() + hy * cs.abs();
+        let aabb = Rect::from_center_size(c, egui::vec2(2.0 * ex, 2.0 * ey));
+        Obb { c, hx, hy, axes, aabb }
     }
 
-    fn axes(&self) -> [egui::Vec2; 2] {
-        let (s, c) = self.angle.sin_cos();
-        [egui::vec2(c, s), egui::vec2(-s, c)]
-    }
-
-    fn aabb(&self) -> Rect {
-        let (s, c) = self.angle.sin_cos();
-        let ex = self.hx * c.abs() + self.hy * s.abs();
-        let ey = self.hx * s.abs() + self.hy * c.abs();
-        Rect::from_center_size(self.c, egui::vec2(2.0 * ex, 2.0 * ey))
+    fn translated(&self, delta: egui::Vec2) -> Self {
+        let c = self.c + delta;
+        Obb { c, hx: self.hx, hy: self.hy, axes: self.axes, aabb: Rect::from_center_size(c, self.aabb.size()) }
     }
 
     /// 分離軸で調べる。
     fn overlaps(&self, o: &Obb) -> bool {
         let d = o.c - self.c;
-        let (a, b) = (self.axes(), o.axes());
+        let (a, b) = (self.axes, o.axes);
         let radius = |ob: &Obb, ax: [egui::Vec2; 2], n: egui::Vec2| ob.hx * ax[0].dot(n).abs() + ob.hy * ax[1].dot(n).abs();
         a.iter().chain(b.iter()).all(|&n| d.dot(n).abs() < radius(self, a, n) + radius(o, b, n))
     }
@@ -886,21 +906,24 @@ fn land_needed(n: usize) -> usize {
 }
 
 /// 陸の上の候補の並び (曲がり・字間・中心のずれ・直交方向のずれの段)。罰点の小さい順。
-fn candidate_order() -> Vec<(usize, usize, f64, f64)> {
-    let shifts: Vec<f64> = (0..13).map(|i| f64::from((i + 1) / 2) * if i % 2 == 0 { 1.0 } else { -1.0 } / 12.0).collect();
-    let perps = [0.0, -0.08, 0.08, -0.16, 0.16, -0.25, 0.25, -0.33, 0.33];
-    let mut v = Vec::new();
-    for k in 0..CURVE_FACTORS.len() {
-        for t in 0..3 {
-            for &s in &shifts {
-                for &d in &perps {
-                    v.push((k, t, s, d));
+fn candidate_order() -> &'static [(usize, usize, f64, f64)] {
+    static ORDER: std::sync::OnceLock<Vec<(usize, usize, f64, f64)>> = std::sync::OnceLock::new();
+    ORDER.get_or_init(|| {
+        let shifts: Vec<f64> = (0..13).map(|i| f64::from((i + 1) / 2) * if i % 2 == 0 { 1.0 } else { -1.0 } / 12.0).collect();
+        let perps = [0.0, -0.08, 0.08, -0.16, 0.16, -0.25, 0.25, -0.33, 0.33];
+        let mut v = Vec::new();
+        for k in 0..CURVE_FACTORS.len() {
+            for t in 0..3 {
+                for &s in &shifts {
+                    for &d in &perps {
+                        v.push((k, t, s, d));
+                    }
                 }
             }
         }
-    }
-    v.sort_by(|a, b| cand_factor(*b).total_cmp(&cand_factor(*a)));
-    v
+        v.sort_by(|a, b| cand_factor(*b).total_cmp(&cand_factor(*a)));
+        v
+    })
 }
 
 /// 候補の書き方による良さの倍率: 曲げるほど・字間を広げるほど・中心からずれるほど下がる。
@@ -909,12 +932,20 @@ fn cand_factor((k, t, shift, perp): (usize, usize, f64, f64)) -> f64 {
 }
 
 /// 背骨・大きさ・候補 1 つで、陸の上に字を並べる。置ける条件を満たさなければ `None`。
-fn try_place(env: &Env<'_>, shape: &RealmShape, spine: &Spine, h: f64, (k, t, shift, perp): (usize, usize, f64, f64)) -> Option<(Vec<PlacedGlyph>, PlaceStats)> {
+/// 成功時は `buf` に全字が入る (失敗時は途中の字が残る場合がある)。
+fn try_place(
+    env: &Env<'_>,
+    shape: &RealmShape,
+    spine: &Spine,
+    h: f64,
+    (k, t, shift, perp): (usize, usize, f64, f64),
+    buf: &mut Vec<PlacedGlyph>,
+) -> Option<PlaceStats> {
+    buf.clear();
     let cell = env.cell_px;
     let n = shape.chars.len();
-    let adv: Vec<f64> = shape.advances.iter().map(|a| a * h).collect();
-    let glyphs_len: f64 = adv.iter().sum();
-    let span_arc = (spine.s_at(k, spine.u1) - spine.s_at(k, spine.u0)) * cell;
+    let glyphs_len: f64 = shape.advances.iter().map(|&a| a * h).sum();
+    let span_arc = (spine.s_u1[k] - spine.s_u0[k]) * cell;
     let tmin = f64::from(TRACKING);
     let track = if n < 2 {
         tmin
@@ -929,19 +960,20 @@ fn try_place(env: &Env<'_>, shape: &RealmShape, spine: &Spine, h: f64, (k, t, sh
     if free < -0.05 * total && h > MIN_LAYOUT_PX + 1e-6 {
         return None;
     }
-    let mid = 0.5 * (spine.s_at(k, spine.u0) + spine.s_at(k, spine.u1)) * cell + shift * free.max(0.0);
+    let mid = 0.5 * (spine.s_u0[k] + spine.s_u1[k]) * cell + shift * free.max(0.0);
     let u_mid = spine.u_at(k, mid / cell);
     let width = spine.width_at(u_mid) * cell;
     let d = perp * width;
     let kf = CURVE_FACTORS[k];
     let mut s = mid - 0.5 * total;
-    let mut glyphs = Vec::with_capacity(n);
     let h32 = h as f32;
     let (mut water, mut corners_out) = (0usize, 0usize);
+    let mut arc_idx = 1usize;
     for (i, &ch) in shape.chars.iter().enumerate() {
-        let sc = s + 0.5 * adv[i];
-        s += adv[i] + gap;
-        let u = spine.u_at(k, sc / cell);
+        let adv_i = shape.advances[i] * h;
+        let sc = s + 0.5 * adv_i;
+        s += adv_i + gap;
+        let u = spine.u_at_from(k, sc / cell, &mut arc_idx);
         let p = spine.point(u, kf, d / cell);
         let tangent = spine.tangent_angle(u, kf);
         let angle = tangent;
@@ -949,7 +981,7 @@ fn try_place(env: &Env<'_>, shape: &RealmShape, spine: &Spine, h: f64, (k, t, sh
             ch,
             pos: [((p.0 + 0.5) * cell) as f32, ((p.1 + 0.5) * cell) as f32],
             angle: angle as f32,
-            w: adv[i] as f32,
+            w: adv_i as f32,
         };
         let e = glyph_eval(env, shape.realm.0, &g, h32)?;
         if !e.land {
@@ -959,11 +991,11 @@ fn try_place(env: &Env<'_>, shape: &RealmShape, spine: &Spine, h: f64, (k, t, sh
             }
         }
         corners_out += usize::from(e.corners_out);
-        glyphs.push(g);
+        buf.push(g);
     }
     let nf = n.max(1) as f64;
     let stats = PlaceStats { water: water as f64 / nf, outside: corners_out as f64 / (4.0 * nf) };
-    Some((glyphs, stats))
+    Some(stats)
 }
 
 /// 候補 1 つの、海に出た字・陸の外の隅の割合。
@@ -1007,22 +1039,88 @@ fn search_land(env: &Env<'_>, shape: &RealmShape, opts: Options, order: &[(usize
     best.map(|b| b.0)
 }
 
-/// 陣営の国名が出うる範囲 (px): 塊の岸の点の外接箱を、陸の上の最大の文字と、海へはみ出す国名の長さだけ広げる。
-fn shape_bounds(shape: &RealmShape, cell_px: f64, opts: Options) -> Rect {
-    let pts = shape.parts.iter().flat_map(|p| p.samples.iter());
-    let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for &(x, y) in pts {
-        x0 = x0.min(x);
-        y0 = y0.min(y);
-        x1 = x1.max(x);
-        y1 = y1.max(y);
+/// 周期境界を考慮して 2 つの矩形が交差するか (f64 で計算。非有限・NaN・`period <= 0.0` は保守的に `true`)。
+fn rects_intersect_periodic(a: Rect, b: Rect, map_px: (f64, f64), wrap_x: bool, wrap_y: bool) -> bool {
+    let (ax0, ay0, ax1, ay1) = (f64::from(a.min.x), f64::from(a.min.y), f64::from(a.max.x), f64::from(a.max.y));
+    let (bx0, by0, bx1, by1) = (f64::from(b.min.x), f64::from(b.min.y), f64::from(b.max.x), f64::from(b.max.y));
+    if !(ax0.is_finite() && ay0.is_finite() && ax1.is_finite() && ay1.is_finite()
+        && bx0.is_finite() && by0.is_finite() && bx1.is_finite() && by1.is_finite())
+        || (wrap_x && (!map_px.0.is_finite() || map_px.0 <= 0.0))
+        || (wrap_y && (!map_px.1.is_finite() || map_px.1 <= 0.0))
+    {
+        return true;
     }
-    // 最小の大きさで両端が海へはみ出す国名の長さまで広げる。
-    let length = shape.chars.len() as f64 * MIN_LAYOUT_PX * (1.0 + f64::from(TRACKING));
-    let m = 2.0 * opts.max_px + length;
+    let axis = |a_min: f64, a_max: f64, b_min: f64, b_max: f64, period: f64, wrap: bool| -> bool {
+        if !wrap {
+            return a_min <= b_max && b_min <= a_max;
+        }
+        let half_sum = 0.5 * (a_max - a_min) + 0.5 * (b_max - b_min);
+        if half_sum >= 0.5 * period {
+            true
+        } else {
+            let ca = 0.5 * (a_min + a_max);
+            let cb = 0.5 * (b_min + b_max);
+            let d = (ca - cb).rem_euclid(period);
+            d.min(period - d) <= half_sum
+        }
+    };
+    axis(ax0, ax1, bx0, bx1, map_px.0, wrap_x) && axis(ay0, ay1, by0, by1, map_px.1, wrap_y)
+}
+
+/// 陣営の国名が出うる範囲 (px): 全背骨の到達域 (`perp`・最小サイズ海はみ出し・曲線頂点を含む) を保守的に包含する。
+fn shape_bounds(shape: &RealmShape, cell_px: f64, opts: Options) -> Rect {
+    let h_eff = opts.max_px.max(MIN_LAYOUT_PX);
+    let adv_sum: f64 = shape.advances.iter().copied().sum();
+    let n = shape.chars.len();
+    let total_min_max = MIN_LAYOUT_PX * (adv_sum + f64::from(TRACKING) * n.saturating_sub(1) as f64);
+    let cell = cell_px.max(1e-9);
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for part in &shape.parts {
+        for spine in &part.spines {
+            let max_span = (0..3).map(|k| spine.s_u1[k] - spine.s_u0[k]).fold(0.0_f64, f64::max);
+            let b_reach = (0.526 * max_span).max(0.5 * total_min_max / cell);
+            let u_lo = spine.u0 - b_reach;
+            let u_hi = spine.u1 + b_reach;
+            let (mut v_min, mut v_max) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &kf in &CURVE_FACTORS {
+                for u in [u_lo, u_hi] {
+                    let v = spine.v(u, kf);
+                    v_min = v_min.min(v);
+                    v_max = v_max.max(v);
+                }
+                let q2 = kf * spine.c;
+                if q2 != 0.0 {
+                    let u_star = -spine.b / (2.0 * q2);
+                    if u_lo <= u_star && u_star <= u_hi {
+                        let v = spine.v(u_star, kf);
+                        v_min = v_min.min(v);
+                        v_max = v_max.max(v);
+                    }
+                }
+            }
+            let v_lo = v_min - 0.33 * spine.max_width;
+            let v_hi = v_max + 0.33 * spine.max_width;
+            for u in [u_lo, u_hi] {
+                for v in [v_lo, v_hi] {
+                    let gx = spine.origin.0 + u * spine.e.0 + v * spine.n.0;
+                    let gy = spine.origin.1 + u * spine.e.1 + v * spine.n.1;
+                    let px = (gx + 0.5) * cell_px;
+                    let py = (gy + 0.5) * cell_px;
+                    x0 = x0.min(px);
+                    y0 = y0.min(py);
+                    x1 = x1.max(px);
+                    y1 = y1.max(py);
+                }
+            }
+        }
+    }
+    let pad = 2.0 * h_eff + f64::from(GLYPH_PAD) + cell_px;
+    if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() && pad.is_finite()) {
+        return Rect::EVERYTHING;
+    }
     Rect::from_min_max(
-        Pos2::new(((x0 + 0.5) * cell_px - m) as f32, ((y0 + 0.5) * cell_px - m) as f32),
-        Pos2::new(((x1 + 0.5) * cell_px + m) as f32, ((y1 + 0.5) * cell_px + m) as f32),
+        Pos2::new((x0 - pad) as f32, (y0 - pad) as f32),
+        Pos2::new((x1 + pad) as f32, (y1 + pad) as f32),
     )
 }
 
@@ -1055,21 +1153,37 @@ fn search_part(env: &Env<'_>, shape: &RealmShape, part: &Part, em_min: f64, opts
         .collect();
     // 背骨ごとに、置ける最大の大きさを二分探索で探し (小さいほど置きやすい)、その大きさと 2 段下までの全候補から選ぶ。
     let mut best: Option<(PlacedLabel, f64)> = None;
+    let mut buf: Vec<PlacedGlyph> = Vec::with_capacity(shape.chars.len());
     // `floor` 以下、またはいまの最良以下にしかならない背骨・大きさ・候補は試さない (結果は変わらない)。
     let beaten = |bound: f64, best: &Option<(PlacedLabel, f64)>| bound <= floor || best.as_ref().is_some_and(|b| bound <= b.1 + 1e-9);
     for (spine, &cap) in part.spines.iter().zip(&caps) {
-        if beaten(cap * spine_family(spine), &best) {
+        let fam = spine_family(spine);
+        if beaten(cap * fam, &best) {
             continue;
         }
-        let feasible = |h: f64| order.iter().any(|&cand| try_place(env, shape, spine, h, cand).is_some());
         let sizes = sizes_from(cap);
         let (mut lo, mut hi) = (0usize, sizes.len());
         let mut first = None;
+        let mut witness: Option<(usize, usize, Vec<PlacedGlyph>, PlaceStats)> = None;
         while lo < hi {
             let mid = (lo + hi) / 2;
             // この大きさで勝てないなら、より小さくても勝てない。置けるかを確かめずに小さい側を捨てる。
-            if beaten(sizes[mid] * spine_family(spine), &best) || feasible(sizes[mid]) {
+            if beaten(sizes[mid] * fam, &best) {
                 first = Some(mid);
+                witness = None;
+                hi = mid;
+                continue;
+            }
+            let mut found = None;
+            for (ci, &cand) in order.iter().enumerate() {
+                if let Some(st) = try_place(env, shape, spine, sizes[mid], cand, &mut buf) {
+                    found = Some((ci, st));
+                    break;
+                }
+            }
+            if let Some((ci, st)) = found {
+                first = Some(mid);
+                witness = Some((mid, ci, buf.clone(), st));
                 hi = mid;
             } else {
                 lo = mid + 1;
@@ -1078,15 +1192,34 @@ fn search_part(env: &Env<'_>, shape: &RealmShape, part: &Part, em_min: f64, opts
         let Some(first) = first else {
             continue;
         };
-        for &h in sizes.iter().skip(first).take(3) {
-            for &cand in order {
-                if beaten(upper_quality(h, spine, cand), &best) {
-                    continue;
+        for (offset, &h) in sizes.iter().skip(first).take(3).enumerate() {
+            if beaten(h * fam, &best) {
+                break;
+            }
+            let start_ci = if offset == 0 {
+                if let Some((_, w_ci, w_glyphs, w_st)) = witness.take().filter(|w| w.0 == first) {
+                    let cand = order[w_ci];
+                    if !beaten(upper_quality(h, spine, cand), &best) {
+                        let q = quality(h, w_st, spine, cand);
+                        if best.as_ref().is_none_or(|b| q > b.1 + 1e-9) {
+                            best = Some((finish(shape, h, w_glyphs), q));
+                        }
+                    }
+                    w_ci + 1
+                } else {
+                    0
                 }
-                if let Some((glyphs, st)) = try_place(env, shape, spine, h, cand) {
+            } else {
+                0
+            };
+            for &cand in &order[start_ci..] {
+                if beaten(upper_quality(h, spine, cand), &best) {
+                    break;
+                }
+                if let Some(st) = try_place(env, shape, spine, h, cand, &mut buf) {
                     let q = quality(h, st, spine, cand);
                     if best.as_ref().is_none_or(|b| q > b.1 + 1e-9) {
-                        best = Some((finish(shape, h, glyphs), q));
+                        best = Some((finish(shape, h, buf.clone()), q));
                     }
                 }
             }
@@ -1122,16 +1255,21 @@ fn compute_layout(world: &World, territory: &Territory, scale: f64, opts: Option
     let mut shapes: Vec<&RealmShape> = territory.shapes.iter().collect();
     shapes.sort_by_key(|s| (s.parts.iter().map(|p| p.area).sum::<usize>(), s.realm));
     for shape in shapes {
-        // この陣営の近くの既置国名だけを見る (周期のある地図では全部)。
+        // この陣営の近くの既置国名だけを見る (周期のある地図も `rects_intersect_periodic` で判定)。
         let near = shape_bounds(shape, cell_px, opts);
-        let keep = |r: &Rect| grid.wrap_x || grid.wrap_y || near.intersects(*r);
+        let keep = |r: &Rect| rects_intersect_periodic(near, *r, env.map_px, grid.wrap_x, grid.wrap_y);
         let local = Env {
             grid,
             cell_px,
             map_px: env.map_px,
-            placed: env.placed.iter().filter(|o| keep(&o.aabb())).copied().collect(),
+            placed: env.placed.iter().filter(|o| keep(&o.aabb)).copied().collect(),
         };
-        if let Some(label) = search_land(&local, shape, opts, &order) {
+        if let Some(label) = search_land(&local, shape, opts, order) {
+            debug_assert!(
+                label.glyphs.iter().all(|g| rects_intersect_periodic(near, Obb::of(g, label.px).aabb, env.map_px, grid.wrap_x, grid.wrap_y)),
+                "shape_bounds が配置された字を包含していない: {}",
+                label.name
+            );
             env.placed.extend(label.glyphs.iter().map(|g| Obb::of(g, label.px)));
             labels.push(label);
         }
@@ -1149,15 +1287,39 @@ fn canonical_scale(world: &World) -> f64 {
     (1920.0 / f64::from(world.map_width.max(1))).min(1200.0 / f64::from(world.map_height.max(1)))
 }
 
+/// 再生中のラベル再構築の最小間隔 (秒)。
+const PLAYBACK_REBUILD_INTERVAL_SEC: f64 = 0.25;
+
+type CacheIdentity = (u64, u32, u32, bool, bool, super::loc::Lang, usize);
+
+fn cache_identity(world: &World) -> CacheIdentity {
+    (
+        world.asset_data_hash(),
+        world.map_width,
+        world.map_height,
+        world.wrap_x,
+        world.wrap_y,
+        super::loc::active_lang(),
+        super::loc::active_table_ptr(),
+    )
+}
+
 #[derive(Default)]
 struct Cache {
     territory: Option<(u64, Option<Arc<Territory>>)>,
     layout: Option<(u64, Arc<Layout>)>,
+    identity: Option<CacheIdentity>,
+    last_rebuild_time: Option<f64>,
 }
 
 thread_local! {
     /// GUI は 1 スレッドで描く。
     static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
+}
+
+#[cfg(test)]
+fn reset_cache() {
+    CACHE.with(|c| *c.borrow_mut() = Cache::default());
 }
 
 /// いまの領土 (キーと、ラベルの候補)。領土か名前が変わったときだけ作り直す。
@@ -1178,8 +1340,53 @@ fn territory(world: &World) -> (u64, Option<Arc<Territory>>) {
     })
 }
 
-/// 領土だけから決まる基準配置。ズーム・パン・画面サイズ・部隊の移動では一切再計算せず、位置が動かない。
-pub fn canonical_layout(world: &World) -> Option<Arc<Layout>> {
+/// 領土だけから決まる基準配置。`ui_time` が `Some(now)` のときは再生中間引きを行う
+/// (同一 `identity` かつ間隔内なら `holder_table` / `territory_key` をスキップして既存キャッシュを即返す)。
+pub fn canonical_layout_throttled(world: &World, ui_time: Option<f64>) -> Option<Arc<Layout>> {
+    let ident = cache_identity(world);
+    if let Some(now) = ui_time {
+        let hit = CACHE.with(|c| {
+            let c = c.borrow();
+            if c.identity == Some(ident)
+                && c.layout.is_some()
+                && now.is_finite()
+                && c.last_rebuild_time.is_some_and(|prev| now >= prev && now - prev < PLAYBACK_REBUILD_INTERVAL_SEC)
+            {
+                c.layout.as_ref().map(|(_, l)| l.clone())
+            } else {
+                None
+            }
+        });
+        if let Some(layout) = hit {
+            return Some(layout);
+        }
+        let (tkey, terr) = territory(world);
+        let Some(terr) = terr else {
+            CACHE.with(|c| {
+                let mut c = c.borrow_mut();
+                c.identity = Some(ident);
+                c.last_rebuild_time = now.is_finite().then_some(now);
+            });
+            return None;
+        };
+        return CACHE.with(|c| {
+            let existing = c.borrow().layout.as_ref().filter(|(k, _)| *k == tkey).map(|(_, l)| l.clone());
+            if let Some(layout) = existing {
+                let mut c = c.borrow_mut();
+                c.identity = Some(ident);
+                c.last_rebuild_time = now.is_finite().then_some(now);
+                return Some(layout);
+            }
+            let scale = canonical_scale(world);
+            let opts = Options { max_px: f64::from(MAX_PX) };
+            let layout = Arc::new(compute_layout(world, &terr, scale, opts));
+            let mut c = c.borrow_mut();
+            c.layout = Some((tkey, layout.clone()));
+            c.identity = Some(ident);
+            c.last_rebuild_time = now.is_finite().then_some(now);
+            Some(layout)
+        });
+    }
     let (tkey, terr) = territory(world);
     let terr = terr?;
     CACHE.with(|c| {
@@ -1191,9 +1398,17 @@ pub fn canonical_layout(world: &World) -> Option<Arc<Layout>> {
         let scale = canonical_scale(world);
         let opts = Options { max_px: f64::from(MAX_PX) };
         let layout = Arc::new(compute_layout(world, &terr, scale, opts));
-        c.borrow_mut().layout = Some((tkey, layout.clone()));
+        let mut c = c.borrow_mut();
+        c.layout = Some((tkey, layout.clone()));
+        c.identity = Some(ident);
+        c.last_rebuild_time = None;
         Some(layout)
     })
+}
+
+/// 領土だけから決まる基準配置。ズーム・パン・画面サイズ・部隊の移動では一切再計算せず、位置が動かない。
+pub fn canonical_layout(world: &World) -> Option<Arc<Layout>> {
+    canonical_layout_throttled(world, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -1303,14 +1518,13 @@ pub fn points_per_texel(view: &OverlayView<'_>) -> f32 {
     1.0 / (uvpp * view.map_size.0.max(1) as f32).max(f32::EPSILON)
 }
 
-/// 画面に描く国名の一覧 (国家モードでのみ呼ぶ)。拡大しすぎのときは空。
-/// 基準配置の UV・角度を全ズーム・全画面で固定し、拡縮と滑らかなフェードだけで描画する。
-pub fn build_label_placements(view: &OverlayView<'_>, world: &World) -> Vec<LabelPlacement> {
+/// 画面に描く国名の一覧 (国家モードでのみ呼ぶ)。`ui_time` が `Some(now)` のときは再生中間引きを行う。
+pub fn build_label_placements_throttled(view: &OverlayView<'_>, world: &World, ui_time: Option<f64>) -> Vec<LabelPlacement> {
     let zoom_op = zoom_opacity(view.camera.zoom);
     if zoom_op <= 0.0 {
         return Vec::new();
     }
-    let Some(layout) = canonical_layout(world) else {
+    let Some(layout) = canonical_layout_throttled(world, ui_time) else {
         return Vec::new();
     };
     let s = points_per_texel(view);
@@ -1357,6 +1571,13 @@ pub fn build_label_placements(view: &OverlayView<'_>, world: &World) -> Vec<Labe
         }
     }
     out
+}
+
+/// 画面に描く国名の一覧 (国家モードでのみ呼ぶ)。拡大しすぎのときは空。
+/// 基準配置の UV・角度を全ズーム・全画面で固定し、拡縮と滑らかなフェードだけで描画する。
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn build_label_placements(view: &OverlayView<'_>, world: &World) -> Vec<LabelPlacement> {
+    build_label_placements_throttled(view, world, None)
 }
 
 /// `color` に地図の色 `land` を `MAP_LABEL_SHOW_THROUGH` だけ混ぜる (α はそのまま)。`land` がなければそのまま。
@@ -1791,5 +2012,314 @@ mod tests {
         let world = load("assets/prototype");
         let s = canonical_scale(&world);
         assert!(s > 0.0 && s <= 1920.0 / f64::from(world.map_width));
+    }
+
+    fn layout_hash(layout: &Layout) -> u64 {
+        let mut h = FNV_START;
+        fnv(&mut h, &layout.scale.to_bits().to_le_bytes());
+        for l in &layout.labels {
+            fnv(&mut h, &l.realm.0.to_le_bytes());
+            fnv(&mut h, &l.px.to_bits().to_le_bytes());
+            fnv(&mut h, &l.anchor[0].to_bits().to_le_bytes());
+            fnv(&mut h, &l.anchor[1].to_bits().to_le_bytes());
+            for g in &l.glyphs {
+                fnv(&mut h, &(g.ch as u32).to_le_bytes());
+                fnv(&mut h, &g.pos[0].to_bits().to_le_bytes());
+                fnv(&mut h, &g.pos[1].to_bits().to_le_bytes());
+                fnv(&mut h, &g.angle.to_bits().to_le_bytes());
+                fnv(&mut h, &g.w.to_bits().to_le_bytes());
+            }
+        }
+        h
+    }
+
+    #[test]
+    fn canonical_layout_matches_bit_golden() {
+        use super::super::loc::{self, Lang};
+        let cases: &[(&str, Lang, u64)] = &[
+            ("assets/prototype", Lang::Ja, 0xadd2_64f4_8944_8ec1),
+            ("assets/prototype", Lang::En, 0x5063_3270_8cc6_b2ca),
+            ("assets", Lang::Ja, 0x7fe9_8505_f2e3_a7da),
+            ("assets/examples/fictional_continent", Lang::Ja, 0xa80b_6867_6afd_0d01),
+            ("assets/examples/fictional_continent", Lang::En, 0x10e7_92bd_e2b1_a476),
+            ("assets/japan_regions", Lang::Ja, 0x9229_4a31_b863_d8be),
+            ("assets/japan_regions", Lang::En, 0xb93d_b6d2_d3b3_d5eb),
+        ];
+        reset_cache();
+        for &(dir, lang, expected) in cases {
+            let world = load(dir);
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(dir);
+            let table = if lang == Lang::En {
+                Arc::new(loc::load_scenario_loc(&root, Lang::En).expect("loc/en.json"))
+            } else {
+                Arc::default()
+            };
+            loc::set_active(lang, &table);
+            let layout = canonical_layout(&world).expect("canonical_layout");
+            let got = layout_hash(&layout);
+            assert_eq!(got, expected, "{dir} ({lang:?}): got 0x{got:016x}, expected 0x{expected:016x}");
+        }
+        loc::set_active(Lang::Ja, &Arc::default());
+        reset_cache();
+    }
+
+    #[test]
+    fn rects_intersect_periodic_matches_brute_force() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || -> f64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed & 0xffff_ffff) as f64 / f64::from(u32::MAX)
+        };
+        let brute = |a: Rect, b: Rect, (px, py): (f64, f64), wx: bool, wy: bool| -> bool {
+            let xs = if wx { -3..=3 } else { 0..=0 };
+            let ys = if wy { -3..=3 } else { 0..=0 };
+            for kx in xs {
+                for ky in ys.clone() {
+                    let b_shift = b.translate(egui::vec2((kx as f64 * px) as f32, (ky as f64 * py) as f32));
+                    if a.min.x <= b_shift.max.x && b_shift.min.x <= a.max.x && a.min.y <= b_shift.max.y && b_shift.min.y <= a.max.y {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        // 決定論的ランダム矩形対 (周期跨ぎ・負座標・幅 >= 周期を含む)。
+        for &(px, py) in &[(100.0, 80.0), (256.0, 128.0)] {
+            for &(wx, wy) in &[(false, false), (true, false), (false, true), (true, true)] {
+                for _ in 0..400 {
+                    let x0 = (next() * 3.0 - 1.5) * px;
+                    let y0 = (next() * 3.0 - 1.5) * py;
+                    let w0 = next() * 1.2 * px;
+                    let h0 = next() * 1.2 * py;
+                    let x1 = (next() * 3.0 - 1.5) * px;
+                    let y1 = (next() * 3.0 - 1.5) * py;
+                    let w1 = next() * 1.2 * px;
+                    let h1 = next() * 1.2 * py;
+                    let a = Rect::from_min_max(Pos2::new(x0 as f32, y0 as f32), Pos2::new((x0 + w0) as f32, (y0 + h0) as f32));
+                    let b = Rect::from_min_max(Pos2::new(x1 as f32, y1 as f32), Pos2::new((x1 + w1) as f32, (y1 + h1) as f32));
+                    // f32 丸め後の 1 ULP 境界は除外して brute force と比較する。
+                    let got = rects_intersect_periodic(a, b, (px, py), wx, wy);
+                    let exp = brute(a, b, (px, py), wx, wy);
+                    if got != exp {
+                        let a_exp = a.expand(1e-3);
+                        let b_exp = b.expand(1e-3);
+                        assert!(
+                            brute(a_exp, b_exp, (px, py), wx, wy) || !rects_intersect_periodic(a.shrink(1e-3), b.shrink(1e-3), (px, py), wx, wy),
+                            "mismatch a={a:?} b={b:?} period=({px},{py}) wrap=({wx},{wy}) got={got} exp={exp}"
+                        );
+                    }
+                }
+            }
+        }
+        // 端点一致・周期跨ぎ・幅 >= 周期。
+        let r = |x0: f32, y0: f32, x1: f32, y1: f32| Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
+        assert!(rects_intersect_periodic(r(0.0, 0.0, 10.0, 10.0), r(10.0, 0.0, 20.0, 10.0), (100.0, 100.0), false, false));
+        assert!(rects_intersect_periodic(r(-5.0, 0.0, 5.0, 10.0), r(95.0, 0.0, 105.0, 10.0), (100.0, 100.0), true, false));
+        assert!(rects_intersect_periodic(r(0.0, 0.0, 120.0, 10.0), r(50.0, 0.0, 55.0, 10.0), (100.0, 100.0), true, false));
+        // period <= 0.0・NaN・∞ は保守的に true。
+        assert!(rects_intersect_periodic(r(0.0, 0.0, 1.0, 1.0), r(50.0, 50.0, 51.0, 51.0), (0.0, 100.0), true, false));
+        assert!(rects_intersect_periodic(r(0.0, 0.0, 1.0, 1.0), r(50.0, 50.0, 51.0, 51.0), (-10.0, 100.0), true, false));
+        assert!(rects_intersect_periodic(r(f32::NAN, 0.0, 1.0, 1.0), r(50.0, 50.0, 51.0, 51.0), (100.0, 100.0), true, false));
+        assert!(rects_intersect_periodic(r(0.0, 0.0, f32::INFINITY, 1.0), r(50.0, 50.0, 51.0, 51.0), (100.0, 100.0), false, false));
+        assert!(rects_intersect_periodic(r(0.0, 0.0, 1.0, 1.0), r(50.0, 50.0, 51.0, 51.0), (f64::NAN, 100.0), true, false));
+        assert!(rects_intersect_periodic(r(0.0, 0.0, 1.0, 1.0), r(50.0, 50.0, 51.0, 51.0), (f64::INFINITY, 100.0), true, false));
+    }
+
+    #[test]
+    fn shape_bounds_encloses_every_valid_placement() {
+        let order = candidate_order();
+        let opts = Options { max_px: f64::from(MAX_PX) };
+        let mut checked = 0usize;
+        for dir in ["assets/prototype", "assets/japan_regions", "assets/examples/fictional_continent"] {
+            let world = load(dir);
+            let terr = build_territory(&world, &holder_table(&world)).expect("領土");
+            let grid = &terr.grid;
+            let scale = canonical_scale(&world);
+            let cell_px = grid.step as f64 * scale;
+            let env = Env {
+                grid,
+                cell_px,
+                map_px: (f64::from(world.map_width) * scale, f64::from(world.map_height) * scale),
+                placed: Vec::new(),
+            };
+            let mut buf = Vec::new();
+            for shape in &terr.shapes {
+                let near = shape_bounds(shape, cell_px, opts);
+                let em_min = em_width(&shape.name);
+                for part in &shape.parts {
+                    for spine in &part.spines {
+                        let cap = (HEIGHT_OF_WIDTH * spine.max_width * cell_px)
+                            .min(LENGTH_OF_SPAN * (spine.u1 - spine.u0) * cell_px / em_min)
+                            .min(opts.max_px)
+                            .max(MIN_LAYOUT_PX);
+                        let mut sizes = sizes_from(cap);
+                        if sizes.last().is_none_or(|&l| (l - MIN_LAYOUT_PX).abs() > 1e-9) {
+                            sizes.push(MIN_LAYOUT_PX);
+                        }
+                        for h in sizes {
+                            let h32 = h as f32;
+                            for &cand in order {
+                                if try_place(&env, shape, spine, h, cand, &mut buf).is_some() {
+                                    for g in &buf {
+                                        let aabb = Obb::of(g, h32).aabb;
+                                        assert!(
+                                            rects_intersect_periodic(near, aabb, env.map_px, grid.wrap_x, grid.wrap_y),
+                                            "{dir} {}: 周期交差しない near={near:?} aabb={aabb:?}",
+                                            shape.name
+                                        );
+                                        assert!(
+                                            near.contains_rect(aabb),
+                                            "{dir} {}: shape_bounds からはみ出し near={near:?} aabb={aabb:?} h={h} cand={cand:?}",
+                                            shape.name
+                                        );
+                                        checked += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 100, "有効な配置を十分検査していること: {checked}");
+    }
+
+    #[test]
+    fn throttled_layout_respects_interval_identity_pause_and_clock_glitches() {
+        use super::super::loc::{self, Lang};
+        let mut world = load("assets/prototype");
+        let kyu = realm_by_tag(&world, "KYU");
+        let flip_one = |w: &mut World, skip: usize| {
+            let idx = w
+                .provinces
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.kind == ProvinceKind::Land && p.id.0 != 0 && p.controller.is_some_and(|c| c != kyu))
+                .nth(skip)
+                .map(|(i, _)| i)
+                .expect("九州以外の県");
+            w.provinces[idx].controller = Some(kyu);
+        };
+        let empty = Arc::new(BTreeMap::new());
+        loc::set_active(Lang::Ja, &empty);
+        reset_cache();
+
+        // Some(0.0) 構築
+        let a = canonical_layout_throttled(&world, Some(0.0)).expect("a");
+        // 領土変更 → Some(0.10) 同一 Arc
+        flip_one(&mut world, 0);
+        let a2 = canonical_layout_throttled(&world, Some(0.10)).expect("a2");
+        assert!(Arc::ptr_eq(&a, &a2), "間隔内は再計算しない");
+        // Some(0.26) 新 Arc
+        let b = canonical_layout_throttled(&world, Some(0.26)).expect("b");
+        assert!(!Arc::ptr_eq(&a, &b), "間隔超過で再計算する");
+        // 領土変更 → None 即時新 Arc
+        flip_one(&mut world, 0);
+        let c = canonical_layout_throttled(&world, None).expect("c");
+        assert!(!Arc::ptr_eq(&b, &c), "None (停止/キャプチャ) は即時再計算");
+        // Some(0.30) 同一 Arc かつ基点更新
+        let c2 = canonical_layout_throttled(&world, Some(0.30)).expect("c2");
+        assert!(Arc::ptr_eq(&c, &c2), "領土同じなら再計算しない");
+        // 領土変更 → Some(0.40) 同一 Arc
+        flip_one(&mut world, 0);
+        let c3 = canonical_layout_throttled(&world, Some(0.40)).expect("c3");
+        assert!(Arc::ptr_eq(&c, &c3), "基点 0.30 から 0.10s なので間引く");
+        // Some(0.56) 新 Arc
+        let d = canonical_layout_throttled(&world, Some(0.56)).expect("d");
+        assert!(!Arc::ptr_eq(&c, &d), "基点 0.30 から 0.26s で再計算");
+
+        // identity 変更 (言語切替) は間隔内でも即時
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/prototype");
+        let en_table = Arc::new(loc::load_scenario_loc(&root, Lang::En).expect("loc/en.json"));
+        loc::set_active(Lang::En, &en_table);
+        let e = canonical_layout_throttled(&world, Some(0.60)).expect("e");
+        assert!(!Arc::ptr_eq(&d, &e), "言語切替は間隔内でも即時");
+
+        // identity 変更 (loc 表差し替え) は間隔内でも即時
+        let mut custom = (*en_table).clone();
+        custom.insert("realm.kyu".to_string(), "Kyushu Republic".to_string());
+        loc::set_active(Lang::En, &Arc::new(custom));
+        let f = canonical_layout_throttled(&world, Some(0.61)).expect("f");
+        assert!(!Arc::ptr_eq(&e, &f), "loc 表差し替えは間隔内でも即時");
+
+        // identity 変更 (wrap_x 反転) は間隔内でも即時
+        world.wrap_x = !world.wrap_x;
+        let g = canonical_layout_throttled(&world, Some(0.62)).expect("g");
+        assert!(!Arc::ptr_eq(&f, &g), "wrap_x 反転は間隔内でも即時");
+
+        // 時刻巻き戻し Some(10.0) → Some(1.0)
+        let _ = canonical_layout_throttled(&world, Some(10.0)).expect("t10");
+        flip_one(&mut world, 0);
+        let h = canonical_layout_throttled(&world, Some(1.0)).expect("h");
+        assert!(!Arc::ptr_eq(&g, &h), "時刻巻き戻しで固着せず再計算");
+
+        // NaN・INFINITY で固着しない
+        flip_one(&mut world, 0);
+        let i = canonical_layout_throttled(&world, Some(f64::NAN)).expect("i");
+        assert!(!Arc::ptr_eq(&h, &i), "NaN で固着せず再計算");
+        flip_one(&mut world, 0);
+        let j = canonical_layout_throttled(&world, Some(f64::INFINITY)).expect("j");
+        assert!(!Arc::ptr_eq(&i, &j), "INFINITY で固着せず再計算");
+        flip_one(&mut world, 0);
+        let k = canonical_layout_throttled(&world, Some(2.0)).expect("k");
+        assert!(!Arc::ptr_eq(&j, &k), "異常時刻の後も固着しない");
+
+        loc::set_active(Lang::Ja, &empty);
+        reset_cache();
+    }
+
+    #[test]
+    fn width_at_binary_search_matches_linear_scan() {
+        let linear = |bins: &[(f64, f64)], u: f64| -> f64 {
+            bins.iter()
+                .min_by(|a, b| (a.0 - u).abs().total_cmp(&(b.0 - u).abs()))
+                .map_or(0.0, |b| b.1)
+        };
+        let make_spine = |bins: Vec<(f64, f64)>| Spine {
+            origin: (0.0, 0.0),
+            e: (1.0, 0.0),
+            n: (0.0, 1.0),
+            a: 0.0,
+            b: 0.0,
+            c: 0.0,
+            u0: 0.0,
+            u1: 1.0,
+            bins,
+            max_width: 1.0,
+            arcs: [Vec::new(), Vec::new(), Vec::new()],
+            s_u0: [0.0; 3],
+            s_u1: [0.0; 3],
+        };
+        let test_sets = [
+            vec![],
+            vec![(2.0, 7.0)],
+            vec![(0.0, 10.0), (2.0, 20.0), (5.0, 30.0), (9.0, 40.0)],
+        ];
+        let queries = [
+            -100.0,
+            -1.0,
+            0.0,
+            0.5,
+            1.0, // 等距離 (0.0 と 2.0 の中点)
+            2.0,
+            3.5, // 等距離 (2.0 と 5.0 の中点)
+            5.0,
+            7.0, // 等距離 (5.0 と 9.0 の中点)
+            9.0,
+            100.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for bins in test_sets {
+            let spine = make_spine(bins.clone());
+            for u in queries {
+                let got = spine.width_at(u);
+                let exp = linear(&bins, u);
+                assert_eq!(got.to_bits(), exp.to_bits(), "bins={bins:?} u={u}: got={got} exp={exp}");
+            }
+        }
     }
 }

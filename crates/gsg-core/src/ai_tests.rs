@@ -1523,3 +1523,118 @@ fn war_margin_jitter_is_drawn_once_per_match_from_the_seed_and_saved() {
     ok.apply_save(&WorldSave::from_json(&text).unwrap()).unwrap();
     assert_eq!(ok.ai_war_jitter(), &u[..]);
 }
+
+// ---- Wave 1 Step 1-A: run_ai 内の AiDay / DiplomacySnapshot 無効化回帰テスト ----
+
+#[test]
+fn run_ai_rebuilds_diplomacy_snapshot_after_unit_disbanded_and_keeps_recruiting_realm_active() {
+    let scenario = r#"{
+        "rules": {
+            "unit_speed": 500,
+            "initial_stockpile": 100,
+            "recruit_cost": 60,
+            "recruit_initial_strength": 60,
+            "diplomacy": { "break_truce_days": 90, "coalition_threshold": 0.90, "max_allies": 2 }
+        },
+        "ai_profiles": {
+            "default": {
+                "declare_war": false,
+                "recruit": false,
+                "alliance": { "propose": true, "threat_ratio": 0.90, "threshold": 50 }
+            },
+            "recruiter": {
+                "declare_war": false,
+                "recruit": true,
+                "alliance": { "propose": false }
+            }
+        }
+    }"#;
+    let dir = write_strip(Some(scenario), None);
+    // CCC (RealmId(3)) に recruiter プロファイルを割り当てる。
+    let realms_path = dir.join("data/realms.json");
+    let realms_json = std::fs::read_to_string(&realms_path).unwrap();
+    let patched_realms = realms_json.replace(
+        r#""tag":"CCC""#,
+        r#""tag":"CCC","ai_profile":"recruiter""#,
+    );
+    assert_ne!(realms_json, patched_realms, "CCC のプロファイル差し替えに成功すること");
+    std::fs::write(&realms_path, patched_realms).unwrap();
+
+    let mut w = World::load_from_dir(dir).unwrap();
+    // P1..=P6 AAA (6/8), P7 CCC (1/8、本来の所有も CCC なので編成可能), P8 DDD (1/8)。BBB は陸地 0。
+    for id in 4..=6u16 {
+        apply(&mut w, SimCommand::SetController { province: p(id), realm: AAA });
+    }
+    // BBB に AAA 領内 (P1) の 1 部隊だけ残す (退避先なし -> BreakAlliance で UnitDisbanded のみ発火)。
+    let b_unit = spawn(&mut w, BBB, 1);
+    apply(&mut w, SimCommand::FormAlliance { a: AAA, b: BBB });
+    assert!(!w.is_realm_eliminated(BBB), "BreakAlliance 前は部隊がいるため未脱落");
+
+    // 1936-01-31 まで進める (次の 1 日で月初 1936-02-01 の run_ai が走る)。
+    steps(&mut w, 30 * DAY);
+    assert!(!w.is_realm_eliminated(BBB));
+
+    // 対照群: AAA が同盟を破棄しない場合、DDD の外交候補に BBB が含まれることを確認。
+    let mut w_before = w.clone();
+    w_before.set_ai_trace(true);
+    set_ai(&mut w_before, DDD, true);
+    steps(&mut w_before, DAY);
+    let tr_before = w_before.take_ai_trace();
+    let ddd_before = tr_before
+        .iter()
+        .find(|t| t.realm == "DDD")
+        .and_then(|t| t.diplomacy.as_ref())
+        .expect("対照群の DDD 外交トレース");
+    assert!(
+        ddd_before.candidates.iter().any(|c| c.target == "BBB"),
+        "対照群では BBB が未脱落として外交候補に含まれる: {:?}",
+        ddd_before.candidates
+    );
+
+    // 本番: 同一日の run_ai ループで AAA(破棄→UnitDisbanded) -> CCC(陸地あり・部隊0から編成) -> DDD(外交判定)。
+    w.set_ai_trace(true);
+    set_ai(&mut w, AAA, true);
+    set_ai(&mut w, CCC, true);
+    set_ai(&mut w, DDD, true);
+    let events = steps(&mut w, DAY);
+
+    assert!(
+        events.iter().any(|e| matches!(e, WorldEvent::UnitDisbanded { unit } if *unit == b_unit)),
+        "BreakAlliance で UnitDisbanded が発火すること: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            WorldEvent::UnitExpelled { .. }
+                | WorldEvent::WarEnded { .. }
+                | WorldEvent::ProvinceControllerChanged { .. }
+                | WorldEvent::RealmParentChanged { .. }
+                | WorldEvent::RealmAnnexed { .. }
+                | WorldEvent::RealmEliminated { .. }
+        )),
+        "UnitDisbanded 以外の再構築トリガが発火しない状態で検証すること: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(e, WorldEvent::UnitRecruited { owner, .. } if *owner == CCC)),
+        "CCC が同一日ループ内で RecruitUnit を実行すること: {events:?}"
+    );
+    assert!(!w.is_realm_eliminated(CCC));
+    assert!(w.is_realm_eliminated(BBB));
+
+    let trace = w.take_ai_trace();
+    let ddd_dip = trace
+        .iter()
+        .find(|t| t.realm == "DDD")
+        .and_then(|t| t.diplomacy.as_ref())
+        .expect("DDD の外交トレース");
+    assert!(
+        !ddd_dip.candidates.iter().any(|c| c.target == "BBB"),
+        "UnitDisbanded 直後にスナップショットが再構築され、BBB が外交候補から外れること: {:?}",
+        ddd_dip.candidates
+    );
+    assert!(
+        ddd_dip.candidates.iter().any(|c| c.target == "CCC"),
+        "編成した CCC は非脱落のまま外交候補に含まれること: {:?}",
+        ddd_dip.candidates
+    );
+}

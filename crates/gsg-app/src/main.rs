@@ -1587,7 +1587,11 @@ impl GsgApp {
         hud::draw_strait_links(painter, &view, &self.world);
         // M5c: 国名ラベル (国家モードだけ。海峡線の上・要所のマーカーやユニットの下の背景層。操作は受けない)。
         if self.map_mode == MapMode::Country {
-            let labels = ui::country_labels::build_label_placements(&view, &self.world);
+            let ui_time = (!self.tick_driver.paused
+                && self.capture.is_none()
+                && self.phase == Phase::Playing)
+                .then(|| painter.ctx().input(|i| i.time));
+            let labels = ui::country_labels::build_label_placements_throttled(&view, &self.world, ui_time);
             ui::country_labels::draw_country_labels(painter, &labels);
         }
         // 隣接線は開発用の表示 (プレイヤーモードでは出さない)。
