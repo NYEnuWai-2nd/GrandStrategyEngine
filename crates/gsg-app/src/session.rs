@@ -2254,6 +2254,12 @@ impl GsgApp {
                         false,
                     ));
                 }
+                screens::ShareAction::OpenRepo => {
+                    #[cfg(target_arch = "wasm32")]
+                    crate::web::open_url(crate::share::REPO_URL);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    ctx.open_url(egui::OpenUrl::new_tab(crate::share::REPO_URL));
+                }
                 screens::ShareAction::CopyText => {
                     ctx.copy_text(card.summary.copy_bundle_text());
                     card.status = Some((ui::loc::t("share.status.text_copied", "投稿文とリンクをコピーしました"), false));

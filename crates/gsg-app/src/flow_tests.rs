@@ -3492,6 +3492,129 @@ fn share_card_footer_carries_the_brand_logotype() {
     app.phase = Phase::Playing;
 }
 
+#[test]
+fn share_modal_repo_link_emits_open_repo_on_desktop_and_compact() {
+    use crate::share::{ShareSummary, REPO_SHORT};
+    use crate::ui::screens::{share_modal, ShareAction};
+    let app = playing_as("share_repo_link", "EJP");
+    let summary = ShareSummary::from_world(&app.world, None, app.player, app.assets_dir.as_deref());
+    let expected = format!("ソースコード (GitHub): {REPO_SHORT}");
+
+    for size in [egui::vec2(1280.0, 720.0), egui::vec2(844.0, 390.0)] {
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let mut link_rect = None;
+        let center = (size * 0.5).to_pos2();
+        for i in 0..3 {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                time: Some(1.0 + i as f64 * 0.05),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let _ = share_modal(ui.ctx(), &app.world, &summary, None, None, false, false);
+            });
+            out.textures_delta.clear();
+            let texts: Vec<(String, Rect)> = out.shapes.iter().flat_map(|c| shape_texts(&c.shape)).collect();
+            link_rect = texts.iter().find(|(s, _)| s == &expected).map(|(_, r)| *r);
+        }
+        // 844×390 ではスクロール領域の下端に隠れるため、見える位置まで下へスクロールする。
+        let modal_rect = ctx.memory(|m| m.area_rect(crate::ui::screens::share_modal_id())).expect("share modal");
+        for step in 0..6 {
+            let visible = link_rect.is_some_and(|r| r.bottom() <= modal_rect.bottom() - 56.0);
+            if visible {
+                break;
+            }
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                time: Some(1.15 + step as f64 * 0.05),
+                events: vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -300.0),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::NONE,
+                        source: egui::MouseWheelSource::Wheel,
+                    },
+                ],
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let _ = share_modal(ui.ctx(), &app.world, &summary, None, None, false, false);
+            });
+            out.textures_delta.clear();
+            let texts: Vec<(String, Rect)> = out.shapes.iter().flat_map(|c| shape_texts(&c.shape)).collect();
+            link_rect = texts.iter().find(|(s, _)| s == &expected).map(|(_, r)| *r);
+        }
+        let pos = link_rect.unwrap_or_else(|| panic!("{size:?}: GitHub リンク行が見つからない")).center();
+        let mut got_open_repo = false;
+        for (ev, t) in [
+            (
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                1.6,
+            ),
+            (
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                1.65,
+            ),
+        ] {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                time: Some(t),
+                events: vec![egui::Event::PointerMoved(pos), ev],
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let modal = share_modal(ui.ctx(), &app.world, &summary, None, None, false, false);
+                if modal.actions.contains(&ShareAction::OpenRepo) {
+                    got_open_repo = true;
+                }
+            });
+            out.textures_delta.clear();
+        }
+        assert!(got_open_repo, "{size:?}: リンク行クリックで ShareAction::OpenRepo が返ること");
+    }
+}
+
+#[test]
+fn wide_share_card_footer_shows_repo_short_without_overlap() {
+    use crate::share::{ShareSummary, REPO_SHORT};
+    let app = playing_as("share_wide_card", "EJP");
+    let summary = ShareSummary::from_world(&app.world, None, app.player, app.assets_dir.as_deref());
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut tx = Vec::new();
+    for i in 0..3 {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1024.0, 600.0))),
+            time: Some(1.0 + i as f64 * 0.05),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            ui.set_width(960.0);
+            let _ = crate::ui::screens::paint_share_card(ui, &ctx, &summary, None);
+        });
+        out.textures_delta.clear();
+        tx = out.shapes.iter().flat_map(|c| shape_texts(&c.shape)).collect();
+    }
+    let eng = tx.iter().find(|(s, _)| s == "ENGINE").map(|(_, r)| *r).expect("ENGINE");
+    let repo = tx.iter().find(|(s, _)| s == REPO_SHORT).map(|(_, r)| *r).expect("広幅では REPO_SHORT が出る");
+    let tag = tx.iter().find(|(s, _)| s == "#GrandStrategyEngine").map(|(_, r)| *r).expect("#GrandStrategyEngine");
+    assert!(eng.right() < repo.left(), "ENGINE と REPO_SHORT が重ならない: {eng:?} vs {repo:?}");
+    assert!(repo.right() < tag.left(), "REPO_SHORT とハッシュタグが重ならない: {repo:?} vs {tag:?}");
+}
+
 fn shape_texts(shape: &egui::Shape) -> Vec<(String, Rect)> {
     match shape {
         egui::Shape::Text(t) => vec![(t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()))],

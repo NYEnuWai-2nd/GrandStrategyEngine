@@ -16,6 +16,19 @@ cargo build --manifest-path "$root/Cargo.toml" -p gsg-app --release --target was
 mkdir -p "$out"
 wasm-bindgen --target web --no-typescript --out-dir "$out" \
   "$target/wasm32-unknown-unknown/release/gsg-app.wasm"
+wasm_raw_bytes() {
+  wc -c < "$1" | tr -d ' '
+}
+wasm_gzip_bytes() {
+  gzip -9 -c "$1" | wc -c | tr -d ' '
+}
+format_mib() {
+  awk -v b="$1" 'BEGIN { printf "%.2f MiB", b / 1048576 }'
+}
+wasm_file="$out/gsg-app_bg.wasm"
+pre_raw="$(wasm_raw_bytes "$wasm_file")"
+pre_gz="$(wasm_gzip_bytes "$wasm_file")"
+echo "wasm size (before wasm-opt): ${pre_raw} B ($(format_mib "$pre_raw")) / gzip -9: ${pre_gz} B ($(format_mib "$pre_gz"))"
 if [ "${GSG_SKIP_WASM_OPT:-0}" != "1" ] && command -v wasm-opt >/dev/null 2>&1; then
   if wasm-opt -Os \
     --enable-bulk-memory \
@@ -23,12 +36,18 @@ if [ "${GSG_SKIP_WASM_OPT:-0}" != "1" ] && command -v wasm-opt >/dev/null 2>&1; 
     --enable-sign-ext \
     --enable-multivalue \
     --enable-reference-types \
-    "$out/gsg-app_bg.wasm" -o "$out/gsg-app_bg.wasm.opt"; then
-    mv -f "$out/gsg-app_bg.wasm.opt" "$out/gsg-app_bg.wasm"
+    "$wasm_file" -o "$wasm_file.opt"; then
+    mv -f "$wasm_file.opt" "$wasm_file"
+    post_raw="$(wasm_raw_bytes "$wasm_file")"
+    post_gz="$(wasm_gzip_bytes "$wasm_file")"
+    echo "wasm size (after wasm-opt):  ${post_raw} B ($(format_mib "$post_raw")) / gzip -9: ${post_gz} B ($(format_mib "$post_gz"))"
   else
     echo "wasm-opt による圧縮をスキップしました" >&2
-    rm -f "$out/gsg-app_bg.wasm.opt"
+    rm -f "$wasm_file.opt"
+    echo "wasm size (after wasm-opt):  ${pre_raw} B ($(format_mib "$pre_raw")) / gzip -9: ${pre_gz} B ($(format_mib "$pre_gz")) (wasm-opt skipped)"
   fi
+else
+  echo "wasm size (after wasm-opt):  ${pre_raw} B ($(format_mib "$pre_raw")) / gzip -9: ${pre_gz} B ($(format_mib "$pre_gz")) (wasm-opt skipped)"
 fi
 cp "$root/crates/gsg-app/web/index.html" "$out/"
 if [ -f "$root/crates/gsg-app/web/manifest.webmanifest" ]; then

@@ -12,7 +12,7 @@ flowchart TB
         D1["シナリオ・暦・ルール・UIラベル (scenario.json) [M2.5-M3c済]"]
         D2["マップ・トポロジー (ID画像 / adjacencies.json / ProvinceKind / units.json) [M1-M3b済]"]
         D3["イベント・ディシジョン (Trigger / Effect AST) [M4b-2] / 部隊の種類・地形・資源の定義 [M4d]"]
-        D4["文言の表 (loc/ja.json) [M4d] / 多言語切替 & Mod Overlay (VFSパッチ合成) [Backlog]"]
+        D4["文言の表 (loc/ja.json・loc/en.json) [M4d/英語対応済] / Mod Overlay (VFSパッチ合成) [Backlog]"]
     end
 
     subgraph Core["Layer 2: Simulation Core (crates/gsg-core / UI・GPU非依存・完全決定論)"]
@@ -25,7 +25,7 @@ flowchart TB
     end
 
     subgraph Frontends["Layer 3: Frontends & Tooling (すべて gsg-core の薄いクライアント)"]
-        F1["crates/gsg-app (eframe + wgpu + egui / TickDriver / AppCommand / ユニット・戦闘表示 [M3済] / UIの土台・プレイヤー操作 [M4a済] / 仕上げ [M4a Step 7])"]
+        F1["crates/gsg-app (eframe + wgpu + egui / TickDriver / AppCommand / UI Rev4 / 国名ラベル・初回ガイド・効果音・英語対応・外交 GUI [M5–M6・Wave 1 済])"]
         F2["crates/gsg-mapgen (マップ生成・HoI4変換・海峡/通行不可取り込み) [M1-M3b済]"]
         F3["crates/gsg-cli (run / replay / validate [M3a済] / observe [M4c-1])"]
         F4["crates/gsg-mcp (MCPサーバー) [M4c-2済]"]
@@ -90,7 +90,7 @@ flowchart TB
 
 ## レイヤー別責務と実装ステータス
 
-ステータス凡例: **実装済 (M1–M4a、M4c-1、M4b-1、M4d、M4b-2、M4c-2)** / **Backlog（必要時昇格）**
+ステータス凡例: **実装済 (M1–M4a、M4c-1、M4b-1、M4d、M4b-2、M4c-2、M5、M6、Wave 1)** / **Backlog（必要時昇格）**
 
 ### Layer 1: Data & Mod Layer（`assets/` & `mods/`）
 
@@ -100,7 +100,7 @@ flowchart TB
 | マップ・トポロジー定義 | 実装済 (M1–M3b) | プロビンスID画像、`adjacencies.json`（海峡・`blocked`・`through`）、`ProvinceKind`、初期ユニット `units.json`。HoI4 変換は海峡・通行不可州まで取り込み |
 | イベント・ディシジョン | 実装済 (M4b-2) | 宣言的 `Trigger / Effect AST`。静的検証可能で、人間・AIエージェント双方が安全に生成可能 |
 | ルール部品（部隊の種類・地形・資源） | 実装済 (M4d) | `unit_types.json`・`terrains.json`・`resources.json` で部隊・地形補正・資源を宣言。未指定のシナリオは現在の歩兵 1 種・全体共通の防御補正・資源 1 種として扱う |
-| i18n & Mod Overlay | M4d（一部）/ Backlog | 日本語の文言の表 `loc/ja.json` の読み込みと一部のキー、シナリオ `labels` による用語の上書きは M4d（GUI の文言の大半を表へ移すのは続きの作業）。多言語の切り替えと、VFSによるID単位パッチ合成（Mod間競合回避・ホットリロード）は Backlog |
+| i18n & Mod Overlay | 英語対応済 / Mod Overlay は Backlog | 日本語・英語の UI / シナリオ `loc/en.json`・OS/ブラウザ言語自動判定・メニュー切替を実装済（`labels` による用語上書き含む）。VFSによるID単位パッチ合成（Mod間競合回避・ホットリロード）は Backlog |
 
 ### Layer 2: Simulation Core（`crates/gsg-core`）
 
@@ -117,7 +117,7 @@ flowchart TB
 
 | クレート | ステータス | 役割・設計方針 |
 | :--- | :--- | :--- |
-| `crates/gsg-app` | 実装済 (M1–M4a) → M4a Step 7 / M4d | `eframe` + `wgpu` + `egui` GUI。3-LUT＋`flags_lut`＋`map.wgsl`、`TickDriver`、`AppCommand`、2段コンソール、ユニット・戦闘表示。M4a で UI の土台（プレイヤー／開発者モード）とプレイヤー操作。M4a Step 7 で脱落時の敗北画面・一括選択・自動一時停止（`b578d05` で実装済み）、攻撃予測を必要兵力の関数に揃えることと脱落の表示をコアのイベントに切り替えること、M4d で文言の表・兵力と攻撃予測の表示の拡張 |
+| `crates/gsg-app` | 実装済 (M1–M6・Wave 1) | `eframe` + `wgpu` + `egui` GUI。3-LUT＋`flags_lut`＋`map.wgsl`、`TickDriver`、`AppCommand`、2段コンソール、ユニット・戦闘表示、UI Rev4、M5c 国名ラベル・初回ガイド、合成＆WAV/OGG 効果音、日本語／英語対応、M6 外交 GUI、Wave 1 最適化（外交パネルの `DiplomacySnapshot` 共有・`country_labels` 高速化＆再生中 4 Hz 間引き） |
 | `crates/gsg-mapgen` | 実装済 (M1–M3b) | テストマップ生成、HoI4 Mod マップ変換（海・湖・海峡・通行不可州） |
 | `crates/gsg-cli` | 実装済 (M3a–M4a) → M4b-1 / M4c-1 | `run`（`--cmd` / `--checksum-every` / `--replay-out` / `--dump-units` / `--dump-battles`）、`replay`、`validate`。M4a でセーブ／ロードと AI 指定（`--player` / `--ai-all`）、M4c-1 で `observe`（勝率集計）、M4c-2 で `observe` の長期化（`--years`・`--jobs`・`--timeline`・バランスの基準と終了コード 4）、M4b-1 で `--dump-ai` |
 | `crates/gsg-mcp` | 実装済 (M4c-2) | MCP サーバー。`gsg-core` に通信・非同期依存を持ち込まない |
@@ -153,7 +153,9 @@ M1〜M3c で描画・政治／地理分離・完全決定論基盤・ヘッド�
 | **M4d: ルール部品のデータ化** | 完了（2026-12-14。文言の表は一部。書き方は `docs/m4d_reference.md`、見本は `assets/examples/fictional_continent/`） | 部隊の種類・地形補正・複数資源の宣言、文言の表 `loc/ja.json`（Backlog B2 の一部を昇格）、地図上の兵力と攻撃予測の表示の拡張（地形と部隊の種類を含める）。軍の編成は Backlog B10。完了条件は「日本地図以外の小さなシナリオを Rust の変更なしにデータだけで作れる」こと |
 | **M4b-2: イベント・ディシジョン** | 実装済（`docs/m4b2_reference.md`） | 宣言的 `Trigger / Effect` AST（イベント・ディシジョン）、AI の選択重み `ai_weight`（条件つきの AI の判断もここで書く）、データの読み直し（失敗時ロールバック、`data_hash` 変化時はリプレイ記録を打ち切る） |
 | **M4c-2: AI エージェント連携** | 実装済（`observe --years/--jobs/--timeline/--max-*`、`crates/gsg-mcp`、`docs/agent_skills/gsg-balance`） | 長期自動検証（100 年オブザーバー：`gsg-cli observe` の拡張）、`crates/gsg-mcp`（MCP サーバー＋エージェント用スキル） |
-| **Backlog: 拡張機能群（必要時昇格）** | 待機 | プロトタイプ開発で必要になった項目から順次昇格：データ駆動マップモード（Direct Realm/Vassal 等）＆国名配置、Mod Overlay（VFS）＆ i18n、海路・海軍・海峡封鎖、高度階層 AI、内蔵ツリー描画、コンテナ型変数（`List` / `Map`）、宣言的カスタム Mod UI、Mod 2 層化＆ Wasm サンドボックス、ホットリロードのリプレイ／セーブ境界管理（B9）、軍の編成（B10） |
+| **M5: 首都と要衝・割譲講和・国名ラベル・初回ガイド・UI Rev4・効果音（v0.2.0）** | 完了 | 修正値レイヤー（`data/modifiers.json`）・州タグ・`on_actions`・構造化診断ログ・勝利点と臨時首都、県ごとの所有と割譲講和・停戦・講和提案と受諾見込み、国家モードの国名ラベル・結果共有カードの国名・初回操作ガイド（3 枚）、UI Rev4（3 段階紙面トーン・統一インスペクトカード・新ブランド）、合成＆WAV/OGG 効果音 |
+| **M6: 外交（防衛同盟と包囲網）・日本 8 地方シナリオ・英語対応・Wave 1 性能最適化** | 完了 | `rules.diplomacy` を持つシナリオ限定の防衛同盟・包囲網・非再帰自動参戦（セーブ v10）、日本 8 地方シナリオ（57 県・8 陣営・外洋航路 6 本）、英語 UI／シナリオ `loc/en.json`・自動言語判定、AI 降伏、Wave 1 最適化（`DiplomacySnapshot` 共有・`country_labels` ビット等価高速化＆再生中 4 Hz 間引き） |
+| **Backlog: 拡張機能群（必要時昇格）** | 待機 | プロトタイプ開発で必要になった項目から順次昇格：データ駆動マップモード（Direct Realm/Vassal 等）、Mod Overlay（VFS）、海路・海軍・海峡封鎖、高度階層 AI、内蔵ツリー描画、コンテナ型変数（`List` / `Map`）、宣言的カスタム Mod UI、Mod 2 層化＆ Wasm サンドボックス、ホットリロードのリプレイ／セーブ境界管理（B9）、軍の編成（B10） |
 
 ### M4a Step 7〜M4c-2 推奨実装順序（依存関係ベース）
 
@@ -252,6 +254,12 @@ v0.1 と M4a Step 1〜6 の順序と分担は `docs/roadmap_proposal.md` の 2 �
 - **戦争の日付**: `peace` を書いたシナリオだけ、宣戦した日と戦線が最後に動いた日（戦争中の 2 陣営の間の `ProvinceControllerChanged`。tick・日次処理・コマンドのイベントを `on_actions` の前に見る）を記録する（`World::war_dates` / `war_days` / `all_war_dates`）。読み取りは `World::peace_proposals` / `peace_proposals_to` / `peace_proposal_between` / `is_month_start` / `peace_ai_enabled`。
 - **状態とセーブ**: 戦争の日付と保留中の提案は 1 件以上あるときだけ `state_hash` に見出しつきで入る（版は 7 のまま）。`SAVE_FORMAT_VERSION` は 9 で `war_started` と `peace_proposals`（無ければ書かない）。v8 以前のセーブはどちらも無しとして読め、v8 以前に講和の状態があるもの・戦争の無い組・期限切れ・逆向きの重複は拒否する。
 - **観測**: `--dump-ai` の各判断に `peace`（相手・日数・条件・自分と相手の判定の内訳・`too_early` / `pending` / `self_rejects` / `enemy_rejects` / `peace` / `proposed`）。`observe` は戦争ごとの終わり方（`peace` / `elimination` / `ongoing`）と日数の分布、講和の条件と応答の理由を `summary.wars` に出す。
+
+### 外交（防衛同盟と包囲網）と `DiplomacySnapshot`（M6 / Wave 1、`gsg_core::diplomacy`）
+- **非干渉設計**: `scenario.json` の `rules.diplomacy` を持つシナリオでのみ有効。省略したシナリオでは同盟・包囲網の判定が一切走らず、既存シナリオの `data_hash`・`state_hash`・挙動を変えない。
+- **通行・補給と自動参戦**: 友好判定は `World::is_friendly(a, b)`（同一最上位陣営、防衛同盟、または共通の包囲網戦争中で互いに非交戦）で統一する。宣戦時の同盟国・包囲網メンバーの自動参戦は、宣戦開始時点の外交関係スナップショットから非再帰で解決し、連鎖的な無限ループを防ぐ。
+- **状態とセーブ**: `SAVE_FORMAT_VERSION = 10` で同盟・同盟提案・クールダウン・包囲網を保存する（v9 以前のセーブに外交状態が含まれる場合は拒否）。`STATE_HASH_VERSION` は `7` のまま、外交状態が存在するときだけ見出し付きの条件節を `state_hash` に含める。
+- **Wave 1 の `DiplomacySnapshot`**: 1 回の全県走査で陣営隣接・陸地割合・脱落判定をまとめて保持する `DiplomacySnapshot` を導入し、AI の日次キャッシュ（`AiDay`、支配変化・`UnitDisbanded` 時に遅延再構築）と `gsg-app` の外交パネル（1 フレーム 1 回構築）で共有することで、月初・パネル展開時の $O(R^2 \cdot P)$ ボトルネックを解消した（`docs/stress_test_large_map.md`）。
 
 ### 効果音（UI だけ、`gsg-app::audio`）
 - **音は UI の都合**: 効果音は `gsg-app` の表示状態で、`World` / `WorldSave` / `state_hash` / `gsg-core` の決定性には触れない。`WorldEvent` と UI 操作を読んで鳴らすだけで、シミュレーションへは何も返さない（`gsg-core` に音の型やクレートを足さない）。

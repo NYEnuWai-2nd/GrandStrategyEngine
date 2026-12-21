@@ -74,6 +74,37 @@ jobs:
             test -f "dist/$line" || { echo "Missing manifest file: dist/$line" >&2; exit 1; }
           done < dist/manifest.txt
 
+      - name: Report WASM bundle size
+        run: |
+          wasm="dist/gsg-app_bg.wasm"
+          font="dist/fonts/ja.otf"
+          limit_bytes=3670016
+          wasm_raw="$(wc -c < "$wasm" | tr -d ' ')"
+          wasm_gz="$(gzip -9 -c "$wasm" | wc -c | tr -d ' ')"
+          font_raw="$(wc -c < "$font" | tr -d ' ')"
+          fmt_mib() { awk -v b="$1" 'BEGIN { printf "%.2f MiB", b / 1048576 }'; }
+          wasm_raw_mib="$(fmt_mib "$wasm_raw")"
+          wasm_gz_mib="$(fmt_mib "$wasm_gz")"
+          font_raw_mib="$(fmt_mib "$font_raw")"
+          limit_mib="$(fmt_mib "$limit_bytes")"
+          if [ "$wasm_raw" -gt "$limit_bytes" ]; then
+            status="⚠️ 基準超過 (> ${limit_mib})"
+          else
+            status="OK (<= ${limit_mib})"
+          fi
+          {
+            echo "### Web bundle size"
+            echo ""
+            echo "| Artifact | Size (bytes) | Size (MiB) | Notes |"
+            echo "|---|---:|---:|---|"
+            echo "| \`gsg-app_bg.wasm\` (raw) | ${wasm_raw} | ${wasm_raw_mib} | 基準: ${limit_mib} (${limit_bytes} bytes) / ${status} |"
+            echo "| \`gsg-app_bg.wasm\` (gzip -9) | ${wasm_gz} | ${wasm_gz_mib} | 情報表示専用 |"
+            echo "| \`fonts/ja.otf\` (raw) | ${font_raw} | ${font_raw_mib} | 情報表示専用 |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$wasm_raw" -gt "$limit_bytes" ]; then
+            echo "::warning title=WASM size threshold exceeded::dist/gsg-app_bg.wasm raw size is ${wasm_raw} bytes (${wasm_raw_mib}), exceeding the ${limit_mib} (${limit_bytes} bytes) threshold."
+          fi
+
       - uses: actions/configure-pages@v5
 
       - uses: actions/upload-pages-artifact@v3

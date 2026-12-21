@@ -49,7 +49,10 @@
 - **Wave 1 性能最適化（Step 1-A `DiplomacySnapshot`＋Step 1-B `country_labels` ビット等価高速化＆再生中間引き）完了（2026-12-21）。**
   - **Step 1-A（`DiplomacySnapshot`）**（Helium＋Muse Ember 事前/事後レビュー）: `gsg-core` に非 panic 防御形の `DiplomacySnapshot`・`alliance_acceptance_with`・`preview_war_callers_with` を追加し、`AiDay`（`OnceCell` 遅延構築、支配変化／`UnitDisbanded` 時に破棄・再構築）と `ui/diplomacy.rs` で共有。T4（10,032 県・80 国）外交 ON 365 日は `25.04 s → 4.63 s`（**5.41×**、ON/OFF 比 `1.81× → 0.97×`）、外交パネル展開（Day 10）は `53.95 ms → 0.54 ms`（**100×**）。全 66 シードの `end_state_hash` 100% 一致。
   - **Step 1-B（`country_labels`）**（Helium＋Muse Ember 事前/事後レビュー）: `ui/country_labels.rs`（`Obb` 軸/AABB 事前計算、背骨到達域 `shape_bounds`＋`f64` 周期交差判定、`Spine` 単調前進＋二分探索 `width_at`、`OnceLock` 候補順、`try_place` ゼロアロケーション、`search_part` 枝刈り＋2 ゲート証人再利用、`0.25 s` 再生中間引き・一時停止時即時反映、`loc::active_table_ptr` によるキャッシュ識別）。T4 day 0 で `10.67 ms → 2.26 ms`（4.7×、`compute_layout` 16.0×）、`japan_regions` で `6.62 ms → 2.58 ms`（2.6×）。全 7 公開シナリオ×言語の配置ビット完全一致ゴールデンテスト（`canonical_layout_matches_bit_golden`）を追加。詳細は `docs/stress_test_large_map.md`。
-- テスト **963 件全通過**（`gsg-app` 412 件・`gsg-core` 499 件［458+41］・`gsg-cli` 35 件・`gsg-mcp` 13 件・`gsg-mapgen` 4 件、2 ignored）、clippy（native / wasm32）警告なし。`assets/prototype`・`assets/examples/fictional_continent`・`Cargo.lock` 無変更、`data_hash`（`assets/` `0x412409b7a4d549b9`・`fictional_continent` `0xb1a464a88c0645b6`）・`diplomacy: None` の状態ハッシュは同じ、セーブ形式は **v10**（v5〜v9 互換）。
+- **Wave 2（開発者導線・文書同期・CI/Web ガード）完了（2026-12-21）。**
+  - **Step 2-A**: `README.md` の Linux 必要パッケージへ `libasound2-dev` 反映・M6/Wave 1 同期、`docs/architecture.md` ロードマップ同期、Web `index.html` と共有カードの GitHub リポジトリリンク、`pages.yml` / `tools/build_web.sh` の `wasm-opt` 後サイズ出力と 3.5 MiB 警告、`render.rs` / `main.rs` の `max_texture_dimension_2d` 超過警告＋1×1 リセット。
+  - **Step 2-B**: `README.en.md` 新設＋`README.md` 相互リンク、`docs/scenario_quickstart.md`（最小シナリオ検証済み）・`docs/m6_reference.md`（M5b 講和＋M6 外交リファレンス）新設。
+- テスト **967 件通過**（2 ignored）、clippy（native / wasm32）警告なし。`assets/prototype`・`assets/examples/fictional_continent`・`Cargo.lock` 無変更、`data_hash`（`assets/` `0x412409b7a4d549b9`・`fictional_continent` `0xb1a464a88c0645b6`）・`diplomacy: None` の状態ハッシュは同じ、セーブ形式は **v10**（v5〜v9 互換）。
 
 ## 決定済み（v0.2.0）
 
@@ -58,11 +61,11 @@
 
 ## 次の作業
 
-- **Wave 2（開発者導線・文書同期・CI/Web ガード）**: Step 2-A（`README.md` の Linux `libasound2-dev` 修正＆M6/Wave 1 同期、`docs/architecture.md` ロードマップ同期、Web `index.html`・共有カードの GitHub リポジトリリンク、CI `wasm-opt` 後サイズ出力と 3.5 MB 警告、`render.rs`/`main.rs` の `max_texture_dimension_2d` 超過警告）→ Step 2-B（英語 README `README.en.md`・30 分シナリオ作成チュートリアル・M5b/M6 データ形式リファレンス）。各ステップ前に Muse Ember 事前チェックを実施。
+- **Wave 2 レビュー＆承認後のコミット / push**: Step 2-A・2-B の差分レビューとユーザー承認後のコミット・push。
 - **Web デモでの M6 外交実機確認（push 後）**: 公開版の日本 8 地方（既定 `#regions`）で、防衛同盟（提案・内訳・破棄確認・AI 提案カード）・包囲網（大国出現時の参加/離脱）・宣戦確認ダイアログの自動参戦予告・`844×390` レイアウト（日英）を確認。あわせてシンプルモード（`#simple` / 旧 `#prototype`）・架空の大陸（`#fictional`）への切替と非干渉も確認。
 - 効果音・AI 降伏の実機確認: Web 版の基本動作は問題なし。スピーカーでの音色調整、音声ファイル差し替えの fetch / `decodeAudioData`、iOS Safari は引き続き未確認。
 - M5c の残り: 844×390 ではメニューの「操作ガイド」行がスクロールした先にある。結果共有カードでは小さな陣営の国名は省かれる。
-- 次の候補: 英語対応・Mod Overlay の残り／844×390 日本語陣営選択の 5 文字陣営名（`北海道...`・`西日本...` 等）の列幅見直し／1 県 1 国モード（Carbon で計画）／v0.3.0 リリース仕上げ。
+- 次の候補: 架空の大陸（`fictional_continent`）のバランス調整／シェーダーの重複解消／`gsg-app` モジュール分割／英語対応・Mod Overlay の残り／844×390 日本語陣営選択の 5 文字陣営名（`北海道...`・`西日本...` 等）の列幅見直し／1 県 1 国モード（Carbon で計画）／v0.3.0 リリース仕上げ。
 
 ## 効果音 実装メモ（第 1 弾）
 

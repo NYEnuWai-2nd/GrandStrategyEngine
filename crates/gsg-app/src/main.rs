@@ -561,6 +561,8 @@ struct GsgApp {
     hovered: ProvinceId,
     selected: ProvinceId,
     gpu_stats: GpuStats,
+    /// 通知済みの ID テクスチャ寸法超過 (`gpu_stats.id_tex_oversized` との差分で 1 回だけ警告する)。
+    reported_oversized_tex: Option<((u32, u32), u32)>,
     gpu_ready: bool,
     tick_driver: TickDriver,
     pathfinder: Pathfinder,
@@ -784,6 +786,7 @@ impl GsgApp {
             hovered: ProvinceId(0),
             selected,
             gpu_stats: GpuStats::default(),
+            reported_oversized_tex: None,
             gpu_ready,
             tick_driver: TickDriver::default(),
             pathfinder: Pathfinder::new(),
@@ -1702,6 +1705,27 @@ impl GsgApp {
         }
     }
 
+    /// GPU の `max_texture_dimension_2d` を超える地図画像を 1 回だけコンソールとトーストで警告する。
+    fn check_oversized_id_texture(&mut self) {
+        if self.gpu_stats.id_tex_oversized == self.reported_oversized_tex {
+            return;
+        }
+        self.reported_oversized_tex = self.gpu_stats.id_tex_oversized;
+        if let Some(((w, h), max_dim)) = self.gpu_stats.id_tex_oversized {
+            let msg = ui::loc::tf(
+                "map.err.texture_too_large",
+                "地図画像 ({w}×{h}) が GPU の最大テクスチャサイズ ({max}px) を超えているため表示できません",
+                &[
+                    ("w", &w.to_string()),
+                    ("h", &h.to_string()),
+                    ("max", &max_dim.to_string()),
+                ],
+            );
+            self.console.push(LogKind::Error, msg.clone());
+            self.notify(msg, true);
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn poll_share_screenshot(&mut self) {
         let taken = self.share_card.as_mut().and_then(|c| {
@@ -1745,6 +1769,7 @@ impl eframe::App for GsgApp {
         // write_texture はこのフレームの egui 描画 submit より前に反映される。
         if let Some(rs) = frame.wgpu_render_state() {
             self.gpu_stats = render::sync_world(rs, &mut self.world, self.map_mode);
+            self.check_oversized_id_texture();
         }
     }
 }
@@ -1925,6 +1950,7 @@ pub(crate) mod tests {
             hovered: ProvinceId(0),
             selected: ProvinceId(0),
             gpu_stats: GpuStats::default(),
+            reported_oversized_tex: None,
             gpu_ready: false,
             tick_driver: TickDriver::default(),
             pathfinder: Pathfinder::new(),
@@ -3220,5 +3246,50 @@ pub(crate) mod tests {
         let log = app.console.log_texts();
         assert!(log.iter().any(|l| l.contains("WJP") && l.contains("[AI]")), "{log:?}");
         assert!(!log.iter().any(|l| l.contains("EJP") && l.contains("[AI]")), "{log:?}");
+    }
+
+    #[test]
+    fn check_oversized_id_texture_deduplicates_resets_and_follows_language() {
+        let mut app = make_test_app();
+        let base_logs = app.console.log_texts().len();
+        // 超過なしでは何も通知しない。
+        app.check_oversized_id_texture();
+        assert!(app.notices.is_empty());
+        assert_eq!(app.console.log_texts().len(), base_logs);
+
+        // 超過を検知したら 1 回だけ通知 (日本語)。
+        app.gpu_stats.id_tex_oversized = Some(((5632, 2048), 4096));
+        app.check_oversized_id_texture();
+        assert_eq!(app.notices.len(), 1);
+        assert!(app.notices[0].error);
+        assert_eq!(
+            app.notices[0].text,
+            "地図画像 (5632×2048) が GPU の最大テクスチャサイズ (4096px) を超えているため表示できません"
+        );
+        assert_eq!(app.console.log_texts().len(), base_logs + 1);
+
+        // 同じ値なら重複通知しない。
+        app.check_oversized_id_texture();
+        assert_eq!(app.notices.len(), 1);
+        assert_eq!(app.console.log_texts().len(), base_logs + 1);
+
+        // 正常マップで None に戻ったあと、再び超過したら英語表示で再通知する。
+        app.gpu_stats.id_tex_oversized = None;
+        app.check_oversized_id_texture();
+        assert_eq!(app.notices.len(), 1);
+
+        let en_table: BTreeMap<String, String> = serde_json::from_str(include_str!("../assets/loc/en.json"))
+            .expect("en.json を読めること");
+        ui::loc::set_active(Lang::En, &Arc::new(en_table));
+        app.gpu_stats.id_tex_oversized = Some(((5632, 2048), 4096));
+        app.check_oversized_id_texture();
+        ui::loc::set_active(Lang::Ja, &Arc::default());
+
+        assert_eq!(app.notices.len(), 2);
+        assert_eq!(
+            app.notices[1].text,
+            "Map image (5632x2048) exceeds the GPU max texture size (4096px) and cannot be displayed."
+        );
+        assert_eq!(app.console.log_texts().len(), base_logs + 2);
     }
 }

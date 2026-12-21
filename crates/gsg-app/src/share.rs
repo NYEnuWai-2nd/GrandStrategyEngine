@@ -16,6 +16,10 @@ use crate::ui::screens;
 
 /// Web デモの基本 URL。
 pub const DEMO_BASE_URL: &str = "https://nyenuwai-2nd.github.io/GrandStrategyEngine/";
+/// 公開リポジトリの URL。
+pub const REPO_URL: &str = "https://github.com/NYEnuWai-2nd/GrandStrategyEngine";
+/// 公開リポジトリの短縮表記 (共有カード・リンク行用)。
+pub const REPO_SHORT: &str = "github.com/NYEnuWai-2nd/GrandStrategyEngine";
 
 const OCEAN_FALLBACK: [u8; 3] = [142, 164, 184];
 const COASTLINE_RGB: [u8; 3] = [34, 40, 48];
@@ -337,7 +341,7 @@ impl ShareSummary {
             out,
             "{{\"headline\":\"{}\",\"accent\":\"{}\",\"subtitle\":\"{}\",\"scenario_name\":\"{}\",\
              \"player_name\":{},\"player_ratio\":{},\"elapsed_days\":{},\"result_label\":\"{}\",\"final_date\":\"{}\",\
-             \"demo_url\":\"{}\",\"fallback_headline\":\"{}\",\"map_caption\":\"{}\",\"standings_title\":\"{}\",\"standings\":[",
+             \"demo_url\":\"{}\",\"repo_short\":\"{}\",\"fallback_headline\":\"{}\",\"map_caption\":\"{}\",\"standings_title\":\"{}\",\"standings\":[",
             json_escape(&self.headline),
             hex(self.accent),
             json_escape(&self.subtitle),
@@ -348,6 +352,7 @@ impl ShareSummary {
             json_escape(&self.result_label),
             json_escape(&self.final_date),
             json_escape(&self.demo_url),
+            json_escape(REPO_SHORT),
             json_escape(&self.fallback_headline()),
             json_escape(&self.map_caption()),
             json_escape(&self.standings_title()),
@@ -951,6 +956,8 @@ mod tests {
         // 既存のフィールドはそのまま。
         assert_eq!(field(&en, "headline"), summary.headline);
         assert_eq!(field(&en, "demo_url"), summary.demo_url);
+        assert!(en.contains(&format!("\"repo_short\":\"{REPO_SHORT}\"")), "{en}");
+        assert!(ja.contains(&format!("\"repo_short\":\"{REPO_SHORT}\"")), "{ja}");
     }
 
     /// i18n Step 3: 英語の共有カードは、順位表・本文・地図の国名ラベルがシナリオの英語名 (`loc/en.json`) になる。

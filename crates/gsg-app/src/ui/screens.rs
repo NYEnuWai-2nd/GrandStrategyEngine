@@ -1309,6 +1309,7 @@ pub fn event_modal(ctx: &egui::Context, world: &World, pending: gsg_core::Pendin
 pub enum ShareAction {
     Close,
     OpenX,
+    OpenRepo,
     CopyText,
     CopyImage,
     SaveImage,
@@ -1415,7 +1416,7 @@ fn paint_share_standings(ui: &mut egui::Ui, summary: &crate::share::ShareSummary
     }
 }
 
-fn paint_share_card(
+pub(crate) fn paint_share_card(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
     summary: &crate::share::ShareSummary,
@@ -1504,7 +1505,7 @@ fn paint_share_card(
                 logo_x = mark.right() + theme::SPACE_SM;
             }
             let w = widgets::paint_text_left(ui.painter(), foot, logo_x, "GRAND STRATEGY", &theme::mono_small(), theme::TEXT_PRIMARY);
-            widgets::paint_text_left(
+            let eng_w = widgets::paint_text_left(
                 ui.painter(),
                 foot,
                 logo_x + w + theme::SPACE_SM,
@@ -1512,11 +1513,40 @@ fn paint_share_card(
                 &theme::mono_small(),
                 theme::BRAND_ORANGE,
             );
+            let logo_end = logo_x + w + theme::SPACE_SM + eng_w;
+            let tag_text = "#GrandStrategyEngine";
+            let tag_right = foot.right() - theme::SPACE_MD;
+            let tag_w = ui
+                .painter()
+                .layout_no_wrap(tag_text.to_string(), theme::mono_small(), theme::TEXT_SECONDARY)
+                .size()
+                .x;
+            let tag_start = tag_right - tag_w;
+            let repo_text = crate::share::REPO_SHORT;
+            let repo_w = ui
+                .painter()
+                .layout_no_wrap(repo_text.to_string(), theme::mono_small(), theme::TEXT_SECONDARY)
+                .size()
+                .x;
+            let avail_mid = tag_start - logo_end - 2.0 * theme::SPACE_MD;
+            if avail_mid >= repo_w {
+                let mid_rect = Rect::from_min_max(
+                    Pos2::new(logo_end + theme::SPACE_MD, foot.top()),
+                    Pos2::new(tag_start - theme::SPACE_MD, foot.bottom()),
+                );
+                widgets::paint_text_center(
+                    ui.painter(),
+                    mid_rect,
+                    repo_text,
+                    &theme::mono_small(),
+                    theme::TEXT_SECONDARY,
+                );
+            }
             widgets::paint_text_right(
                 ui.painter(),
                 foot,
-                foot.right() - theme::SPACE_MD,
-                "#GrandStrategyEngine",
+                tag_right,
+                tag_text,
                 &theme::mono_small(),
                 theme::TEXT_SECONDARY,
             );
@@ -1577,6 +1607,47 @@ pub fn share_modal(
                                 ui.set_width((margin_w - 2.0 * theme::SPACE_SM - 2.0).max(120.0));
                                 wrapped_text(ui, &summary.copy_bundle_text(), theme::small(), theme::TEXT_PRIMARY);
                             });
+                            ui.add_space(theme::SPACE_XS);
+                            let link_label = loc::tf(
+                                "share.repo_link",
+                                "ソースコード (GitHub): {repo}",
+                                &[("repo", crate::share::REPO_SHORT)],
+                            );
+                            let (link_r, link_resp) =
+                                ui.allocate_exact_size(egui::vec2(margin_w, 6.0 * theme::U), Sense::click());
+                            let link_r = widgets::snap_rect(link_r);
+                            let fg = if link_resp.hovered() {
+                                theme::TEXT_PRIMARY
+                            } else {
+                                theme::TEXT_SECONDARY
+                            };
+                            let text_w = widgets::paint_text_left(
+                                ui.painter(),
+                                link_r,
+                                link_r.left(),
+                                &link_label,
+                                &theme::small(),
+                                fg,
+                            );
+                            let underline_color = if link_resp.hovered() { fg } else { theme::BORDER };
+                            let y = link_r.bottom() - theme::SPACE_XS;
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(link_r.left(), y),
+                                    Pos2::new((link_r.left() + text_w).min(link_r.right()), y),
+                                ],
+                                egui::Stroke::new(1.0, underline_color),
+                            );
+                            link_resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::Role::Link, true, link_label.clone())
+                            });
+                            if link_resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(crate::share::REPO_URL)
+                                .clicked()
+                            {
+                                actions.push(ShareAction::OpenRepo);
+                            }
                         });
                     ui.add_space(theme::SPACE_XS);
 

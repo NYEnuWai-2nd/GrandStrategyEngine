@@ -1,3 +1,5 @@
+**日本語** | [English](README.en.md)
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="crates/gsg-app/assets/brand/gse_lockup_dark.svg">
@@ -8,7 +10,7 @@
 
 # GrandStrategyEngine
 
-外部クレート最小・完全決定論・AI エージェント連携を前提にした、Rust 製の 2D グランドストラテジーエンジンです（**M5 到達版・技術プレビュー / 勝敗バランスは試遊向けに調整中**）。
+外部クレート最小・完全決定論・AI エージェント連携を前提にした、Rust 製の 2D グランドストラテジーエンジンです（**M6 到達版・技術プレビュー / 勝敗バランスは試遊向けに調整中**）。
 
 ![GrandStrategyEngine ゲーム画面（シンプルモード）](docs/screenshot_prototype.png)
 
@@ -39,7 +41,7 @@
 - Linux でビルドする場合は、eframe の公式 README で案内されている apt パッケージが必要です（CI の `.github/workflows/ci.yml` と同じ内容）。
 
   ```sh
-  sudo apt-get install -y pkg-config libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev
+  sudo apt-get install -y pkg-config libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libasound2-dev libssl-dev
   ```
 
 ## クイックスタート
@@ -106,6 +108,14 @@ cargo build --release -p gsg-mcp
 | :--- | :--- | :--- |
 | `war <TAG> <TAG>` | `war EJP WJP` | 宣戦する |
 | `peace <TAG> <TAG> [cede]` | `peace EJP WJP cede` | 講和する（占領を解除。`cede` を付けると占領地を割譲、首都は除く） |
+| `propose <FROM> <TO> [cede]` | `propose EJP WJP cede` | 講和を提案する（AI はその場で判定、プレイヤーには保留） |
+| `respond <FROM> <TO> <yes\|no>` | `respond WJP EJP yes` | `FROM` からの講和の提案に `TO` が答える |
+| `ally <TAG> <TAG>` | `ally KAN KIN` | 同盟を結ばせる（開発者用。条件を飛ばす。別名 `form_alliance`） |
+| `propose_ally <FROM> <TO>` | `propose_ally KAN KIN` | 同盟を提案する（AI はその場で判定、プレイヤーには保留。別名 `propose_alliance`） |
+| `respond_ally <FROM> <TO> <yes\|no>` | `respond_ally KIN KAN yes` | `FROM` からの同盟の提案に `TO` が答える（別名 `respond_alliance`） |
+| `unally <TAG> <TAG>` | `unally KAN KIN` | 同盟を破棄する（停戦が始まる。別名 `break_alliance`） |
+| `coalition <TAG> <TARGET>` | `coalition KYU CHU` | `TARGET` への包囲網に加わる（別名 `join_coalition`） |
+| `leave_coalition <TAG> <TARGET>` | `leave_coalition KYU CHU` | `TARGET` への包囲網から抜ける |
 | `spawn <TAG> <province_id>` | `spawn EJP 1` | ユニットを配置する |
 | `move <unit_id> <province_id>` | `move 1 13` | ユニットを移動させる |
 | `stop <unit_id>` / `disband <unit_id>` | `stop 1` | 移動を止める / ユニットを解散する |
@@ -199,15 +209,18 @@ python3 -m http.server -d web_out 8000                     # http://localhost:80
 - 陣営選択画面や右上のメニュー `☰` から「日本 8 地方」「シンプルモード（日本 4 陣営）」「架空の大陸」を切り替えられるほか、URL 末尾のハッシュ（`#regions` / `#simple`［旧 `#prototype` 互換］ / `#fictional` / `#en` / `#ja` / `#dev` / `#webgl`、コンマ区切りで併用可）でも指定できます。
 - セーブやリプレイはブラウザの `localStorage` に永続化されます（約 5 MB の容量上限に達した場合はコンソールおよび画面通知で警告します）。ブラウザでは `F5` がページ再読み込みになるため、クイックセーブはメニュー `☰` の「クイックセーブ」から行ってください（`F9` でロードできます）。
 
-## 開発の状況（M5）
+## 開発の状況（M6）
 
-M5 では、コアの簡潔さと決定論を保ったまま、試作シナリオを「首都を守り、占領地を講和で自国領にする」遊びとして通しで試遊できるところまで進めました。変更の一覧は [docs/release_notes_v0.2.md](docs/release_notes_v0.2.md) を参照してください。
+M5 で「首都を守り、占領地を講和で自国領にする」遊びを通しで試遊できるようにし、M6 では外交（防衛同盟・包囲網）・日本 8 地方シナリオ・英語対応・効果音・大規模マップ性能検証（Wave 1）まで進めました。v0.2.0 までの変更一覧は [docs/release_notes_v0.2.md](docs/release_notes_v0.2.md) を参照してください。
 
 1. **M5a — 首都と要衝**: 修正値レイヤー（`data/modifiers.json`）、`on_actions`、構造化診断ログ、首都・大都市のマーカーと臨時首都、数値の内訳カード。
 2. **M5b — 割譲講和**: 県単位の所有、白紙講和と占領地での講和、停戦、受諾見込み（〇/×）、AI からの講和の提案。
 3. **M5c — 国名ラベルと初回ガイド**: 国家モードの国名ラベル（支配に合わせて動き、1 陣営に 1 つ）、結果共有カードの国名、初回操作ガイド（3 枚）。
+4. **M6 — 外交（防衛同盟と包囲網）・日本 8 地方・英語対応・効果音**: `rules.diplomacy` を持つシナリオ限定の防衛同盟・包囲網、日本 8 地方シナリオ（57 県・8 陣営・外洋航路 6 本）、英語 UI／シナリオ `loc/en.json`、合成＆WAV/OGG 効果音、AI 降伏。
 
-同盟・包囲網などの外交は、試遊の結果を見てから判断します。全体の計画は [docs/architecture.md](docs/architecture.md) にあります。
+- **大規模マップ性能検証（Wave 1）**: [docs/stress_test_large_map.md](docs/stress_test_large_map.md) の結果（単純矩形格子の合成マップ 10,032 県・80 か国・5632×2048 px、seed 1・Windows ネイティブ実測：Wave 1 最適化後・外交 ON でヘッドレス 365 日 **4.63 秒**・エラー 0、最適化前のヘッドレス ピーク RAM 62 MB［実 GPU GUI は 398.7 MB］、外交パネル 100×、`country_labels` 高速化＋再生中 4 Hz 間引き）。
+
+全体の計画は [docs/architecture.md](docs/architecture.md) にあります。
 
 ## ローカル専用データ
 
@@ -215,9 +228,14 @@ M5 では、コアの簡潔さと決定論を保ったまま、試作シナリ�
 
 ## ドキュメント
 
+- [README.en.md](README.en.md): English README
+- [docs/scenario_quickstart.md](docs/scenario_quickstart.md): 30 分で自分のシナリオを作るチュートリアル（冒頭に英語概要あり）
+- [docs/m6_reference.md](docs/m6_reference.md): M5b 講和・M6 外交のデータ形式の手引き（冒頭に英語概要あり）
 - [docs/architecture.md](docs/architecture.md): 全体アーキテクチャ・開発ロードマップ・将来の方針（計画の正本）
 - [docs/handoff.md](docs/handoff.md): 最新の引継書（現在地・確認待ち・次の作業・守ること）
 - [docs/release_notes_v0.2.md](docs/release_notes_v0.2.md): v0.2.0 のリリースノート
+- [docs/stress_test_large_map.md](docs/stress_test_large_map.md): 大規模マップ負荷実験レポート（10,032 県・Wave 1 最適化 Before/After）
+- [docs/balance_japan_regions.md](docs/balance_japan_regions.md): 日本 8 地方シナリオのバランス調整記録
 - [docs/mockups/m5c/m5c_design_spec.md](docs/mockups/m5c/m5c_design_spec.md): 国名ラベルと初回操作ガイドの画面仕様
 - [docs/m4b1_reference.md](docs/m4b1_reference.md) / [docs/m4d_reference.md](docs/m4d_reference.md) / [docs/m4b2_reference.md](docs/m4b2_reference.md): M4b-1・M4d・M4b-2 のデータ形式の手引き
 - [docs/roadmap_proposal.md](docs/roadmap_proposal.md): ロードマップの改訂提案（改訂の経緯と各段階の範囲・DoD の詳細。改訂 2.1 まで）

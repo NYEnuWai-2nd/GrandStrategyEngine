@@ -83,6 +83,41 @@ impl MapUniforms {
     }
 }
 
+/// ID テクスチャ寸法・データ長の検証エラー。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdTexValidationError {
+    ZeroDimension,
+    Oversized { width: u32, height: u32, max_dim: u32 },
+    GridLenMismatch { expected: Option<usize>, actual: usize },
+}
+
+/// ID テクスチャ (`R16Uint`) を GPU へ転送する前に寸法とグリッド長を検証する。
+pub fn validate_id_texture_dims(
+    w: u32,
+    h: u32,
+    grid_len: usize,
+    max_dim: u32,
+) -> Result<(), IdTexValidationError> {
+    if w == 0 || h == 0 {
+        return Err(IdTexValidationError::ZeroDimension);
+    }
+    if w > max_dim || h > max_dim {
+        return Err(IdTexValidationError::Oversized {
+            width: w,
+            height: h,
+            max_dim,
+        });
+    }
+    let expected = (w as usize).checked_mul(h as usize);
+    if expected != Some(grid_len) {
+        return Err(IdTexValidationError::GridLenMismatch {
+            expected,
+            actual: grid_len,
+        });
+    }
+    Ok(())
+}
+
 /// GPU 転送のデバッグ統計 (HUD 表示用)。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GpuStats {
@@ -92,6 +127,8 @@ pub struct GpuStats {
     pub id_upload_count: u64,
     /// 現在の ID テクスチャ解像度。
     pub id_tex_size: (u32, u32),
+    /// 直近の ID テクスチャ同期で GPU の `max_texture_dimension_2d` を超えた場合の `((width, height), max_dim)`。
+    pub id_tex_oversized: Option<((u32, u32), u32)>,
 }
 
 /// `callback_resources` に保持する GPU リソース一式。
@@ -331,32 +368,52 @@ impl MapGpu {
     fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &mut World, mode: MapMode) {
         if world.id_texture_dirty {
             let (w, h) = (world.map_width, world.map_height);
-            let expected = w as usize * h as usize;
             let max_dim = device.limits().max_texture_dimension_2d;
-            if w > 0 && h > 0 && w <= max_dim && h <= max_dim && world.id_grid.len() == expected {
-                if self.stats.id_tex_size != (w, h) {
-                    // 解像度が変わった (初回 / reload) → テクスチャと BindGroup を作り直す。
-                    let size = wgpu::Extent3d {
-                        width: w,
-                        height: h,
-                        depth_or_array_layers: 1,
-                    };
-                    self.id_tex = create_texture(device, "gsg id_tex", size, wgpu::TextureFormat::R16Uint);
-                    self.stats.id_tex_size = (w, h);
-                    self.rebuild_bind_group(device);
+            match validate_id_texture_dims(w, h, world.id_grid.len(), max_dim) {
+                Ok(()) => {
+                    self.stats.id_tex_oversized = None;
+                    if self.stats.id_tex_size != (w, h) {
+                        // 解像度が変わった (初回 / reload) → テクスチャと BindGroup を作り直す。
+                        let size = wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        };
+                        self.id_tex = create_texture(device, "gsg id_tex", size, wgpu::TextureFormat::R16Uint);
+                        self.stats.id_tex_size = (w, h);
+                        self.rebuild_bind_group(device);
+                    }
+                    write_texture(
+                        queue,
+                        &self.id_tex,
+                        bytemuck::cast_slice(&world.id_grid),
+                        2,
+                        wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    self.stats.id_upload_count += 1;
                 }
-                write_texture(
-                    queue,
-                    &self.id_tex,
-                    bytemuck::cast_slice(&world.id_grid),
-                    2,
-                    wgpu::Extent3d {
-                        width: w,
-                        height: h,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                self.stats.id_upload_count += 1;
+                Err(IdTexValidationError::Oversized { width, height, max_dim }) => {
+                    self.stats.id_tex_oversized = Some(((width, height), max_dim));
+                    if self.stats.id_tex_size != (1, 1) {
+                        // 旧マップの亡霊描画と通常マップ復帰時の write_texture 検証エラーを防ぐため 1×1 の海へリセットする。
+                        let one = wgpu::Extent3d {
+                            width: 1,
+                            height: 1,
+                            depth_or_array_layers: 1,
+                        };
+                        self.id_tex = create_texture(device, "gsg id_tex (placeholder)", one, wgpu::TextureFormat::R16Uint);
+                        write_texture(queue, &self.id_tex, bytemuck::bytes_of(&0u16), 2, one);
+                        self.stats.id_tex_size = (1, 1);
+                        self.rebuild_bind_group(device);
+                    }
+                }
+                Err(IdTexValidationError::ZeroDimension | IdTexValidationError::GridLenMismatch { .. }) => {
+                    self.stats.id_tex_oversized = None;
+                }
             }
             world.id_texture_dirty = false;
         }
@@ -665,5 +722,56 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn validate_id_texture_dims_checks_bounds_and_grid_len() {
+        // 0 寸法
+        assert_eq!(validate_id_texture_dims(0, 10, 0, 4096), Err(IdTexValidationError::ZeroDimension));
+        assert_eq!(validate_id_texture_dims(10, 0, 0, 4096), Err(IdTexValidationError::ZeroDimension));
+        assert_eq!(validate_id_texture_dims(0, 0, 0, 4096), Err(IdTexValidationError::ZeroDimension));
+
+        // ちょうど max_dim (正常)
+        assert_eq!(validate_id_texture_dims(4096, 1, 4096, 4096), Ok(()));
+        assert_eq!(validate_id_texture_dims(1, 4096, 4096, 4096), Ok(()));
+
+        // +1 超過 (幅・高さそれぞれ)
+        assert_eq!(
+            validate_id_texture_dims(4097, 1, 4097, 4096),
+            Err(IdTexValidationError::Oversized {
+                width: 4097,
+                height: 1,
+                max_dim: 4096,
+            })
+        );
+        assert_eq!(
+            validate_id_texture_dims(2048, 4097, 0, 4096),
+            Err(IdTexValidationError::Oversized {
+                width: 2048,
+                height: 4097,
+                max_dim: 4096,
+            })
+        );
+
+        // グリッド長不一致
+        assert_eq!(
+            validate_id_texture_dims(4, 3, 11, 4096),
+            Err(IdTexValidationError::GridLenMismatch {
+                expected: Some(12),
+                actual: 11,
+            })
+        );
+
+        // checked_mul オーバーフロー相当 (wasm32 では expected == None、64bit でも GridLenMismatch)
+        let huge = validate_id_texture_dims(65536, 65536, 0, u32::MAX);
+        assert!(matches!(huge, Err(IdTexValidationError::GridLenMismatch { actual: 0, .. })));
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(
+            huge,
+            Err(IdTexValidationError::GridLenMismatch {
+                expected: None,
+                actual: 0,
+            })
+        );
     }
 }
