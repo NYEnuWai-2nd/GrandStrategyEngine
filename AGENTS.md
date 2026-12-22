@@ -41,7 +41,7 @@ Antigravity / OpenCode / Claude Code（`CLAUDE.md` から `@AGENTS.md` で参照
 | **広域調査・大量収集（＋RustXNG）** | Gemini Helium | `antigravity` / `gemini-helium` (`thought_level: high`) | RustXNG MCP で他ゲーム事例・UI/UX 論・競合情報を大量収集。採否はメインまたは Neon が吟味する。旧 Hydrogen の UX 監査・安全側レビューも担当。長文の出力はできないため、結果は要点に絞らせる。 |
 | **高速・局所調査＆定型作業（＋RustXNG）** | Claude Haiku 5.5 | `claudeAgent` / `claude-haiku-5-5` (`effort: medium`) | コード横断検索、公式仕様の RustXNG 一次確認、ログ要約、1〜2 ファイルの明白な機械修正・文書同期。設計判断はさせない。 |
 | **Core / データ / バランス実装** | Claude Opus 5.5 | `claudeAgent` / `claude-opus-5-5` (`effort: high`) | `gsg-core`、決定性（`Fixed`）、セーブ形式、AI、バランス調整。 |
-| **GUI / シェーダー / Web 実装** | Claude Sonnet 5.5 | `claudeAgent` / `claude-sonnet-5-5` (`effort: high`) | `crates/gsg-app`、WGSL、Web 連携、UI テスト。指示書と UI ブラックリストを必ず明示する。 |
+| **GUI / シェーダー / Web 実装** | Claude Sonnet 5.6 | `claudeAgent` / `claude-sonnet-5-6` (`effort: medium`) | `crates/gsg-app`、WGSL、Web 連携、UI テスト。指示書と UI ブラックリストを必ず明示する。 |
 | **小規模な独立 Core 修正（無料）** | DeepSeek V4.1 Flash | `opencode` / `opencode/deepseek-v4.1-flash-free` (`variant: high`, `isolation: "worktree"`) | 独立した小さな Core 修正・テスト追加（約 20 分）。worktree 隔離で並列実行し、メインが確認して取り込む。 |
 | **通常レビュー（無料・速い）** | Muse Ember 1.1 | `opencode` / `opencode/muse-ember-1.1-free` (`variant: high`) | Step 完了ごとの標準レビュー（15〜30 分）。基本毎回回す。 |
 | **深掘りレビュー（無料・遅い）** | DeepSeek V4.1 Flash | `opencode` / `opencode/deepseek-v4.1-flash-free` (`variant: high`) | 非緊急の深い Core レビュー（約 1 時間 40 分）。セーブ・戦闘・講和など要所の裏で非同期実行。 |
