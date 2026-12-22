@@ -2070,6 +2070,7 @@ mod tests {
             name: "とても長い架空の大陸シナリオ名称テストのとても長い名前がまだまだ続く場合".into(),
             version: Some("12.34".into()),
             category: Some(gsg_core::ScenarioCategory::Full),
+            sea_color: None,
         });
         let title = ScenarioTitle::current(&named, None);
         let victory = outcome::victory_condition(&world);

@@ -702,10 +702,7 @@ impl GsgApp {
             None => console.push(LogKind::Error, "日本語フォントが見つかりません (文字化けの可能性)"),
         }
 
-        let custom_shader = assets.as_ref().ok().and_then(|dir| {
-            let p = dir.join("shaders").join("map.wgsl");
-            gsg_core::vfs::read_to_string(&p).ok()
-        });
+        let custom_shader = assets.as_ref().ok().and_then(|dir| render::custom_shader(dir));
 
         let gpu_ready = match &cc.wgpu_render_state {
             Some(rs) => {
@@ -1562,6 +1559,7 @@ impl GsgApp {
                     self.hovered.0,
                     self.selected.0,
                     self.focused_realm_id(),
+                    render::sea_color(self.world.scenario().display.as_ref()),
                 );
                 if self.map_mode == MapView::Diplomacy {
                     uniforms.flags |= render::FLAG_DIPLOMACY;

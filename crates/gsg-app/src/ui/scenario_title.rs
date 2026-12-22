@@ -136,6 +136,7 @@ pub(crate) mod tests {
             name: name.into(),
             version: version.map(Into::into),
             category,
+            sea_color: None,
         });
         w
     }

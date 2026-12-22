@@ -2009,6 +2009,7 @@ fn display_changes_keep_hashes_saves_and_replays() {
         json!({ "name": "A", "version": "1.0", "category": "full" }),
         json!({ "name": "A", "version": "1.0.0" }),
         json!({ "name": "A" }),
+        json!({ "name": "A", "sea_color": [1, 2, 3] }),
     ] {
         let mut new = World::load_from_dir(write(Some(display.clone())).path()).unwrap();
         assert!(new.scenario().display.is_some());

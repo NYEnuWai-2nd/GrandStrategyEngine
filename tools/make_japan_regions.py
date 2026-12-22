@@ -135,9 +135,9 @@ SEA_ROUTES = [
 ]
 
 # シナリオの規則のうち、プロトタイプから変えるもの。
-# 表示名・バージョン・区分 (`scenario.json` の `display`)。ルールやバランスを変えたら version を上げる
+# 表示名・バージョン・区分・海の色 (`scenario.json` の `display`)。ルールやバランスを変えたら version を上げる
 # (上げ方は docs/scenario_quickstart.md)。英語名は loc/en.json に書く。
-DISPLAY = {"name": "日本 8 地方", "version": "1.1", "category": "light"}
+DISPLAY = {"name": "日本 8 地方", "version": "1.1", "category": "light", "sea_color": [154, 178, 198]}
 EN_SCENARIO = {"scenario.name": "Japan 8 Regions", "scenario.short_name": "8 Regions"}
 
 RULE_OVERRIDES = {
@@ -187,7 +187,6 @@ COPIES = [
     "data/modifiers.json",
     "data/events.json",
     "data/variables.json",
-    "shaders/map.wgsl",
     "gfx/events/homeland_defense.png",
     "gfx/events/war_weariness.png",
     "gfx/icons/decision_policy.png",

@@ -712,6 +712,7 @@ mod tests {
             name: "テスト用シナリオ".into(),
             version: Some("1.0".into()),
             category: Some(gsg_core::ScenarioCategory::Light),
+            sea_color: None,
         });
         world.realms.push(Realm {
             id: RealmId(1),
