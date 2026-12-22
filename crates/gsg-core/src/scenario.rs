@@ -11,7 +11,8 @@
 //!   "calendar": { "month_days": [31,28,31,30,31,30,31,31,30,31,30,31], "month_names": null },
 //!   "labels": { "realm": "国家", "state": "地方", "province": "県" },
 //!   "seed": 0,
-//!   "rules": { "unit_speed": 18 }
+//!   "rules": { "unit_speed": 18 },
+//!   "display": { "name": "日本 8 地方", "version": "1.0", "category": "light" }
 //! }
 //! ```
 //!
@@ -44,6 +45,8 @@
 //!
 //! M6 の `diplomacy` (任意) は防衛同盟と包囲網の規則 ([`DiplomacyRules`]、[`crate::diplomacy`])。
 //! 書いたときだけ外交の仕組みが動き、`data_hash` に書く。
+//!
+//! M7a の `display` (任意) は表示名・バージョン・区分 ([`ScenarioDisplay`])。表示専用で、ハッシュの対象外。
 //!
 //! `seed` (任意。既定 `0`) は **実行パラメータ** 扱いで `data_hash` に含めない
 //! (リプレイログ側に記録する)。`World::reseed` / CLI の `--seed` で上書きできる。
@@ -505,6 +508,72 @@ impl Default for Labels {
     }
 }
 
+/// 遊び方の区分 (`scenario.json` の `display.category`)。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScenarioCategory {
+    /// 手軽 (短時間で遊べ、ルールを 1 行で説明できる)。
+    Light,
+    /// 本格。
+    Full,
+}
+
+/// `display.name` の長さの上限 (文字数)。
+pub const MAX_SCENARIO_NAME_CHARS: usize = 40;
+
+/// シナリオの表示名・バージョン・区分 (`scenario.json` の任意の `display`。書くなら 3 項目とも必須)。
+///
+/// 表示専用で、`data_hash` と `state_hash` の対象にしない (名前や番号を変えただけで、既存のセーブと
+/// リプレイが読めなくなるのを防ぐ)。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScenarioDisplay {
+    /// 日本語の表示名 (前後の空白を除いて 1〜[`MAX_SCENARIO_NAME_CHARS`] 文字)。
+    /// ほかの言語の名前は `loc/<言語>.json` の `scenario.name`。
+    pub name: String,
+    /// シナリオのバージョン (`<整数>.<整数>`。エンジンの版とは別)。
+    pub version: String,
+    pub category: ScenarioCategory,
+}
+
+impl ScenarioDisplay {
+    /// 値の規則を検証し、名前の前後の空白を除く。
+    fn validated(mut self) -> Result<Self, LoadError> {
+        let invalid = |key, value: &str, expected| LoadError::InvalidScenarioDisplay {
+            key,
+            value: value.to_string(),
+            expected,
+        };
+        let name = self.name.trim();
+        if name.is_empty()
+            || name.chars().count() > MAX_SCENARIO_NAME_CHARS
+            || name.chars().any(char::is_control)
+        {
+            return Err(invalid(
+                "name",
+                &self.name,
+                "前後の空白を除いて 1〜40 文字、制御文字なし / 1 to 40 characters without control characters",
+            ));
+        }
+        let is_number = |s: &str| {
+            !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'))
+        };
+        if !self
+            .version
+            .split_once('.')
+            .is_some_and(|(major, minor)| is_number(major) && is_number(minor))
+        {
+            return Err(invalid(
+                "version",
+                &self.version,
+                "`1.0` のような <整数>.<整数> / <integer>.<integer> without `v` or leading zeros",
+            ));
+        }
+        self.name = name.to_string();
+        Ok(self)
+    }
+}
+
 /// 検証済みのシナリオ定義。`World` に保持され、[`World::format_datetime`](crate::World) と
 /// HUD が参照する。`calendar` は [`CalendarDays`] (検証済み) なので再検証は不要。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -521,6 +590,8 @@ pub struct Scenario {
     pub rules: Rules,
     /// M4b-1: AI プロファイル (名前順。[`crate::ai_profile`])。定義があれば `data_hash` の対象。
     pub ai_profiles: BTreeMap<String, AiProfileDef>,
+    /// M7a: 表示名・バージョン・区分。`data_hash` と `state_hash` の対象外。
+    pub display: Option<ScenarioDisplay>,
 }
 
 impl Scenario {
@@ -556,6 +627,7 @@ pub struct ScenarioFile {
     seed: u64,
     rules: Rules,
     ai_profiles: BTreeMap<String, AiProfileDef>,
+    display: Option<ScenarioDisplay>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -586,6 +658,7 @@ impl ScenarioFile {
     /// - `calendar.month_days` は 1 か月以上・各月 1..=255 日・合計が 1 年
     /// - `start.month` は暦の範囲内、`start.day` はその月の範囲内、`start.hour` は 0..=23
     /// - `calendar.month_names` を指定するなら月数と同じ長さ
+    /// - `display` は [`ScenarioDisplay`] の規則どおり
     pub fn into_scenario(self) -> Result<Scenario, LoadError> {
         let calendar = CalendarDays::from_slice(&self.calendar.month_days)
             .map_err(|e| invalid_calendar(e.to_string()))?;
@@ -634,7 +707,13 @@ impl ScenarioFile {
             seed: self.seed,
             rules: self.rules,
             ai_profiles: self.ai_profiles,
+            display: self.display.map(ScenarioDisplay::validated).transpose()?,
         })
+    }
+
+    /// `display` だけを検証して取り出す (ほかの項目の値は検証しない)。
+    pub(crate) fn into_display(self) -> Result<Option<ScenarioDisplay>, LoadError> {
+        self.display.map(ScenarioDisplay::validated).transpose()
     }
 }
 
@@ -834,6 +913,54 @@ mod tests {
         assert_eq!(s.labels.realm, "国家");
         assert_eq!(s.labels.state, "地方");
         assert_eq!(s.labels.province, "県");
+    }
+
+    #[test]
+    fn display_is_optional_and_validated() {
+        assert_eq!(parse("{}").unwrap().display, None);
+        let with = |name: &str, version: &str| {
+            let d = serde_json::json!({ "display": { "name": name, "version": version, "category": "full" } });
+            serde_json::from_value::<ScenarioFile>(d).unwrap().into_scenario()
+        };
+        let d = with(" 日本・本格 ", "1.12").unwrap().display.unwrap();
+        assert_eq!(
+            (d.name.as_str(), d.version.as_str(), d.category),
+            ("日本・本格", "1.12", ScenarioCategory::Full)
+        );
+        assert!(with(&"あ".repeat(40), "0.9").is_ok());
+        for (name, version, key) in [
+            ("", "1.0", "name"),
+            ("  \u{3000}", "1.0", "name"),
+            (&"あ".repeat(41), "1.0", "name"),
+            ("a\nb", "1.0", "name"),
+            ("a", "v1.0", "version"),
+            ("a", "1", "version"),
+            ("a", "01.0", "version"),
+            ("a", "1.00", "version"),
+            ("a", "1.0.0", "version"),
+            ("a", "1.", "version"),
+            ("a", ".5", "version"),
+            ("a", " 1.0", "version"),
+            ("a", "+1.0", "version"),
+            ("a", "", "version"),
+        ] {
+            match with(name, version) {
+                Err(LoadError::InvalidScenarioDisplay { key: k, .. }) => assert_eq!(k, key, "{name:?} {version:?}"),
+                other => panic!("{name:?} {version:?}: {other:?}"),
+            }
+        }
+        // 項目の欠落・未知の区分・未知のキーは JSON の段階で拒否する。
+        for bad in [
+            r#"{ "display": {} }"#,
+            r#"{ "display": { "version": "1.0", "category": "light" } }"#,
+            r#"{ "display": { "name": "a", "category": "light" } }"#,
+            r#"{ "display": { "name": "a", "version": "1.0" } }"#,
+            r#"{ "display": { "name": "a", "version": 1.0, "category": "light" } }"#,
+            r#"{ "display": { "name": "a", "version": "1.0", "category": "casual" } }"#,
+            r#"{ "display": { "name": "a", "version": "1.0", "category": "light", "author": "b" } }"#,
+        ] {
+            assert!(serde_json::from_str::<ScenarioFile>(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

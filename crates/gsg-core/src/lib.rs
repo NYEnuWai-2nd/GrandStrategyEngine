@@ -82,7 +82,9 @@ pub use console_parser::{
     autocomplete_candidates, help_text, parse_console_line, ConsoleAction, Query,
 };
 pub use fixed::{Fixed, FixedError};
-pub use loader::{load_from_dir, load_from_dir_with_warnings, SCENARIO_FILE};
+pub use loader::{
+    load_from_dir, load_from_dir_with_warnings, load_scenario_display, SCENARIO_FILE,
+};
 pub use data_hash::STATE_HASH_VERSION;
 pub use diagnostics::{DiagnosticKind, ScriptDiagnostic};
 pub use modifiers::{
@@ -103,7 +105,7 @@ pub use save::{
     SAVE_FORMAT_VERSION,
 };
 pub use scenario::{
-    DiplomacyRules, Labels, Rules, Scenario, DEFAULT_AI_ATTACK_RATIO, DEFAULT_AI_WAR_STRENGTH_RATIO,
+    DiplomacyRules, Labels, Rules, Scenario, ScenarioCategory, ScenarioDisplay, DEFAULT_AI_ATTACK_RATIO, DEFAULT_AI_WAR_STRENGTH_RATIO,
     DEFAULT_COMBAT_DAMAGE_RATE, DEFAULT_COMBAT_SPREAD_PERMILLE,
     DEFAULT_DEFENDER_BONUS, DEFAULT_RECOVERY_PER_DAY, DEFAULT_RESOURCE_LABEL,
     DEFAULT_RETREAT_THRESHOLD, DEFAULT_UNIT_MAX_STRENGTH, DEFAULT_UNIT_SPEED, MAX_TRUCE_DAYS,

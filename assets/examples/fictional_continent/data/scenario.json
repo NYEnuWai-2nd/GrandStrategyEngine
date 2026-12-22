@@ -1,4 +1,9 @@
 {
+  "display": {
+    "name": "架空の大陸",
+    "version": "0.9",
+    "category": "light"
+  },
   "start": {
     "year": 1650,
     "month": 1,

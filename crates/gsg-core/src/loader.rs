@@ -18,7 +18,7 @@ use serde::Deserialize;
 
 use crate::adjacency::{AdjacencyEntry, AdjacencyGraph};
 use crate::fixed::Fixed;
-use crate::scenario::ScenarioFile;
+use crate::scenario::{ScenarioDisplay, ScenarioFile};
 use crate::types::{
     LoadError, Province, ProvinceId, ProvinceKind, Realm, RealmId, State, StateId, WorldEvent,
 };
@@ -761,6 +761,16 @@ fn load_scripted(world: &mut World, dir: &Path) -> Result<(), LoadError> {
     })?;
     world.scripted = std::sync::Arc::new(data);
     Ok(())
+}
+
+/// `dir` の `scenario.json` から表示名・バージョン・区分だけを読む。地図などはロードしない。
+///
+/// 選んでいないシナリオの名前を一覧に出すために使う。`scenario.json` か `display` が無ければ `None`。
+pub fn load_scenario_display(dir: impl AsRef<Path>) -> Result<Option<ScenarioDisplay>, LoadError> {
+    match read_optional_json::<ScenarioFile>(&dir.as_ref().join(SCENARIO_FILE))? {
+        Some(file) => file.into_display(),
+        None => Ok(None),
+    }
 }
 
 /// `assets_dir` から [`World`] を読み込み・検証する。

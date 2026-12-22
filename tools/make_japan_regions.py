@@ -135,6 +135,11 @@ SEA_ROUTES = [
 ]
 
 # シナリオの規則のうち、プロトタイプから変えるもの。
+# 表示名・バージョン・区分 (`scenario.json` の `display`)。ルールやバランスを変えたら version を上げる
+# (上げ方は docs/scenario_quickstart.md)。英語名は loc/en.json に書く。
+DISPLAY = {"name": "日本 8 地方", "version": "1.0", "category": "light"}
+EN_SCENARIO = {"scenario.name": "Japan 8 Regions", "scenario.short_name": "8 Regions"}
+
 RULE_OVERRIDES = {
     "victory_land_ratio": 0.75,
     "max_days": 1200,
@@ -495,12 +500,15 @@ def build_data(provinces: list[dict]) -> dict[str, bytes]:
     adj += [{"from": a, "to": b, "kind": "strait", "cost_multiplier": m} for a, b, m in SEA_ROUTES]
     files["data/adjacencies.json"] = dump_json(adj)
     scen = read_json(SRC / "data" / "scenario.json")
+    # プロトタイプの表示名 (「シンプル」) が残らないよう、必ず上書きする。
+    scen["display"] = DISPLAY
     scen["rules"].update(RULE_OVERRIDES)
     scen["ai_profiles"]["default"]["alliance"] = ALLIANCE_PROFILE
     files["data/scenario.json"] = dump_json(scen)
 
     en_src = read_json(SRC / "loc" / "en.json")
     en = {k: v for k, v in en_src.items() if k.startswith(EN_COPY_PREFIXES)}
+    en.update(EN_SCENARIO)
     for t, _ja, name, *_r in REALMS:
         en[f"realm.{t.lower()}"] = name
     for _t, _ja, _en, _c, _sc, sid, _sja, sen, _st in REALMS:
@@ -514,7 +522,7 @@ def build_data(provinces: list[dict]) -> dict[str, bytes]:
 
 
 def loc_order(key: str):
-    groups = ["label.", "realm.", "state.", "province.", "terrain.", "decision.", "event.", "modifier."]
+    groups = ["scenario.", "label.", "realm.", "state.", "province.", "terrain.", "decision.", "event.", "modifier."]
     g = next(i for i, p in enumerate(groups) if key.startswith(p))
     tail = key[len(groups[g]):]
     return (g, int(tail) if tail.isdigit() else -1, tail)
@@ -532,7 +540,7 @@ def verify_loc(files: dict[str, bytes]) -> list[str]:
             problems.append(f"en.json value of {k} is empty or too long")
         if any(ord(ch) >= 0x2E80 for ch in v):
             problems.append(f"en.json value of {k} has CJK text")
-    need = [f"realm.{r[0].lower()}" for r in REALMS] + [f"state.{i}" for i in range(1, 9)]
+    need = ["scenario.name"] + [f"realm.{r[0].lower()}" for r in REALMS] + [f"state.{i}" for i in range(1, 9)]
     need += [f"province.{i}" for i in range(1, 58)]
     need += [f"label.{x}" for x in ("realm", "state", "province", "resource")]
     need += [f"terrain.{t}" for t in ("plains", "mountains", "island")]

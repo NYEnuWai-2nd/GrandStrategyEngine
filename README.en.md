@@ -12,7 +12,7 @@
 
 A 2D grand strategy engine written in Rust, built around minimal dependencies, full determinism, and first-class AI agent integration (**M6 Technical Preview / win-rate balance under active tuning**).
 
-![GrandStrategyEngine screenshot (Simple Mode)](docs/screenshot_prototype.png)
+![GrandStrategyEngine screenshot (Simple)](docs/screenshot_prototype.png)
 
 - **Web Demo (GitHub Pages)**: https://nyenuwai-2nd.github.io/GrandStrategyEngine/
   - Switch scenarios from the faction-select screen, the top-right `☰` menu, or URL hash flags: `#regions` (default — Japan 8 Regions), `#simple` (compat `#prototype` — Japan 4 Factions), `#fictional` (Fictional Continent), `#en` / `#ja` (auto-detected from browser language when omitted), `#dev`, and `#webgl` (WebGL2 fallback). Flags can be combined with commas (e.g. `#regions,en,webgl`).
@@ -24,7 +24,7 @@ The engine separates a **UI/GPU-independent deterministic core** from data and t
 - **Data / Mod layer**: JSON definitions and PNG province maps under `assets/`.
   - **3 playable Web scenarios**:
     - `assets/japan_regions/` (`#regions`, Web default): **Japan 8 Regions** — 57 land provinces (Hokkaido split into 7 subprefectures + 50 unchanged prefectures), 8 states, 8 realms, 6 ocean sea lanes, diplomacy enabled (`rules.diplomacy`).
-    - `assets/prototype/` (`#simple`, compat `#prototype`): **Simple Mode** — 53 land provinces, 8 states, 4 realms, 3 terrains (plains, mountains, islands).
+    - `assets/prototype/` (`#simple`, compat `#prototype`): **Simple** — 53 land provinces, 8 states, 4 realms, 3 terrains (plains, mountains, islands).
     - `assets/examples/fictional_continent/` (`#fictional`): **Fictional Continent** — a data-driven second scenario showcasing multiple unit types, multiple resources, terrains, custom imagery, and localization tables.
   - **Regression baseline (not a Web menu scenario)**:
     - `assets/`: 3-realm M3 regression test baseline (`data_hash = 0x412409b7a4d549b9`, no resources or victory conditions).
@@ -59,7 +59,7 @@ Measured on a synthetic rectangular-grid map (**10,032** land provinces, **80** 
 Run from the repository root:
 
 ```sh
-# Launch GUI (auto-discovers assets/prototype/ = Simple Mode by default)
+# Launch GUI (auto-discovers assets/prototype/ = Simple by default)
 cargo run --release -p gsg-app
 
 # Launch Japan 8 Regions (with diplomacy enabled)

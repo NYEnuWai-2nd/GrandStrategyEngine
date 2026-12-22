@@ -153,6 +153,7 @@ pub fn victory_condition(world: &World) -> String {
 }
 
 /// アセットのフォルダ名から同梱 3 シナリオを完全一致で判定する (`examples` 配下は `fictional_continent` だけ)。
+/// URL と切替先を決めるためだけに使う。表示名は [`super::scenario_title::ScenarioTitle`]。
 pub fn bundled_scenario(assets_dir: Option<&Path>) -> Option<super::screens::WebScenario> {
     use super::screens::WebScenario;
     let name = assets_dir.and_then(|p| p.file_name()).and_then(|s| s.to_str());
@@ -162,20 +163,6 @@ pub fn bundled_scenario(assets_dir: Option<&Path>) -> Option<super::screens::Web
         Some("japan_regions") if !in_examples => Some(WebScenario::JapanRegions),
         None | Some("prototype" | "assets" | ".") if !in_examples => Some(WebScenario::Simple),
         _ => None,
-    }
-}
-
-/// シナリオの表示名 (アセットのフォルダから)。結果共有カードと起動ランチャーで同じ名前を使う。
-pub fn scenario_name(assets_dir: Option<&Path>) -> String {
-    match bundled_scenario(assets_dir) {
-        Some(super::screens::WebScenario::Fictional) => loc::t("outcome.scenario.fictional", "架空の大陸"),
-        Some(super::screens::WebScenario::JapanRegions) => loc::t("outcome.scenario.regions", "日本 8 地方"),
-        Some(super::screens::WebScenario::Simple) => loc::t("outcome.scenario.prototype", "シンプルモード"),
-        None => assets_dir
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string(),
     }
 }
 
@@ -489,20 +476,18 @@ mod tests {
     }
 
     #[test]
-    fn scenario_name_follows_the_asset_folder() {
+    fn bundled_scenario_follows_the_asset_folder() {
         use super::super::screens::WebScenario;
         use std::path::Path;
-        assert_eq!(scenario_name(None), "シンプルモード");
-        assert_eq!(scenario_name(Some(Path::new("assets/prototype"))), "シンプルモード");
-        assert_eq!(scenario_name(Some(Path::new("assets/japan_regions"))), "日本 8 地方");
-        assert_eq!(scenario_name(Some(Path::new("assets/examples/fictional_continent"))), "架空の大陸");
-        assert_eq!(scenario_name(Some(Path::new("mods/my_world"))), "my_world");
+        assert_eq!(bundled_scenario(None), Some(WebScenario::Simple));
+        assert_eq!(bundled_scenario(Some(Path::new("assets/prototype"))), Some(WebScenario::Simple));
+        assert_eq!(bundled_scenario(Some(Path::new("mods/my_world"))), None);
         assert_eq!(bundled_scenario(Some(Path::new("mods/japan_regions_backup"))), None);
-        assert_eq!(scenario_name(Some(Path::new("mods/japan_regions_backup"))), "japan_regions_backup");
-        assert_eq!(bundled_scenario(Some(Path::new("assets/japan_regions"))), Some(WebScenario::JapanRegions));
         assert_eq!(bundled_scenario(Some(Path::new("assets/examples/japan_regions"))), None);
         assert_eq!(bundled_scenario(Some(Path::new("assets/examples/prototype"))), None);
-        assert_eq!(bundled_scenario(Some(Path::new("assets/examples/fictional_continent"))), Some(WebScenario::Fictional));
+        for s in WebScenario::ALL {
+            assert_eq!(bundled_scenario(Some(Path::new(s.assets_path()))), Some(s));
+        }
     }
 
     #[test]

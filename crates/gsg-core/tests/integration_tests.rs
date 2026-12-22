@@ -1937,3 +1937,86 @@ fn prototype_hokkaido_is_split_into_three_provinces() {
     assert_eq!(w.province_terrain(donan).map(|t| t.id.as_str()), Some("mountains"));
     assert_eq!(w.province_terrain(doto).map(|t| t.id.as_str()), Some("plains"));
 }
+
+// ---------------------------------------------------------------------------
+// M7a: シナリオの表示名・バージョン・区分
+// ---------------------------------------------------------------------------
+
+/// 同梱シナリオの `display` と `data_hash` の組。
+///
+/// `data_hash` だけが変わって失敗したら、そのシナリオのルールかバランスを変えたということ。
+/// `display.version` を上げるかどうかを決めてから (上げ方は `docs/scenario_quickstart.md`)、この表を直す。
+#[test]
+fn bundled_scenarios_pin_display_and_data_hash_together() {
+    use gsg_core::ScenarioCategory::Light;
+    let table = [
+        ("prototype", "シンプル", "1.0", Light, "0x38ffe3b9e1382d13"),
+        ("japan_regions", "日本 8 地方", "1.0", Light, "0x1972eceb8378d5cf"),
+        ("examples/fictional_continent", "架空の大陸", "0.9", Light, "0xb1a464a88c0645b6"),
+    ];
+    for (dir, name, version, category, hash) in table {
+        let path = assets_dir().join(dir);
+        let world = World::load_from_dir(&path).unwrap_or_else(|e| panic!("{dir}: {e}"));
+        let display = world.scenario().display.clone().unwrap_or_else(|| panic!("{dir}: display がない"));
+        let actual = (
+            display.name.as_str(),
+            display.version.as_str(),
+            display.category,
+            gsg_core::format_hash(world.data_hash()),
+        );
+        assert_eq!(
+            actual,
+            (name, version, category, hash.to_string()),
+            "assets/{dir}: data_hash か display が変わった。ルールやバランスを変えたなら scenario.json の \
+             display.version を上げるかどうかを決め、この表を直すこと (docs/scenario_quickstart.md)"
+        );
+        // 地図をロードせずに読んでも同じ。
+        assert_eq!(gsg_core::load_scenario_display(&path).unwrap(), Some(display));
+    }
+    // 回帰テスト用のベースラインには書かない。
+    assert_eq!(load_real().scenario().display, None);
+    assert_eq!(gsg_core::load_scenario_display(assets_dir()).unwrap(), None);
+    assert_eq!(gsg_core::load_scenario_display(assets_dir().join("no_such_scenario")).unwrap(), None);
+}
+
+/// `display` はハッシュの対象外なので、名前やバージョンだけを変えた後も、前のセーブとリプレイが読める。
+#[test]
+fn display_changes_keep_hashes_saves_and_replays() {
+    let write = |display: Option<Value>| {
+        let temp = TempAssets::new();
+        let path = temp.path().join("data/scenario.json");
+        let mut v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        if let Some(d) = display {
+            v["display"] = d;
+        }
+        fs::write(&path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+        temp
+    };
+    let mut old = World::load_from_dir(write(None).path()).unwrap();
+    let mut rec = gsg_core::ReplayRecorder::start(&mut old, 7);
+    let start_hash = old.state_hash();
+    old.step_n(30).unwrap();
+    let (ejp, wjp) = (cid(&old, "EJP"), cid(&old, "WJP"));
+    rec.apply(&mut old, SimCommand::DeclareWar { a: ejp, b: wjp }).unwrap();
+    old.step_n(18).unwrap();
+    let save = old.to_save().to_json_pretty();
+    let log = rec.finish(&old);
+
+    for display in [
+        json!({ "name": "A", "version": "1.0", "category": "light" }),
+        json!({ "name": "B", "version": "1.0", "category": "light" }),
+        json!({ "name": "A", "version": "2.3", "category": "light" }),
+        json!({ "name": "A", "version": "1.0", "category": "full" }),
+    ] {
+        let mut new = World::load_from_dir(write(Some(display.clone())).path()).unwrap();
+        assert!(new.scenario().display.is_some());
+        assert_eq!(new.data_hash(), old.data_hash(), "{display}");
+        new.reseed(7);
+        assert_eq!(new.state_hash(), start_hash, "{display}");
+        gsg_core::ReplayLog::run(&mut new, &log).unwrap();
+        assert_eq!(new.state_hash(), old.state_hash(), "{display}");
+        let mut loaded = World::load_from_dir(write(Some(display)).path()).unwrap();
+        loaded.apply_save(&gsg_core::WorldSave::from_json(&save).unwrap()).unwrap();
+        assert_eq!(loaded.state_hash(), old.state_hash());
+    }
+}

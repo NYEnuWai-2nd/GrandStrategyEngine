@@ -65,6 +65,7 @@ LOC = {
 }
 
 SCENARIO = {
+    "display": {"name": "架空の大陸", "version": "0.9", "category": "light"},
     "start": {"year": 1650, "month": 1, "day": 1, "hour": 0},
     "tick_unit": "hour",
     "calendar": {"month_days": [30] * 12, "month_names": None},

@@ -612,6 +612,12 @@ pub enum LoadError {
 
     #[error("scenario.json: 暦・開始日時が不正です / invalid calendar: {reason}")]
     InvalidScenarioCalendar { reason: String },
+    #[error("scenario.json: display.{key} {value:?} は不正です ({expected}) / invalid display value")]
+    InvalidScenarioDisplay {
+        key: &'static str,
+        value: String,
+        expected: &'static str,
+    },
 
     #[error("states.json: id 0 は海域用に予約されています / state id 0 is reserved")]
     ZeroStateId,

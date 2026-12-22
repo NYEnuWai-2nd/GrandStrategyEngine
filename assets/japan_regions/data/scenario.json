@@ -1,4 +1,9 @@
 {
+  "display": {
+    "name": "日本 8 地方",
+    "version": "1.0",
+    "category": "light"
+  },
   "start": {
     "year": 1936,
     "month": 1,

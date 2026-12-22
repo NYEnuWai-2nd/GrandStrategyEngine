@@ -1,4 +1,6 @@
 {
+  "scenario.name": "Fictional Continent",
+  "scenario.short_name": "Fictional",
   "label.realm": "Nation",
   "label.state": "Region",
   "label.province": "Prov.",
