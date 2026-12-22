@@ -116,7 +116,16 @@ pub struct PlayerBar {
     pub unit_count: usize,
     pub battle_count: usize,
     pub avg_strength_pct: u8,
-    pub enemies: Vec<String>,
+    pub enemies: Vec<EnemyFlag>,
+}
+
+/// 交戦中の相手 1 国 (上端の国旗と、ツールチップの名前)。
+#[derive(Clone, Debug, PartialEq)]
+pub struct EnemyFlag {
+    pub realm: RealmId,
+    pub tag: String,
+    pub name: String,
+    pub color: Color32,
 }
 
 #[derive(Clone, Debug)]
@@ -286,6 +295,8 @@ impl Seg {
 /// 行クラスタ内の 1 セル (隙間なしの帯状セグメント。右端に 1 px の区切り線)。
 struct StatusCell {
     glyph: Option<(Glyph, Color32)>,
+    /// 国旗の並び (アイコンと文字の間)。旗の画像が無い国には名前を添える。
+    flags: Vec<(EnemyFlag, bool)>,
     segs: Vec<Seg>,
     active: bool,
     danger: bool,
@@ -302,6 +313,7 @@ impl StatusCell {
     fn new(kind: TouchKind, tip: HoiTooltip) -> Self {
         Self {
             glyph: None,
+            flags: Vec::new(),
             segs: Vec::new(),
             active: false,
             danger: false,
@@ -327,6 +339,18 @@ fn cell_content_width(painter: &egui::Painter, c: &StatusCell) -> f32 {
     if c.glyph.is_some() {
         w += widgets::GLYPH_PX + theme::SPACE_XS;
     }
+    for (i, (f, has_image)) in c.flags.iter().enumerate() {
+        if i > 0 {
+            w += theme::SPACE_XS;
+        }
+        w += CELL_FLAG.x;
+        if !has_image {
+            w += theme::SPACE_XS + flag_name(painter, f).size().x;
+        }
+    }
+    if !c.flags.is_empty() && !c.segs.is_empty() {
+        w += theme::SPACE_XS;
+    }
     for (i, s) in c.segs.iter().enumerate() {
         if i > 0 {
             w += theme::SPACE_XS;
@@ -334,6 +358,22 @@ fn cell_content_width(painter: &egui::Painter, c: &StatusCell) -> f32 {
         w += widgets::text_width(painter, &s.text, &s.font);
     }
     w
+}
+
+/// セルの幅 (`4 px` 刻み)。
+fn cell_width(painter: &egui::Painter, c: &StatusCell) -> f32 {
+    c.fixed_w.unwrap_or_else(|| widgets::ceil4(cell_content_width(painter, c)).max(theme::MIN_TOUCH))
+}
+
+/// セルの中の国旗の大きさ。
+const CELL_FLAG: Vec2 = Vec2::new(24.0, 16.0);
+/// 旗の画像が無い国に添える名前の、最大の幅。
+const FLAG_NAME_MAX: f32 = 64.0;
+/// 上端の「交戦」に並べる国旗の数 (残りは `+N`)。
+const MAX_ENEMY_FLAGS: usize = 3;
+
+fn flag_name(painter: &egui::Painter, f: &EnemyFlag) -> std::sync::Arc<egui::Galley> {
+    widgets::layout_truncated(painter, &f.name, &theme::small(), theme::DANGER, FLAG_NAME_MAX)
 }
 
 /// 行クラスタ内のセルを配置して描く。タップ (`Action`) されたら `true`。
@@ -356,9 +396,7 @@ fn status_cell(ui: &mut egui::Ui, atlas: &PictogramAtlas, salt: &str, c: StatusC
 
 /// [`status_cell`] の、ホバーなども返す版 (インスペクトカードの入口が使う)。
 fn status_cell_touch(ui: &mut egui::Ui, atlas: &PictogramAtlas, salt: &str, c: StatusCell) -> widgets::Touch {
-    let w = c
-        .fixed_w
-        .unwrap_or_else(|| widgets::ceil4(cell_content_width(ui.painter(), &c)).max(theme::MIN_TOUCH));
+    let w = cell_width(ui.painter(), &c);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, theme::MIN_TOUCH), Sense::hover());
     let r = widgets::snap_rect(rect);
     let frame = ui.ctx().cumulative_frame_nr();
@@ -391,6 +429,20 @@ fn status_cell_touch(ui: &mut egui::Ui, atlas: &PictogramAtlas, salt: &str, c: S
     } else {
         r
     };
+    if !c.flags.is_empty() {
+        let gfx = gfx::current(ui.ctx());
+        for (f, has_image) in &c.flags {
+            let flag = Rect::from_min_size(Pos2::new(x, r.center().y - CELL_FLAG.y * 0.5), CELL_FLAG);
+            widgets::paint_realm_flag_tex(painter, widgets::snap_rect(flag), f.color, f.realm.0, gfx.flag(&f.tag));
+            x += CELL_FLAG.x + theme::SPACE_XS;
+            if !has_image {
+                let g = flag_name(painter, f);
+                let w = g.size().x;
+                painter.galley(widgets::snap_pos(Pos2::new(x, r.center().y - g.size().y * 0.5)), g, theme::DANGER);
+                x += w + theme::SPACE_XS;
+            }
+        }
+    }
     for (i, s) in c.segs.iter().enumerate() {
         if i > 0 {
             x += theme::SPACE_XS;
@@ -432,12 +484,52 @@ fn list_sep() -> String {
     loc::t("hud.list_sep", "・")
 }
 
-fn enemy_chip_text(enemies: &[String]) -> String {
-    match enemies {
-        [] => String::new(),
-        [only] => loc::tf("hud.chip.at_war", "交戦: {only}", &[("only", only)]),
-        [first, rest @ ..] => loc::tf("hud.chip.at_war_more", "交戦: {first} ほか{n}", &[("first", first), ("n", &rest.len().to_string())]),
+fn enemy_names(enemies: &[EnemyFlag]) -> String {
+    enemies.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(&list_sep())
+}
+
+/// 「交戦」のセル: 剣と、相手の国旗を `shown` 国まで。残りは `+N`。全部の名前はツールチップに出す。
+fn enemy_cell(gfx: &gfx::ScenarioGfx, enemies: &[EnemyFlag], shown: usize) -> StatusCell {
+    let names = enemy_names(enemies);
+    let tip = HoiTooltip::new(loc::t("hud.tip.enemies_title", "交戦中の陣営"))
+        .icon(Picto::Swords, theme::DANGER)
+        .summary(names, theme::DANGER)
+        .line(loc::t("hud.tip.enemies_line", "現在戦争状態にある陣営です（「外交 → 相手の国」から講和できます）"))
+        .hint(loc::t("hud.tip.open_diplomacy", "タップで相手の国を開く（2 国以上は一覧）"));
+    let mut cell = StatusCell::new(TouchKind::Action, tip).glyph(Glyph::Picto(Picto::Swords), theme::DANGER);
+    cell.danger = true;
+    cell.flags = enemies.iter().take(shown).map(|e| (e.clone(), gfx.flag(&e.tag).is_some())).collect();
+    let rest = enemies.len().saturating_sub(shown);
+    if rest > 0 {
+        cell = cell.seg(Seg::new(format!("+{rest}"), theme::mono_small(), theme::DANGER));
     }
+    cell
+}
+
+/// 仕事の窓を開くセル。`narrow` ならアイコンと進行中の数だけ。
+fn projects_cell(title: &str, running: usize, open: bool, narrow: bool) -> StatusCell {
+    let tip = HoiTooltip::new(title.to_string())
+        .icon(Picto::Progress, theme::TEXT_PRIMARY)
+        .summary(loc::tf("projects.tip_running", "進行中 {n} 件", &[("n", &running.to_string())]), theme::TEXT_PRIMARY)
+        .hint(loc::t("hud.tip.toggle_list", "タップで一覧を開閉"));
+    let mut cell = StatusCell::new(TouchKind::Action, tip).glyph(Glyph::Picto(Picto::Progress), theme::TEXT_PRIMARY);
+    let label = match (narrow, running) {
+        (true, 0) => String::new(),
+        (true, n) => n.to_string(),
+        (false, 0) => title.to_string(),
+        (false, n) => format!("{title} {n}"),
+    };
+    if !label.is_empty() {
+        cell = cell.seg(Seg::new(label, theme::body(), theme::TEXT_PRIMARY));
+    }
+    cell.active = open;
+    cell
+}
+
+/// 左上の 2 段目が使える右端 (直前のフレームの右上の段の左端。まだ無ければ画面の端)。
+fn row2_right_limit(ctx: &egui::Context) -> f32 {
+    ctx.memory(|m| m.area_rect(tr_row2_id()))
+        .map_or_else(|| ctx.content_rect().right() - theme::safe_insets(ctx).right, |r| r.left())
 }
 
 /// 左上クラスタを描く (`Flag` / `Row1` / `Row2`。戦闘アラートは Row1 の `[戦闘 N]` に統合)。
@@ -468,7 +560,7 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                                 theme::TEXT_PRIMARY,
                             );
                         if !p.enemies.is_empty() {
-                            t = t.colored(loc::tf("hud.tip.at_war_with", "交戦中: {enemies}", &[("enemies", &p.enemies.join(&list_sep()))]), theme::DANGER);
+                            t = t.colored(loc::tf("hud.tip.at_war_with", "交戦中: {enemies}", &[("enemies", &enemy_names(&p.enemies))]), theme::DANGER);
                         }
                         t.line(loc::t("hud.tip.you_control", "現在操作している陣営です"))
                     }
@@ -488,24 +580,14 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                     };
                     widgets::paint_realm_flag_tex(ui.painter(), sw, color, rid, player_flag);
                 }
-                status_cell(
-                    ui,
-                    &atlas,
+                let mut cells = vec![(
                     "tl_name",
                     StatusCell::new(TouchKind::Reference, name_tip).seg(Seg::new(realm_name, theme::body(), theme::TEXT_PRIMARY)),
-                );
-                if let Some(p) = state.player.as_ref().filter(|p| !p.enemies.is_empty()) {
-                    let tip = HoiTooltip::new(loc::t("hud.tip.enemies_title", "交戦中の陣営"))
-                        .icon(Picto::Swords, theme::DANGER)
-                        .summary(p.enemies.join(&list_sep()), theme::DANGER)
-                        .line(loc::t("hud.tip.enemies_line", "現在戦争状態にある陣営です（「外交 → 相手の国」から講和できます）"))
-                        .hint(loc::t("hud.tip.open_diplomacy", "タップで相手の国を開く（2 国以上は一覧）"));
-                    let mut cell = StatusCell::new(TouchKind::Action, tip).glyph(Glyph::Picto(Picto::Swords), theme::DANGER);
-                    cell.danger = true;
-                    cell = cell.seg(Seg::new(enemy_chip_text(&p.enemies), theme::body(), theme::DANGER));
-                    if status_cell(ui, &atlas, "tl_enemy", cell) {
-                        actions.push(HudAction::OpenEnemies);
-                    }
+                    None,
+                )];
+                let enemies = state.player.as_ref().map_or(&[][..], |p| &p.enemies);
+                if !enemies.is_empty() {
+                    cells.push(("tl_enemy", enemy_cell(&gfx, enemies, MAX_ENEMY_FLAGS), Some(HudAction::OpenEnemies)));
                 }
                 let mut dip = StatusCell::new(
                     TouchKind::Action,
@@ -517,9 +599,7 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                 .glyph(Glyph::Picto(Picto::Globe), theme::TEXT_PRIMARY)
                 .seg(Seg::new(loc::t("hud.btn.diplomacy", "外交"), theme::body(), theme::TEXT_PRIMARY));
                 dip.active = state.diplomacy_open;
-                if status_cell(ui, &atlas, "tl_dip", dip) {
-                    actions.push(HudAction::ToggleDiplomacy);
-                }
+                cells.push(("tl_dip", dip, Some(HudAction::ToggleDiplomacy)));
                 if let Some(waiting) = state.decisions {
                     let mut tip = HoiTooltip::new(loc::t("decisions.title", "政策と出来事"))
                         .icon(Picto::Policy, theme::TEXT_PRIMARY)
@@ -535,23 +615,10 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                         .seg(Seg::new(label, theme::body(), color));
                     cell.active = state.decisions_open;
                     cell.danger = waiting > 0;
-                    if status_cell(ui, &atlas, "tl_decisions", cell) {
-                        actions.push(HudAction::ToggleDecisions);
-                    }
+                    cells.push(("tl_decisions", cell, Some(HudAction::ToggleDecisions)));
                 }
                 if let Some((title, running)) = &state.projects {
-                    let label = if *running > 0 { format!("{title} {running}") } else { title.clone() };
-                    let tip = HoiTooltip::new(title.clone())
-                        .icon(Picto::Progress, theme::TEXT_PRIMARY)
-                        .summary(loc::tf("projects.tip_running", "進行中 {n} 件", &[("n", &running.to_string())]), theme::TEXT_PRIMARY)
-                        .hint(loc::t("hud.tip.toggle_list", "タップで一覧を開閉"));
-                    let mut cell = StatusCell::new(TouchKind::Action, tip)
-                        .glyph(Glyph::Picto(Picto::Progress), theme::TEXT_PRIMARY)
-                        .seg(Seg::new(label, theme::body(), theme::TEXT_PRIMARY));
-                    cell.active = state.projects_open;
-                    if status_cell(ui, &atlas, "tl_projects", cell) {
-                        actions.push(HudAction::ToggleProjects);
-                    }
+                    cells.push(("tl_projects", projects_cell(title, *running, state.projects_open, false), Some(HudAction::ToggleProjects)));
                 }
                 let mut log = StatusCell::new(
                     TouchKind::Action,
@@ -564,8 +631,30 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                 .seg(Seg::new(loc::t("hud.btn.log", "履歴"), theme::body(), theme::TEXT_PRIMARY));
                 log.active = state.log_open;
                 log.divider = false;
-                if status_cell(ui, &atlas, "tl_log", log) {
-                    actions.push(HudAction::ToggleLog);
+                cells.push(("tl_log", log, Some(HudAction::ToggleLog)));
+
+                // 右上の段に届くときは、仕事のセルをアイコンと数だけにし、それでも足りなければ国旗を減らす。
+                let room = row2_right_limit(ctx) - ui.cursor().left() - theme::PANEL_BORDER_WIDTH;
+                let fits = |cells: &[(&str, StatusCell, Option<HudAction>)]| {
+                    cells.iter().map(|(_, c, _)| cell_width(ui.painter(), c)).sum::<f32>() <= room
+                };
+                if !fits(&cells) {
+                    if let (Some((title, running)), Some(c)) = (&state.projects, cells.iter_mut().find(|c| c.0 == "tl_projects")) {
+                        c.1 = projects_cell(title, *running, state.projects_open, true);
+                    }
+                }
+                for shown in (1..MAX_ENEMY_FLAGS.min(enemies.len())).rev() {
+                    if fits(&cells) {
+                        break;
+                    }
+                    if let Some(c) = cells.iter_mut().find(|c| c.0 == "tl_enemy") {
+                        c.1 = enemy_cell(&gfx, enemies, shown);
+                    }
+                }
+                for (salt, cell, action) in cells {
+                    if status_cell(ui, &atlas, salt, cell) {
+                        actions.extend(action);
+                    }
                 }
             });
         });
@@ -693,7 +782,7 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                     .line(loc::t("hud.tip.battles_line", "自軍が攻撃または防御している戦場の件数です"));
                 if let Some(p) = &state.player {
                     if !p.enemies.is_empty() {
-                        b_tip = b_tip.colored(loc::tf("hud.tip.at_war_with_n", "交戦中の陣営: {enemies}", &[("enemies", &p.enemies.join(&list_sep()))]), theme::DANGER);
+                        b_tip = b_tip.colored(loc::tf("hud.tip.at_war_with_n", "交戦中の陣営: {enemies}", &[("enemies", &enemy_names(&p.enemies))]), theme::DANGER);
                     }
                 }
                 let kind = if active_battles > 0 {

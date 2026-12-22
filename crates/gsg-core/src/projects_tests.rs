@@ -876,3 +876,36 @@ fn console_lines_start_cancel_and_list_projects() {
     let none = World::load_from_dir(dir(None, None)).unwrap();
     assert_eq!(none.project_lines(None).len(), 1);
 }
+
+#[test]
+fn speed_reports_the_stats_it_reads_with_their_holders() {
+    let d = dir(
+        Some(&projects(
+            r#"{ "id": "works", "group": "g", "target_type": "state", "work": 10,
+                 "speed": "state.stat.build * realm.stat.industry * if(realm.war_count > 0, 1, realm.stat.industry) + state.owner.stat.industry" },
+               { "id": "duel", "group": "g", "target_type": "realm", "work": 10, "speed": "realm.stat.industry - other.stat.industry + 1" },
+               { "id": "sums", "group": "g", "work": 10, "speed": "sum(states, state.stat.build)" },
+               { "id": "fixed", "group": "g", "work": 10, "speed": 2 }"#,
+        )),
+        None,
+    );
+    std::fs::write(
+        d.join("data/modifiers.json"),
+        r#"{ "stats": [ { "id": "build", "scope": "state", "side": "owner", "base": 2 },
+                        { "id": "industry", "scope": "realm", "base": 3 } ], "modifiers": [] }"#,
+    )
+    .unwrap();
+    let w = World::load_from_dir(&d).unwrap_or_else(|e| panic!("{e}"));
+    let hash = w.state_hash();
+    let id = |s: &str| w.modifiers().stat_index(s).unwrap();
+    let of = |p: &str, t| w.project_speed_stats(AAA, w.projects().index(p).unwrap(), t);
+    // 同じ実体の同じ数値は 1 度だけ。
+    assert_eq!(of("works", state(1)), [(id("build"), ScopeKey::State(StateId(1))), (id("industry"), ScopeKey::Realm(AAA))]);
+    assert_eq!(
+        of("duel", ProjectTarget::Realm(BBB)),
+        [(id("industry"), ScopeKey::Realm(AAA)), (id("industry"), ScopeKey::Realm(BBB))]
+    );
+    assert!(of("sums", NONE).is_empty() && of("fixed", NONE).is_empty());
+    assert!(w.project_speed_stats(AAA, 99, NONE).is_empty());
+    assert_eq!(w.state_hash(), hash);
+}

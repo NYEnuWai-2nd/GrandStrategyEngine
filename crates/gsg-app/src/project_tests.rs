@@ -261,6 +261,14 @@ fn top_button_opens_tabs_and_a_job_is_started_watched_and_stopped_by_taps() {
         assert!(has_line(&text, line), "{line}:\n{text}");
     }
 
+    // 対象を選ぶ前のものも、枠が埋まっていれば理由を出し、県を選ぶ案内は出さない。
+    let mut fx2 = fixture("full", Lang::Ja);
+    let (factory, state) = (index(&fx2, "factory"), fx2.state);
+    fx2.app.start_project(factory, ProjectTarget::State(state));
+    top_button(&ctx, &mut fx2.app, DESKTOP, &mut t);
+    let text = window(&ctx, &mut fx2.app, DESKTOP, &mut t);
+    assert!(has_line(&text, "枠が空いていません") && !text.contains("選んで始めます"), "{text}");
+
     // 詳細 → やめる → 返金を示す確認 → 戻る → もう一度やめる → 中止する。
     tap_window(&ctx, &mut fx.app, DESKTOP, "基礎冶金", &mut t);
     let text = window(&ctx, &mut fx.app, DESKTOP, &mut t);
@@ -496,23 +504,166 @@ fn every_screen_fits_on_the_phone_in_both_languages() {
     }
 }
 
-/// 上端の段がいちばん混む場合 (交戦中)。英語で長い名前 (`Construction`) だと右上の速度の段に重なる
-/// (左の段の右端 676、右の段の左端 628)。指示書のとおり、直し方は判断を待つ。
+/// 上端の段がいちばん混む場合 (交戦中)。相手は国旗で並べ (3 国まで、残りは `+N`)、足りなければ仕事のボタンをアイコンと数だけにする。
 #[test]
-#[ignore = "844×390 の英語・交戦中で上端のボタンが入らない (判断待ち)"]
-fn the_top_button_fits_on_the_phone_at_war() {
+fn the_top_row_fits_on_the_phone_at_war_with_any_number_of_enemies() {
     for lang in [Lang::Ja, Lang::En] {
         let ctx = ui_ctx();
         let mut fx = fixture(if lang == Lang::En { "top_en" } else { "top_ja" }, lang);
-        let (me, other) = (fx.me, fx.other);
-        fx.app.apply_sim(SimCommand::DeclareWar { a: me, b: other }).unwrap();
+        freeze(&mut fx);
+        let me = fx.me;
+        let metal = index(&fx, "metal");
+        fx.app.start_project(metal, ProjectTarget::None);
+        let others: Vec<RealmId> = fx.app.top_realms().into_iter().filter(|&r| r != me).collect();
         let mut t = 1.0;
-        texts(&ctx, &mut fx.app, COMPACT, &mut t);
+        for n in 0..=others.len() {
+            if n > 0 {
+                fx.app.apply_sim(SimCommand::DeclareWar { a: me, b: others[n - 1] }).unwrap();
+            }
+            let all = texts(&ctx, &mut fx.app, COMPACT, &mut t);
+            let row = ctx.memory(|m| m.area_rect(hud::tl_row2_id())).unwrap();
+            let right = ctx.memory(|m| m.area_rect(hud::tr_row2_id())).unwrap();
+            assert!(row.right() <= right.left(), "{lang:?} {n} 国: {row:?} {right:?}");
+            assert!(hud::hud_cell_rect(&ctx, "tl_projects").is_some() && hud::hud_cell_rect(&ctx, "tl_log").is_some());
+            assert_eq!(hud::hud_cell_rect(&ctx, "tl_enemy").is_some(), n > 0);
+            let Some(cell) = hud::hud_cell_rect(&ctx, "tl_enemy") else { continue };
+            let inside: Vec<&str> = all.iter().filter(|(_, r)| cell.contains(r.center())).map(|(s, _)| s.as_str()).collect();
+            // 国旗の画像があるので名前は出ない。
+            assert!(inside.is_empty(), "{lang:?} {n} 国: {inside:?}");
+        }
+        // 試作シナリオの相手は 3 国までなので、同じ国旗を足して 4 国以上を確かめる。
+        let mut state = fx.app.top_bar_state();
+        state.compact = true;
+        let limit = ctx.memory(|m| m.area_rect(hud::tr_row2_id())).unwrap().left();
+        for n in others.len() + 1..=12 {
+            let player = state.player.as_mut().unwrap();
+            let again = player.enemies[0].clone();
+            player.enemies.push(again);
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, COMPACT)), ..Default::default() };
+            t += 0.05;
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(t), ..input }, |ui| {
+                hud::top_left_cluster(ui.ctx(), &state);
+            });
+            out.textures_delta.clear();
+            let row = ctx.memory(|m| m.area_rect(hud::tl_row2_id())).unwrap();
+            assert!(row.right() <= limit, "{lang:?} {n} 国: {row:?} {limit}");
+            let cell = hud::hud_cell_rect(&ctx, "tl_enemy").unwrap();
+            let mut found = Vec::new();
+            for s in &out.shapes {
+                if let egui::Shape::Text(x) = &s.shape {
+                    if cell.contains(x.visual_bounding_rect().center()) {
+                        found.push(x.galley.text().to_string());
+                    }
+                }
+            }
+            assert_eq!(found, [format!("+{}", n - 3)], "{lang:?} {n} 国");
+        }
+        // 広い画面では名前つきのまま。
+        let all = texts(&ctx, &mut fx.app, DESKTOP, &mut t);
+        let cell = hud::hud_cell_rect(&ctx, "tl_projects").unwrap();
+        assert!(all.iter().any(|(s, r)| cell.contains(r.center()) && s.contains(if lang == Lang::En { "Construction" } else { "建設" })));
+    }
+}
+
+/// 旗の画像が無い国は、色の旗だけでは分からないので名前を添える。それでも右上の段には届かない。
+#[test]
+fn enemies_without_a_flag_image_show_their_names_and_still_fit() {
+    let ctx = ui_ctx();
+    let mut fx = fixture("noflag", Lang::En);
+    freeze(&mut fx);
+    std::fs::remove_dir_all(fx._dir.join("gfx")).unwrap();
+    let (me, other) = (fx.me, fx.other);
+    let mut t = 1.0;
+    fx.app.apply_sim(SimCommand::DeclareWar { a: me, b: other }).unwrap();
+    let name = loc::realm_name(&fx.app.world, other).unwrap();
+    let mut saw_name = false;
+    let others: Vec<RealmId> = fx.app.top_realms().into_iter().filter(|&r| r != me && r != other).collect();
+    for next in std::iter::once(None).chain(others.into_iter().map(Some)) {
+        if let Some(b) = next {
+            fx.app.apply_sim(SimCommand::DeclareWar { a: me, b }).unwrap();
+        }
+        let all = texts(&ctx, &mut fx.app, COMPACT, &mut t);
+        let cell = hud::hud_cell_rect(&ctx, "tl_enemy").unwrap();
+        saw_name |= all.iter().any(|(s, r)| cell.contains(r.center()) && name.starts_with(s.trim_end_matches('…')) && s.len() > 2);
         let row = ctx.memory(|m| m.area_rect(hud::tl_row2_id())).unwrap();
         let right = ctx.memory(|m| m.area_rect(hud::tr_row2_id())).unwrap();
-        assert!(hud::hud_cell_rect(&ctx, "tl_projects").is_some());
-        assert!(row.right() <= right.left(), "{lang:?}: {row:?} {right:?}");
+        assert!(row.right() <= right.left(), "{row:?} {right:?}");
     }
+    assert!(saw_name);
+}
+
+const SPEED_STATS: &str = r#"[
+  { "id": "build_speed", "scope": "state", "side": "owner", "base": 2, "display": { "good": "up", "unit": "number", "decimals": 1 } },
+  { "id": "industry", "scope": "realm", "base": 1, "display": { "good": "up", "unit": "number", "decimals": 1 } } ]"#;
+const SPEED_MOD: &str = r#"{ "id": "always", "when": "realm.war_count >= 0", "effects": [ { "target": "stat.build_speed", "add": 1 } ] }"#;
+
+#[test]
+fn daily_progress_opens_the_breakdown_of_what_makes_it_faster() {
+    for size in [DESKTOP, COMPACT] {
+        let ctx = ui_ctx();
+        let mut fx = fixture(if size == COMPACT { "speed_c" } else { "speed" }, Lang::Ja);
+        let path = fx._dir.join("data/modifiers.json");
+        let mut mods: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        mods["stats"] = serde_json::from_str(SPEED_STATS).unwrap();
+        mods["modifiers"].as_array_mut().unwrap().push(serde_json::from_str(SPEED_MOD).unwrap());
+        std::fs::write(&path, mods.to_string()).unwrap();
+        let text = PROJECTS.replace("\"speed\": 2", "\"speed\": \"state.stat.build_speed\"").replace(
+            "\"id\": \"fort\", \"group\": \"construction\", \"target_type\": \"province\", \"work\": 3",
+            "\"id\": \"fort\", \"group\": \"construction\", \"target_type\": \"province\", \"work\": 3, \"speed\": \"realm.stat.industry * province.state.stat.build_speed\"",
+        );
+        std::fs::write(fx._dir.join("data/projects.json"), text).unwrap();
+        fx.app.world = gsg_core::load_from_dir(&fx._dir.0).unwrap_or_else(|e| panic!("{e}"));
+        let me = fx.me;
+        fx.app.begin_match(Some(me));
+        fx.app.guide.page = None;
+        fx.app.selected = ProvinceId(0);
+        merge_loc(&fx._dir.join("loc/ja.json"), &[("stat.build_speed", "建設の速さ"), ("stat.industry", "工業力"), ("modifier.always", "勤勉")]);
+        fx.app.reload_loc_table(false);
+        let mut t = 1.0;
+
+        // 数値が 1 つなら、押すとその内訳が開く。
+        let factory = Page::Detail { project: index(&fx, "factory"), target: ProjectTarget::State(fx.state) };
+        fx.app.project_nav.open(factory);
+        tap_window(&ctx, &mut fx.app, size, "1日の進み", &mut t);
+        let card = area_texts(&ctx, &mut fx.app, size, crate::ui::inspect::card_id(), &mut t);
+        assert!(card.contains("建設の速さ") && card.contains("勤勉"), "{card}");
+        fx.app.inspect.close();
+        assert_eq!(fx.app.project_nav.page(), Some(factory), "内訳を閉じると詳細に戻る");
+
+        // 2 つ以上なら一覧を挟む。
+        fx.app.project_nav.open(Page::Detail { project: index(&fx, "fort"), target: ProjectTarget::Province(fx.capital) });
+        tap_window(&ctx, &mut fx.app, size, "1日の進み", &mut t);
+        let card = area_texts(&ctx, &mut fx.app, size, crate::ui::inspect::card_id(), &mut t);
+        assert!(card.contains("工業力") && card.contains("建設の速さ") && card.contains("1日の進み"), "{card}");
+        tap_in(&ctx, &mut fx.app, size, crate::ui::inspect::card_id(), "工業力", &mut t);
+        assert_eq!(fx.app.inspect.depth(), 2);
+        fx.app.inspect.close();
+
+        // 数値を読まないものは押せない。
+        fx.app.project_nav.open(Page::Detail { project: index(&fx, "metal"), target: ProjectTarget::None });
+        tap_window(&ctx, &mut fx.app, size, "1日の進み", &mut t);
+        assert!(!fx.app.inspect.is_open());
+    }
+}
+
+#[test]
+fn lists_opened_from_a_place_show_only_what_can_start_now() {
+    let mut fx = fixture("only_startable", Lang::Ja);
+    freeze(&mut fx);
+    let place = Place::Province(fx.capital);
+    let (factory, fort) = (index(&fx, "factory"), index(&fx, "fort"));
+    assert_eq!(projects::startable_at(&fx.app.world, fx.me, place).len(), 2);
+    // 枠が埋まると、始められるものは無くなり、進行中だけになる。
+    fx.app.start_project(factory, ProjectTarget::State(fx.state));
+    assert!(projects::startable_at(&fx.app.world, fx.me, place).is_empty());
+    assert_eq!(projects::province_counts(&fx.app.world, Some(fx.me), fx.capital), Some((1, 0)));
+    // ほかの県では、何も無いので行を出さない。
+    let elsewhere = fx.app.world.provinces.iter().find(|p| p.controller == Some(fx.me) && p.state_id != Some(fx.state)).unwrap().id;
+    assert_eq!(projects::province_counts(&fx.app.world, Some(fx.me), elsewhere), None);
+    // 占領された県は対象にできない。
+    fx.app.cancel_project(factory, ProjectTarget::State(fx.state));
+    occupy(&mut fx.app, fx.capital, fx.other);
+    assert!(!projects::startable_at(&fx.app.world, fx.me, place).iter().any(|&(k, _)| k == factory || k == fort));
 }
 
 #[test]

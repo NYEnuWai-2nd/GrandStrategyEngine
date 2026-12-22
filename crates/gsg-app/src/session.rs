@@ -1913,6 +1913,7 @@ impl GsgApp {
             }
             ProjectAction::Tab(i) => self.project_nav.tab = i,
             ProjectAction::Open(page) => self.project_nav.push(page),
+            ProjectAction::Inspect(page) => self.inspect.toggle(page),
             ProjectAction::Start { project, target } => self.start_project(project, target),
             ProjectAction::Cancel { project, target } => self.confirm = Some(Confirm::CancelProject { project, target }),
         }
@@ -2643,7 +2644,14 @@ impl GsgApp {
             .top_realms()
             .into_iter()
             .filter(|&r| r != p && world.at_war(p, r))
-            .filter_map(|r| ui::loc::realm_name(world, r))
+            .filter_map(|r| {
+                Some(ui::hud::EnemyFlag {
+                    realm: r,
+                    tag: world.realm(r)?.tag.clone(),
+                    name: ui::loc::realm_name(world, r)?,
+                    color: ui::realm_color(world, r),
+                })
+            })
             .collect();
         let own_units: Vec<_> = world.units().iter().filter(|u| world.same_top_realm(p, u.owner)).collect();
         let unit_count = own_units.len();

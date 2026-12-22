@@ -9,6 +9,8 @@
 use eframe::egui::{self, CornerRadius, Pos2, Rect, Sense, StrokeKind, Vec2};
 use gsg_core::{ActiveProject, Fixed, Project, ProjectTarget, ProjectTargetType, ProvinceId, ProvinceKind, RealmId, World};
 
+use super::breakdown;
+use super::inspect::InspectPage;
 use super::icons::{self, Icon as Picto, PictogramAtlas};
 use super::nation_view::{self, DipNav};
 use super::widgets::{self, HoiTooltip, TouchKind};
@@ -118,12 +120,14 @@ impl ProjectNav {
 }
 
 /// 窓の中の操作。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Close,
     Back,
     Tab(usize),
     Open(Page),
+    /// 1 日の進みの内訳のカードを開く。
+    Inspect(InspectPage),
     Start { project: usize, target: ProjectTarget },
     Cancel { project: usize, target: ProjectTarget },
 }
@@ -210,10 +214,9 @@ pub fn running_at(world: &World, realm: RealmId, place: Place) -> Vec<ActiveProj
         .collect()
 }
 
-/// 場所を対象に始められる候補 (定義の順)。進めているもの、`once` で使い切ったもの、`visible` が偽のものは除く。
+/// 場所を対象に、いま始められるもの (定義の順)。条件・枠・費用で始められないものは除く。
 pub fn startable_at(world: &World, realm: RealmId, place: Place) -> Vec<(usize, ProjectTarget)> {
     let data = world.projects();
-    let running = running_at(world, realm, place);
     data.definition_order()
         .iter()
         .filter_map(|&k| {
@@ -224,15 +227,12 @@ pub fn startable_at(world: &World, realm: RealmId, place: Place) -> Vec<(usize, 
                 (Place::Realm(r), ProjectTargetType::Realm) => ProjectTarget::Realm(r),
                 _ => return None,
             };
-            if p.once && world.project_active_count(realm, k) > 0 {
-                return None;
-            }
-            (!running.iter().any(|a| a.project == k && a.target == target) && world.project_visible(realm, k, target)).then_some((k, target))
+            world.project_check(realm, k, target).is_ok().then_some((k, target))
         })
         .collect()
 }
 
-/// 県パネルの行に添える数: (進行中, 始める候補)。行を出さないときは `None`。
+/// 県パネルの行に添える数: (進行中, 始められる数)。行を出さないときは `None`。
 pub fn province_counts(world: &World, player: Option<RealmId>, province: ProvinceId) -> Option<(usize, usize)> {
     let player = player.filter(|_| enabled(world))?;
     let p = world.province(province).filter(|p| p.kind == ProvinceKind::Land)?;
@@ -252,7 +252,7 @@ pub fn province_counts(world: &World, player: Option<RealmId>, province: Provinc
     (counts != (0, 0)).then_some(counts)
 }
 
-/// 国家ビューの操作の段に出す行の数: (進行中, 始める候補)。行を出さないときは `None`。
+/// 国家ビューの操作の段に出す行の数: (進行中, 始められる数)。行を出さないときは `None`。
 pub fn realm_counts(world: &World, player: RealmId, other: RealmId) -> Option<(usize, usize)> {
     if !enabled(world) || !world.projects().projects().iter().any(|p| p.target_type == ProjectTargetType::Realm) {
         return None;
@@ -269,6 +269,11 @@ fn group_status(world: &World, realm: RealmId, group: usize) -> (usize, Option<u
             && world.project_occupied_province(realm, a.target).is_some()
     });
     (world.project_group_active(realm, group), world.project_slots(realm, group).ok(), stopped)
+}
+
+/// グループの枠が埋まっているか (枠の式が評価できないときも、始められないので真)。
+fn group_full(world: &World, realm: RealmId, group: usize) -> bool {
+    world.project_slots(realm, group).map_or(true, |n| world.project_group_active(realm, group) >= n as usize)
 }
 
 fn slots_text(used: usize, slots: Option<u32>) -> String {
@@ -496,7 +501,7 @@ fn running_row(ui: &mut egui::Ui, c: &WindowCtx<'_>, atlas: &PictogramAtlas, a: 
     }
 }
 
-/// 始められる候補の 1 行。`check` は始められない理由 (対象の種類が違うものは、案内の行として理由を出さない)。
+/// 始めるものの 1 行 (押すと詳細)。いま始められなければ、2 段目に理由を出す。
 fn candidate_row(
     ui: &mut egui::Ui,
     c: &WindowCtx<'_>,
@@ -509,10 +514,13 @@ fn candidate_row(
     let Some(p) = world.projects().get(project) else {
         return;
     };
-    let block = (p.target_type == target.target_type())
-        .then(|| world.project_check(c.player, project, target).err())
-        .flatten()
-        .map(|reason| errors::project_block_text(world, c.player, &p.cost, &reason));
+    let reason = if p.target_type == target.target_type() {
+        world.project_check(c.player, project, target).err()
+    } else {
+        // 対象を選ぶ前でも、枠が埋まっていることは分かる。
+        group_full(world, c.player, p.group).then(|| "枠が空いていません".to_string())
+    };
+    let block = reason.map(|reason| errors::project_block_text(world, c.player, &p.cost, &reason));
     let h = if block.is_some() { BLOCKED_H } else { theme::NATION_ROW_H };
     let (row, t) = row_base(ui, ("prj_new", project, target), h, row_tip(c, project, target));
     let painter = ui.painter();
@@ -632,7 +640,7 @@ fn list_page(ui: &mut egui::Ui, c: &WindowCtx<'_>, atlas: &PictogramAtlas, body_
         }
         section(ui, &loc::t("projects.startable", "始められるもの"));
         let targets: Vec<ProjectTargetType> = candidates.iter().filter_map(|&k| data.get(k).map(|p| p.target_type)).collect();
-        if targets.iter().any(|t| matches!(t, ProjectTargetType::State | ProjectTargetType::Province)) {
+        if !group_full(world, c.player, group) && targets.iter().any(|t| matches!(t, ProjectTargetType::State | ProjectTargetType::Province)) {
             paragraph(ui, &pick_province_hint(world), theme::TEXT_SECONDARY);
         }
         for k in candidates {
@@ -679,10 +687,30 @@ fn place_page(ui: &mut egui::Ui, c: &WindowCtx<'_>, atlas: &PictogramAtlas, plac
 /// `アイコン 名前 …… 値` の行。
 fn fact(ui: &mut egui::Ui, atlas: &PictogramAtlas, icon: Picto, label: &str, value: &str) {
     let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::INFO_ROW_H));
+    paint_fact(ui.painter(), atlas, row, row.right() - theme::SPACE_SM, icon, label, value);
+}
+
+/// 押すと内訳のカードが開く [`fact`] (右端に `›`)。
+fn fact_link(ui: &mut egui::Ui, atlas: &PictogramAtlas, icon: Picto, label: &str, value: &str) -> bool {
+    let tip = HoiTooltip::new(label.to_string())
+        .icon(icon, theme::TEXT_PRIMARY)
+        .summary(value.to_string(), theme::TEXT_PRIMARY)
+        .hint(loc::t("projects.speed_hint", "タップで内訳を開く"));
+    let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::MIN_TOUCH));
+    let t = widgets::touch(ui, row, ("prj_fact", label), tip, TouchKind::Inspect);
     let painter = ui.painter();
+    if t.hovered || t.pressed {
+        widgets::paint_row_hover(painter, row);
+    }
+    let edge = row.right() - theme::SPACE_SM;
+    widgets::paint_chevron_right(painter, row, edge, theme::TEXT_SECONDARY);
+    paint_fact(painter, atlas, row, edge - widgets::CHEVRON_SLOT, icon, label, value);
+    t.fired
+}
+
+fn paint_fact(painter: &egui::Painter, atlas: &PictogramAtlas, row: Rect, right: f32, icon: Picto, label: &str, value: &str) {
     widgets::paint_row_divider(painter, row);
     let x = widgets::paint_row_icon(painter, atlas, row, icon, theme::TEXT_PRIMARY);
-    let right = row.right() - theme::SPACE_SM;
     let w = widgets::paint_text_left(painter, row, x, label, &theme::body(), theme::TEXT_SECONDARY);
     let max = right - x - w - theme::SPACE_SM;
     let g = widgets::layout_truncated(painter, value, &theme::mono(), theme::TEXT_PRIMARY, max.max(8.0));
@@ -758,7 +786,15 @@ fn detail_page(
         }
         if chosen {
             if let Ok(speed) = world.project_speed(c.player, project, target) {
-                fact(ui, atlas, Picto::Progress, &loc::t("projects.speed", "1日の進み"), &format_fixed1(speed));
+                let label = loc::t("projects.speed", "1日の進み");
+                match breakdown::project_speed_page(world, c.player, project, target, c.mode) {
+                    Some(page) => {
+                        if fact_link(ui, atlas, Picto::Progress, &label, &format_fixed1(speed)) {
+                            *action = Some(Action::Inspect(page));
+                        }
+                    }
+                    None => fact(ui, atlas, Picto::Progress, &label, &format_fixed1(speed)),
+                }
             }
         }
         if running.is_none() {

@@ -11,6 +11,7 @@ use gsg_core::{ProvinceId, SimCommand};
 
 use crate::ui::breakdown::{BreakdownState, BreakdownTarget};
 use crate::ui::inspect::InspectPage;
+use crate::session::Confirm;
 use crate::ui::nation_view::DipPage;
 use crate::GsgApp;
 
@@ -146,6 +147,30 @@ const STAT_SHOTS: [Shot; 8] = [
     shot("04_stat_modifier_reason_844x390", Some(203), PHONE),
 ];
 
+/// M7d-1: 日数のかかる仕事 (`projects.json`) を定義したシナリオで撮る場面。同梱のシナリオには無いので、試験用の
+/// データで画面を確かめるときに使う。
+const PROJECT_SHOTS: [Shot; 19] = [
+    shot("01_projects_list", Some(300), DESKTOP),
+    shot("01_projects_list_1280x720", None, LAPTOP),
+    shot("01_projects_list_844x390", None, PHONE),
+    shot("02_projects_last_tab_1280x720", Some(301), LAPTOP),
+    shot("02_projects_last_tab_844x390", None, PHONE),
+    shot("03_project_running_1280x720", Some(302), LAPTOP),
+    shot("03_project_running_844x390", None, PHONE),
+    shot("04_project_cancel_1280x720", Some(303), LAPTOP),
+    shot("04_project_cancel_844x390", None, PHONE),
+    shot("05_project_stopped_1280x720", Some(304), LAPTOP),
+    shot("05_project_stopped_844x390", None, PHONE),
+    shot("06_province_panel_1280x720", Some(305), LAPTOP),
+    shot("06_province_panel_844x390", None, PHONE),
+    shot("07_projects_of_province_1280x720", Some(306), LAPTOP),
+    shot("07_projects_of_province_844x390", None, PHONE),
+    shot("08_nation_view_1280x720", Some(307), LAPTOP),
+    shot("08_nation_view_844x390", None, PHONE),
+    shot("09_project_speed_1280x720", Some(308), LAPTOP),
+    shot("09_project_speed_844x390", None, PHONE),
+];
+
 /// M6 Step 3: 日本 8 地方 (外交有効シナリオ) で撮る場面。
 const DIPLOMACY_SHOTS: [Shot; 37] = [
     shot("01_nation_select", Some(0), DESKTOP),
@@ -279,7 +304,9 @@ impl Capture {
         }
         ctx.request_repaint();
         let shots: &'static [Shot] = self.shots.get_or_insert_with(|| {
-            if app.world.modifiers().stats.iter().any(|s| s.display.is_some()) {
+            if crate::ui::projects::enabled(&app.world) {
+                &PROJECT_SHOTS
+            } else if app.world.modifiers().stats.iter().any(|s| s.display.is_some()) {
                 &STAT_SHOTS
             } else if app.find_top_realm("EJP").is_some() && app.find_top_realm("CJP").is_some() {
                 &SHOTS
@@ -1198,6 +1225,7 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
         }
         // 国家ビュー (日本 8 地方)。
         120..=126 => nation_scene(app, step)?,
+        300..=308 => project_scene(app, step)?,
         // 架空の大陸などの開発者モード (内部 ID と隣接線)。
         10 => {
             app.ui_mode = crate::ui::UiMode::Developer;
@@ -1206,6 +1234,72 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
         }
         _ => {}
     }
+    Ok(())
+}
+
+/// 300: 交戦中の一覧 / 301: 最後のタブ / 302: 進行中の詳細 / 303: 中止の確認 / 304: 占領で停止中 / 305: 県パネル /
+/// 306: 県から開いた一覧 / 307: 国家ビュー / 308: 速さの内訳。
+fn project_scene(app: &mut GsgApp, step: usize) -> Result<(), String> {
+    use crate::ui::projects::{Page, Place};
+    use gsg_core::{ProjectTarget, ProjectTargetType};
+    let tops = app.top_realms();
+    let [me, foe] = tops.first_chunk::<2>().copied().ok_or_else(|| "陣営が 2 つありません".to_string())?;
+    app.restart();
+    app.guide.seen = true;
+    app.begin_match(Some(me));
+    app.camera.reset();
+    app.inspect.close();
+    app.confirm = None;
+    app.selected = ProvinceId(0);
+    let capital = own_capital(app)
+        .or_else(|| app.world.provinces.iter().find(|p| p.id.0 != 0 && p.controller == Some(me)).map(|p| p.id))
+        .ok_or_else(|| "プレイヤーの県がありません".to_string())?;
+    let data = app.world.projects();
+    let first = |kind| data.projects().iter().position(|p| p.target_type == kind);
+    let (state, plain) = (first(ProjectTargetType::State), first(ProjectTargetType::None));
+    let state = state.ok_or_else(|| "ステートが対象のものがありません".to_string())?;
+    let plain = plain.ok_or_else(|| "対象の無いものがありません".to_string())?;
+    let last_tab = data.groups().len() - 1;
+    let here = ProjectTarget::State(app.world.province(capital).and_then(|p| p.state_id).ok_or("ステートがありません")?);
+    if step != 306 {
+        app.start_project(state, here);
+        app.start_project(plain, ProjectTarget::None);
+        for _ in 0..24 {
+            app.world.step();
+        }
+    }
+    if step == 300 {
+        for &b in tops.iter().skip(1) {
+            app.apply_sim(SimCommand::DeclareWar { a: me, b }).map_err(|e| format!("DeclareWar failed: {e}"))?;
+        }
+    }
+    match step {
+        300 => app.project_nav.tab = 0,
+        301 => app.project_nav.tab = last_tab,
+        304 => {
+            app.apply_sim(SimCommand::DeclareWar { a: me, b: foe }).map_err(|e| format!("DeclareWar failed: {e}"))?;
+            app.apply_sim(SimCommand::SetController { province: capital, realm: foe }).map_err(|e| format!("SetController failed: {e}"))?;
+            app.project_nav.tab = 0;
+        }
+        305 => app.selected = capital,
+        307 => app.diplomacy_nav.open(DipPage::Realm(foe)),
+        _ => {}
+    }
+    match step {
+        300 | 301 | 304 => app.project_nav.open(Page::List),
+        302 | 303 | 308 => app.project_nav.open(Page::Detail { project: state, target: here }),
+        306 => app.project_nav.open(Page::Place(Place::Province(capital))),
+        _ => {}
+    }
+    if step == 303 {
+        app.confirm = Some(Confirm::CancelProject { project: state, target: here });
+    }
+    if step == 308 {
+        if let Some(page) = crate::ui::breakdown::project_speed_page(&app.world, me, state, here, app.ui_mode) {
+            app.inspect.pin(page);
+        }
+    }
+    app.notices.clear();
     Ok(())
 }
 
