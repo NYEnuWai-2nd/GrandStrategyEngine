@@ -633,7 +633,7 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                 log.divider = false;
                 cells.push(("tl_log", log, Some(HudAction::ToggleLog)));
 
-                // 右上の段に届くときは、仕事のセルをアイコンと数だけにし、それでも足りなければ国旗を減らす。
+                // 右上の段に届くときは、仕事のセルをアイコンと数だけにし、それでも足りなければ国旗、自国の名前の順に減らす。
                 let room = row2_right_limit(ctx) - ui.cursor().left() - theme::PANEL_BORDER_WIDTH;
                 let fits = |cells: &[(&str, StatusCell, Option<HudAction>)]| {
                     cells.iter().map(|(_, c, _)| cell_width(ui.painter(), c)).sum::<f32>() <= room
@@ -650,6 +650,11 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                     if let Some(c) = cells.iter_mut().find(|c| c.0 == "tl_enemy") {
                         c.1 = enemy_cell(&gfx, enemies, shown);
                     }
+                }
+                // 最後の手段: 自国の名前を省略する (全部の名前はツールチップに出る)。
+                let mut name = realm_name.to_string();
+                while !fits(&cells) && name.pop().is_some() {
+                    cells[0].1.segs[0].text = format!("{}…", name.trim_end());
                 }
                 for (salt, cell, action) in cells {
                     if status_cell(ui, &atlas, salt, cell) {

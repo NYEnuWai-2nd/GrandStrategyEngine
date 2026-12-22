@@ -136,7 +136,7 @@ impl World {
     }
 
     /// 1 日の進みの式が直接読む、宣言された数値 (M7c-2) と実体 (読む順、重複なし)。画面の「速さの内訳」用。
-    /// 進みが定数か、集計の中だけで読むなら空。
+    /// 進みが定数か、集計の中だけで読むなら空。`if` の選ばれなかった側で読むものも含む。
     pub fn project_speed_stats(&self, realm: RealmId, project: usize, target: ProjectTarget) -> Vec<(StatId, ScopeKey)> {
         let Some(Amount::Expr(e)) = self.projects.get(project).map(|p| &p.speed) else {
             return Vec::new();

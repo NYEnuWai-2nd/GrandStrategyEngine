@@ -565,6 +565,48 @@ fn the_top_row_fits_on_the_phone_at_war_with_any_number_of_enemies() {
     }
 }
 
+/// 自国の名前が長いシナリオでも、右上の段に届かない (名前を省略する)。
+#[test]
+fn a_long_realm_name_is_shortened_on_the_phone() {
+    let ctx = ui_ctx();
+    let mut fx = fixture("longname", Lang::En);
+    merge_loc(&fx._dir.join("loc/en.json"), &[("realm.ejp", "The United Federation of Eastern and Northern Japan")]);
+    fx.app.reload_loc_table(false);
+    let (me, other) = (fx.me, fx.other);
+    fx.app.apply_sim(SimCommand::DeclareWar { a: me, b: other }).unwrap();
+    let mut t = 1.0;
+    let all = texts(&ctx, &mut fx.app, COMPACT, &mut t);
+    let row = ctx.memory(|m| m.area_rect(hud::tl_row2_id())).unwrap();
+    let right = ctx.memory(|m| m.area_rect(hud::tr_row2_id())).unwrap();
+    assert!(row.right() <= right.left(), "{row:?} {right:?}");
+    let cell = hud::hud_cell_rect(&ctx, "tl_name").unwrap();
+    assert!(all.iter().any(|(s, r)| cell.contains(r.center()) && s.starts_with("The United") && s.ends_with('…')), "名前が残る");
+    let all = texts(&ctx, &mut fx.app, DESKTOP, &mut t);
+    assert!(all.iter().any(|(s, _)| s.ends_with("Northern Japan")), "広い画面では省略しない");
+}
+
+/// グループが 1 つだけ (タブなし) でも、止まっていることが見出しで分かる。
+#[test]
+fn a_single_group_shows_paused_in_the_header() {
+    let ctx = ui_ctx();
+    let mut fx = fixture("one_group", Lang::Ja);
+    let one = r#"{ "groups": [ { "id": "construction", "slots": 2 } ],
+        "projects": [ { "id": "factory", "group": "construction", "target_type": "state", "work": 120 } ] }"#;
+    std::fs::write(fx._dir.join("data/projects.json"), one).unwrap();
+    fx.app.world = gsg_core::load_from_dir(&fx._dir.0).unwrap_or_else(|e| panic!("{e}"));
+    let me = fx.me;
+    fx.app.begin_match(Some(me));
+    fx.app.guide.page = None;
+    freeze(&mut fx);
+    fx.app.start_project(0, ProjectTarget::State(fx.state));
+    fx.app.project_nav.open(Page::List);
+    let mut t = 1.0;
+    assert!(has_line(&window(&ctx, &mut fx.app, COMPACT, &mut t), "1 / 2"));
+    occupy(&mut fx.app, fx.capital, fx.other);
+    let text = window(&ctx, &mut fx.app, COMPACT, &mut t);
+    assert!(has_line(&text, "1 / 2  停止中"), "{text}");
+}
+
 /// 旗の画像が無い国は、色の旗だけでは分からないので名前を添える。それでも右上の段には届かない。
 #[test]
 fn enemies_without_a_flag_image_show_their_names_and_still_fit() {
@@ -594,6 +636,7 @@ fn enemies_without_a_flag_image_show_their_names_and_still_fit() {
 
 const SPEED_STATS: &str = r#"[
   { "id": "build_speed", "scope": "state", "side": "owner", "base": 2, "display": { "good": "up", "unit": "number", "decimals": 1 } },
+  { "id": "hidden", "scope": "realm", "base": 1 },
   { "id": "industry", "scope": "realm", "base": 1, "display": { "good": "up", "unit": "number", "decimals": 1 } } ]"#;
 const SPEED_MOD: &str = r#"{ "id": "always", "when": "realm.war_count >= 0", "effects": [ { "target": "stat.build_speed", "add": 1 } ] }"#;
 
@@ -611,6 +654,9 @@ fn daily_progress_opens_the_breakdown_of_what_makes_it_faster() {
             "\"id\": \"fort\", \"group\": \"construction\", \"target_type\": \"province\", \"work\": 3",
             "\"id\": \"fort\", \"group\": \"construction\", \"target_type\": \"province\", \"work\": 3, \"speed\": \"realm.stat.industry * province.state.stat.build_speed\"",
         );
+        // 画面に出さない数値 (`display` なし) だけを読む。
+        let text = text.replace("\"id\": \"metal\", \"group\": \"research\"", "\"id\": \"metal\", \"group\": \"research\", \"speed\": \"realm.stat.hidden\"");
+        assert!(text.contains("realm.stat.hidden") && text.contains("realm.stat.industry"));
         std::fs::write(fx._dir.join("data/projects.json"), text).unwrap();
         fx.app.world = gsg_core::load_from_dir(&fx._dir.0).unwrap_or_else(|e| panic!("{e}"));
         let me = fx.me;
@@ -639,7 +685,7 @@ fn daily_progress_opens_the_breakdown_of_what_makes_it_faster() {
         assert_eq!(fx.app.inspect.depth(), 2);
         fx.app.inspect.close();
 
-        // 数値を読まないものは押せない。
+        // 画面に出す数値を読まないものは押せない。
         fx.app.project_nav.open(Page::Detail { project: index(&fx, "metal"), target: ProjectTarget::None });
         tap_window(&ctx, &mut fx.app, size, "1日の進み", &mut t);
         assert!(!fx.app.inspect.is_open());
@@ -679,8 +725,24 @@ fn every_reason_the_core_can_give_is_translated() {
         world.project_check(fx.me, steel, ProjectTarget::None),
         world.project_check(fx.me, factory, ProjectTarget::State(StateId(0))),
     ];
-    for check in checks {
-        let reason = check.unwrap_err();
+    // 残りはコアの文言をそのまま並べる (`projects/run.rs` の `project_check`)。
+    let rest = [
+        "陣営がありません",
+        "宗主のいる陣営は始められません",
+        "決着がついています",
+        "脱落しています",
+        "同じ対象で進めています",
+        "枠が空いていません",
+        "完了済みです (1 回だけ)",
+        "別の対象で進めています (1 回だけ)",
+        "条件を満たしていません (表示されない)",
+        "条件を満たしていません",
+        "自分の国は対象にできません",
+        "独立していないか、脱落した国は対象にできません",
+        "自国の領土ではありません",
+        "占領されています",
+    ];
+    for reason in checks.into_iter().map(|c| c.unwrap_err()).chain(rest.map(String::from)) {
         let text = ui::errors::project_block_text(world, fx.me, &[], &reason);
         assert!(!text.chars().any(|c| ('\u{3040}'..='\u{9fff}').contains(&c)), "{reason} -> {text}");
     }

@@ -600,8 +600,9 @@ fn list_page(ui: &mut egui::Ui, c: &WindowCtx<'_>, atlas: &PictogramAtlas, body_
     let many = data.groups().len() > 1;
     // タブが無ければ、進行中と枠は見出しに添える。
     let sub = (!many).then(|| {
-        let (used, slots, _) = group_status(world, c.player, group);
-        slots_text(used, slots)
+        let (used, slots, stopped) = group_status(world, c.player, group);
+        let count = slots_text(used, slots);
+        if stopped { format!("{count}  {}", loc::t("projects.stopped", "停止中")) } else { count }
     });
     header(ui, c, atlas, &title(world), sub.as_deref(), action);
     let tabs_h = if many { tabs(ui, c, atlas, group, action) } else { 0.0 };

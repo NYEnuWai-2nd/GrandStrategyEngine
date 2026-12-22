@@ -883,6 +883,7 @@ fn speed_reports_the_stats_it_reads_with_their_holders() {
         Some(&projects(
             r#"{ "id": "works", "group": "g", "target_type": "state", "work": 10,
                  "speed": "state.stat.build * realm.stat.industry * if(realm.war_count > 0, 1, realm.stat.industry) + state.owner.stat.industry" },
+               { "id": "owner", "group": "g", "target_type": "state", "work": 10, "speed": "state.owner.stat.industry" },
                { "id": "duel", "group": "g", "target_type": "realm", "work": 10, "speed": "realm.stat.industry - other.stat.industry + 1" },
                { "id": "sums", "group": "g", "work": 10, "speed": "sum(states, state.stat.build)" },
                { "id": "fixed", "group": "g", "work": 10, "speed": 2 }"#,
@@ -905,6 +906,8 @@ fn speed_reports_the_stats_it_reads_with_their_holders() {
         of("duel", ProjectTarget::Realm(BBB)),
         [(id("industry"), ScopeKey::Realm(AAA)), (id("industry"), ScopeKey::Realm(BBB))]
     );
+    // 持ち主は式のとおりに引く (始める陣営ではない)。
+    assert_eq!(of("owner", state(2)), [(id("industry"), ScopeKey::Realm(BBB))]);
     assert!(of("sums", NONE).is_empty() && of("fixed", NONE).is_empty());
     assert!(w.project_speed_stats(AAA, 99, NONE).is_empty());
     assert_eq!(w.state_hash(), hash);
