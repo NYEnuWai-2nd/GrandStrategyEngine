@@ -269,7 +269,7 @@ pub fn paint_option_rows(
             widgets::paint_text_center(painter, inner, &loc::t("peace.inspect_btn", "内訳"), &theme::small(), theme::TEXT_PRIMARY);
         }
         let icon = match opt.terms {
-            PeaceTerms::White => Picto::Olive,
+            PeaceTerms::White => Picto::Dove,
             PeaceTerms::CedeOccupied => Picto::MapPol,
         };
         let x0 = widgets::paint_row_icon(painter, &atlas, row, icon, look.fg);

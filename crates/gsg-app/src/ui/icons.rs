@@ -40,8 +40,8 @@ pub enum Icon {
     Hourglass,
     /// 包囲網 (1 国を四方から囲む)。
     Coalition,
-    /// 講和 (オリーブの枝)。
-    Olive,
+    /// 講和 (平和の鳩)。
+    Dove,
 }
 
 impl Icon {
@@ -67,7 +67,7 @@ impl Icon {
         Self::StarHollow,
         Self::Hourglass,
         Self::Coalition,
-        Self::Olive,
+        Self::Dove,
     ];
 
     const fn index(self) -> usize {
@@ -93,7 +93,7 @@ impl Icon {
             Self::StarHollow => 18,
             Self::Hourglass => 19,
             Self::Coalition => 20,
-            Self::Olive => 21,
+            Self::Dove => 21,
         }
     }
 
@@ -120,7 +120,7 @@ impl Icon {
             Self::StarHollow => "star_hollow",
             Self::Hourglass => "hourglass",
             Self::Coalition => "coalition",
-            Self::Olive => "olive",
+            Self::Dove => "dove",
         }
     }
 
@@ -147,7 +147,7 @@ impl Icon {
             Self::StarHollow => include_bytes!("../../assets/icons/star_hollow.a8"),
             Self::Hourglass => include_bytes!("../../assets/icons/hourglass.a8"),
             Self::Coalition => include_bytes!("../../assets/icons/coalition.a8"),
-            Self::Olive => include_bytes!("../../assets/icons/olive.a8"),
+            Self::Dove => include_bytes!("../../assets/icons/dove.a8"),
         }
     }
 }

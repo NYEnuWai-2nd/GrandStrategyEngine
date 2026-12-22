@@ -33,6 +33,7 @@ ALL_ICONS = [
     "coalition",
     "compass",
     "crown",
+    "dove",
     "flag",
     "globe",
     "helmet",
@@ -42,7 +43,6 @@ ALL_ICONS = [
     "map_pol",
     "map_reg",
     "map_ter",
-    "olive",
     "policy",
     "shield",
     "star",
@@ -364,24 +364,39 @@ def draw_coalition() -> Image.Image:
     return img
 
 
-def draw_olive() -> Image.Image:
-    """Olive branch (peace): a 45 degree stem with paired rhombus leaves and one leaf at the tip."""
+def _bezier(p0: tuple[float, float], p1: tuple[float, float], p2: tuple[float, float], p3: tuple[float, float], n: int) -> list[tuple[float, float]]:
+    """Sample a cubic Bezier curve at n + 1 points."""
+    out = []
+    for i in range(n + 1):
+        t = i / n
+        k = ((1 - t) ** 3, 3 * (1 - t) ** 2 * t, 3 * (1 - t) * t * t, t**3)
+        out.append((sum(w * p[0] for w, p in zip(k, (p0, p1, p2, p3))), sum(w * p[1] for w, p in zip(k, (p0, p1, p2, p3)))))
+    return out
+
+
+def draw_dove() -> Image.Image:
+    """Dove (peace): a round body, one raised wing with scalloped feathers, and a short tail."""
     img, draw = _new_canvas()
-    _thick_segment(draw, 6.0, 58.0, 44.0, 20.0, width=5.0, fill=255)
-
-    def leaf(x: float, y: float, dx: float, dy: float) -> None:
-        length, half = 22.0, 6.5
-        mx, my = x + dx * length * 0.5, y + dy * length * 0.5
-        draw.polygon(
-            _pts([(x, y), (mx - dy * half, my + dx * half), (x + dx * length, y + dy * length), (mx + dy * half, my - dx * half)]),
-            fill=255,
-        )
-
-    d = math.sqrt(0.5)
-    leaf(43.0, 21.0, d, -d)
-    for x, y in ((20.0, 44.0), (34.0, 30.0)):
-        leaf(x, y, 0.0, -1.0)
-        leaf(x, y, 1.0, 0.0)
+    # Beak tip, then (control, control, end) of each curve, clockwise.
+    curves = [
+        ((6.0, 27.0), (7.0, 20.0), (14.0, 20.0)),  # head
+        ((19.0, 20.0), (22.0, 23.0), (24.0, 27.0)),  # nape
+        ((23.0, 14.0), (33.0, 3.0), (52.0, 3.0)),  # wing, leading edge
+        ((54.0, 9.0), (52.0, 13.0), (49.0, 15.0)),  # three feathers
+        ((51.0, 20.0), (48.0, 24.0), (45.0, 25.0)),
+        ((46.0, 28.0), (44.0, 31.0), (43.0, 32.0)),
+        ((50.0, 33.0), (56.0, 32.0), (62.0, 30.0)),  # tail
+        ((62.0, 38.0), (57.0, 42.0), (51.0, 43.0)),
+        ((46.0, 54.0), (36.0, 60.0), (26.0, 58.0)),  # belly
+        ((14.0, 56.0), (8.0, 46.0), (8.0, 34.0)),
+    ]
+    outline = [(2.0, 30.0)]
+    for c1, c2, end in curves:
+        outline += _bezier(outline[-1], c1, c2, end, 40)
+    draw.polygon(_pts(outline), fill=255)
+    _circle(draw, 14.0, 28.0, 2.1, fill=0)  # eye
+    for x, y in _bezier((26.0, 32.0), (29.0, 39.0), (36.0, 41.0), (43.0, 38.0), 80):
+        _circle(draw, x, y, 2.1, fill=0)  # gap between the wing and the body
     return img
 
 
@@ -390,9 +405,9 @@ GENERATORS: dict[str, Callable[[], Image.Image]] = {
     "cavalry": draw_cavalry,
     "city": draw_city,
     "coalition": draw_coalition,
+    "dove": draw_dove,
     "hourglass": draw_hourglass,
     "iron": draw_iron,
-    "olive": draw_olive,
     "policy": draw_policy,
     "star": draw_star,
     "star_hollow": draw_star_hollow,
