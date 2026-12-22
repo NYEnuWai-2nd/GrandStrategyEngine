@@ -710,8 +710,8 @@ mod tests {
         let mut world = World::empty([10, 20, 30]);
         world.scenario.display = Some(gsg_core::ScenarioDisplay {
             name: "テスト用シナリオ".into(),
-            version: "1.0".into(),
-            category: gsg_core::ScenarioCategory::Light,
+            version: Some("1.0".into()),
+            category: Some(gsg_core::ScenarioCategory::Light),
         });
         world.realms.push(Realm {
             id: RealmId(1),

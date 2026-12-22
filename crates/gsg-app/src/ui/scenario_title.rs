@@ -2,7 +2,7 @@
 //!
 //! - 名前: シナリオの `loc/<言語>.json` の `scenario.name` → `scenario.json` の `display.name` → フォルダ名
 //! - 短い名前 (幅の狭いボタン用): `scenario.short_name` → 名前
-//! - バージョンと区分: `scenario.json` の `display`。無いシナリオでは出さない
+//! - バージョンと区分: `scenario.json` の `display`。どちらも任意で、書いていないものは出さない
 //!
 //! `scenario.name` を埋め込みの `assets/loc/en.json` に入れてはいけない (外部のシナリオの名前まで置き換わる)。
 
@@ -18,8 +18,10 @@ use super::screens::WebScenario;
 pub struct ScenarioTitle {
     pub name: String,
     pub short_name: String,
-    /// バージョン (`1.0`) と区分。`display` の無いシナリオでは `None`。
-    edition: Option<(String, ScenarioCategory)>,
+    /// バージョン (`1.0`)。書いていないシナリオでは `None`。
+    version: Option<String>,
+    /// 区分。書いていないシナリオでは `None`。
+    category: Option<ScenarioCategory>,
 }
 
 impl ScenarioTitle {
@@ -55,18 +57,22 @@ impl ScenarioTitle {
         ScenarioTitle {
             short_name: text("scenario.short_name").unwrap_or_else(|| name.clone()),
             name,
-            edition: display.map(|d| (d.version.clone(), d.category)),
+            version: display.and_then(|d| d.version.clone()),
+            category: display.and_then(|d| d.category),
         }
     }
 
     /// `v1.0`。
     pub fn version_text(&self) -> Option<String> {
-        self.edition.as_ref().map(|(version, _)| format!("v{version}"))
+        self.version.as_ref().map(|version| format!("v{version}"))
     }
 
-    /// 陣営選択の帯に添える `手軽 v1.0`。
+    /// 陣営選択の帯に添える `手軽 v1.0` (書いてあるものだけ。どちらも無ければ `None`)。
     pub fn badge(&self) -> Option<String> {
-        self.edition.as_ref().map(|(version, category)| format!("{} v{version}", category_text(*category)))
+        match (self.category.map(category_text), self.version_text()) {
+            (Some(category), Some(version)) => Some(format!("{category} {version}")),
+            (category, version) => category.or(version),
+        }
     }
 
     /// 結果共有カードと投稿文の `日本 8 地方 v1.0` (どの版での結果かがわかるようにする)。
@@ -77,15 +83,16 @@ impl ScenarioTitle {
         }
     }
 
-    /// メニューの `日本 8 地方 v1.0（手軽）`。
+    /// メニューの `日本 8 地方 v1.0（手軽）` (書いてあるものだけを付ける)。
     pub fn menu_label(&self) -> String {
-        match &self.edition {
-            Some((version, category)) => loc::tf(
+        let name = self.name_with_version();
+        match self.category {
+            Some(category) => loc::tf(
                 "menu.scenario.row",
-                "{name} v{version}（{category}）",
-                &[("name", &self.name), ("version", version), ("category", &category_text(*category))],
+                "{name}（{category}）",
+                &[("name", &name), ("category", &category_text(category))],
             ),
-            None => self.name.clone(),
+            None => name,
         }
     }
 }
@@ -123,11 +130,11 @@ pub(crate) mod tests {
         titles
     }
 
-    fn world_with(display: Option<(&str, &str, ScenarioCategory)>) -> World {
+    fn world_with(display: Option<(&str, Option<&str>, Option<ScenarioCategory>)>) -> World {
         let mut w = World::empty([0, 0, 0]);
         w.scenario.display = display.map(|(name, version, category)| ScenarioDisplay {
             name: name.into(),
-            version: version.into(),
+            version: version.map(Into::into),
             category,
         });
         w
@@ -146,7 +153,7 @@ pub(crate) mod tests {
         assert_eq!((plain.name_with_version(), plain.menu_label()), ("my_world".into(), "my_world".into()));
         assert_eq!(ScenarioTitle::current(&world_with(None), None).name, "");
 
-        let w = world_with(Some(("私の世界", "2.10", ScenarioCategory::Full)));
+        let w = world_with(Some(("私の世界", Some("2.10"), Some(ScenarioCategory::Full))));
         let ja = ScenarioTitle::current(&w, dir);
         assert_eq!((ja.name.as_str(), ja.short_name.as_str()), ("私の世界", "私の世界"));
         assert_eq!(ja.badge().as_deref(), Some("本格 v2.10"));
@@ -166,6 +173,29 @@ pub(crate) mod tests {
         loc::set_active(Lang::Ja, &Arc::default());
     }
 
+    /// バージョンと区分は任意。書いていないものは、どの画面にも出さない。
+    #[test]
+    fn version_and_category_are_shown_only_when_present() {
+        let light = Some(ScenarioCategory::Light);
+        // (バージョン, 区分) → (帯, ボタンの 2 行目, 共有カード, メニュー)
+        let cases = [
+            (Some("1.2.3"), light, Some("手軽 v1.2.3"), Some("v1.2.3"), "世界 v1.2.3", "世界 v1.2.3（手軽）"),
+            (Some("1.0"), None, Some("v1.0"), Some("v1.0"), "世界 v1.0", "世界 v1.0"),
+            (None, light, Some("手軽"), None, "世界", "世界（手軽）"),
+            (None, None, None, None, "世界", "世界"),
+        ];
+        loc::set_active(Lang::Ja, &Arc::default());
+        for (version, category, badge, button, card, menu) in cases {
+            let t = ScenarioTitle::current(&world_with(Some(("世界", version, category))), None);
+            assert_eq!((t.badge().as_deref(), t.version_text().as_deref()), (badge, button), "{version:?} {category:?}");
+            assert_eq!((t.name_with_version().as_str(), t.menu_label().as_str()), (card, menu), "{version:?} {category:?}");
+        }
+        loc::set_active(Lang::En, &Arc::default());
+        let t = ScenarioTitle::current(&world_with(Some(("World", None, light))), None);
+        assert_eq!((t.badge().as_deref(), t.menu_label().as_str()), (Some("Casual"), "World (Casual)"));
+        loc::set_active(Lang::Ja, &Arc::default());
+    }
+
     #[test]
     fn bundled_titles_follow_the_language_and_match_the_loaded_world() {
         let menu = |lang| {
@@ -176,7 +206,7 @@ pub(crate) mod tests {
         };
         // バージョンの値は gsg-core のテスト (`display` と `data_hash` の組) で固定しているので、ここではデータから読む。
         let versions = WebScenario::ALL.map(|s| {
-            gsg_core::load_scenario_display(repo_root().join(s.assets_path())).unwrap().expect("display").version
+            gsg_core::load_scenario_display(repo_root().join(s.assets_path())).unwrap().expect("display").version.expect("version")
         });
         let row = |i: usize, name: &str, category: &str, short: &str| {
             (format!("{name} v{}{category}", versions[i]), short.to_string())
@@ -213,7 +243,7 @@ pub(crate) mod tests {
         let dir = crate::tests::TestTempDir::new("gsg_scenario_title_bad");
         std::fs::create_dir_all(dir.join("data")).unwrap();
         std::fs::create_dir_all(dir.join("loc")).unwrap();
-        std::fs::write(dir.join("data/scenario.json"), r#"{ "display": { "name": "x" } }"#).unwrap();
+        std::fs::write(dir.join("data/scenario.json"), r#"{ "display": { "name": "x", "version": "v1" } }"#).unwrap();
         std::fs::write(dir.join("loc/ja.json"), "not json").unwrap();
         let mut log = Vec::new();
         let title = ScenarioTitle::load(&dir, Lang::Ja, &mut log);

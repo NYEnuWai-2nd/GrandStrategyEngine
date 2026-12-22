@@ -63,6 +63,10 @@
   - 2 シナリオを v1.1 に上げた。`data_hash` は `assets/prototype` が **`0x3586c1c8eed151c5`**、`assets/japan_regions` が **`0x84496a68bf4c1941`**。`assets/`・架空の大陸は不変。
   - バランスは基準内で、値は調整していない。シンプルモードは勝率 23.0〜27.7%・時間切れ 5.1% / 6.6%、日本 8 地方は最大 21.1% / 22.3% / 21.0%・最小 4.7% / 4.7% / 4.4%・時間切れ 10.2% / 13.7% / 12.6%（`docs/balance_m5b.md`・`docs/balance_japan_regions.md` の追記）。
   - **次のリリースノートに書くこと**: 日本 8 地方とシンプルモードは、v1.0 までのセーブとリプレイを読み込めない。読み込もうとすると案内が出て、対局中の状態は変わらない。
+- **PR #1 のレビュー対応（2026-12-22）。** 対局結果と `data_hash` は変わらない。
+  - 正式な表示名を「シンプルモード」/「Simple Mode」に戻した。「シンプル」/「Simple」は、幅の狭い切替ボタン用の `scenario.short_name` だけで使う。
+  - `display` で必須なのは `name` だけにした。`version`（`X.Y` か `X.Y.Z`）と `category` は任意で、書いたものだけを画面に出す。
+  - `RealmCounts` の参照を `.get()` に改めた。テスト **991 件通過**（2 ignored）、clippy（native / wasm32）警告なし。
 - M7a-2 時点のテスト **990 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7a 時点のテスト **981 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M6・Wave 2 の時点はテスト **967 件通過**（2 ignored）、clippy（native / wasm32）警告なし。`assets/prototype`・`assets/examples/fictional_continent`・`Cargo.lock` 無変更、`data_hash`（`assets/` `0x412409b7a4d549b9`・`fictional_continent` `0xb1a464a88c0645b6`）・`diplomacy: None` の状態ハッシュは同じ、セーブ形式は **v10**（v5〜v9 互換）。
 
 ## 決定済み（v0.2.0）

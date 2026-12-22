@@ -1960,13 +1960,13 @@ fn bundled_scenarios_pin_display_and_data_hash_together() {
         let display = world.scenario().display.clone().unwrap_or_else(|| panic!("{dir}: display がない"));
         let actual = (
             display.name.as_str(),
-            display.version.as_str(),
+            display.version.as_deref(),
             display.category,
             gsg_core::format_hash(world.data_hash()),
         );
         assert_eq!(
             actual,
-            (name, version, category, hash.to_string()),
+            (name, Some(version), Some(category), hash.to_string()),
             "assets/{dir}: data_hash か display が変わった。ルールやバランスを変えたなら scenario.json の \
              display.version を上げるかどうかを決め、この表を直すこと (docs/scenario_quickstart.md)"
         );
@@ -2007,6 +2007,8 @@ fn display_changes_keep_hashes_saves_and_replays() {
         json!({ "name": "B", "version": "1.0", "category": "light" }),
         json!({ "name": "A", "version": "2.3", "category": "light" }),
         json!({ "name": "A", "version": "1.0", "category": "full" }),
+        json!({ "name": "A", "version": "1.0.0" }),
+        json!({ "name": "A" }),
     ] {
         let mut new = World::load_from_dir(write(Some(display.clone())).path()).unwrap();
         assert!(new.scenario().display.is_some());
