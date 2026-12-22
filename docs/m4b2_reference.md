@@ -80,8 +80,8 @@ M4b-2 では宣言的な Trigger / Effect でイベント（出来事）とデ�
 
 | 名前 | 型 | 中身 |
 | --- | --- | --- |
-| `root` | realm | 効果の列を始めた陣営（決定を実行した陣営、イベントを受けた陣営、`on_actions` の陣営）。`with`・`every`・`best`・集計で `realm` が変わっても変わらない。`events.json` のすべての式で使える |
-| `other` | realm | 戦争・講和の相手。`on_war_declared` と `on_peace` の効果の中だけ |
+| `root` | realm | 効果の列を始めた陣営（決定を実行した陣営、イベントを受けた陣営、`on_actions` の陣営、プロジェクトを始めた陣営）。`with`・`every`・`best`・集計で `realm` が変わっても変わらない。`events.json` と `projects.json` のすべての式で使える |
+| `other` | realm | 戦争・講和の相手。`on_war_declared` と `on_peace` の効果の中だけ。相手国が対象のプロジェクト（M7d-1）では、その相手国 |
 | `state.victory_points` | fixed | ステートに属する県の勝利点の合計 |
 
 #### 入れ子にしたときの `this`
@@ -154,6 +154,8 @@ M4b-2 では宣言的な Trigger / Effect でイベント（出来事）とデ�
 1. 発火: 脱落していない最上位陣営を ID 昇順に、イベントを宣言順に見る。保留中でなく、`once` と `cooldown_days` を満たし、`trigger` が真なら乱数を 1 回引き、当たれば保留にする（`EventFired`）。
 2. 解決: 保留を ID 昇順に見る。AI の陣営は `ai_weight` が最大の選択肢（同じなら先の方）を選ぶ。プレイヤーの陣営は `timeout_days` を過ぎたら先頭の選択肢を選ぶ。
 3. AI の決定: AI の最上位陣営を ID 昇順に、実行できる決定のうち `ai_weight` が最大で 0 より大きいもの（同じなら先の方）を 1 日 1 つだけ実行する。
+
+決定の効果は押した瞬間に出ます。日数をかけて進み、終わった日に同じ効果を実行するものは、プロジェクト（`data/projects.json`、M7d-1）で書きます。書き方は [`m7d1_reference.md`](m7d1_reference.md) です。
 
 ## コマンドと画面
 

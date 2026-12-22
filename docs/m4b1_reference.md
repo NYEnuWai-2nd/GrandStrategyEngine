@@ -30,6 +30,7 @@ M4b-1 で足したデータ形式と CLI の使い方をまとめる。設計の
 - **式**: `+ - * /`、比較、`and` / `or` / `not`、`if(c, a, b)`、`min` / `max` / `abs` / `clamp` / `sqrt` / `floor` / `ceil`、`at_war(a, b)` / `same_side(a, b)`、集計 `sum` / `count` / `any` / `all` / `reduce(coll, 初期値, acc 式)` を `realms` / `provinces` / `states` / `units` に使える。`@EJP.strength` のようにタグで陣営を直接引ける。`this` は式を評価している持ち主。
 - **毎日の自動変化**（M7c-2）: `fixed` 型の変数に `daily`（1 日の変化の式）を書くと、日次処理の最初に足し、`min`・`max` で止める。書き方は [`m7c2_reference.md`](m7c2_reference.md)。
 - **宣言した数値**（M7c-2）: `modifiers.json` の `stats` で宣言した数値は `<スコープ>.stat.<id>` で読む（`stat` は予約語）。
+- **プロジェクトの回数**（M7d-1）: `projects.json` のプロジェクトを完了した回数は `realm.project_done_count.<id>`、進行中の数は `realm.project_active_count.<id>` で読む（どちらも `fixed`。`project_done_count`・`project_active_count` は予約語）。書き方は [`m7d1_reference.md`](m7d1_reference.md)。
 - **エラー**: 0 除算・桁あふれ・負の平方根・ステップ数上限（`max_steps`、既定 200000）・存在しない陣営の参照は値を丸めずエラーで止める。ロード時の静的検証は誤りをまとめて報告する（型の不一致、未定義の名前、式の循環、範囲外の初期値など）。
 - **動的状態**: カスタム変数の値は `state_hash`（v7）と `WorldSave`（v5 の `variables`）の対象。既定値と同じ値はセーブに書かない。
 
