@@ -1895,7 +1895,14 @@ impl World {
                 let data = Arc::clone(&self.scripted);
                 let (name, body) = &data.effects[usize::from(*effect)];
                 let source = format!("{source} > {name}");
-                self.run_effects_in(scope, body, &source, depth + 1, budget, events);
+                // 中身は `realm` と `root` だけで型付けしてある。呼び出し側の県・ステートを渡すと、`this` が
+                // 型付けのとき (陣営) と違うものを指してしまう。
+                let inner = Bindings {
+                    realm: scope.realm,
+                    root: scope.root,
+                    ..Bindings::default()
+                };
+                self.run_effects_in(inner, body, &source, depth + 1, budget, events);
                 Ok(())
             }
             Effect::AddModifier { modifier, days } => {

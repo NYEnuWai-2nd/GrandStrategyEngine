@@ -421,6 +421,64 @@ fn realm_fields_through_this_inside_a_province_scope_are_load_errors() {
     assert_eq!(counter(&w), f(31), "BBB の陸 3 県 × 10 + P1 の勝利点 1");
 }
 
+/// `scripted_effects` の中の `this` は、どこから `call` しても呼び出したときの `realm`。呼び出し側の県・ステート・
+/// `other` は中へ渡らず、呼び出しから戻ると元の束縛に戻る。
+#[test]
+fn this_in_scripted_effects_is_the_calling_realm_from_any_scope() {
+    let events = r#"{
+      "scripted_effects": {
+        "tally": [ { "effect": "set_variable", "variable": "global.counter",
+                     "value": "global.counter + if(this == realm, this.land_count, 1000)" } ],
+        "outer": [ { "effect": "call", "name": "tally" } ],
+        "own_scope": [ { "effect": "best", "over": "provinces", "limit": "province.owner == realm", "score": "province.victory_points",
+                         "effects": [ { "effect": "set_variable", "variable": "province.population",
+                                        "value": "if(this == province, 7, 0)" } ] } ]
+      },
+      "decisions": [
+        { "id": "top", "name": "top", "effects": [ { "effect": "call", "name": "tally" } ] },
+        { "id": "province", "name": "province", "effects": [
+          { "effect": "every", "over": "provinces", "limit": "province.owner == realm and province.is_land",
+            "effects": [ { "effect": "call", "name": "outer" },
+                         { "effect": "set_variable", "variable": "province.population", "value": "if(this == province, 5, 0)" } ] } ] },
+        { "id": "state", "name": "state", "effects": [
+          { "effect": "every", "over": "states", "limit": "state.owner == realm",
+            "effects": [ { "effect": "call", "name": "tally" } ] } ] },
+        { "id": "realm", "name": "realm", "effects": [
+          { "effect": "best", "over": "provinces", "score": "province.victory_points", "effects": [
+            { "effect": "with", "realm": "@CCC", "effects": [ { "effect": "call", "name": "tally" } ] } ] } ] },
+        { "id": "own_scope", "name": "own_scope", "effects": [
+          { "effect": "best", "over": "provinces", "score": "-province.victory_points", "effects": [ { "effect": "call", "name": "own_scope" } ] } ] }
+      ],
+      "on_actions": { "on_province_controller_changed": [
+        { "effect": "if", "limit": "province.controller == realm", "then": [ { "effect": "call", "name": "tally" } ] } ] }
+    }"#;
+    // 陸は AAA・BBB が 3 県ずつ、CCC が 1 県。
+    for (id, realm, want) in [("top", AAA, 3), ("province", BBB, 9), ("state", BBB, 3)] {
+        let mut w = load(events);
+        let ev = decide(&mut w, realm, id).unwrap();
+        assert!(failures(&ev).is_empty(), "{id}: {ev:?}");
+        assert_eq!(counter(&w), f(want), "{id}");
+        if id == "province" {
+            assert_eq!([4, 5, 6].map(|p| population(&w, p)), [f(5); 3], "戻った後の `this` は県");
+        }
+    }
+    // 県の中で `realm` を束縛し直してから呼ぶと、その陣営になる。
+    let mut w = load(events);
+    let ev = decide(&mut w, AAA, "realm").unwrap();
+    assert_eq!((failures(&ev).len(), counter(&w)), (0, f(1)), "CCC の陸 1 県");
+    // 中で束縛した県は、ふだんどおり `this` になる。
+    let mut w = load(events);
+    let ev = decide(&mut w, BBB, "own_scope").unwrap();
+    assert!(failures(&ev).is_empty(), "{ev:?}");
+    assert_eq!(population(&w, 4), f(7));
+    // 州を束縛する `on_actions` から呼んでも同じ (AAA が P4 を占領して 4 県)。
+    let mut w = load(events);
+    apply(&mut w, SimCommand::DeclareWar { a: AAA, b: BBB });
+    let ev = apply(&mut w, SimCommand::SetController { province: ProvinceId(4), realm: AAA });
+    assert!(failures(&ev).is_empty(), "{ev:?}");
+    assert_eq!(counter(&w), f(4));
+}
+
 // ---- 静的検証 ----
 
 #[test]
