@@ -1,4 +1,4 @@
-# 引継書（2026-12-22 時点、v0.2.0 公開後・M7c-1 完了）
+# 引継書（2026-12-22 時点、v0.2.0 公開後・M7c-2 完了）
 
 次の作業者（人・エージェント）が、このファイルだけで続きを始められるようにまとめる。詳細は各 `docs/milestone*_instructions.md` を参照。
 
@@ -92,7 +92,15 @@
   - 入れ子の効果の中の `this` は、今までどおり最も具体的な束縛（県 → ステート → 陣営）を指す。`docs/m4b2_reference.md` に規則と書き方（内側では `realm`・`province`・`state` を名前で書く）を足し、テストで固定した。
   - `scripted_effects` を県やステートを束縛した場所から `call` すると、中の `this` が県やステートになって効果が失敗する不具合を直した。`call` は `realm` と `root` だけを渡す（型付けのときと同じ束縛）。同梱シナリオでは使っていないので、対局結果は変わらない。
   - テスト **1029 件通過**（2 ignored）、clippy（native / wasm32）警告なし。
-- M7c-1 時点のテスト **1021 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7b 時点のテスト **999 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7a-2 時点のテスト **990 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7a 時点のテスト **981 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M6・Wave 2 の時点はテスト **967 件通過**（2 ignored）、clippy（native / wasm32）警告なし。`assets/prototype`・`assets/examples/fictional_continent`・`Cargo.lock` 無変更、`data_hash`（`assets/` `0x412409b7a4d549b9`・`fictional_continent` `0xb1a464a88c0645b6`）・`diplomacy: None` の状態ハッシュは同じ、セーブ形式は **v10**（v5〜v9 互換）。
+- **M7c-2（数値と修正値）完了（2026-12-22、ローカルのコミットまで）。** 指示書は `docs/milestone7c2_instructions.md`、書き方は `docs/m7c2_reference.md`。同梱シナリオのデータ・`data_hash`・対局結果は変わらない（3 シナリオ × シード `1..64` の `observe --json` が `10511de` と完全一致）。
+  - `gsg_core::stats` を新設。`modifiers.json` の `stats`（シナリオが宣言する数値。式からは `<スコープ>.stat.<id>`）、修正値の `scope`・`when`・式で決まる `add` / `mult`、`variables.json` の `daily`。
+  - 式（基礎値・条件・強さ）は日次処理の最初に、参照される側から順に 1 回だけ評価して `HeldValues` に保持する。数値そのものは読むたびに合成する。循環はロードエラー。
+  - ステートと県の修正値: `resource_income`（ステート・県）と `unit_defense`（県）にも効く。県の防御は `World::unit_defense_value` が部隊のいる県から読むので、戦闘・攻撃の見通し・AI の必要兵力が同じ値を使う。宣戦の見積もり（`side_bonus`）には、要塞にいる部隊の分だけ平均に入る。
+  - セーブ形式は **v11**（v5〜v10 も読める）。`place_modifiers`・`held_modifiers`・`stat_bases` は、使うシナリオだけに出る。`STATE_HASH_VERSION` は 7 のまま（使うシナリオだけ見出し `stats` を足す）。
+  - GUI: 県パネルの「数値」の行 → 一覧 → 内訳 → 修正値の理由。`stats` の `display` を書いたシナリオだけに出る。`--capture-dir` は、そのシナリオでは数値の場面 8 枚を撮る。試験用のデータは `crates/gsg-app/testdata/stats_demo/`。
+  - 負荷: 日本 8 地方のシード `1..256` は変更前との差 1% 未満。数値 5 種・修正値 4 種を使う合成データ（3,000 県・300 ステート・60 国）は 1 日あたり約 2.6 ms 増える。
+  - **未確認**: 実際の GPU とスマホの実機での見え方、公開後の Web 版。
+- M7c-2 時点のテスト **1050 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7c-1 時点のテスト **1021 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7b 時点のテスト **999 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7a-2 時点のテスト **990 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7a 時点のテスト **981 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M6・Wave 2 の時点はテスト **967 件通過**（2 ignored）、clippy（native / wasm32）警告なし。`assets/prototype`・`assets/examples/fictional_continent`・`Cargo.lock` 無変更、`data_hash`（`assets/` `0x412409b7a4d549b9`・`fictional_continent` `0xb1a464a88c0645b6`）・`diplomacy: None` の状態ハッシュは同じ、セーブ形式は **v10**（v5〜v9 互換）。
 
 ## 決定済み（v0.2.0）
 
@@ -101,7 +109,7 @@
 
 ## 次の作業
 
-- **M7c-2（数値と修正値）**: シナリオが宣言する数値、式で決まる修正値の強さ、ステートと県への修正値と効く相手、合成後の値を式から読む機能、条件つきの修正値、変数の毎日の自動変化。範囲は `docs/architecture.md` の「M7 の段階と依存関係」。指示書はこれから書く。指示書の前に、1 日 1 回評価した修正値の強さをセーブと `state_hash` に入れるか、数値どうしの依存の循環の検査、今ある 6 種の修正値をどのスコープまで広げるか、の 3 点を決める。
+- **M7d（日数のかかる仕事と施設）**: 対象・必要量・1 日の進み・同時に進められる数・完了時と中止時の効果を持つ汎用の仕事と、施設。1 日の進みは M7c-2 の数値（`stat.<id>`）から読める。範囲は `docs/architecture.md` の「M7 の段階と依存関係」。指示書はこれから書く。
 - **M7b の公開後の確認**: Web 版とスマホの実機で、外交マップの色・線・凡例の読みやすさと、国のタップでの切り替えを確かめる。
 - **M7a・M7a-2 の公開後の確認**: `#regions`・`#simple`・`#fictional` で起動し、陣営選択とメニューの名前・バージョン、日英の切り替え、更新前に保存したセーブを開いたときの案内（日本 8 地方とシンプルモードは読み込めず、架空の大陸は読める）、Actions に出る wasm のサイズ（3.5 MiB 以下）を確かめる。
 - **Web デモでの M6 外交実機確認**: 公開版の日本 8 地方（既定 `#regions`）で、防衛同盟（提案・内訳・破棄確認・AI 提案カード）・包囲網（大国出現時の参加/離脱）・宣戦確認ダイアログの自動参戦予告・`844×390` レイアウト（日英）を確認。あわせてシンプルモード（`#simple` / 旧 `#prototype`）・架空の大陸（`#fictional`）への切替と非干渉も確認。
