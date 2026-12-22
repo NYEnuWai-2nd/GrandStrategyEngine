@@ -5741,3 +5741,235 @@ fn a_save_from_the_previous_scenario_version_is_refused_and_keeps_the_match() {
         assert_eq!((app.phase == Phase::Playing, app.player), (true, Some(first)), "{scenario}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// M7b: 外交マップ
+// ---------------------------------------------------------------------------
+
+/// `4` で開くと自国が中心になり、国をタップすると切り替わる。凡例の「自国」と開き直しで戻る。`World` は変わらない。
+#[test]
+fn diplomacy_map_opens_on_the_player_and_recenters_by_tap() {
+    use crate::ui::diplomacy_map::{MapView, Relation};
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("diplomap_center", "EJP");
+    let (ejp, cjp, kyu) = (realm(&app, "EJP"), realm(&app, "CJP"), realm(&app, "KYU"));
+    if !app.world.at_war(ejp, cjp) {
+        dev(&mut app, SimCommand::DeclareWar { a: ejp, b: cjp });
+    }
+    let mut t = 1.0;
+    settle(&ctx, &mut app, size, &mut t);
+    app.camera.reset();
+    let before = app.world.state_hash();
+    // 先に他国の県を選んでいても、開いた直後は自国。
+    app.selected = land_of(&app, "KYU");
+    text_rects(&ctx, &mut app, size, vec![key_event(egui::Key::Num4)], t + 0.05);
+    t += 0.05;
+    settle(&ctx, &mut app, size, &mut t);
+    assert_eq!((app.map_mode, app.diplomacy_scene.center()), (MapView::Diplomacy, Some(ejp)));
+    assert_eq!((app.diplomacy_scene.relation(cjp), app.focused_realm_id()), (Relation::War, ejp.0));
+
+    // 部隊の記号の上でも陸の上でも、タップした県の国が中心になる。
+    let pos = screen_of(&app, land_of(&app, "KYU").0);
+    tap(&ctx, &mut app, size, pos, &mut t);
+    assert_eq!(app.diplomacy_scene.center(), Some(kyu));
+    let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
+    assert!(screen.contains("から見た外交") && screen.contains("自国"), "{screen}");
+    // 海のタップでは変えない。
+    tap(&ctx, &mut app, size, Pos2::new(700.0, 740.0), &mut t);
+    assert_eq!((app.selected, app.diplomacy_scene.center()), (ProvinceId(0), Some(kyu)));
+    tap_text(&ctx, &mut app, size, "自国", 0, &mut t);
+    assert_eq!(app.diplomacy_scene.center(), Some(ejp));
+
+    // ほかのモードへ移って開き直しても、自国から始まる。
+    tap(&ctx, &mut app, size, pos, &mut t);
+    app.run_line("mapmode country");
+    assert_eq!(app.focused_realm_id(), 0, "国家モードでは輪郭を出さない");
+    app.run_line("mapmode diplomacy");
+    settle(&ctx, &mut app, size, &mut t);
+    assert_eq!(app.diplomacy_scene.center(), Some(ejp));
+    assert_eq!(app.world.state_hash(), before, "表示の操作で state_hash は変わらない");
+}
+
+/// 国家モードを出している間に領土が変わり、GPU への転送で `lookup_dirty` が下りていても、外交マップへ戻ると
+/// 線の端・中心の国が今の領土に合う。関係 (戦争・停戦・同盟・包囲網) は変わらない場合で確かめる。
+#[test]
+fn diplomacy_map_follows_land_changes_made_in_other_modes_and_world_swaps() {
+    use crate::ui::diplomacy_map::MapView;
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = regions_app("diplomap_stale", "TOH");
+    let _cleanup = TestTempDir(app.saves_dir.clone());
+    let (toh, kan, chu) = (realm(&app, "TOH"), realm(&app, "KAN"), realm(&app, "CHU"));
+    let mut t = 1.0;
+    // 1 フレーム描いて転送した後の状態にする (`render::sync_world` が下ろすフラグ)。
+    let mut draw = |app: &mut GsgApp| {
+        settle(&ctx, app, size, &mut t);
+        app.world.lookup_dirty = false;
+    };
+    // 線の端は、どれもその国が今所有する県の中にある。
+    let ends_on_own_land = |app: &GsgApp| {
+        app.top_realms().into_iter().all(|r| match app.diplomacy_scene.anchor(r) {
+            Some(uv) => app.world.top_realm(app.world.province_owner(app.world.pick_province_uv(uv[0], uv[1]))) == r,
+            None => app.world.provinces.iter().all(|p| p.kind != ProvinceKind::Land || app.world.province_owner(p.id) != r),
+        })
+    };
+    let give = |app: &mut GsgApp, from: RealmId, to: RealmId| {
+        let states: Vec<_> = app
+            .world
+            .states
+            .iter()
+            .filter(|s| s.provinces.iter().any(|&p| app.world.province_owner(p) == from))
+            .map(|s| s.id)
+            .collect();
+        for state in states {
+            dev(app, SimCommand::SetOwner { state, realm: to });
+        }
+    };
+
+    app.set_map_mode(MapView::Diplomacy);
+    draw(&mut app);
+    assert!(ends_on_own_land(&app));
+    app.quick_save();
+
+    // 国家モードの間に CHU の領土がすべて KAN のものになる。
+    app.set_map_mode(gsg_core::MapMode::Country);
+    let relations = (app.world.wars().clone(), app.world.truces().clone(), app.world.alliances().clone());
+    give(&mut app, chu, kan);
+    draw(&mut app);
+    assert_eq!(relations, (app.world.wars().clone(), app.world.truces().clone(), app.world.alliances().clone()));
+    let before = app.diplomacy_scene.generation();
+    app.set_map_mode(MapView::Diplomacy);
+    draw(&mut app);
+    assert!(app.diplomacy_scene.generation() > before, "世代番号は進む");
+    assert_eq!(app.diplomacy_scene.anchor(chu), None);
+    assert!(ends_on_own_land(&app), "外交マップへ戻ったら今の領土に合う");
+
+    // 領土をすべて失った国は中心にできない (自国に戻る)。
+    app.diplomacy_pick = Some(chu);
+    draw(&mut app);
+    assert_eq!(app.diplomacy_scene.center(), Some(toh));
+
+    // 外交マップを出したままのセーブの読み込み・データの読み直し・やり直しと新しい対局。
+    // どれも `lookup_dirty` に頼らずに作り直すことを確かめる。
+    type Swap = fn(&mut GsgApp);
+    let swaps: [(&str, Swap); 3] = [
+        ("セーブの読み込み", |app| app.quick_load()),
+        ("reload", |app| {
+            app.reload_data().unwrap();
+        }),
+        ("やり直しと新しい対局", |app| {
+            app.restart();
+            let toh = realm(app, "TOH");
+            app.begin_match(Some(toh));
+        }),
+    ];
+    for (what, swap) in swaps {
+        give(&mut app, chu, kan);
+        draw(&mut app);
+        assert_eq!(app.diplomacy_scene.anchor(chu), None, "{what}: 準備");
+        let before = app.diplomacy_scene.generation();
+        swap(&mut app);
+        app.world.lookup_dirty = false;
+        draw(&mut app);
+        assert!(app.diplomacy_scene.generation() > before, "{what}: 世代番号は進む");
+        assert!(app.diplomacy_scene.anchor(chu).is_some() && ends_on_own_land(&app), "{what}");
+    }
+}
+
+/// 1 フレーム回し、`area` の中で「…」に省略された文字を返す。
+fn elided_texts(ctx: &egui::Context, app: &mut GsgApp, size: egui::Vec2, time: f64, area: Rect) -> Vec<String> {
+    fn collect(shape: &egui::Shape, area: Rect, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) if t.galley.elided && area.contains(t.pos) => out.push(t.galley.text().to_string()),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, area, out)),
+            _ => {}
+        }
+    }
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+        time: Some(time),
+        ..Default::default()
+    };
+    let mut frame = ctx.run_ui(raw, |ui| app.update_frame(ui, std::time::Instant::now()));
+    frame.textures_delta.clear();
+    let mut out = Vec::new();
+    frame.shapes.iter().for_each(|cs| collect(&cs.shape, area, &mut out));
+    out
+}
+
+/// 凡例は広い画面で開き、844×390 では閉じて始まり、見出しの 1 タップで開く。どちらも恒常 HUD と重ならず、
+/// 日英とも文言が切れない (いちばん行の多い、包囲網のある日本 8 地方で確かめる)。
+#[test]
+fn diplomacy_legend_fits_and_opens_with_one_tap() {
+    use crate::ui::diplomacy_map::{legend_id, MapView};
+    use crate::ui::loc::Lang;
+    use crate::ui::theme::SafeInsets;
+    let body = |lang| if lang == Lang::Ja { ["交戦国どうし", "同盟国どうし", "への包囲網"] } else { ["Realms at war", "Allied realms", "Coalition against"] };
+    for lang in [Lang::Ja, Lang::En] {
+        for (size, safe) in [
+            (egui::vec2(1920.0, 1200.0), SafeInsets::ZERO),
+            (egui::vec2(844.0, 390.0), SafeInsets::ZERO),
+            (egui::vec2(844.0, 390.0), SafeInsets::for_mobile(0.0, 47.0, 21.0, 47.0, true)),
+        ] {
+            let ctx = egui::Context::default();
+            crate::ui::theme::apply(&ctx);
+            crate::ui::theme::set_safe_insets(&ctx, safe);
+            let mut app = regions_app("diplomap_legend", "TOH");
+            app.lang = lang;
+            app.reload_loc_table(false);
+            grow_to(&mut app, "KAN", "0.31", &["TOH", "SHK"]);
+            let (kan, shk) = (realm(&app, "KAN"), realm(&app, "SHK"));
+            dev(&mut app, SimCommand::JoinCoalition { realm: shk, target: kan });
+            app.army_panel_open = true;
+            app.set_map_mode(MapView::Diplomacy);
+            let mut t = 1.0;
+            let mut texts = settle(&ctx, &mut app, size, &mut t);
+            let label = format!("{lang:?} {size:?}");
+            if size.x < 960.0 {
+                assert!(!all_text(&texts).contains(body(lang)[0]), "{label}: 閉じて始まる");
+                let head = ctx.memory(|m| m.area_rect(legend_id())).unwrap();
+                tap(&ctx, &mut app, size, head.center(), &mut t);
+                texts = settle(&ctx, &mut app, size, &mut t);
+            }
+            let screen = all_text(&texts);
+            for needle in body(lang) {
+                assert!(screen.contains(needle), "{label}: `{needle}` がない:\n{screen}");
+            }
+            assert_hud_clean(&ctx, size, &label);
+            let r = ctx.memory(|m| m.area_rect(legend_id())).unwrap();
+            let cut = elided_texts(&ctx, &mut app, size, t + 0.05, r);
+            assert!(cut.is_empty(), "{label}: 文言が切れている {cut:?}");
+            for (name, other) in persistent_rects(&ctx) {
+                // マップモード帯とは 2 px の枠線を共有する。
+                assert!(!overlaps(r.shrink(2.0), other), "{label}: 凡例 {r:?} と {name} {other:?} が重なっている");
+            }
+            assert!(r.left() >= safe.left && r.right() <= size.x - safe.right + 0.5, "{label}: {r:?}");
+        }
+    }
+}
+
+/// 外交ルールのないシナリオでは、同盟と包囲網の行を出さず、戦争と停戦は出す。観戦では中心を置かない。
+#[test]
+fn diplomacy_map_without_diplomacy_rules_and_in_spectate() {
+    use crate::ui::diplomacy_map::MapView;
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("diplomap_plain", "EJP");
+    assert!(app.world.diplomacy_rules().is_none());
+    app.set_map_mode(MapView::Diplomacy);
+    let mut t = 1.0;
+    let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
+    for needle in ["戦争中", "停戦中", "交戦国どうし"] {
+        assert!(screen.contains(needle), "`{needle}`:\n{screen}");
+    }
+    assert!(!screen.contains("同盟国どうし") && !screen.contains("への包囲網"), "{screen}");
+
+    app.begin_match(None);
+    let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
+    assert_eq!((app.diplomacy_scene.center(), app.focused_realm_id()), (None, 0));
+    assert!(screen.contains("地図の国をタップ") && !screen.contains("中心の国"), "{screen}");
+}

@@ -19,6 +19,8 @@ use gsg_core::{
     MAX_ADVANCE_TICKS,
 };
 
+use crate::ui::diplomacy_map::MapView;
+
 pub const MIN_SPEED: u8 = 1;
 pub const MAX_SPEED: u8 = 5;
 pub const DEFAULT_SPEED: u8 = 3;
@@ -26,7 +28,7 @@ pub const DEFAULT_SPEED: u8 = 3;
 /// アプリ層で完結するコマンド。`Copy` なのでコンソールから値で受け渡せる。
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum AppCommand {
-    SetMapMode(MapMode),
+    SetMapMode(MapView),
     /// 明示的な一時停止 / 再生 (コンソールの `pause` は `TogglePause`。スクリプト・CLI 向けの正規形)。
     #[allow(dead_code)]
     SetPaused(bool),
@@ -75,7 +77,7 @@ impl fmt::Display for ConsoleParseError {
             Self::Core(e) => write!(f, "{e}"),
             Self::UnknownMapMode(m) => write!(
                 f,
-                "マップモード `{m}` は存在しません (country / state / province)"
+                "マップモード `{m}` は存在しません (country / state / province / diplomacy)"
             ),
             Self::InvalidSpeed(s) => write!(
                 f,
@@ -94,7 +96,7 @@ impl std::error::Error for ConsoleParseError {}
 /// アプリ側の正規コマンド名 (ソート済み)。
 const APP_COMMAND_NAMES: &[&str] = &["clear", "help", "mapmode", "pause", "reload", "replay", "speed", "tick"];
 const SPEED_NAMES: &[&str] = &["1", "2", "3", "4", "5"];
-const MAP_MODE_NAMES: &[&str] = &["country", "state", "province"];
+const MAP_MODE_NAMES: &[&str] = &["country", "state", "province", "diplomacy"];
 
 fn canonical_app_command(name: &str) -> Option<&'static str> {
     match name {
@@ -171,9 +173,10 @@ pub fn parse_input(world: &World, input: &str) -> Result<ConsoleInput, ConsolePa
             expect_max(command, &args, 1)?;
             let name = required(command, &args, 0, "mode")?;
             let mode = match name.to_lowercase().as_str() {
-                "country" => MapMode::Country,
-                "state" => MapMode::State,
-                "province" => MapMode::Province,
+                "country" => MapMode::Country.into(),
+                "state" => MapMode::State.into(),
+                "province" => MapMode::Province.into(),
+                "diplomacy" => MapView::Diplomacy,
                 _ => return Err(ConsoleParseError::UnknownMapMode(name.to_string())),
             };
             Ok(ConsoleInput::App(AppCommand::SetMapMode(mode)))
@@ -263,7 +266,8 @@ pub fn autocomplete_candidates(world: &World, prefix: &str) -> Vec<String> {
 const APP_HELP: &str = "表示・再生制御 / Display & playback:\n\
      \x20 help, ?                             このヘルプを表示 / show this help\n\
      \x20 clear, cls                          ログを消去 / clear the log\n\
-     \x20 mapmode <country|state|province>   マップモードを切替 / switch map mode\n\
+     \x20 mapmode <country|state|province|diplomacy>\n\
+     \x20                                     マップモードを切替 / switch map mode\n\
      \x20   (alias: map_mode)\n\
      \x20 reload                              assets を再読み込み / reload assets\n\
      \x20 replay                              記録中のリプレイを保存 / save the recorded replay\n\
@@ -333,11 +337,11 @@ mod tests {
         );
         assert_eq!(
             p("mapmode State"),
-            ConsoleInput::App(AppCommand::SetMapMode(MapMode::State))
+            ConsoleInput::App(AppCommand::SetMapMode(MapMode::State.into()))
         );
         assert_eq!(
             p("map_mode province"),
-            ConsoleInput::App(AppCommand::SetMapMode(MapMode::Province))
+            ConsoleInput::App(AppCommand::SetMapMode(MapMode::Province.into()))
         );
         assert_eq!(p("reload"), ConsoleInput::App(AppCommand::ReloadData));
         assert_eq!(p("replay"), ConsoleInput::App(AppCommand::SaveReplay));
@@ -443,7 +447,7 @@ mod tests {
         // app 側の引数。
         assert_eq!(
             autocomplete_candidates(&w, "mapmode "),
-            vec!["mapmode country", "mapmode province", "mapmode state"]
+            vec!["mapmode country", "mapmode diplomacy", "mapmode province", "mapmode state"]
         );
         assert_eq!(autocomplete_candidates(&w, "map_mode p"), vec!["map_mode province"]);
         assert_eq!(autocomplete_candidates(&w, "mapmode CO"), vec!["mapmode country"]);

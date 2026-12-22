@@ -12,7 +12,7 @@
 //!   "labels": { "realm": "国家", "state": "地方", "province": "県" },
 //!   "seed": 0,
 //!   "rules": { "unit_speed": 18 },
-//!   "display": { "name": "日本 8 地方", "version": "1.0", "category": "light" }
+//!   "display": { "name": "日本 8 地方", "version": "1.0", "category": "light", "sea_color": [154, 178, 198] }
 //! }
 //! ```
 //!
@@ -46,7 +46,7 @@
 //! M6 の `diplomacy` (任意) は防衛同盟と包囲網の規則 ([`DiplomacyRules`]、[`crate::diplomacy`])。
 //! 書いたときだけ外交の仕組みが動き、`data_hash` に書く。
 //!
-//! M7a の `display` (任意) は表示名・バージョン・区分 ([`ScenarioDisplay`])。表示専用で、ハッシュの対象外。
+//! M7a の `display` (任意) は表示名・バージョン・区分・海の色 ([`ScenarioDisplay`])。表示専用で、ハッシュの対象外。
 //!
 //! `seed` (任意。既定 `0`) は **実行パラメータ** 扱いで `data_hash` に含めない
 //! (リプレイログ側に記録する)。`World::reseed` / CLI の `--seed` で上書きできる。
@@ -521,7 +521,7 @@ pub enum ScenarioCategory {
 /// `display.name` の長さの上限 (文字数)。
 pub const MAX_SCENARIO_NAME_CHARS: usize = 40;
 
-/// シナリオの表示名・バージョン・区分 (`scenario.json` の任意の `display`。書くなら `name` だけが必須)。
+/// シナリオの表示名・バージョン・区分・海の色 (`scenario.json` の任意の `display`。書くなら `name` だけが必須)。
 ///
 /// 表示専用で、`data_hash` と `state_hash` の対象にしない (名前や番号を変えただけで、既存のセーブと
 /// リプレイが読めなくなるのを防ぐ)。
@@ -537,6 +537,10 @@ pub struct ScenarioDisplay {
     /// 遊び方の区分。無ければ表示しない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<ScenarioCategory>,
+    /// 地図の海と地図の外の色 (sRGB の `[r, g, b]`)。無ければ画面側の既定の色。
+    /// `provinces.json` の `sea_rgb` は地図画像の識別色で、これとは別。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sea_color: Option<[u8; 3]>,
 }
 
 impl ScenarioDisplay {
@@ -938,7 +942,9 @@ mod tests {
         let d = only(r#"{ "display": { "name": "a", "version": "1.0" } }"#);
         assert_eq!((d.version.as_deref(), d.category), (Some("1.0"), None));
         let d = only(r#"{ "display": { "name": "a", "category": "light" } }"#);
-        assert_eq!((d.version, d.category), (None, Some(ScenarioCategory::Light)));
+        assert_eq!((d.version, d.category, d.sea_color), (None, Some(ScenarioCategory::Light), None));
+        let d = only(r#"{ "display": { "name": "a", "sea_color": [154, 178, 198] } }"#);
+        assert_eq!(d.sea_color, Some([154, 178, 198]));
         assert!(with(&"あ".repeat(40), "0.9").is_ok());
         for (name, version, key) in [
             ("", "1.0", "name"),
@@ -973,6 +979,9 @@ mod tests {
             r#"{ "display": { "version": "1.0", "category": "light" } }"#,
             r#"{ "display": { "name": "a", "version": 1.0, "category": "light" } }"#,
             r#"{ "display": { "name": "a", "version": "1.0", "category": "casual" } }"#,
+            r#"{ "display": { "name": "a", "sea_color": [1, 2] } }"#,
+            r#"{ "display": { "name": "a", "sea_color": [1, 2, 256] } }"#,
+            r##"{ "display": { "name": "a", "sea_color": "#9AB2C6" } }"##,
             r#"{ "display": { "name": "a", "version": "1.0", "category": "light", "author": "b" } }"#,
         ] {
             assert!(serde_json::from_str::<ScenarioFile>(bad).is_err(), "{bad}");

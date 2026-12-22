@@ -3,18 +3,19 @@
 //! - GPU リソース ([`MapGpu`]) は `egui_wgpu::Renderer::callback_resources` に 1 つだけ保持し、
 //!   フレーム間で再利用する。
 //! - ID テクスチャは `world.id_texture_dirty`、3 つの LUT は `world.lookup_dirty` が立っているか、
-//!   アプリが保持するマップモードが最後に転送した LUT のモードと違うときだけ [`sync_world`] で転送し、
+//!   アプリが保持するマップモード (外交マップでは関係の世代も) が最後に転送した LUT と違うときだけ [`sync_world`] で転送し、
 //!   転送後にフラグを下ろす (マップモードは `World` の外にあるので、モード変更の検知は `MapGpu` が持つ)。
 //!   パン・ズーム・ホバー・アイドルでは 64 bytes の uniform バッファ以外は一切転送しない。
 //! - 実際の描画は [`MapCallback`] (`egui_wgpu::CallbackTrait`) が CentralPanel の矩形へ行う。
 
 use eframe::egui;
 use eframe::egui_wgpu::{self, wgpu};
-use gsg_core::{MapMode, World, LUT_HEIGHT, LUT_WIDTH};
+use gsg_core::{MapMode, ScenarioDisplay, World, LUT_HEIGHT, LUT_WIDTH};
 
 use crate::camera::Camera2D;
+use crate::ui::diplomacy_map::Scene;
 
-/// シェーダーソース (ビルド時埋め込み)。
+/// シェーダーソース (ビルド時埋め込み)。同梱シナリオはすべてこれを使い、海の色だけを `display.sea_color` で変える。
 pub const MAP_SHADER_SOURCE: &str = include_str!("../../../assets/shaders/map.wgsl");
 
 /// `map.wgsl` の `Uniforms` と 1:1 対応する uniform ブロック (64 bytes, 16 byte 境界)。
@@ -33,9 +34,8 @@ pub struct MapUniforms {
     pub flags: u32,
     /// 陣営選択中などに二重輪郭で強調する最上位 `RealmId` (`0` = なし)。
     pub focused_realm_id: u32,
-    pub _pad0: u32,
-    pub _pad1: u32,
-    pub _pad2: u32,
+    /// 海と地図の外の表示色 (sRGB、`0.0..=1.0`。[`sea_color`])。
+    pub sea_color: [f32; 3],
 }
 
 /// [`MapUniforms::flags`]: レンダーターゲットが sRGB。
@@ -44,6 +44,16 @@ pub const FLAG_SRGB_TARGET: u32 = 1;
 pub const FLAG_WRAP_X: u32 = 2;
 /// [`MapUniforms::flags`]: 縦方向 (Y) ループ有効。
 pub const FLAG_WRAP_Y: u32 = 4;
+/// [`MapUniforms::flags`]: 外交マップ (包囲網の枠を描き、ステート境を省く)。
+pub const FLAG_DIPLOMACY: u32 = 8;
+
+/// `display.sea_color` を書いていないシナリオの海の色。
+pub const DEFAULT_SEA_COLOR: [f32; 3] = [0.680, 0.820, 0.930];
+
+/// シナリオの海の表示色 (`scenario.json` の `display.sea_color`。無ければ [`DEFAULT_SEA_COLOR`])。
+pub fn sea_color(display: Option<&ScenarioDisplay>) -> [f32; 3] {
+    display.and_then(|d| d.sea_color).map_or(DEFAULT_SEA_COLOR, |rgb| rgb.map(|c| f32::from(c) / 255.0))
+}
 
 const _: () = assert!(std::mem::size_of::<MapUniforms>() == 64);
 const _: () = assert!(std::mem::size_of::<MapUniforms>().is_multiple_of(16));
@@ -57,6 +67,7 @@ impl MapUniforms {
         hovered: u16,
         selected: u16,
         focused_realm: u16,
+        sea_color: [f32; 3],
     ) -> Self {
         let (uv_min, uv_max) = camera.visible_uv_bounds(viewport_size, map_size);
         let mut flags = 0u32;
@@ -76,9 +87,7 @@ impl MapUniforms {
             selected_prov_id: u32::from(selected),
             flags,
             focused_realm_id: u32::from(focused_realm),
-            _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
+            sea_color,
         }
     }
 }
@@ -144,8 +153,31 @@ pub struct MapGpu {
     bind_group: wgpu::BindGroup,
     srgb_target: bool,
     stats: GpuStats,
-    /// 最後に転送した primary LUT のマップモード (`None` = 未転送)。
-    lut_mode: Option<MapMode>,
+    /// 最後に転送した LUT の種類 (`None` = 未転送)。
+    lut_key: Option<LutKey>,
+}
+
+/// 地図の塗り方。外交マップは、中心の国から見た関係をまとめた [`Scene`] を渡す。
+#[derive(Clone, Copy)]
+pub enum MapLayer<'a> {
+    Core(MapMode),
+    Diplomacy(&'a Scene),
+}
+
+/// 転送済みの LUT と比べるためのキー。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LutKey {
+    Core(MapMode),
+    Diplomacy { generation: u64 },
+}
+
+impl MapLayer<'_> {
+    fn key(self) -> LutKey {
+        match self {
+            MapLayer::Core(mode) => LutKey::Core(mode),
+            MapLayer::Diplomacy(scene) => LutKey::Diplomacy { generation: scene.generation() },
+        }
+    }
 }
 
 fn lut_extent() -> wgpu::Extent3d {
@@ -318,7 +350,7 @@ impl MapGpu {
             bind_group,
             srgb_target: target_format.is_srgb(),
             stats: GpuStats::default(),
-            lut_mode: None,
+            lut_key: None,
         }
     }
 
@@ -360,12 +392,12 @@ impl MapGpu {
     }
 
     /// LUT を再転送する必要があるか (`World` の dirty フラグ、またはマップモード変更)。
-    fn lut_needs_upload(&self, world: &World, mode: MapMode) -> bool {
-        world.lookup_dirty || self.lut_mode != Some(mode)
+    fn lut_needs_upload(&self, world: &World, layer: MapLayer<'_>) -> bool {
+        world.lookup_dirty || self.lut_key != Some(layer.key())
     }
 
     /// dirty フラグ / マップモード変更に応じて ID テクスチャ / LUT を転送し、フラグを下ろす。
-    fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &mut World, mode: MapMode) {
+    fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &mut World, layer: MapLayer<'_>) {
         if world.id_texture_dirty {
             let (w, h) = (world.map_width, world.map_height);
             let max_dim = device.limits().max_texture_dimension_2d;
@@ -418,8 +450,8 @@ impl MapGpu {
             world.id_texture_dirty = false;
         }
 
-        if self.lut_needs_upload(world, mode) {
-            let tables = display_lookup(world, mode);
+        if self.lut_needs_upload(world, layer) {
+            let tables = layer_lookup(world, layer);
             write_texture(queue, &self.primary_lut, &tables.primary, 4, lut_extent());
             write_texture(queue, &self.secondary_lut, &tables.secondary, 4, lut_extent());
             write_texture(
@@ -431,9 +463,17 @@ impl MapGpu {
             );
             write_texture(queue, &self.flags_lut, &tables.flags, 1, lut_extent());
             self.stats.lut_upload_count += 1;
-            self.lut_mode = Some(mode);
+            self.lut_key = Some(layer.key());
             world.lookup_dirty = false;
         }
+    }
+}
+
+/// `layer` の表示用の LUT。
+pub fn layer_lookup(world: &World, layer: MapLayer<'_>) -> gsg_core::LookupTables {
+    match layer {
+        MapLayer::Core(mode) => display_lookup(world, mode),
+        MapLayer::Diplomacy(scene) => scene.lookup(world),
     }
 }
 
@@ -458,6 +498,11 @@ pub fn display_lookup(world: &World, mode: MapMode) -> gsg_core::LookupTables {
     tables
 }
 
+/// シナリオ独自のシェーダー (`<assets>/shaders/map.wgsl`)。無ければ `None` で、組み込みを使う。
+pub fn custom_shader(assets_dir: &std::path::Path) -> Option<String> {
+    gsg_core::vfs::read_to_string(&assets_dir.join("shaders").join("map.wgsl")).ok()
+}
+
 /// 起動時に GPU リソースを作成して `callback_resources` に登録する (`None` なら組み込みシェーダー)。
 pub fn init_with_shader(render_state: &egui_wgpu::RenderState, shader_source: Option<&str>) {
     let source = shader_source.unwrap_or(MAP_SHADER_SOURCE);
@@ -474,12 +519,12 @@ pub fn init(render_state: &egui_wgpu::RenderState) {
 /// ワールドの dirty フラグとアプリのマップモードを見て、必要なときだけ GPU 転送する。転送統計を返す。
 ///
 /// `queue.write_texture` はキューに積まれ、同フレームの egui 描画 submit より前に反映される。
-pub fn sync_world(render_state: &egui_wgpu::RenderState, world: &mut World, mode: MapMode) -> GpuStats {
+pub fn sync_world(render_state: &egui_wgpu::RenderState, world: &mut World, layer: MapLayer<'_>) -> GpuStats {
     let mut renderer = render_state.renderer.write();
     match renderer.callback_resources.get_mut::<MapGpu>() {
         Some(gpu) => {
-            if world.id_texture_dirty || gpu.lut_needs_upload(world, mode) {
-                gpu.sync(&render_state.device, &render_state.queue, world, mode);
+            if world.id_texture_dirty || gpu.lut_needs_upload(world, layer) {
+                gpu.sync(&render_state.device, &render_state.queue, world, layer);
             }
             gpu.stats
         }
@@ -551,22 +596,39 @@ mod tests {
         assert!(names.contains(&"vs_main") && names.contains(&"fs_main"));
     }
 
+    /// 同梱シナリオは組み込みのシェーダーを使い、海の色はデータから取る。
     #[test]
-    fn prototype_shader_is_valid_wgsl() {
-        let proto = include_str!("../../../assets/prototype/shaders/map.wgsl");
-        let module = naga::front::wgsl::parse_str(proto).expect("Prototype WGSL parse error");
-        let _ = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
-            .validate(&module)
-            .expect("Prototype WGSL validation error");
-        let names: Vec<_> = module.entry_points.iter().map(|e| e.name.as_str()).collect();
-        assert!(names.contains(&"vs_main") && names.contains(&"fs_main"));
+    fn bundled_scenarios_share_the_builtin_shader_and_take_the_sea_color_from_data() {
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        // UI の `MAP_BG` (結果共有カードの海など) と同じ色。
+        let map_bg = crate::ui::theme::MAP_BG;
+        let map_bg = [map_bg.r(), map_bg.g(), map_bg.b()].map(|c| f32::from(c) / 255.0);
+        for (dir, expected) in [
+            ("prototype", map_bg),
+            ("japan_regions", map_bg),
+            ("examples/fictional_continent", DEFAULT_SEA_COLOR),
+        ] {
+            let dir = assets.join(dir);
+            assert_eq!(custom_shader(&dir), None, "{dir:?}: シェーダーを複製しない");
+            let display = gsg_core::load_scenario_display(&dir).unwrap();
+            assert_eq!(sea_color(display.as_ref()), expected, "{dir:?}");
+        }
+        assert_eq!(sea_color(None), DEFAULT_SEA_COLOR);
     }
 
-    fn assert_uniform_layout(wgsl: &str) {
-        let module = naga::front::wgsl::parse_str(wgsl).expect("WGSL parse error");
-        let _ = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
-            .validate(&module)
-            .expect("WGSL validation error");
+    /// 外部のシナリオは、独自の `shaders/map.wgsl` を置いて組み込みと差し替えられる。
+    #[test]
+    fn an_external_scenario_can_bring_its_own_shader() {
+        let dir = crate::tests::TestTempDir::new("gsg_custom_shader");
+        assert_eq!(custom_shader(&dir), None);
+        std::fs::create_dir_all(dir.join("shaders")).unwrap();
+        std::fs::write(dir.join("shaders/map.wgsl"), "// custom").unwrap();
+        assert_eq!(custom_shader(&dir).as_deref(), Some("// custom"));
+    }
+
+    #[test]
+    fn uniform_layout_matches_wgsl() {
+        let (module, _) = parse_and_validate();
         let (_, ty) = module
             .types
             .iter()
@@ -590,9 +652,9 @@ mod tests {
             ("selected_prov_id", std::mem::offset_of!(MapUniforms, selected_prov_id)),
             ("flags", std::mem::offset_of!(MapUniforms, flags)),
             ("focused_realm_id", std::mem::offset_of!(MapUniforms, focused_realm_id)),
-            ("_pad0", std::mem::offset_of!(MapUniforms, _pad0)),
-            ("_pad1", std::mem::offset_of!(MapUniforms, _pad1)),
-            ("_pad2", std::mem::offset_of!(MapUniforms, _pad2)),
+            ("sea_r", std::mem::offset_of!(MapUniforms, sea_color)),
+            ("sea_g", std::mem::offset_of!(MapUniforms, sea_color) + 4),
+            ("sea_b", std::mem::offset_of!(MapUniforms, sea_color) + 8),
         ];
         assert_eq!(offsets.len(), expected.len());
         for ((name, off), (ename, eoff)) in offsets.iter().zip(expected) {
@@ -601,10 +663,32 @@ mod tests {
         }
     }
 
+    /// uniform の `flags` のビットがシェーダーと一致する。
     #[test]
-    fn uniform_layout_matches_wgsl() {
-        assert_uniform_layout(MAP_SHADER_SOURCE);
-        assert_uniform_layout(include_str!("../../../assets/prototype/shaders/map.wgsl"));
+    fn uniform_flags_match_wgsl() {
+        let (module, _) = parse_and_validate();
+        for (name, flag) in [
+            ("FLAG_SRGB_TARGET", FLAG_SRGB_TARGET),
+            ("FLAG_WRAP_X", FLAG_WRAP_X),
+            ("FLAG_WRAP_Y", FLAG_WRAP_Y),
+            ("FLAG_DIPLOMACY", FLAG_DIPLOMACY),
+        ] {
+            assert_eq!(wgsl_u32_const(&module, name), flag, "{name}");
+        }
+    }
+
+    /// 二重輪郭 (C2) は、強調する国があるときにマップモードや県境までの距離で省かない。
+    /// 輪郭の半径は海岸線・国境より広いので、国境の判定で画素を絞ると輪郭の外側が欠ける。
+    #[test]
+    fn focus_outline_is_not_skipped_by_map_mode_or_border_distance() {
+        let guard = MAP_SHADER_SOURCE
+            .lines()
+            .find(|l| l.trim_start().starts_with("if (u.focused_realm_id"))
+            .expect("二重輪郭の分岐");
+        assert_eq!(guard.trim(), "if (u.focused_realm_id != 0u) {");
+        for later in ["let r_focus_in =", "let r_focus_out ="] {
+            assert!(MAP_SHADER_SOURCE.contains(later), "{later}");
+        }
     }
 
     /// WGSL のモジュール定数 `name` の値 (u32 リテラル) を naga で読む。
@@ -665,7 +749,7 @@ mod tests {
     #[test]
     fn uniforms_from_camera() {
         let cam = Camera2D::default();
-        let u0 = MapUniforms::new(&cam, egui::vec2(800.0, 800.0), (100, 200), 3, 0, 0);
+        let u0 = MapUniforms::new(&cam, egui::vec2(800.0, 800.0), (100, 200), 3, 0, 0, DEFAULT_SEA_COLOR);
         assert_eq!(u0.uv_min[1], 0.0);
         assert_eq!(u0.uv_max[1], 1.0);
         assert_eq!(u0.map_size, [100.0, 200.0]);
@@ -673,9 +757,9 @@ mod tests {
         assert_eq!(u0.focused_realm_id, 0);
         assert!((u0.uv_per_px[1] - 1.0 / 800.0).abs() < 1e-7);
 
-        let u2 = MapUniforms::new(&cam, egui::vec2(800.0, 800.0), (100, 200), 3, 0, 2);
+        let u2 = MapUniforms::new(&cam, egui::vec2(800.0, 800.0), (100, 200), 3, 0, 2, [0.1, 0.2, 0.3]);
         assert_eq!(u2.focused_realm_id, 2);
-        assert_eq!((u2._pad0, u2._pad1, u2._pad2), (0, 0, 0));
+        assert_eq!((u0.sea_color, u2.sea_color), (DEFAULT_SEA_COLOR, [0.1, 0.2, 0.3]));
     }
 
     #[test]

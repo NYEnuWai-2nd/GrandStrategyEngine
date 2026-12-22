@@ -17,6 +17,7 @@ use gsg_core::{
 
 use super::breakdown::{BreakdownState, BreakdownTarget};
 use super::inspect::InspectPage;
+use super::diplomacy_map::MapView;
 use super::gfx;
 use super::icons::{self, Icon as Picto, PictogramAtlas};
 use super::landmarks::{self, LandmarkEntry};
@@ -35,7 +36,11 @@ use crate::render::GpuStats;
 /// HUD クラスタおよび開発者帯から要求された操作。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HudAction {
-    SetMapMode(MapMode),
+    SetMapMode(MapView),
+    /// M7b: 外交マップの凡例の開閉。
+    ToggleDiplomacyLegend,
+    /// M7b: 外交マップの中心を自国に戻す。
+    ResetDiplomacyCenter,
     ToggleConsole,
     Reload,
     ResetCamera,
@@ -145,7 +150,7 @@ pub struct TopBarState {
 }
 
 pub struct MapStripState {
-    pub map_mode: MapMode,
+    pub map_mode: MapView,
     pub labels: Labels,
 }
 
@@ -912,34 +917,52 @@ pub fn top_right_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudAct
 }
 
 // ---------------------------------------------------------------------------
-// 5. 右下: マップモード 4 タイル (ピクトグラム + ラベル)
+// 5. 右下: マップモード 5 タイル (ピクトグラム + ラベル)
 // ---------------------------------------------------------------------------
 
-const MAP_MODES: [(MapMode, Picto); 3] = [
-    (MapMode::Country, Picto::MapPol),
-    (MapMode::State, Picto::MapReg),
-    (MapMode::Province, Picto::MapTer),
+const MAP_MODES: [(MapView, Picto); 4] = [
+    (MapView::Core(MapMode::Country), Picto::MapPol),
+    (MapView::Core(MapMode::State), Picto::MapReg),
+    (MapView::Core(MapMode::Province), Picto::MapTer),
+    (MapView::Diplomacy, Picto::Globe),
 ];
 
-/// 右下クラスタ (`Area`) の幅 (4 タイル)。
+/// 右下クラスタ (`Area`) の幅 (マップモード + 視点のタイル)。
 pub fn map_strip_width(tile_w: f32) -> f32 {
-    4.0 * tile_w + 3.0 * theme::SPACE_XS + 2.0 * (theme::PANEL_BORDER_WIDTH + theme::SPACE_XS)
+    let n = MAP_MODES.len() as f32 + 1.0;
+    n * tile_w + (n - 1.0) * theme::SPACE_XS + 2.0 * (theme::PANEL_BORDER_WIDTH + theme::SPACE_XS)
+}
+
+/// タイル 1 枚の幅。
+fn map_tile_width(ctx: &egui::Context, labels: &Labels) -> f32 {
+    // ラベル幅に応じて `4 px` 刻みでタイル幅を伸ばす (最小 48)。
+    let mp = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::unique("gsg_measure")));
+    let measure = |t: &str| widgets::ceil4(widgets::text_width(&mp, t, &theme::small()) + 8.0);
+    let (diplomacy, fit) = (diplomacy_tile_label(), fit_tile_label());
+    [labels.realm.as_str(), labels.state.as_str(), labels.province.as_str(), &diplomacy, &fit]
+        .iter()
+        .map(|l| measure(l))
+        .fold(theme::MM_TILE_W, f32::max)
+}
+
+fn diplomacy_tile_label() -> String {
+    loc::t("hud.map.diplomacy", "外交")
+}
+
+fn fit_tile_label() -> String {
+    loc::t("hud.map.fit", "全体")
+}
+
+/// 右下の帯の、今の文言での外寸の幅 (外交マップの凡例を同じ幅にする)。
+pub fn map_strip_outer_width(ctx: &egui::Context, labels: &Labels) -> f32 {
+    map_strip_width(map_tile_width(ctx, labels))
 }
 
 pub fn map_mode_strip(ctx: &egui::Context, state: &MapStripState) -> Vec<HudAction> {
     let mut actions = Vec::new();
     let atlas = icons::atlas(ctx);
-    // ラベル幅に応じて `4 px` 刻みでタイル幅を伸ばす (最小 48)。
-    let mp = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::unique("gsg_measure")));
-    let measure = |t: &str| widgets::ceil4(widgets::text_width(&mp, t, &theme::small()) + 8.0);
-    let fit_label = loc::t("hud.map.fit", "全体");
-    let labels = [
-        state.labels.realm.as_str(),
-        state.labels.state.as_str(),
-        state.labels.province.as_str(),
-        fit_label.as_str(),
-    ];
-    let tile_w = labels.iter().map(|l| measure(l)).fold(theme::MM_TILE_W, f32::max);
+    let fit_label = fit_tile_label();
+    let tile_w = map_tile_width(ctx, &state.labels);
 
     hud_area(ctx, map_mode_strip_id(), egui::Align2::RIGHT_BOTTOM, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
         widgets::bw_panel_frame()
@@ -950,26 +973,33 @@ pub fn map_mode_strip(ctx: &egui::Context, state: &MapStripState) -> Vec<HudActi
                     ui.spacing_mut().item_spacing = Vec2::new(theme::SPACE_XS, 0.0);
                     for (mode, icon) in MAP_MODES {
                         let (title, line, note, shortcut, label) = match mode {
-                            MapMode::Country => (
+                            MapView::Core(MapMode::Country) => (
                                 loc::tf("hud.map.country.title", "{label}マップ（政治）", &[("label", &state.labels.realm)]),
                                 loc::t("hud.map.country.line", "各県を所有国・占領国の陣営色で色分けします"),
                                 Some(loc::t("hud.map.country.note", "占領地は斜線で表示されます")),
                                 loc::t("hud.map.shortcut1", "ショートカット: 1"),
                                 state.labels.realm.clone(),
                             ),
-                            MapMode::State => (
+                            MapView::Core(MapMode::State) => (
                                 loc::tf("hud.map.state.title", "{label}マップ（地方）", &[("label", &state.labels.state)]),
                                 loc::t("hud.map.state.line", "県を束ねる地方（ステート）単位で色分けします"),
                                 Some(loc::t("hud.map.state.note", "割譲された県は、新しい所有国の色の斜線で表示されます")),
                                 loc::t("hud.map.shortcut2", "ショートカット: 2"),
                                 state.labels.state.clone(),
                             ),
-                            MapMode::Province => (
+                            MapView::Core(MapMode::Province) => (
                                 loc::tf("hud.map.province.title", "{label}マップ（県）", &[("label", &state.labels.province)]),
                                 loc::t("hud.map.province.line", "個々の県（プロヴィンス）境界を見やすく色分けします"),
                                 None,
                                 loc::t("hud.map.shortcut3", "ショートカット: 3"),
                                 state.labels.province.clone(),
+                            ),
+                            MapView::Diplomacy => (
+                                loc::t("hud.map.diplomacy.title", "外交マップ"),
+                                loc::t("hud.map.diplomacy.line", "選んだ国から見た同盟・戦争・停戦を色で塗り、戦争と同盟の相手を線で結びます"),
+                                Some(loc::t("hud.map.diplomacy.note", "地図の国をタップすると、その国が中心になります")),
+                                loc::t("hud.map.shortcut4", "ショートカット: 4"),
+                                diplomacy_tile_label(),
                             ),
                         };
                         let mut tip = HoiTooltip::new(title).icon(icon, theme::TEXT_PRIMARY).line(line);

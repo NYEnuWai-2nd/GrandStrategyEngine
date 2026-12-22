@@ -42,6 +42,7 @@ use render::GpuStats;
 use saves::SaveEntry;
 use session::{Confirm, EndScreen, Phase, ToastState};
 use ui::console::{Console, LogKind, PathOverlayCmd, SubmitOutcome};
+use ui::diplomacy_map::{MapView, Scene};
 use ui::hud::{self, LeftFocus, Notice, OverlayView};
 use ui::loc::{Lang, LangPref};
 use ui::selection::{BoxGesture, GestureOutcome, UnitSelection};
@@ -569,7 +570,13 @@ struct GsgApp {
     show_adjacency_overlay: bool,
     active_path: Option<ActivePathOverlay>,
     /// 現在のマップモード (表示状態。`World` には持たせない)。
-    map_mode: MapMode,
+    map_mode: MapView,
+    /// M7b: 外交マップの中心に選んだ国 (`None` = 自国)。
+    diplomacy_pick: Option<RealmId>,
+    /// M7b: 外交マップの内容 (関係か領土が変わったときだけ作り直す)。
+    diplomacy_scene: Scene,
+    /// M7b: 外交マップの凡例の開閉 (`None` = 画面の大きさに合わせる)。
+    diplomacy_legend: Option<bool>,
     /// 選択中のユニット (複数可。表示状態で、プロヴィンス選択とは独立)。
     selection: UnitSelection,
     /// マップ上の範囲選択 (長押し + ドラッグ、または Shift + ドラッグ) の途中経過。
@@ -695,10 +702,7 @@ impl GsgApp {
             None => console.push(LogKind::Error, "日本語フォントが見つかりません (文字化けの可能性)"),
         }
 
-        let custom_shader = assets.as_ref().ok().and_then(|dir| {
-            let p = dir.join("shaders").join("map.wgsl");
-            gsg_core::vfs::read_to_string(&p).ok()
-        });
+        let custom_shader = assets.as_ref().ok().and_then(|dir| render::custom_shader(dir));
 
         let gpu_ready = match &cc.wgpu_render_state {
             Some(rs) => {
@@ -794,7 +798,10 @@ impl GsgApp {
             pathfinder: Pathfinder::new(),
             show_adjacency_overlay: false,
             active_path: None,
-            map_mode: MapMode::default(),
+            map_mode: MapView::default(),
+            diplomacy_pick: None,
+            diplomacy_scene: Scene::default(),
+            diplomacy_legend: None,
             selection: UnitSelection::default(),
             box_gesture: BoxGesture::default(),
             last_map_rect: egui::Rect::NOTHING,
@@ -989,6 +996,12 @@ impl GsgApp {
     fn execute_app_command(&mut self, cmd: AppCommand) -> Result<String, String> {
         match cmd {
             AppCommand::SetMapMode(mode) => {
+                // 外交マップは、開くたびに自国を中心にして始める。
+                if self.map_mode != mode {
+                    self.diplomacy_pick = None;
+                    // ほかのモードを出していた間の領土の変化は、外交マップの内容に入っていない。
+                    self.diplomacy_scene.invalidate();
+                }
                 self.map_mode = mode;
                 Ok(format!("マップモードを {} に変更しました", mode.as_str()))
             }
@@ -1056,6 +1069,7 @@ impl GsgApp {
                     self.console.push(LogKind::Info, format!("警告: {warning}"));
                 }
                 self.reload_loc_table(false);
+                self.diplomacy_scene.invalidate();
                 self.mute_bell_for_restored_event();
                 self.gfx_generation = self.gfx_generation.wrapping_add(1);
                 self.validate_ids();
@@ -1094,7 +1108,8 @@ impl GsgApp {
         }
     }
 
-    fn set_map_mode(&mut self, mode: MapMode) {
+    fn set_map_mode(&mut self, mode: impl Into<MapView>) {
+        let mode = mode.into();
         if self.map_mode == mode {
             return;
         }
@@ -1239,11 +1254,12 @@ impl GsgApp {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
-        let (k1, k2, k3, reset) = ctx.input(|i| {
+        let (k1, k2, k3, k4, reset) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Num1),
                 i.key_pressed(egui::Key::Num2),
                 i.key_pressed(egui::Key::Num3),
+                i.key_pressed(egui::Key::Num4),
                 i.key_pressed(egui::Key::Home) || i.key_pressed(egui::Key::R),
             )
         });
@@ -1319,6 +1335,9 @@ impl GsgApp {
         }
         if k3 {
             self.set_map_mode(MapMode::Province);
+        }
+        if k4 {
+            self.set_map_mode(MapView::Diplomacy);
         }
         if reset {
             self.camera.reset();
@@ -1398,6 +1417,11 @@ impl GsgApp {
             let ctx = ui.ctx().clone();
             let map_size = self.map_size();
             let has_map = self.world.map_width > 0 && self.world.map_height > 0;
+
+            // 外交マップ: 時間進行で変わった関係をこのフレームの描画に反映する。
+            if self.map_mode == MapView::Diplomacy {
+                self.refresh_diplomacy_scene();
+            }
 
             // ---- 入力ガード ----
             // `response.hovered()` は手前のウィンドウ (コンソール) や選択パネル・上部バーに
@@ -1498,14 +1522,17 @@ impl GsgApp {
                         self.finish_move_pick(to);
                     } else if let Some(b) = ui::battles::hit_battle_badge(&battle_markers, pos) {
                         self.selected = b.province;
+                        self.pick_diplomacy_center(b.province);
                         self.selection.clear();
                     } else if let Some(m) = ui::units::hit_marker(&markers, pos) {
                         let units = m.units.clone();
+                        self.pick_diplomacy_center(m.province);
                         let additive = ctx.input(|i| i.modifiers.shift || i.modifiers.ctrl);
                         self.click_unit_marker(&units, additive);
                     } else {
                         let uv = self.camera.screen_to_uv(pos, rect, map_size);
                         self.selected = self.world.pick_province_uv(uv[0], uv[1]);
+                        self.pick_diplomacy_center(self.selected);
                         self.selection.clear();
                         // 同じ県を押し直しても、圧縮レイアウトでは県パネルを前に出す。
                         self.left_focus = ui::hud::LeftFocus::Province;
@@ -1525,14 +1552,18 @@ impl GsgApp {
             }
 
             if self.gpu_ready && has_map {
-                let uniforms = render::MapUniforms::new(
+                let mut uniforms = render::MapUniforms::new(
                     &self.camera,
                     rect.size(),
                     map_size,
                     self.hovered.0,
                     self.selected.0,
                     self.focused_realm_id(),
+                    render::sea_color(self.world.scenario().display.as_ref()),
                 );
+                if self.map_mode == MapView::Diplomacy {
+                    uniforms.flags |= render::FLAG_DIPLOMACY;
+                }
                 render::paint_map(ui.painter(), rect, uniforms);
             } else {
                 ui.painter().text(
@@ -1567,10 +1598,25 @@ impl GsgApp {
 }
 
 impl GsgApp {
-    /// 陣営選択中にマップシェーダーで二重輪郭 (C2) を描く最上位 `RealmId` (`0` = 強調なし)。
+    /// 外交マップで県をタップしたら、その県の所有国を中心にする (海と無所属では変えない)。
+    fn pick_diplomacy_center(&mut self, province: ProvinceId) {
+        if self.map_mode != MapView::Diplomacy || !self.world.province(province).is_some_and(|p| p.kind == ProvinceKind::Land) {
+            return;
+        }
+        let owner = self.world.top_realm(self.world.province_owner(province));
+        if owner.0 != 0 {
+            self.diplomacy_pick = Some(owner);
+            self.refresh_diplomacy_scene();
+        }
+    }
+
+    /// マップシェーダーで二重輪郭 (C2) を描く最上位 `RealmId` (`0` = 強調なし)。
+    /// 陣営選択中は選んでいる陣営、外交マップでは中心の国。
     pub(crate) fn focused_realm_id(&self) -> u16 {
         if self.phase == Phase::NationSelect {
             self.nation_choice.map_or(0, |r| self.world.top_realm(r).0)
+        } else if self.map_mode == MapView::Diplomacy {
+            self.diplomacy_scene.center().map_or(0, |r| r.0)
         } else {
             0
         }
@@ -1592,13 +1638,19 @@ impl GsgApp {
         };
         // 海峡の接続線はプレイヤーにも常に見せる (地図の上・ほかのオーバーレイとユニットの下)。
         hud::draw_strait_links(painter, &view, &self.world);
-        // M5c: 国名ラベル (国家モードだけ。海峡線の上・要所のマーカーやユニットの下の背景層。操作は受けない)。
-        if self.map_mode == MapMode::Country {
+        // M5c: 国名ラベル (国家モードと外交マップ。海峡線の上・要所のマーカーやユニットの下の背景層。操作は受けない)。
+        let diplomacy = self.map_mode == MapView::Diplomacy;
+        if self.map_mode == MapMode::Country || diplomacy {
             let ui_time = (!self.tick_driver.paused
                 && self.capture.is_none()
                 && self.phase == Phase::Playing)
                 .then(|| painter.ctx().input(|i| i.time));
-            let labels = ui::country_labels::build_label_placements_throttled(&view, &self.world, ui_time);
+            let mut labels = ui::country_labels::build_label_placements_throttled(&view, &self.world, ui_time);
+            if diplomacy {
+                for l in &mut labels {
+                    l.land = self.diplomacy_scene.relation(self.world.top_realm(l.realm)).fill();
+                }
+            }
             ui::country_labels::draw_country_labels(painter, &labels);
         }
         // 隣接線は開発用の表示 (プレイヤーモードでは出さない)。
@@ -1610,7 +1662,10 @@ impl GsgApp {
         }
         // M5a: 要所 (首都・大都市) のマーカー。ユニットのカウンターの下に重ねる。
         let atlas = ui::icons::atlas(painter.ctx());
-        ui::landmarks::draw_landmark_markers(painter, &atlas, &self.world, &ui::landmarks::build_landmark_markers(&view, &self.world));
+        // 外交マップでは、線と国名を隠さないように出さない。
+        if !diplomacy {
+            ui::landmarks::draw_landmark_markers(painter, &atlas, &self.world, &ui::landmarks::build_landmark_markers(&view, &self.world));
+        }
         // ユニット: 残り経路 → マーカーの順 (マーカーを経路の上に)。
         ui::units::draw_unit_paths(painter, &view, &self.world, self.selection.ids());
         // 戦闘: 攻撃矢印 → 戦場の輪 → ユニットマーカー → 剣のバッジ (輪はマーカーの背面、バッジは前面)。
@@ -1618,6 +1673,11 @@ impl GsgApp {
         ui::battles::draw_battle_rings(painter, battle_markers);
         ui::units::draw_unit_markers(painter, &self.world, markers);
         ui::battles::draw_battle_badges(painter, &ui::icons::atlas(painter.ctx()), battle_markers);
+        // M7b: 外交マップの線と記号 (関係を読むためのモードなので、部隊の上に重ねる)。
+        if diplomacy {
+            let arcs = ui::diplomacy_map::build_arcs(&view, &self.diplomacy_scene);
+            ui::diplomacy_map::draw_arcs(painter, &atlas, &arcs);
+        }
         // M5c: 操作ガイドが説明している地図マーカー・HUD セルの枠 (最前面の地図要素の上)。
         self.paint_guide_focus(painter, &view, markers);
     }
@@ -1772,7 +1832,11 @@ impl eframe::App for GsgApp {
         // このフレームで発生した変更を GPU へ (dirty のときのみ)。
         // write_texture はこのフレームの egui 描画 submit より前に反映される。
         if let Some(rs) = frame.wgpu_render_state() {
-            self.gpu_stats = render::sync_world(rs, &mut self.world, self.map_mode);
+            let layer = match self.map_mode {
+                MapView::Core(mode) => render::MapLayer::Core(mode),
+                MapView::Diplomacy => render::MapLayer::Diplomacy(&self.diplomacy_scene),
+            };
+            self.gpu_stats = render::sync_world(rs, &mut self.world, layer);
             self.check_oversized_id_texture();
         }
     }
@@ -1960,7 +2024,10 @@ pub(crate) mod tests {
             pathfinder: Pathfinder::new(),
             show_adjacency_overlay: false,
             active_path: None,
-            map_mode: MapMode::default(),
+            map_mode: MapView::default(),
+            diplomacy_pick: None,
+            diplomacy_scene: Scene::default(),
+            diplomacy_legend: None,
             selection: UnitSelection::default(),
             box_gesture: BoxGesture::default(),
             last_map_rect: egui::Rect::NOTHING,

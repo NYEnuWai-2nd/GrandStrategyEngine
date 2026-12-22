@@ -17,40 +17,45 @@ struct Uniforms {
     selected_prov_id: u32,      // offset 40
     flags: u32,                 // offset 44: bit0 = レンダーターゲットが sRGB フォーマット
     focused_realm_id: u32,      // offset 48: 陣営選択中に二重輪郭で強調する最上位 RealmId (0 = なし)
-    _pad0: u32,                 // offset 52
-    _pad1: u32,                 // offset 56
-    _pad2: u32,                 // offset 60 → 合計 64 bytes
+    sea_r: f32,                 // offset 52: 海と地図の外の表示色 (sRGB、0〜1)。scenario.json の display.sea_color
+    sea_g: f32,                 // offset 56
+    sea_b: f32,                 // offset 60 → 合計 64 bytes
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var id_tex: texture_2d<u32>;          // R16Uint: ProvinceId
 @group(0) @binding(2) var primary_lut: texture_2d<f32>;     // Rgba8Unorm: rgb = 表示色, a = 占領中
 @group(0) @binding(3) var secondary_lut: texture_2d<f32>;   // Rgba8Unorm: rgb = 占領国色
-@group(0) @binding(4) var hierarchy_lut: texture_2d<u32>;   // Rgba16Uint: state, owner, controller, flags
+@group(0) @binding(4) var hierarchy_lut: texture_2d<u32>;   // Rgba16Uint: state, owner, controller, flags (上位 8 bit は外交マップの包囲網の番号)
 @group(0) @binding(5) var flags_lut: texture_2d<u32>;       // R8Uint: ProvinceKind フラグ
 
 const FLAG_SRGB_TARGET: u32 = 1u;
 const FLAG_WRAP_X: u32 = 2u;
 const FLAG_WRAP_Y: u32 = 4u;
+const FLAG_DIPLOMACY: u32 = 8u;       // 外交マップ: 包囲網の枠を描き (hierarchy.w の上位 8 bit が番号)、ステート境を省く
 
 const PROV_FLAG_SEA: u32 = 1u;        // gsg_core::PROVINCE_FLAG_SEA (海・湖・ID 0)
 const PROV_FLAG_LAKE: u32 = 2u;       // gsg_core::PROVINCE_FLAG_LAKE (SEA と併用)
 const PROV_FLAG_IMPASSABLE: u32 = 4u; // gsg_core::PROVINCE_FLAG_IMPASSABLE
 
-const SEA_DISPLAY_COLOR: vec3<f32> = vec3<f32>(0.680, 0.820, 0.930);
 // 湖: 海より明るく緑寄りの水色 (海岸線の処理は海と同じ)。
 const LAKE_DISPLAY_COLOR: vec3<f32> = vec3<f32>(0.800, 0.945, 0.975);
 // 通行不可: 所有色を暗く沈め、占領斜線と逆向き (x - y) の細い暗灰色の線を重ねる。
 const IMPASSABLE_DARKEN: f32 = 0.50;
 const IMPASSABLE_TINT: vec3<f32> = vec3<f32>(0.300, 0.290, 0.280);
 const IMPASSABLE_HATCH_COLOR: vec3<f32> = vec3<f32>(0.110, 0.105, 0.100);
-const BACKGROUND: vec3<f32> = vec3<f32>(0.680, 0.820, 0.930);
 const COAST_COLOR: vec3<f32> = vec3<f32>(0.260, 0.390, 0.510);
 const COUNTRY_COLOR: vec3<f32> = vec3<f32>(0.150, 0.170, 0.210);
 const FRONT_COLOR: vec3<f32> = vec3<f32>(0.680, 0.110, 0.110);
 const SELECT_STATE_EDGE_COLOR: vec3<f32> = vec3<f32>(0.950, 0.480, 0.040);
 const FOCUS_INNER_COLOR: vec3<f32> = vec3<f32>(1.000, 1.000, 1.000); // 純白 #FFFFFF
 const FOCUS_OUTER_COLOR: vec3<f32> = vec3<f32>(0.067, 0.067, 0.067); // 墨黒 #111111
+
+// 外交マップの包囲網の枠: 紫と白の破線 (gsg-app の theme::DIPLO_COALITION と同じ紫)。
+const COALITION_COLOR: vec3<f32> = vec3<f32>(0.416, 0.173, 0.569);
+const COALITION_GAP_COLOR: vec3<f32> = vec3<f32>(1.000, 1.000, 1.000);
+// 枠の太さ (スクリーン論理ポイント)。
+const R_COALITION: f32 = 3.2;
 
 // 境界線の基準半径 (スクリーン論理ポイント)。ズームアウト時は細くして潰れを防ぐ。
 const R_PROVINCE: f32 = 0.65;
@@ -109,6 +114,11 @@ fn prov_flags(id: u32) -> u32 {
     return textureLoad(flags_lut, lut_coord(id), 0).r;
 }
 
+// 海と地図の外の表示色 (シナリオごとに変えられる)。
+fn sea_color() -> vec3<f32> {
+    return vec3<f32>(u.sea_r, u.sea_g, u.sea_b);
+}
+
 fn is_sea_id(id: u32) -> bool {
     return id == 0u || (prov_flags(id) & PROV_FLAG_SEA) != 0u;
 }
@@ -139,12 +149,12 @@ fn luma_of(c: vec3<f32>) -> f32 {
 
 fn base_color_for_id(id: u32, stripe: f32, hatch: f32, selected_state_id: u32) -> vec3<f32> {
     if (id == 0u) {
-        return SEA_DISPLAY_COLOR;
+        return sea_color();
     }
     let pflags = prov_flags(id);
     var color: vec3<f32>;
     if ((pflags & PROV_FLAG_SEA) != 0u) {
-        color = select(SEA_DISPLAY_COLOR, LAKE_DISPLAY_COLOR, (pflags & PROV_FLAG_LAKE) != 0u);
+        color = select(sea_color(), LAKE_DISPLAY_COLOR, (pflags & PROV_FLAG_LAKE) != 0u);
     } else {
         let primary = textureLoad(primary_lut, lut_coord(id), 0);
         color = primary.rgb;
@@ -197,7 +207,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let hatch = smoothstep(0.75 - aa, 0.75 + aa, tri2);
 
     if (!in_map(uv)) {
-        return finish(BACKGROUND);
+        return finish(sea_color());
     }
 
     let id = id_at(uv);
@@ -289,9 +299,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sel_state_alpha = 0.90 * smoothstep(0.05, 0.35, sel_state_hits / 8.0);
     let sel_alpha = 0.95 * smoothstep(0.05, 0.35, sel_hits / 8.0);
 
+    // 包囲網の枠: 同じ番号の県の集まりの内側に引く。フラグのないモードでは何も調べない。
+    var coalition_alpha = 0.0;
+    if ((u.flags & FLAG_DIPLOMACY) != 0u) {
+        let mark = h.w >> 8u;
+        if (mark != 0u) {
+            var hits = 0.0;
+            for (var i = 0; i < 8; i++) {
+                let n = id_at(uv + dirs8[i] * (R_COALITION * u.uv_per_px));
+                if (n != id && (hier(n).w >> 8u) != mark) {
+                    hits += 1.0;
+                }
+            }
+            coalition_alpha = 0.96 * smoothstep(0.02, 0.20, hits / 8.0);
+        }
+    }
+
     var focus_white_alpha = 0.0;
     var focus_black_alpha = 0.0;
     if (u.focused_realm_id != 0u) {
+        // 同じ県の中では結果が変わらないので、ID だけを比べて LUT の参照を省く。
         let in_focus = is_focused_realm(id);
         let r_focus_in = mix(1.35, 1.85, detail_t);
         let r_focus_out = mix(1.50, 2.05, detail_t);
@@ -299,14 +326,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             var far_hits = 0.0;
             for (var i = 0; i < 8; i++) {
                 let n = id_at(uv + dirs8[i] * (r_focus_in * u.uv_per_px));
-                if (!is_focused_realm(n)) {
+                if (n != id && !is_focused_realm(n)) {
                     far_hits += 1.0;
                 }
             }
             var near_hits = 0.0;
             for (var i = 0; i < 4; i++) {
                 let n = id_at(uv + dirs8[i] * (0.5 * r_focus_in * u.uv_per_px));
-                if (!is_focused_realm(n)) {
+                if (n != id && !is_focused_realm(n)) {
                     near_hits += 1.0;
                 }
             }
@@ -316,14 +343,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             var far_hits = 0.0;
             for (var i = 0; i < 8; i++) {
                 let n = id_at(uv + dirs8[i] * (r_focus_out * u.uv_per_px));
-                if (is_focused_realm(n)) {
+                if (n != id && is_focused_realm(n)) {
                     far_hits += 1.0;
                 }
             }
             var near_hits = 0.0;
             for (var i = 0; i < 4; i++) {
                 let n = id_at(uv + dirs8[i] * (0.5 * r_focus_out * u.uv_per_px));
-                if (is_focused_realm(n)) {
+                if (n != id && is_focused_realm(n)) {
                     near_hits += 1.0;
                 }
             }
@@ -335,11 +362,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var state_hits = 0.0;
     var prov_hits = 0.0;
     if (!is_sea) {
-        // ステート境は 8 方向サンプルで斜め境界も途切れずくっきり描く。
-        for (var i = 0; i < 8; i++) {
-            let n = id_at(uv + dirs8[i] * (r_state * u.uv_per_px));
-            if (n != id && !is_sea_id(n) && hier(n).x != h.x) {
-                state_hits += 1.0;
+        // ステート境は 8 方向サンプルで斜め境界も途切れずくっきり描く。外交マップでは関係の色を優先して省く。
+        if ((u.flags & FLAG_DIPLOMACY) == 0u) {
+            for (var i = 0; i < 8; i++) {
+                let n = id_at(uv + dirs8[i] * (r_state * u.uv_per_px));
+                if (n != id && !is_sea_id(n) && hier(n).x != h.x) {
+                    state_hits += 1.0;
+                }
             }
         }
         for (var i = 0; i < 4; i++) {
@@ -382,6 +411,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     color = mix(color, COAST_COLOR, coast_alpha);
     color = mix(color, SELECT_STATE_EDGE_COLOR, sel_state_alpha);
     color = mix(color, sel_prov_edge_color, sel_alpha);
+    let coalition_dash = smoothstep(0.45 - aa, 0.45 + aa, tri2);
+    color = mix(color, mix(COALITION_GAP_COLOR, COALITION_COLOR, coalition_dash), coalition_alpha);
     color = mix(color, FOCUS_OUTER_COLOR, focus_black_alpha);
     color = mix(color, FOCUS_INNER_COLOR, focus_white_alpha);
 
