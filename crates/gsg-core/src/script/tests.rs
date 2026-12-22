@@ -452,3 +452,90 @@ fn console_parses_eval_and_setvar() {
     assert!(parse_console_line(&w, "eval").is_err());
     assert!(parse_console_line(&w, "setvar realm.morale AAA").is_err());
 }
+
+// ---- M7a: Realm ごとの集計 ----
+
+const COUNT_VARS: &str = r#"{ "formulas": [
+    { "name": "realm.f_land", "type": "fixed", "expr": "realm.land_count" },
+    { "name": "realm.f_units", "type": "fixed", "expr": "realm.unit_count" },
+    { "name": "realm.f_strength", "type": "fixed", "expr": "realm.strength" },
+    { "name": "global.f_total", "type": "fixed",
+      "expr": "sum(realms, realm.f_land * 100 + realm.f_units * 10 + realm.f_strength)" }
+] }"#;
+
+/// AAA (陸 2・部隊 2) ← BBB (属国、陸 1・部隊 1) ← CCC (属国、陸も部隊もなし)、DDD (陸なし・部隊 1)。
+fn count_world() -> World {
+    let dir = crate::test_support::realm_tree_fixture().write();
+    std::fs::write(dir.join(VARIABLES_FILE), COUNT_VARS).unwrap();
+    std::fs::write(
+        dir.join("data/units.json"),
+        r#"[{"owner":"AAA","province":1,"strength":"33.333"},
+            {"owner":"BBB","province":3,"strength":"0.001"},
+            {"owner":"DDD","province":2},
+            {"owner":"AAA","province":2,"strength":"66.668"}]"#,
+    )
+    .unwrap();
+    load_from_dir(dir).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn eval_counted(w: &World, r: RealmId, src: &str, counts: &std::cell::OnceCell<RealmCounts>) -> Value {
+    let scope = Bindings::realm(r);
+    let expr = compile::compile_standalone(w.script(), w, src, scope).unwrap();
+    evaluate_with_counts(w, &expr, scope, counts).unwrap()
+}
+
+#[test]
+fn realm_counts_give_the_same_values_as_scanning() {
+    let mut w = count_world();
+    // ステートの所有者と違う国が支配する県も、直接の支配で数える。
+    w.apply_command(SimCommand::SetController {
+        province: ProvinceId(2),
+        realm: BBB,
+    })
+    .unwrap();
+    let counts = std::cell::OnceCell::new();
+    for id in 0..w.realms.len() as u16 {
+        for src in [
+            "realm.land_count",
+            "realm.unit_count",
+            "realm.strength",
+            "realm.f_land",
+            "realm.f_units",
+            "realm.f_strength",
+            "global.f_total",
+            "sum(realms, realm.land_count + realm.unit_count + realm.strength)",
+        ] {
+            assert_eq!(
+                eval_counted(&w, RealmId(id), src, &counts),
+                eval_in(&w, RealmId(id), src).unwrap(),
+                "realm {id}: {src}"
+            );
+        }
+    }
+    let row = |r: u16| {
+        ["realm.land_count", "realm.unit_count", "realm.strength"]
+            .map(|s| eval_counted(&w, RealmId(r), s, &counts))
+    };
+    assert_eq!(row(1), [fx("1"), fx("2"), fx("100.001")], "AAA: 属国の分を含めない");
+    assert_eq!(row(2), [fx("2"), fx("1"), fx("0.001")], "BBB: 属国でも自分の分を数える");
+    assert_eq!(row(3), [fx("0"), fx("0"), fx("0")], "CCC: 陸地も部隊もない");
+    assert_eq!(row(4), [fx("0"), fx("1"), fx("100")], "DDD: 部隊だけ");
+}
+
+#[test]
+fn realm_counts_are_computed_only_when_referenced() {
+    let w = count_world();
+    let counts = std::cell::OnceCell::new();
+    for src in [
+        "global.day >= 0 and realm.war_count == 0",
+        "realm.side_land_count + realm.free_land_count",
+        "count(units, unit.owner == realm)",
+        // 短絡で評価されない側にあるだけなら集計しない。
+        "false and realm.land_count > 0",
+    ] {
+        eval_counted(&w, AAA, src, &counts);
+        assert!(counts.get().is_none(), "{src}");
+    }
+    eval_counted(&w, AAA, "realm.unit_count", &counts);
+    assert!(counts.get().is_some());
+}

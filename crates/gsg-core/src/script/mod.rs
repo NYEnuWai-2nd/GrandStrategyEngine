@@ -49,7 +49,7 @@ use crate::world::World;
 pub(crate) use compile::{Compiler, Expr};
 pub(crate) use data::{check_range, install};
 pub use data::{FormulaDef, InitialDef, VarDef, VariablesFile, VARIABLES_FILE};
-pub(crate) use eval::evaluate;
+pub(crate) use eval::{evaluate, evaluate_with_counts, RealmCounts};
 pub use eval::EvalError;
 
 /// M4b-1 の既定の資源の id (`realm.resource.main` で量を読む)。M4d で `resources.json` に宣言できる
