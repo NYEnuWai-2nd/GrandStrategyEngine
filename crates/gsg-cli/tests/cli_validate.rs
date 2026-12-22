@@ -295,6 +295,17 @@ fn load_error_exits_1_and_is_reported() {
     );
 }
 
+/// M7a: 任意項目の綴り間違いを、警告 0 件の成功で済ませない。
+#[test]
+fn misspelled_optional_key_exits_1_and_names_the_key() {
+    let mut fixture = Fixture::one_of_each_warning();
+    fixture.realms = r#"[
+        {"tag":"AAA","name":"Alpha","color":[200,0,0],"stokpile":10},
+        {"tag":"BBB","name":"Beta","color":[0,200,0]}]"#;
+    let e = validate_errors(&fixture.write().path);
+    assert!(e.contains("realms.json") && e.contains("`stokpile`"), "{e}");
+}
+
 // ---- M5a: 修正値・州タグ・on_actions の検証 ----
 
 /// 合成フィクスチャの Mainland (P2) に州タグ `capital` を付け、`data/modifiers.json` と

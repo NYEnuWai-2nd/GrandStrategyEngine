@@ -333,3 +333,85 @@ fn temporary_capital_combat_modifier_applies_only_while_it_exists() {
     assert_eq!(w.temporary_capital(BBB), None, "全土を失えば無い");
     assert_eq!(w.unit_defense_value(&unit), Fixed::ONE);
 }
+
+// ---- M7a-2: 式 `realm.capital` ----
+
+fn capital_of(w: &World, realm: RealmId) -> Value {
+    w.eval_expr("realm.capital", Bindings::realm(realm)).unwrap()
+}
+
+/// 各陸県が `realm` の首都と等しいか (等しい県の一覧)。
+fn matching_provinces(w: &World, realm: RealmId) -> Vec<u16> {
+    (1..w.provinces.len() as u16)
+        .filter(|&i| {
+            let scope = Bindings { realm: Some(realm), province: Some(p(i)), ..Bindings::default() };
+            w.eval_expr("realm.capital == province", scope).unwrap() == Value::Bool(true)
+        })
+        .collect()
+}
+
+#[test]
+fn realm_capital_stays_the_same_while_occupied_and_with_a_temporary_capital() {
+    let mut w = load();
+    assert_eq!((w.capital(AAA), w.capital(BBB)), (Some(p(1)), Some(p(4))));
+    assert_eq!((capital_of(&w, AAA), capital_of(&w, BBB)), (Value::Province(p(1)), Value::Province(p(4))));
+    assert_eq!(matching_provinces(&w, AAA), [1]);
+    war(&mut w, AAA, BBB);
+    set_controller(&mut w, 1, BBB);
+    assert_eq!(w.temporary_capital(AAA), Some(p(2)), "臨時首都がある");
+    assert_eq!(capital_of(&w, AAA), Value::Province(p(1)), "臨時首都は返さない");
+    set_controller(&mut w, 1, AAA);
+    assert_eq!(capital_of(&w, AAA), Value::Province(p(1)));
+}
+
+#[test]
+fn realm_capital_does_not_change_when_another_realm_owns_the_capital() {
+    let mut w = load();
+    apply(&mut w, SimCommand::Annex { target: BBB, by: AAA });
+    assert_eq!(w.province_owner(p(4)), AAA);
+    assert_eq!(capital_of(&w, AAA), Value::Province(p(1)), "取り込んだ首都は自国の首都にならない");
+    assert_eq!(matching_provinces(&w, AAA), [1]);
+    assert_eq!(capital_of(&w, BBB), Value::Province(p(4)), "滅んだ国の首都の記録も変わらない");
+}
+
+#[test]
+fn realm_capital_is_no_province_without_a_capital() {
+    // 首都の無い国と無所属。
+    let w = load();
+    // `capital_tag` の無いシナリオ (州タグ `capital` はある)。
+    let no_rule = SCENARIO.replace(r#", "capital_tag": "capital""#, "");
+    assert_ne!(no_rule, SCENARIO);
+    let modifiers = MODIFIERS.replace(r#", "@temporary_capital": ["temporary_capital"]"#, "");
+    let plain = World::load_from_dir(dir(&no_rule, PROVINCES, Some(&modifiers), None)).unwrap();
+    for (w, realm) in [(&w, CCC), (&w, RealmId(0)), (&plain, AAA), (&plain, RealmId(0))] {
+        assert_eq!(w.capital(realm), None);
+        assert_eq!(capital_of(w, realm), Value::Province(ProvinceId(0)));
+        assert_eq!(matching_provinces(w, realm), Vec::<u16>::new(), "どの県とも等しくならない");
+    }
+}
+
+#[test]
+fn realm_capital_is_type_checked_and_its_name_is_reserved() {
+    let load_with = |file: &str, json: &str| {
+        let d = dir(SCENARIO, PROVINCES, Some(MODIFIERS), None);
+        std::fs::write(d.join(file), json).unwrap();
+        match World::load_from_dir(d) {
+            Err(LoadError::Script { errors, .. }) => errors.join("\n"),
+            other => panic!("{file}: ロードエラーのはず: {:?}", other.map(|_| ())),
+        }
+    };
+    // 型の誤りはロード時に見つかる。
+    let e = load_with(
+        "data/events.json",
+        &EVENTS.replace("province.tag.capital and", "realm.capital == realm and"),
+    );
+    assert!(e.contains("province") && e.contains("realm"), "{e}");
+    // 同じ名前のカスタム変数・式は、組み込みと重なるので使えない。
+    for json in [
+        r#"{ "variables": [ { "name": "realm.capital", "type": "province" } ] }"#,
+        r#"{ "formulas": [ { "name": "realm.capital", "type": "fixed", "expr": "1" } ] }"#,
+    ] {
+        let e = load_with("data/variables.json", json);
+        assert!(e.contains("realm.capital"), "{e}");
+    }
+}

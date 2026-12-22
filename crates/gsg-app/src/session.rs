@@ -1625,6 +1625,23 @@ impl GsgApp {
         }
     }
 
+    /// シナリオの切替欄に出すもの (Web 版だけ)。
+    fn web_scenarios(&self) -> Option<screens::WebScenarios<'_>> {
+        Some(screens::WebScenarios { current: self.web_scenario()?, titles: self.web_titles.as_ref()? })
+    }
+
+    /// 切替欄に出す同梱シナリオの名前を、いまの表示言語で読み直す (切替欄の無い Native では何もしない)。
+    pub(crate) fn reload_web_titles(&mut self) {
+        if self.web_scenario().is_none() {
+            return;
+        }
+        let mut log = Vec::new();
+        self.web_titles = Some(ui::scenario_title::load_web_titles(Path::new(""), self.lang, &mut log));
+        for line in log {
+            self.console.push(LogKind::Error, format!("シナリオの表示名を読めません: {line}"));
+        }
+    }
+
     pub(crate) fn switch_web_scenario(&mut self, target: WebScenario) {
         #[cfg(target_arch = "wasm32")]
         {
@@ -1674,6 +1691,7 @@ impl GsgApp {
     pub(crate) fn reload_loc_table(&mut self, announce: bool) {
         self.loc_table = crate::load_loc_table(self.assets_dir.as_deref(), self.lang, &mut self.console, announce);
         ui::loc::set_active(self.lang, &self.loc_table);
+        self.reload_web_titles();
     }
 
     /// 効果音の設定を変えて `prefs` に残す。
@@ -1833,15 +1851,15 @@ impl GsgApp {
         self.apply_hud_actions(ctx, dev_actions);
 
         if self.phase == Phase::NationSelect {
-            let scenario_name = ui::outcome::scenario_name(self.assets_dir.as_deref());
+            let title = ui::scenario_title::ScenarioTitle::current(&self.world, self.assets_dir.as_deref());
             let actions = screens::nation_select(
                 ctx,
                 &self.world,
                 self.nation_choice,
                 self.ui_mode,
-                self.web_scenario(),
+                self.web_scenarios(),
                 self.web_fullscreen(),
-                &screens::LauncherInfo { scenario_name: &scenario_name, lang: self.lang },
+                &screens::LauncherInfo { title: &title, lang: self.lang },
             );
             for a in actions {
                 self.ui_sfx(Sfx::Tap);
@@ -2004,7 +2022,7 @@ impl GsgApp {
                     auto_pause: self.auto_pause,
                     sfx: self.audio.settings,
                     top_offset: theme::TR_ROW2_TOP + theme::TR_ROW_H + theme::SPACE_XS,
-                    web_scenario: self.web_scenario(),
+                    web_scenario: self.web_scenarios(),
                     web_fullscreen: self.web_fullscreen(),
                 },
             );

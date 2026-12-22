@@ -628,6 +628,8 @@ struct GsgApp {
     lang_override: Option<Lang>,
     /// シナリオの文言の表 (`<assets>/loc/<lang>.json`)。`ui::loc::set_active` へ毎フレーム渡す。
     loc_table: Arc<BTreeMap<String, String>>,
+    /// 切り替えられる同梱シナリオの名前 (Web 版だけ。起動時と `reload_loc_table` で読み直す)。
+    web_titles: Option<[ui::scenario_title::ScenarioTitle; 3]>,
     /// 実際に `Context::set_zoom_factor` へ反映済みの倍率 (起動時は 100% 扱いで何もしない。キャプチャ時の `pixels_per_point` を壊さない)。
     applied_ui_scale: Option<UiScale>,
     /// 表示中のトースト。
@@ -822,6 +824,7 @@ impl GsgApp {
             lang,
             lang_override: startup.lang_override,
             loc_table,
+            web_titles: None,
             applied_ui_scale: Some(UiScale::default()),
             toast: None,
             toast_pending: None,
@@ -836,6 +839,7 @@ impl GsgApp {
             guide: ui::guide::GuideState { seen: guide_seen, input: initial_input, coarse, ..Default::default() },
             audio,
         };
+        app.reload_web_titles();
         app.nation_choice = app.top_realms().first().copied();
         if let Some(tag) = startup.player_tag {
             match app.find_top_realm(&tag) {
@@ -1987,6 +1991,7 @@ pub(crate) mod tests {
             lang: Lang::Ja,
             lang_override: None,
             loc_table: Arc::default(),
+            web_titles: None,
             applied_ui_scale: Some(UiScale::default()),
             toast: None,
             toast_pending: None,

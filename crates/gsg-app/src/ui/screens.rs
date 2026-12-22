@@ -13,6 +13,7 @@ use super::gfx;
 use super::icons;
 use super::loc::{self, Lang, LangPref};
 use super::outcome::{self, EndReport};
+use super::scenario_title::ScenarioTitle;
 use super::theme;
 use super::widgets::{self, ButtonStyle};
 use super::{format_fixed1, format_percent1, realm_color, UiMode, UiScale};
@@ -267,7 +268,7 @@ fn standings_table(
 /// Web 版で切り替え可能な同梱シナリオ。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WebScenario {
-    /// `assets/japan_regions` (日本 8 地方・57 県。Web の既定)。
+    /// `assets/japan_regions` (8 陣営・57 県。Web の既定)。
     JapanRegions,
     /// `assets/prototype` (既存の 4 陣営。「シンプルモード」)。
     Simple,
@@ -276,15 +277,35 @@ pub enum WebScenario {
 }
 
 impl WebScenario {
+    /// 画面に並べる順。
+    pub const ALL: [WebScenario; 3] = [WebScenario::JapanRegions, WebScenario::Simple, WebScenario::Fictional];
+
+    /// アセットのフォルダ (リポジトリ・Web の配信元の直下からの相対パス)。
+    pub fn assets_path(self) -> &'static str {
+        match self {
+            WebScenario::JapanRegions => "assets/japan_regions",
+            WebScenario::Simple => "assets/prototype",
+            WebScenario::Fictional => "assets/examples/fictional_continent",
+        }
+    }
+
     /// URL ハッシュに置くシナリオの語。
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    fn hash_token(self) -> &'static str {
+    pub fn hash_token(self) -> &'static str {
         match self {
             WebScenario::JapanRegions => "regions",
             WebScenario::Simple => "simple",
             WebScenario::Fictional => "fictional",
         }
     }
+}
+
+/// シナリオの切替欄 (Web 版だけ) に出すもの。
+#[derive(Clone, Copy)]
+pub struct WebScenarios<'a> {
+    pub current: WebScenario,
+    /// [`WebScenario::ALL`] の順の名前。
+    pub titles: &'a [ScenarioTitle; 3],
 }
 
 /// URL ハッシュをコンマ区切りの語に分ける (先頭の `#` を除き、前後の空白を落として小文字にする。空の語は捨てる)。
@@ -365,13 +386,12 @@ pub fn launcher_inset(screen: Vec2) -> f32 {
 
 /// 起動ランチャーに添えるシナリオの情報。
 pub struct LauncherInfo<'a> {
-    /// シナリオの表示名 (`outcome::scenario_name`)。
-    pub scenario_name: &'a str,
+    pub title: &'a ScenarioTitle,
     /// 現在の表示言語 (右上 JA/EN トグルの選択表示に使う)。
     pub lang: Lang,
 }
 
-/// ブランド帯: 純白の地に左から六角形マークのみ、右にシナリオ名と勝利条件 (シナリオのルールから)。
+/// ブランド帯: 純白の地に左から六角形マークのみ、右にシナリオ名 (と「手軽 v1.0」) と勝利条件 (シナリオのルールから)。
 /// 右上の半段に 1 タップの一体型 `[日本語|EN]` セグメントトグルを置き、押されたら `Some(LangPref)` を返す。
 /// 左端のオレンジ色等の縦装飾バーは付けない (UI ブラックリスト)。
 fn launcher_band(ui: &mut egui::Ui, world: &World, info: &LauncherInfo<'_>, compact: bool) -> Option<LangPref> {
@@ -421,14 +441,19 @@ fn launcher_band(ui: &mut egui::Ui, world: &World, info: &LauncherInfo<'_>, comp
             p.galley(widgets::snap_pos(Pos2::new(x, rect.center().y - h / 2.0)), galley, color);
             w
         };
-        left_truncated(
-            top.translate(Vec2::new(0.0, theme::SPACE_XS)),
-            text_x,
-            top_max_right,
-            info.scenario_name,
-            &theme::large(),
-            theme::TEXT_PRIMARY,
-        );
+        // 幅が足りなければ短い名前を使い、それでも入らなければ名前の末尾を「…」で省く。区分とバージョンは残す。
+        let title_row = top.translate(Vec2::new(0.0, theme::SPACE_XS));
+        let badge = info.title.badge();
+        let badge_w = badge.as_ref().map_or(0.0, |b| {
+            theme::SPACE_SM + widgets::layout(p, b, &theme::small(), theme::TEXT_SECONDARY).size().x
+        });
+        let name_right = top_max_right - badge_w;
+        let full_w = widgets::layout(p, &info.title.name, &theme::large(), theme::TEXT_PRIMARY).size().x;
+        let name = if text_x + full_w <= name_right { &info.title.name } else { &info.title.short_name };
+        let name_w = left_truncated(title_row, text_x, name_right, name, &theme::large(), theme::TEXT_PRIMARY);
+        if let Some(badge) = badge {
+            left_truncated(title_row, text_x + name_w + theme::SPACE_SM, top_max_right, &badge, &theme::small(), theme::TEXT_SECONDARY);
+        }
         let w = left_truncated(bottom, text_x, max_right, &loc::t("nation.victory", "勝利条件"), &theme::small(), theme::TEXT_SECONDARY);
         left_truncated(
             bottom,
@@ -512,7 +537,7 @@ pub fn nation_select(
     world: &World,
     choice: Option<RealmId>,
     mode: UiMode,
-    web_scenario: Option<WebScenario>,
+    web_scenario: Option<WebScenarios<'_>>,
     web_fullscreen: bool,
     info: &LauncherInfo<'_>,
 ) -> Vec<NationAction> {
@@ -523,7 +548,7 @@ pub fn nation_select(
     let width = launcher_width(screen);
     let band_h = if compact { theme::LAUNCHER_BAND_H_COMPACT } else { theme::LAUNCHER_BAND_H };
     let row_h = if compact { theme::MIN_TOUCH } else { theme::NATION_ROW_H };
-    let scen_h = if web_scenario.is_some() { theme::MIN_TOUCH + 2.0 * theme::SPACE_XS } else { 0.0 };
+    let scen_h = if web_scenario.is_some() { theme::SCENARIO_BTN_H + 2.0 * theme::SPACE_XS } else { 0.0 };
     let foot_h = theme::NATION_START_H + 2.0 * theme::SPACE_SM;
     // 表以外 (ブランド帯・見出し・シナリオ切替・開始ボタン・外枠と上下の余白) が占める高さ。
     let reserve = band_h + theme::WIN_HEAD_H + scen_h + foot_h + 2.0 * theme::PANEL_BORDER_WIDTH + 2.0 * theme::MODAL_SCREEN_PAD;
@@ -551,8 +576,8 @@ pub fn nation_select(
                     theme::HEADER_MUTED,
                 );
             }
-            if let Some(current) = web_scenario {
-                let bar = widgets::full_width_rect(ui, theme::MIN_TOUCH + 2.0 * theme::SPACE_XS);
+            if let Some(web) = web_scenario {
+                let bar = widgets::full_width_rect(ui, scen_h);
                 ui.painter().rect_filled(bar, CornerRadius::ZERO, theme::SURFACE_BG);
                 widgets::paint_edges(ui.painter(), bar, [false, false, true, false], theme::BORDER);
                 let scen_label = loc::t("nation.scenario", "シナリオ");
@@ -564,32 +589,32 @@ pub fn nation_select(
                     &theme::small(),
                     theme::TEXT_SECONDARY,
                 );
-                let labels = [
-                    (WebScenario::JapanRegions, "nation_scen_regions", loc::t("nation.scenario.regions", "日本 8 地方")),
-                    (WebScenario::Simple, "nation_scen_proto", loc::t("nation.scenario.prototype", "シンプル")),
-                    (WebScenario::Fictional, "nation_scen_fictional", loc::t("nation.scenario.fictional", "架空の大陸")),
-                ];
                 let label_w = ui
                     .painter()
                     .layout_no_wrap(scen_label, theme::small(), theme::TEXT_SECONDARY)
                     .size()
                     .x;
-                let text_w = labels.clone().map(|(_, _, text)| {
-                    ui.painter()
-                        .layout_no_wrap(text, theme::body(), theme::TEXT_PRIMARY)
-                        .size()
-                        .x
+                // 1 行目に短い名前、2 行目にバージョン。幅は長い方の行に合わせる。
+                let text_w = web.titles.each_ref().map(|title| {
+                    let width = |text: String, font| ui.painter().layout_no_wrap(text, font, theme::TEXT_PRIMARY).size().x;
+                    let name_w = width(title.short_name.clone(), theme::body());
+                    title.version_text().map_or(name_w, |v| name_w.max(width(v, theme::small())))
                 });
                 let inner = bar.shrink2(egui::vec2(theme::SPACE_MD, theme::SPACE_XS));
                 let avail = (inner.width() - label_w - theme::SPACE_SM).max(48.0);
                 let widths = scenario_button_widths(avail, text_w);
                 let mut right = inner.right();
-                for ((target, id, text), w) in labels.iter().zip(widths).rev() {
+                for ((target, title), w) in WebScenario::ALL.into_iter().zip(web.titles).zip(widths).rev() {
                     let r = Rect::from_min_size(Pos2::new(right - w, inner.top()), egui::vec2(w, inner.height()));
                     right = r.left() - theme::SPACE_XS;
-                    let style = if current == *target { ButtonStyle::PRIMARY } else { ButtonStyle::NORMAL };
-                    if widgets::button(ui, r, id, text, style).clicked() && current != *target {
-                        actions.push(NationAction::SwitchScenario(*target));
+                    let style = if web.current == target { ButtonStyle::PRIMARY } else { ButtonStyle::NORMAL };
+                    let id = ("nation_scen", target.hash_token());
+                    let resp = match title.version_text() {
+                        Some(version) => widgets::button_two_line(ui, r, id, &title.short_name, &version, style),
+                        None => widgets::button(ui, r, id, &title.short_name, style),
+                    };
+                    if resp.clicked() && web.current != target {
+                        actions.push(NationAction::SwitchScenario(target));
                     }
                 }
             }
@@ -809,7 +834,7 @@ pub struct MenuCtx<'a> {
     /// 効果音の設定 (オン / オフと音量 %)。
     pub sfx: AudioSettings,
     pub top_offset: f32,
-    pub web_scenario: Option<WebScenario>,
+    pub web_scenario: Option<WebScenarios<'a>>,
     pub web_fullscreen: bool,
 }
 
@@ -1013,27 +1038,19 @@ pub fn menu(ctx: &egui::Context, c: &MenuCtx<'_>) -> Vec<MenuAction> {
                 if c.web_scenario.is_none() && menu_row(ui, "quit", &loc::t("menu.quit", "ゲームを終了"), "", true, false) {
                     actions.push(MenuAction::Quit);
                 }
-                if let Some(current) = c.web_scenario {
+                if let Some(web) = c.web_scenario {
                     menu_section(ui, &loc::t("menu.section.scenario", "シナリオ"));
                     let (selected, switch) =
                         (loc::t("menu.scenario.selected", "選択中"), loc::t("menu.scenario.switch", "切替"));
-                    let rows = [
-                        (WebScenario::JapanRegions, "web_scen_regions", loc::t("menu.scenario.regions", "日本 8 地方")),
-                        (
-                            WebScenario::Simple,
-                            "web_scen_prototype",
-                            loc::t("menu.scenario.prototype", "シンプルモード（日本 4 陣営）"),
-                        ),
-                        (WebScenario::Fictional, "web_scen_fictional", loc::t("menu.scenario.fictional", "架空の大陸")),
-                    ];
-                    for (target, id, label) in rows {
+                    for (target, title) in WebScenario::ALL.into_iter().zip(web.titles) {
+                        let is_current = web.current == target;
                         if menu_row(
                             ui,
-                            id,
-                            &label,
-                            if current == target { &selected } else { &switch },
-                            current != target,
-                            current == target,
+                            &format!("web_scen_{}", target.hash_token()),
+                            &title.menu_label(),
+                            if is_current { &selected } else { &switch },
+                            !is_current,
+                            is_current,
                         ) {
                             actions.push(MenuAction::SwitchScenario(target));
                         }
@@ -1699,6 +1716,7 @@ pub fn share_modal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::scenario_title::tests::bundled_titles;
     use gsg_core::MatchEndReason;
 
     #[test]
@@ -1805,7 +1823,8 @@ mod tests {
     #[test]
     fn web_menu_hides_quit_shows_f5_note_and_scenario_rows() {
         let world = World::empty([0, 0, 0]);
-        let run_menu = |web_scenario| {
+        let titles = bundled_titles(Lang::Ja);
+        let run_menu = |web_scenario: Option<WebScenario>| {
             let ctx = egui::Context::default();
             theme::apply(&ctx);
             render_texts(&ctx, |c| {
@@ -1822,7 +1841,7 @@ mod tests {
                         auto_pause: true,
                         sfx: AudioSettings::default(),
                         top_offset: 64.0,
-                        web_scenario,
+                        web_scenario: web_scenario.map(|current| WebScenarios { current, titles: &titles }),
                         web_fullscreen: false,
                     },
                 );
@@ -1833,9 +1852,10 @@ mod tests {
         assert!(!web_text.contains("ゲームを終了"), "Web メニューに終了は出さない:\n{web_text}");
         assert!(web_text.contains("※F5はブラウザ更新のためここから保存"), "{web_text}");
         assert!(web_text.contains("全画面表示（横画面）"), "{web_text}");
-        assert!(web_text.contains("日本 8 地方"), "{web_text}");
-        assert!(web_text.contains("架空の大陸"), "{web_text}");
-        assert!(web_text.contains("シンプルモード（日本 4 陣営）"), "{web_text}");
+        for title in &titles {
+            let want = title.menu_label();
+            assert!(want.contains(" v") && want.ends_with("（手軽）") && web_text.contains(&want), "`{want}`:\n{web_text}");
+        }
 
         let native_text = run_menu(None);
         assert!(native_text.contains("ゲームを終了"), "{native_text}");
@@ -1847,7 +1867,8 @@ mod tests {
     #[test]
     fn menu_shows_the_language_segment_and_turns_english_when_the_language_is_english() {
         let world = World::empty([0, 0, 0]);
-        let run_menu = |lang: Lang, pref: LangPref, web_scenario| {
+        let run_menu = |lang: Lang, pref: LangPref, web_scenario: Option<WebScenario>| {
+            let titles = bundled_titles(lang);
             loc::set_active(lang, &std::sync::Arc::new(std::collections::BTreeMap::new()));
             let ctx = egui::Context::default();
             theme::apply(&ctx);
@@ -1865,7 +1886,7 @@ mod tests {
                         auto_pause: true,
                         sfx: AudioSettings::default(),
                         top_offset: 64.0,
-                        web_scenario,
+                        web_scenario: web_scenario.map(|current| WebScenarios { current, titles: &titles }),
                         web_fullscreen: false,
                     },
                 );
@@ -1882,7 +1903,8 @@ mod tests {
         let en = run_menu(Lang::En, LangPref::En, Some(WebScenario::Simple));
         for want in [
             "Menu", "Language", "Auto", "日本語", "English", "UI Scale", "Display", "Sound", "Quick Save", "How to Play",
-            "Restart from Beginning", "Scenario", "Japan 8 Regions", "Simple Mode (Japan 4)", "Fictional Continent", "Selected", "Switch",
+            "Restart from Beginning", "Scenario", "Japan 8 Regions v", "Simple Mode v", "Fictional Continent v",
+            "(Casual)", "Selected", "Switch",
             "Fullscreen (landscape)", "F5 reloads the browser, so save from here",
         ] {
             assert!(en.contains(want), "英語のメニューに `{want}` がない:\n{en}");
@@ -1894,10 +1916,105 @@ mod tests {
         assert!(en_native.contains("Quit Game") && en_native.contains("No quick save"), "{en_native}");
     }
 
+    /// 同梱シナリオの名前は、日英どの画面でも「…」で省かれない (入らなければ短い名前になる)。
+    #[test]
+    fn launcher_band_never_cuts_the_bundled_scenario_names() {
+        let world = World::empty([0, 0, 0]);
+        for lang in [Lang::Ja, Lang::En] {
+            for title in &bundled_titles(lang) {
+                for screen in [egui::vec2(1280.0, 720.0), egui::vec2(844.0, 390.0), egui::vec2(740.0, 360.0)] {
+                    loc::set_active(lang, &std::sync::Arc::default());
+                    let ctx = egui::Context::default();
+                    theme::apply(&ctx);
+                    let mut texts = Vec::new();
+                    for _ in 0..2 {
+                        texts.clear();
+                        let raw = egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
+                            ..Default::default()
+                        };
+                        let mut out = ctx.run_ui(raw, |ui| {
+                            let info = LauncherInfo { title, lang };
+                            let _ = nation_select(ui.ctx(), &world, None, UiMode::Player, None, false, &info);
+                        });
+                        out.textures_delta.clear();
+                        out.shapes.iter().for_each(|cs| collect_text_rects(&cs.shape, &mut texts));
+                    }
+                    let badge = title.badge().unwrap();
+                    loc::set_active(Lang::Ja, &std::sync::Arc::default());
+                    let badge_r = texts.iter().find(|(s, _)| *s == badge).unwrap_or_else(|| panic!("`{badge}`: {texts:?}")).1;
+                    let name = texts
+                        .iter()
+                        .find(|(s, _)| *s == title.name || *s == title.short_name)
+                        .unwrap_or_else(|| panic!("{screen:?} {lang:?} {title:?}: {texts:?}"));
+                    // 「…」で省いた字組みも元の文字列を返すので、幅でも確かめる。
+                    let natural = ctx.fonts_mut(|f| f.layout_no_wrap(name.0.clone(), theme::large(), theme::TEXT_PRIMARY)).size().x;
+                    assert!((name.1.width() - natural).abs() <= 1.0, "{screen:?} {lang:?}: `{}` が切れている", name.0);
+                    assert!(name.1.right() <= badge_r.left(), "{screen:?} {lang:?}: {name:?} / {badge_r:?}");
+                }
+            }
+        }
+    }
+
+    /// メニューのシナリオ欄は、日英どちらでも名前が右端の「選択中」「切替」と重ならない。
+    #[test]
+    fn web_menu_scenario_rows_do_not_overlap_their_hints() {
+        let world = World::empty([0, 0, 0]);
+        for (lang, hint) in [(Lang::Ja, "切替"), (Lang::En, "Switch")] {
+            loc::set_active(lang, &std::sync::Arc::default());
+            let titles = bundled_titles(lang);
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                texts.clear();
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(844.0, 1600.0))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let _ = menu(
+                        ui.ctx(),
+                        &MenuCtx {
+                            world: &world,
+                            mode: UiMode::Player,
+                            player: None,
+                            saves: &[],
+                            has_quicksave: false,
+                            ui_scale: UiScale::default(),
+                            lang_pref: LangPref::default(),
+                            auto_pause: true,
+                            sfx: AudioSettings::default(),
+                            top_offset: 64.0,
+                            web_scenario: Some(WebScenarios { current: WebScenario::Simple, titles: &titles }),
+                            web_fullscreen: false,
+                        },
+                    );
+                });
+                out.textures_delta.clear();
+                out.shapes.iter().for_each(|cs| collect_text_rects(&cs.shape, &mut texts));
+            }
+            loc::set_active(Lang::Ja, &std::sync::Arc::default());
+            for title in [&titles[0], &titles[2]] {
+                loc::set_active(lang, &std::sync::Arc::default());
+                let label = title.menu_label();
+                loc::set_active(Lang::Ja, &std::sync::Arc::default());
+                let row = texts.iter().find(|(s, _)| *s == label).unwrap_or_else(|| panic!("`{label}`: {texts:?}")).1;
+                let hint = texts
+                    .iter()
+                    .find(|(s, r)| s == hint && (r.center().y - row.center().y).abs() < 4.0)
+                    .unwrap_or_else(|| panic!("`{label}` の右端に `{hint}` がない: {texts:?}"))
+                    .1;
+                assert!(row.right() + theme::SPACE_SM <= hint.left(), "{lang:?} `{label}`: {row:?} / {hint:?}");
+            }
+        }
+    }
+
     #[test]
     fn web_nation_select_shows_scenario_toggle() {
         let world = World::empty([0, 0, 0]);
-        let run_select = |web_scenario| {
+        let titles = bundled_titles(Lang::Ja);
+        let run_select = |web_scenario: Option<WebScenario>| {
             let ctx = egui::Context::default();
             theme::apply(&ctx);
             render_texts(&ctx, |c| {
@@ -1906,19 +2023,21 @@ mod tests {
                     &world,
                     None,
                     UiMode::Player,
-                    web_scenario,
+                    web_scenario.map(|current| WebScenarios { current, titles: &titles }),
                     false,
-                    &LauncherInfo { scenario_name: "シンプルモード", lang: Lang::Ja },
+                    &LauncherInfo { title: &titles[1], lang: Lang::Ja },
                 );
             })
         };
 
         let web_text = run_select(Some(WebScenario::Simple));
         assert!(web_text.contains("シナリオ"), "{web_text}");
-        assert!(web_text.contains("日本 8 地方"), "{web_text}");
-        assert!(web_text.contains("シンプル"), "{web_text}");
-        assert!(web_text.contains("架空の大陸"), "{web_text}");
-        assert!(web_text.contains("全画面表示"), "{web_text}");
+        for want in ["日本 8 地方", "シンプル", "架空の大陸", "全画面表示", &titles[1].badge().unwrap()] {
+            assert!(web_text.contains(want), "`{want}`:\n{web_text}");
+        }
+        for title in &titles {
+            assert!(web_text.lines().any(|l| Some(l) == title.version_text().as_deref()), "{title:?}:\n{web_text}");
+        }
 
         let native_text = run_select(None);
         assert!(!native_text.contains("架空の大陸"), "{native_text}");
@@ -1937,6 +2056,7 @@ mod tests {
                 _ => {}
             }
         }
+        let toggle_rect_of = |ja: Rect, en: Rect| ja.union(en).expand(theme::SPACE_XS);
         let approx_eq_rect = |a: Rect, b: Rect| {
             (a.left() - b.left()).abs() <= 0.5
                 && (a.right() - b.right()).abs() <= 0.5
@@ -1944,7 +2064,14 @@ mod tests {
                 && (a.bottom() - b.bottom()).abs() <= 0.5
         };
         let world = World::empty([0, 0, 0]);
-        let long_name = "とても長い架空の大陸シナリオ名称テスト";
+        // 名前は「…」で省かれ、区分とバージョンは残る。
+        let mut named = World::empty([0, 0, 0]);
+        named.scenario.display = Some(gsg_core::ScenarioDisplay {
+            name: "とても長い架空の大陸シナリオ名称テストのとても長い名前がまだまだ続く場合".into(),
+            version: Some("12.34".into()),
+            category: Some(gsg_core::ScenarioCategory::Full),
+        });
+        let title = ScenarioTitle::current(&named, None);
         let victory = outcome::victory_condition(&world);
         for screen in [egui::vec2(1280.0, 720.0), egui::vec2(844.0, 390.0)] {
             let ctx = egui::Context::default();
@@ -1961,7 +2088,7 @@ mod tests {
                     UiMode::Player,
                     None,
                     false,
-                    &LauncherInfo { scenario_name: long_name, lang: Lang::Ja },
+                    &LauncherInfo { title: &title, lang: Lang::Ja },
                 );
             });
             first.textures_delta.clear();
@@ -1973,7 +2100,7 @@ mod tests {
                     UiMode::Player,
                     None,
                     false,
-                    &LauncherInfo { scenario_name: long_name, lang: Lang::Ja },
+                    &LauncherInfo { title: &title, lang: Lang::Ja },
                 );
             });
             out.textures_delta.clear();
@@ -1988,6 +2115,11 @@ mod tests {
             let ja_text = find_text(&|s| s == "日本語");
             let en_text = find_text(&|s| s == "EN");
             let title_rect = find_text(&|s| s.starts_with("とても長い"));
+            let badge_rect = find_text(&|s| s == "本格 v12.34");
+            assert!(
+                title_rect.right() <= badge_rect.left() && !toggle_rect_of(ja_text, en_text).intersects(badge_rect),
+                "{screen:?}: name {title_rect:?} / badge {badge_rect:?}"
+            );
             let victory_label_rect = find_text(&|s| s == "勝利条件");
             let victory_val_rect = find_text(&|s| s.starts_with(&victory.chars().take(4).collect::<String>()));
 
@@ -2047,12 +2179,14 @@ mod tests {
         }
         let _reset = ResetLang;
         let world = World::empty([0, 0, 0]);
+        let launcher = ScenarioTitle::current(&world, Some(std::path::Path::new("Launcher Scenario Name")));
         let cases = [
             (Lang::En, "Scenario", ["8 Regions", "Simple", "Fictional"]),
             (Lang::Ja, "シナリオ", ["日本 8 地方", "シンプル", "架空の大陸"]),
         ];
         for (lang, scen_label, names) in cases {
             loc::set_active(lang, &std::sync::Arc::default());
+            let titles = bundled_titles(lang);
             for screen in [egui::vec2(1280.0, 720.0), egui::vec2(844.0, 390.0), egui::vec2(740.0, 360.0)] {
                 for current in [WebScenario::JapanRegions, WebScenario::Simple, WebScenario::Fictional] {
                     let ctx = egui::Context::default();
@@ -2068,9 +2202,9 @@ mod tests {
                                 &world,
                                 None,
                                 UiMode::Player,
-                                Some(current),
+                                Some(WebScenarios { current, titles: &titles }),
                                 true,
-                                &LauncherInfo { scenario_name: "Launcher Scenario Name", lang },
+                                &LauncherInfo { title: &launcher, lang },
                             );
                         })
                     };
@@ -2095,18 +2229,29 @@ mod tests {
                         rects
                             .iter()
                             .copied()
-                            .filter(|r| r.height() <= 34.0 && r.contains_rect(inner))
+                            .filter(|r| r.height() <= theme::SCENARIO_BTN_H + 2.0 && r.contains_rect(inner))
                             .min_by(|a, b| (a.width() * a.height()).total_cmp(&(b.width() * b.height())))
                             .unwrap_or_else(|| panic!("missing button rect for {inner:?} on {screen:?} {lang:?}"))
                     };
                     let mut btns = Vec::new();
-                    for name in names {
+                    for (name, title) in names.into_iter().zip(&titles) {
+                        let version = title.version_text().expect("同梱シナリオにはバージョンがある");
                         let text = find_text(name);
                         let btn = btn_rect(text);
-                        assert!(
-                            btn.left() + 4.0 <= text.left() && text.right() <= btn.right() - 4.0,
-                            "{screen:?} {lang:?}: `{name}` text {text:?} overflows button {btn:?}"
-                        );
+                        assert_eq!(btn.height(), theme::SCENARIO_BTN_H, "{screen:?} {lang:?}: `{name}`");
+                        // バージョンは同じボタンの 2 行目 (名前と重ならない)。
+                        let sub = texts
+                            .iter()
+                            .find(|(s, r)| *s == version && btn.contains_rect(*r))
+                            .map(|(_, r)| *r)
+                            .unwrap_or_else(|| panic!("{screen:?} {lang:?}: `{name}` のボタンに {version} がない: {texts:?}"));
+                        assert!(text.bottom() <= sub.top() + 0.5, "{screen:?} {lang:?}: `{name}` {text:?} / {sub:?}");
+                        for line in [text, sub] {
+                            assert!(
+                                btn.left() + 4.0 <= line.left() && line.right() <= btn.right() - 4.0,
+                                "{screen:?} {lang:?}: `{name}` text {line:?} overflows button {btn:?}"
+                            );
+                        }
                         assert!(
                             !btn.intersects(scen_text),
                             "{screen:?} {lang:?}: `{name}` {btn:?} overlaps {scen_label} {scen_text:?}"
@@ -2129,6 +2274,7 @@ mod tests {
         let world = gsg_core::load_from_dir(&root).expect("assets/japan_regions を読み込めること");
         let rows = standings(&world);
         assert_eq!(rows.len(), 8, "8 陣営");
+        let titles = bundled_titles(Lang::Ja);
         for screen in [egui::vec2(844.0, 390.0), egui::vec2(740.0, 360.0)] {
             let ctx = egui::Context::default();
             theme::apply(&ctx);
@@ -2143,9 +2289,9 @@ mod tests {
                         &world,
                         None,
                         UiMode::Player,
-                        Some(WebScenario::JapanRegions),
+                        Some(WebScenarios { current: WebScenario::JapanRegions, titles: &titles }),
                         false,
-                        &LauncherInfo { scenario_name: "日本 8 地方", lang: Lang::Ja },
+                        &LauncherInfo { title: &titles[0], lang: Lang::Ja },
                     );
                 })
             };

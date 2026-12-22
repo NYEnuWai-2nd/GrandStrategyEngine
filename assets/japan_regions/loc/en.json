@@ -1,4 +1,6 @@
 {
+  "scenario.name": "Japan 8 Regions",
+  "scenario.short_name": "8 Regions",
   "label.province": "Pref.",
   "label.realm": "Nation",
   "label.resource": "Supplies",

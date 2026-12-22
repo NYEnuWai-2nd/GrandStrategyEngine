@@ -6,11 +6,14 @@
 >
 > - **Required files**: `data/realms.json` (legacy fallback: `data/countries.json` with warning), `data/states.json`, `data/provinces.json`, `map/provinces.png` (**must be RGB8 PNG**; RGBA or palette fails with `UnsupportedImageFormat`).
 > - **Optional files**: `data/scenario.json`, `data/units.json`, `data/adjacencies.json`, `data/unit_types.json`, `data/terrains.json`, `data/resources.json`, `data/modifiers.json`, `data/variables.json`, `data/events.json`, `data/sfx.json`, `loc/ja.json`, `loc/en.json`.
-> - **Key rules**: Most JSON structs reject unknown fields (`deny_unknown_fields`); `Fixed` values accept JSON numbers or strings down to `1/1000` (4th decimal digit errors); state and province IDs are independently sequential `1..=N` (`0` is reserved for sea/`NONE`).
+> - **Display name**: optional `display` in `data/scenario.json` (only `name` is required; optional `version` as `X.Y` or `X.Y.Z`, optional `category` = `light` | `full`). Put the English name in `loc/en.json` as `scenario.name`. It is not part of `data_hash`.
+> - **Key rules**: Every `data/*.json` file except `data/sfx.json` rejects misspelled or unknown keys (`deny_unknown_fields`), including the required files, so annotation keys such as `_comment` are not allowed. Exceptions: extra keys inside `start` of `scenario.json` are ignored, `loc/*.json` may contain any key, and `data/sfx.json` skips unknown entries and logs them to the console; `Fixed` values accept JSON numbers or strings down to `1/1000` (4th decimal digit errors); state and province IDs are independently sequential `1..=N` (`0` is reserved for sea/`NONE`).
 
 まず押さえておく注意点:
 
-- 大半の JSON 構造体は **`#[serde(deny_unknown_fields)]`** です。キー名のタイプミスは即ロードエラーになります。
+- `data/` の JSON は、必須ファイル（`realms.json`・`states.json`・`provinces.json`）も含めて **`#[serde(deny_unknown_fields)]`** です。キー名のタイプミスは、ファイル名とキー名の付いたロードエラーになります。
+  - `_comment` のような**注釈用のキーは書けません**。メモは README など別のファイルに書いてください。
+  - 例外は 3 つです。`scenario.json` の `start` の中の余分なキーは無視します（4 項目はすべて必須なので、綴り間違いはエラーになります）。`loc/*.json` は未知のキーを許します。`data/sfx.json` は未知の項目を無視してコンソールに出します。
 - 固定小数点（`Fixed`）は JSON の**数値**または**文字列**で指定でき、精度は**ミリ単位（1/1000）**です（`0.0001` など小数第 4 位以下はエラー）。
 
 ---
@@ -25,7 +28,7 @@
 | 必須 | `data/states.json` | ステート（地方）一覧 |
 | 必須 | `data/provinces.json` | プロヴィンス（県・海）一覧と `sea_rgb` |
 | 必須 | `map/provinces.png` | 州 ID マップ画像（旧名 `map/japan_provinces.png`）。**RGB8 PNG 必須**（RGBA やパレット形式は `UnsupportedImageFormat`） |
-| 任意 | `data/scenario.json` | 開始日時・暦・ラベル・`rules`・`ai_profiles` |
+| 任意 | `data/scenario.json` | 表示名・バージョン・区分（`display`）・開始日時・暦・ラベル・`rules`・`ai_profiles` |
 | 任意 | `data/units.json` | 初期ユニット配置 |
 | 任意 | `data/adjacencies.json` | 陸 4 近傍以外の隣接（海峡・運河・通行止め） |
 | 任意 | `data/unit_types.json` | 兵科定義（[m4d_reference.md](m4d_reference.md)） |
@@ -52,6 +55,13 @@
   - `provinces` 各要素の必須: `id`、`name`、`rgb`（`[r, g, b]`）。
   - 各要素の任意: `kind`（`land` 既定 / `sea` / `lake` / `impassable`）、`state_id`（`land` 必須、`sea` / `lake` 不可、`impassable` 任意）、`controller`（`land` のみ、省略時は state の `owner`）、`terrain`、`production`、`tags`（最大 16 個、各 `[a-z][a-z0-9_]{0,31}`）、`victory_points`（`0..=10000`）。
   - **画像制約**: `map/provinces.png` の全画素色は `sea_rgb` か登録済みプロヴィンスの `rgb` のみ。`sea_rgb` との衝突や重複 RGB はエラー。
+- **`data/scenario.json`** の `display`（任意。書くなら `name` だけが必須）:
+  - `{ "name": "日本 8 地方", "version": "1.0", "category": "light" }`。陣営選択・メニュー・結果共有カードに出ます。`display` ごと省略するとフォルダ名だけを表示します。
+  - `version` と `category` は任意で、書いたものだけを表示します。両方なら「手軽 v1.0」、`version` だけなら「v1.0」、`category` だけなら「手軽」、どちらも無ければ名前だけです。
+  - `name`: 前後の空白を除いて 1〜40 文字（制御文字は不可）。`version`: 0 以上の整数 2〜3 個のドット区切り（`1.0`、`0.9`、`1.12`、`1.0.0`。`v1.0`・`1`・`01.0`・`1.0.0.0` と、空白を含むものは不可）。`category`: `light`（手軽）か `full`（本格）。
+  - 英語名は `loc/en.json` に `scenario.name` として書きます。幅の狭いボタン用の短い名前は `scenario.short_name`（任意）です。
+  - **バージョンの上げ方**: エンジンの版とは別に、シナリオごとに付けます。ルールやバランスを変えたら小数点以下を上げ（`1.0` → `1.1`）、遊び方が大きく変わったら整数を上げます（`1.4` → `2.0`）。調整中のシナリオは `0.x` にします。
+  - `display` は `data_hash` に含めません。名前やバージョンだけを変えても、既存のセーブとリプレイは読めます。
 - **`data/units.json`**（任意・配列）:
   - `{ "owner": "ALP", "province": 1, "strength": 80, "type": "infantry" }`（`strength` と `type` は任意）。
   - `owner` は `NONE` 不可、`province` は `land` のみ、`0 < strength <= max_strength`、`type` は `unit_types.json` の id に実在必須。
@@ -114,6 +124,7 @@ img.save(root / "map" / "provinces.png", format="PNG")
 ], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 (root / "data" / "scenario.json").write_text(json.dumps({
+    "display": {"name": "はじめてのシナリオ", "version": "0.1", "category": "light"},
     "start": {"year": 1936, "month": 1, "day": 1, "hour": 0},
     "tick_unit": "hour",
     "rules": {

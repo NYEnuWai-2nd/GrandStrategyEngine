@@ -15,7 +15,7 @@
 ![GrandStrategyEngine ゲーム画面（シンプルモード）](docs/screenshot_prototype.png)
 
 - **Web デモ（GitHub Pages）**: https://nyenuwai-2nd.github.io/GrandStrategyEngine/
-  - 日本 8 地方モード（既定、`#regions`）のほか、画面内のメニュー／陣営選択画面または URL 末尾の `#simple`（旧 `#prototype` 互換）でシンプルモード（日本 4 陣営）、`#fictional` で架空の大陸、`#en` / `#ja` で表示言語（未指定時はブラウザ言語から自動判定）、`#webgl` で WebGL2 バックエンドに切り替えられます（技術デモのため勝敗バランスは未調整です）。
+  - 日本 8 地方（既定、`#regions`）のほか、画面内のメニュー／陣営選択画面または URL 末尾の `#simple`（旧 `#prototype` 互換）でシンプルモード（日本 4 陣営）、`#fictional` で架空の大陸、`#en` / `#ja` で表示言語（未指定時はブラウザ言語から自動判定）、`#webgl` で WebGL2 バックエンドに切り替えられます（技術デモのため勝敗バランスは未調整です）。
 
 ## プロジェクト概要
 
@@ -23,7 +23,7 @@
 
 - **設計思想**: コアのシミュレーションではランタイム浮動小数点を排した固定小数点（`Fixed`）・決定論順序（`BTreeMap`・ID 昇順）・乱数シードと状態ハッシュ検証（`data_hash` / `state_hash`）を徹底し、ネイティブ／CLI／MCP／WebAssembly で同じ手順から同じ結果を再現できます。
 - **データ層** (`assets/japan_regions/` / `assets/prototype/` / `assets/examples/fictional_continent/` / `assets/`): シナリオ・暦・マップ・部隊種類・資源・イベント・決定・ローカライズなどの JSON と画像。
-  - `assets/japan_regions/`: 57 プロヴィンス（北海道を振興局単位で 7 分割＋他 50 県は変更なし）・8 ステート・8 陣営・外洋航路 6 本の日本 8 地方モード（Web デモ既定）。
+  - `assets/japan_regions/`: 57 プロヴィンス（北海道を振興局単位で 7 分割＋他 50 県は変更なし）・8 ステート・8 陣営・外洋航路 6 本の日本 8 地方（Web デモ既定）。
   - `assets/prototype/`: 53 プロヴィンス（北海道を道南・道央・道東に分けた 49 県＋佐渡島・対馬・淡路島・奄美大島）・8 ステート・4 陣営（東日本連邦・中日本同盟・西日本連合・九州連合）・地形 3 種（平地・山地・島）のシンプルモード。
   - `assets/examples/fictional_continent/`: 複数兵科・複数資源・地形・画像アセット・地域語表を含めたデータ駆動の第 2 シナリオ（架空の大陸）。
   - `assets/`: 3 陣営の M3 回帰テスト用ベースライン。
@@ -52,7 +52,7 @@
 # GUI の起動（既定の探索で assets/prototype/＝シンプルモードを読み込みます）
 cargo run --release -p gsg-app
 
-# 日本 8 地方モードで GUI を起動する
+# 日本 8 地方で GUI を起動する
 cargo run --release -p gsg-app -- --assets assets/japan_regions
 
 # 第 2 シナリオ（架空の大陸）で GUI を起動する
@@ -206,7 +206,7 @@ python3 -m http.server -d web_out 8000                     # http://localhost:80
 ```
 
 - ページは起動時に `manifest.txt` に並んだアセットと日本語フォントを取得します。
-- 陣営選択画面や右上のメニュー `☰` から「日本 8 地方」「シンプルモード（日本 4 陣営）」「架空の大陸」を切り替えられるほか、URL 末尾のハッシュ（`#regions` / `#simple`［旧 `#prototype` 互換］ / `#fictional` / `#en` / `#ja` / `#dev` / `#webgl`、コンマ区切りで併用可）でも指定できます。
+- 陣営選択画面や右上のメニュー `☰` から「日本 8 地方」「シンプルモード」（日本 4 陣営）「架空の大陸」を切り替えられるほか、URL 末尾のハッシュ（`#regions` / `#simple`［旧 `#prototype` 互換］ / `#fictional` / `#en` / `#ja` / `#dev` / `#webgl`、コンマ区切りで併用可）でも指定できます。
 - セーブやリプレイはブラウザの `localStorage` に永続化されます（約 5 MB の容量上限に達した場合はコンソールおよび画面通知で警告します）。ブラウザでは `F5` がページ再読み込みになるため、クイックセーブはメニュー `☰` の「クイックセーブ」から行ってください（`F9` でロードできます）。
 
 ## 開発の状況（M6）

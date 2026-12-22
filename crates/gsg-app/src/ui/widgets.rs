@@ -930,6 +930,34 @@ impl ButtonStyle {
 
 /// `rect` いっぱいのボタンを描く。
 pub fn button(ui: &mut egui::Ui, rect: Rect, id_salt: impl std::hash::Hash + std::fmt::Debug, label: &str, style: ButtonStyle) -> Response {
+    let response = button_frame(ui, rect, id_salt, label, style);
+    paint_text_center(ui.painter(), rect, label, &theme::body(), style.fg);
+    response
+}
+
+/// 2 行のボタン (1 行目 `label` は `body`、2 行目 `sub` は `small`)。
+pub fn button_two_line(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
+    sub: &str,
+    style: ButtonStyle,
+) -> Response {
+    let response = button_frame(ui, rect, id_salt, &format!("{label} {sub}"), style);
+    let p = ui.painter();
+    let lines = [layout(p, label, &theme::body(), style.fg), layout(p, sub, &theme::small(), style.fg)];
+    let mut y = rect.center().y - lines.iter().map(|g| g.size().y).sum::<f32>() / 2.0;
+    for galley in lines {
+        let size = galley.size();
+        p.galley(snap_pos(Pos2::new(rect.center().x - size.x / 2.0, y)), galley, style.fg);
+        y += size.y;
+    }
+    response
+}
+
+/// ボタンの当たり判定・塗り・枠 (文字は呼び出し側が描く)。`label` は読み上げ用の名前。
+fn button_frame(ui: &mut egui::Ui, rect: Rect, id_salt: impl std::hash::Hash + std::fmt::Debug, label: &str, style: ButtonStyle) -> Response {
     let response = ui.interact(rect, ui.scope_id().with(id_salt), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     let painter = ui.painter();
@@ -938,7 +966,6 @@ pub fn button(ui: &mut egui::Ui, rect: Rect, id_salt: impl std::hash::Hash + std
         let stroke = if response.hovered() { theme::PANEL_STROKE } else { theme::BTN_STROKE };
         painter.rect_stroke(rect, CornerRadius::ZERO, stroke, StrokeKind::Inside);
     }
-    paint_text_center(painter, rect, label, &theme::body(), style.fg);
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 

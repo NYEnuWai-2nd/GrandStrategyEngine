@@ -1,5 +1,7 @@
 //! 型付きの式 ([`Expr`]) の評価。浮動小数を使わず、0 除算・桁あふれ・上限超過は [`EvalError`]。
 
+use std::cell::OnceCell;
+
 use super::compile::{AggKind, Bound, Coll, Expr, Func};
 use super::parser::{BinOp, UnOp};
 use super::{Bindings, Builtin, FieldSrc, ScopeKey, ScopeKind, Value};
@@ -73,18 +75,76 @@ impl Env {
     }
 }
 
+/// Realm ごとの集計 (`index == RealmId.0`)。`realm.land_count`・`realm.unit_count`・`realm.strength` を
+/// 何度も参照するときに、県と部隊の走査を 1 回で済ませるために使う。
+///
+/// どれも属国を含めない **直接の** 支配・所有で数える (集計なしで評価したときと同じ定義)。
+/// 状態が変わると古くなるので `World` には持たせず、県の支配と部隊が変わらない区間の
+/// ローカル変数 (`OnceCell`) に置いて [`evaluate_with_counts`] に渡す。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RealmCounts {
+    land: Vec<u32>,
+    units: Vec<u32>,
+    strength: Vec<Fixed>,
+}
+
+impl RealmCounts {
+    fn new(world: &World) -> Self {
+        let n = world.realms.len();
+        let mut units = vec![0u32; n];
+        let mut strength = vec![Fixed::ZERO; n];
+        for u in world.units() {
+            let i = usize::from(u.owner.0);
+            if i < n {
+                units[i] += 1;
+                strength[i] += u.strength;
+            }
+        }
+        RealmCounts {
+            land: world.controlled_land_counts(),
+            units,
+            strength,
+        }
+    }
+}
+
 struct Evaluator<'a> {
     world: &'a World,
     steps: u64,
     max_steps: u64,
+    /// `None` なら参照のたびに走査する。`Some` なら最初に参照されたときに 1 回だけ集計する。
+    counts: Option<&'a OnceCell<RealmCounts>>,
 }
 
 /// `expr` を `bindings` で評価する。
 pub(crate) fn evaluate(world: &World, expr: &Expr, bindings: Bindings) -> Result<Value, EvalError> {
+    evaluate_in(world, expr, bindings, None)
+}
+
+/// [`evaluate`] と同じ値を、Realm ごとの集計 `counts` を使い回して求める。
+///
+/// `counts` は空で渡す。集計が要る式を最初に評価したときに埋まる。同じ `counts` を渡し続けてよいのは、
+/// `world` の県の支配と部隊が変わらない間だけ。
+pub(crate) fn evaluate_with_counts(
+    world: &World,
+    expr: &Expr,
+    bindings: Bindings,
+    counts: &OnceCell<RealmCounts>,
+) -> Result<Value, EvalError> {
+    evaluate_in(world, expr, bindings, Some(counts))
+}
+
+fn evaluate_in(
+    world: &World,
+    expr: &Expr,
+    bindings: Bindings,
+    counts: Option<&OnceCell<RealmCounts>>,
+) -> Result<Value, EvalError> {
     let mut ev = Evaluator {
         world,
         steps: 0,
         max_steps: world.script().limits().max_steps,
+        counts,
     };
     let mut env = Env::from_bindings(bindings);
     ev.eval(expr, &mut env)
@@ -96,6 +156,7 @@ pub(crate) fn evaluate_formula(world: &World, formula: u32, owner: Option<Value>
         world,
         steps: 0,
         max_steps: world.script().limits().max_steps,
+        counts: None,
     };
     ev.formula(formula, owner)
 }
@@ -422,6 +483,10 @@ impl Evaluator<'_> {
         Ok(())
     }
 
+    fn realm_counts(&self) -> Option<&RealmCounts> {
+        self.counts.map(|c| c.get_or_init(|| RealmCounts::new(self.world)))
+    }
+
     fn builtin(&mut self, b: Builtin, owner: Option<Value>) -> Result<Value, EvalError> {
         let w = self.world;
         let fx = |n: i64| Value::Fixed(Fixed::from_int(n));
@@ -481,11 +546,14 @@ impl Evaluator<'_> {
             }
             Builtin::RealmLandCount => {
                 let r = realm(owner)?;
-                fx(w
-                    .provinces
-                    .iter()
-                    .filter(|p| p.kind == ProvinceKind::Land && p.controller == Some(r))
-                    .count() as i64)
+                match self.realm_counts() {
+                    Some(c) => fx(i64::from(c.land.get(usize::from(r.0)).copied().unwrap_or(0))),
+                    None => fx(w
+                        .provinces
+                        .iter()
+                        .filter(|p| p.kind == ProvinceKind::Land && p.controller == Some(r))
+                        .count() as i64),
+                }
             }
             Builtin::ProvinceVictoryPoints => {
                 fx(i64::from(w.province_victory_points(province(owner)?)))
@@ -495,6 +563,9 @@ impl Evaluator<'_> {
             }
             Builtin::RealmHasTemporaryCapital => {
                 Value::Bool(w.temporary_capital(realm(owner)?).is_some())
+            }
+            Builtin::RealmCapital => {
+                Value::Province(w.capital(realm(owner)?).unwrap_or(ProvinceId(0)))
             }
             Builtin::RealmFreeLandCount => {
                 let r = realm(owner)?;
@@ -524,11 +595,17 @@ impl Evaluator<'_> {
             }
             Builtin::RealmStrength => {
                 let r = realm(owner)?;
-                Value::Fixed(w.units().iter().filter(|u| u.owner == r).map(|u| u.strength).sum())
+                Value::Fixed(match self.realm_counts() {
+                    Some(c) => c.strength.get(usize::from(r.0)).copied().unwrap_or(Fixed::ZERO),
+                    None => w.units().iter().filter(|u| u.owner == r).map(|u| u.strength).sum(),
+                })
             }
             Builtin::RealmUnitCount => {
                 let r = realm(owner)?;
-                fx(w.units().iter().filter(|u| u.owner == r).count() as i64)
+                match self.realm_counts() {
+                    Some(c) => fx(i64::from(c.units.get(usize::from(r.0)).copied().unwrap_or(0))),
+                    None => fx(w.units().iter().filter(|u| u.owner == r).count() as i64),
+                }
             }
             Builtin::RealmIsTop => {
                 let r = realm(owner)?;

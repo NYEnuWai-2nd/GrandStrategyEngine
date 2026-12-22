@@ -64,6 +64,7 @@
 //! 動的状態 (決定の最後の使用日・イベントの最後の発火日・保留中のイベント・保留の採番) は `state_hash`
 //! (`events.json` があるときだけ足す節) と `WorldSave` の対象。
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -71,7 +72,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog::{is_valid_id, ResourceId, UnitTypeId};
 use crate::fixed::Fixed;
-use crate::script::{Access, Bindings, Compiler, Expr, ScopeKey, ScopeKind, Value, ValueType};
+use crate::script::{
+    Access, Bindings, Compiler, EvalError, Expr, RealmCounts, ScopeKey, ScopeKind, Value, ValueType,
+};
 use crate::types::{CommandError, ProvinceKind, RealmId, WorldEvent};
 use crate::world::World;
 
@@ -1059,7 +1062,22 @@ impl World {
     }
 
     fn eval_bool_in(&self, scope: Bindings, expr: &Expr) -> Result<bool, String> {
-        match crate::script::evaluate(self, expr, scope) {
+        self.bool_result(crate::script::evaluate(self, expr, scope))
+    }
+
+    /// イベントの `trigger` を、Realm ごとの集計 `counts` を使い回して評価する。
+    fn eval_trigger(
+        &self,
+        realm: RealmId,
+        trigger: &Expr,
+        counts: &OnceCell<RealmCounts>,
+    ) -> Result<bool, String> {
+        let scope = Bindings::realm(realm);
+        self.bool_result(crate::script::evaluate_with_counts(self, trigger, scope, counts))
+    }
+
+    fn bool_result(&self, value: Result<Value, EvalError>) -> Result<bool, String> {
+        match value {
             Ok(Value::Bool(b)) => Ok(b),
             Ok(v) => Err(format!("bool 以外の値 {}", self.format_value(v))),
             Err(e) => Err(e.to_string()),
@@ -1654,7 +1672,9 @@ impl World {
             })
             .map(|r| r.id)
             .collect();
-        // 1. 発火
+        // 1. 発火。この間に変わるのは保留中のイベント・発火の記録・乱数・診断・イベント列だけで、
+        // 県の支配と部隊は変わらないので、Realm ごとの集計を使い回せる (2. 以降には渡さない)。
+        let counts = OnceCell::new();
         for &realm in &realms {
             for (i, ev) in data.events.iter().enumerate() {
                 let Some(trigger) = &ev.trigger else { continue };
@@ -1671,7 +1691,7 @@ impl World {
                         continue;
                     }
                 }
-                match self.eval_bool(realm, trigger) {
+                match self.eval_trigger(realm, trigger, &counts) {
                     Ok(true) => {}
                     Ok(false) => continue,
                     Err(reason) => {

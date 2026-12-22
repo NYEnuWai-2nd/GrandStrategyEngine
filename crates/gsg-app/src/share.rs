@@ -12,6 +12,7 @@ use gsg_core::{MapMode, MatchOutcome, ProvinceKind, RealmId, World};
 
 use crate::ui::loc;
 use crate::ui::outcome::{self, OutcomeKind, Stance};
+use crate::ui::scenario_title::ScenarioTitle;
 use crate::ui::screens;
 
 /// Web デモの基本 URL。
@@ -100,6 +101,7 @@ pub struct ShareSummary {
     pub headline: String,
     pub accent: [u8; 3],
     pub subtitle: String,
+    /// シナリオの名前とバージョン (`日本 8 地方 v1.0`)。
     pub scenario_name: String,
     pub winner_name: Option<String>,
     pub player_name: Option<String>,
@@ -176,8 +178,8 @@ impl ShareSummary {
         player: Option<RealmId>,
         assets_dir: Option<&Path>,
     ) -> Self {
-        let scenario_name = outcome::scenario_name(assets_dir);
-        // 日本 8 地方が Web の既定。シンプルモード (`assets/prototype`) と架空の大陸はハッシュで指す。
+        let scenario_name = ScenarioTitle::current(world, assets_dir).name_with_version();
+        // `assets/japan_regions` が Web の既定。ほかの 2 つはハッシュで指す。
         let demo_url = match outcome::bundled_scenario(assets_dir) {
             Some(crate::ui::screens::WebScenario::Fictional) => format!("{DEMO_BASE_URL}#fictional"),
             Some(crate::ui::screens::WebScenario::JapanRegions) => DEMO_BASE_URL.to_string(),
@@ -706,6 +708,11 @@ mod tests {
 
     fn fixture_world() -> World {
         let mut world = World::empty([10, 20, 30]);
+        world.scenario.display = Some(gsg_core::ScenarioDisplay {
+            name: "テスト用シナリオ".into(),
+            version: Some("1.0".into()),
+            category: Some(gsg_core::ScenarioCategory::Light),
+        });
         world.realms.push(Realm {
             id: RealmId(1),
             tag: "EJP".into(),
@@ -811,12 +818,15 @@ mod tests {
         );
         assert_eq!(s_lose.headline, "敗北");
         assert!(s_lose.post_text().contains("勝者: 東日本連邦"), "{}", s_lose.post_text());
-        assert!(s_lose.post_text().contains("架空の大陸"), "{}", s_lose.post_text());
+        assert!(s_lose.post_text().contains("テスト用シナリオ v1.0"), "名前はフォルダではなくデータから: {}", s_lose.post_text());
         assert_eq!(s_lose.demo_url, format!("{DEMO_BASE_URL}#fictional"));
         let s_regions = ShareSummary::from_world(&world, Some(&win), Some(RealmId(1)), Some(Path::new("assets/japan_regions")));
         assert_eq!(s_regions.demo_url, DEMO_BASE_URL, "日本 8 地方が Web の既定");
-        assert_eq!(s_regions.scenario_name, "日本 8 地方");
-        let s_backup = ShareSummary::from_world(&world, Some(&win), Some(RealmId(1)), Some(Path::new("mods/japan_regions_backup")));
+        assert_eq!(s_regions.scenario_name, "テスト用シナリオ v1.0");
+        // `display` の無いシナリオはフォルダ名だけ。
+        let mut plain = fixture_world();
+        plain.scenario.display = None;
+        let s_backup = ShareSummary::from_world(&plain, Some(&win), Some(RealmId(1)), Some(Path::new("mods/japan_regions_backup")));
         assert_eq!(s_backup.demo_url, format!("{DEMO_BASE_URL}#simple"));
         assert_eq!(s_backup.scenario_name, "japan_regions_backup");
 
@@ -836,7 +846,8 @@ mod tests {
     #[test]
     fn share_summary_is_english_when_the_language_is_english() {
         use crate::ui::loc::{set_active, Lang};
-        set_active(Lang::En, &std::sync::Arc::default());
+        let table = std::collections::BTreeMap::from([("scenario.name".to_string(), "Test Scenario".to_string())]);
+        set_active(Lang::En, &std::sync::Arc::new(table));
         let mut world = fixture_world();
         world.scenario.rules.max_days = Some(900);
         let proto = Some(Path::new("assets/prototype"));
@@ -844,7 +855,7 @@ mod tests {
         let s = ShareSummary::from_world(&world, Some(&win), Some(RealmId(1)), proto);
         assert_eq!(s.headline, "Victory");
         assert!(s.post_text().starts_with("Playing 東日本連邦, won!"), "{}", s.post_text());
-        assert!(s.post_text().ends_with("Simple Mode)\n#GrandStrategyEngine"), "{}", s.post_text());
+        assert!(s.post_text().ends_with("Test Scenario v1.0)\n#GrandStrategyEngine"), "{}", s.post_text());
         let lose = ShareSummary::from_world(&world, Some(&win), Some(RealmId(2)), proto);
         assert_eq!(lose.headline, "Defeat");
         assert!(lose.post_text().contains("defeated") && lose.post_text().contains("Winner:"), "{}", lose.post_text());
@@ -855,7 +866,7 @@ mod tests {
         let judged = MatchOutcome { winner: Some(RealmId(1)), reason: MatchEndReason::TimeLimit, tick: 24 * 900 };
         let pts = ShareSummary::from_world(&world, Some(&judged), Some(RealmId(1)), proto);
         assert_eq!(pts.headline, "Won on Points");
-        assert!(pts.post_text().contains("Simple Mode"), "{}", pts.post_text());
+        assert!(pts.post_text().contains("Test Scenario v1.0"), "{}", pts.post_text());
         let spec = ShareSummary::from_world(&world, Some(&win), None, proto);
         assert_eq!(spec.headline, "Match Over");
         assert!(spec.to_card_json().contains("\"headline\":\"Match Over\""), "{}", spec.to_card_json());
@@ -878,12 +889,12 @@ mod tests {
         assert_eq!(win.headline, "判定勝ち");
         assert_eq!(win.subtitle, "期限（900 日）に達し、支配率 1 位（50.0%）で勝利");
         assert_eq!(win.result_label, "判定勝ち（900 日・支配率 50.0%）");
-        assert_eq!(win.post_text(), "東日本連邦で判定勝ち！（900日・支配率 50.0% / シンプルモード）\n#GrandStrategyEngine");
+        assert_eq!(win.post_text(), "東日本連邦で判定勝ち！（900日・支配率 50.0% / テスト用シナリオ v1.0）\n#GrandStrategyEngine");
         let lose = ShareSummary::from_world(&world, Some(&judged), Some(RealmId(2)), proto);
         assert_eq!(lose.headline, "判定負け");
         assert_eq!(
             lose.post_text(),
-            "西日本連合で判定負け…（900日 / 勝者: 東日本連邦（支配率 50.0%） / シンプルモード）\n#GrandStrategyEngine"
+            "西日本連合で判定負け…（900日 / 勝者: 東日本連邦（支配率 50.0%） / テスト用シナリオ v1.0）\n#GrandStrategyEngine"
         );
         let spec = ShareSummary::from_world(&world, Some(&judged), None, proto);
         assert_eq!(spec.headline, "判定");
@@ -898,11 +909,11 @@ mod tests {
         assert_eq!(win.result_label, "完全制圧（312 日）");
         assert_eq!(
             win.post_text(),
-            "東日本連邦で日本全土を統一！完全制圧（312日 / シンプルモード）\n#GrandStrategyEngine"
+            "東日本連邦で日本全土を統一！完全制圧（312日 / テスト用シナリオ v1.0）\n#GrandStrategyEngine"
         );
         let dead = ShareSummary::from_world(&world, Some(&total), Some(RealmId(2)), proto);
         assert_eq!(dead.headline, "滅亡");
-        assert_eq!(dead.post_text(), "西日本連合は滅亡…（312日 / 勝者: 東日本連邦 / シンプルモード）\n#GrandStrategyEngine");
+        assert_eq!(dead.post_text(), "西日本連合は滅亡…（312日 / 勝者: 東日本連邦 / テスト用シナリオ v1.0）\n#GrandStrategyEngine");
         let spec = ShareSummary::from_world(&world, Some(&total), None, Some(Path::new("assets/examples/fictional_continent")));
         assert_eq!(spec.headline, "完全制圧");
         assert!(spec.post_text().starts_with("東日本連邦が全土を統一！完全制圧（312日"), "{}", spec.post_text());

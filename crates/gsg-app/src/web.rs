@@ -22,6 +22,7 @@ use wasm_bindgen_futures::JsFuture;
 
 use super::{find_assets_dir, GsgApp, Startup, UiMode};
 use crate::ui::loc::{self, Lang};
+use crate::ui::screens::WebScenario;
 
 const CANVAS_ID: &str = "gsg_canvas";
 const STORAGE_PREFIX: &str = "gsg:";
@@ -442,7 +443,7 @@ fn hash() -> String {
 
 /// URL ハッシュを切り替えてシナリオを再読み込みする (`index.html` の `hashchange` で再起動)。
 /// `keep_hash_lang` が偽 (手動で言語を選んだ後) なら、ハッシュの `en` / `ja` を落として保存済み設定を優先させる。
-pub fn switch_scenario(target: crate::ui::screens::WebScenario, keep_hash_lang: bool) {
+pub fn switch_scenario(target: WebScenario, keep_hash_lang: bool) {
     let cur = hash();
     let base = if keep_hash_lang { cur } else { crate::ui::screens::strip_hash_lang(&cur) };
     let next = crate::ui::screens::build_web_scenario_hash(&base, target);
@@ -485,13 +486,14 @@ async fn run() -> Result<(), String> {
     let tokens = crate::ui::screens::hash_tokens(&h);
     let has = |word: &str| tokens.iter().any(|t| t == word);
     // 優先順: fictional > simple / prototype > 既定の japan_regions。
-    let root = if has("fictional") {
-        PathBuf::from("assets/examples/fictional_continent")
+    let scenario = if has("fictional") {
+        WebScenario::Fictional
     } else if has("simple") || has("prototype") {
-        PathBuf::from("assets/prototype")
+        WebScenario::Simple
     } else {
-        PathBuf::from("assets/japan_regions")
+        WebScenario::JapanRegions
     };
+    let root = PathBuf::from(scenario.assets_path());
     let assets = find_assets_dir(Some(&root), Path::new("."), None);
     let ui_mode = if has("dev") { UiMode::Developer } else { UiMode::Player };
     let startup = Startup {

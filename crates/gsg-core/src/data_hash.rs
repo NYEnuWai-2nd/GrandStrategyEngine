@@ -9,7 +9,8 @@
 //! マップ寸法・`sea_rgb`・wrap 設定。`units.json` の初期配置と `scenario.json` の
 //! `rules.*` (M3c の戦闘ルールと `units.json` の `strength`、M4a の資源・勝敗ルールと `realms.json` の
 //! `stockpile`・既定値以外の `labels.resource` を含む) は指定されているときだけ末尾に書く (無いアセットのハッシュは M3a と同じ)。
-//! 対象外: `lookup_dirty` / `id_texture_dirty` / `clock.tick` (表示・進行状態)。
+//! 対象外: `lookup_dirty` / `id_texture_dirty` / `clock.tick` (表示・進行状態) と `scenario.display`
+//! (表示名・バージョン・区分。変えただけで既存のセーブとリプレイが読めなくなるのを防ぐ。[`compute_state`] にも入れない)。
 //!
 //! **Province のフィールドを増やすときは [`hash_province`] だけを直せばよい**
 //! (Step 3 の `kind` 追加など)。

@@ -197,6 +197,11 @@ pub fn active_table_ptr() -> usize {
     ACTIVE.with(|a| Arc::as_ptr(&a.borrow().scenario) as usize)
 }
 
+/// シナリオの表 (`loc/<言語>.json`) だけを引く。シナリオ自身の名前のように、埋め込みの英語の表から取ってはいけないもの用。
+pub fn scenario_text(key: &str) -> Option<String> {
+    ACTIVE.with(|a| a.borrow().scenario.get(key).cloned())
+}
+
 /// キー `key` の文言 (シナリオの表 → 英語なら埋め込みの英語の表 → `default` の順)。
 pub fn t(key: &str, default: &str) -> String {
     ACTIVE.with(|a| {
@@ -407,7 +412,7 @@ mod tests {
             // ステップ 1 の画面 (メニュー・共有カード) と、既存の `t` / `tf` のキー。
             "menu.title", "menu.language", "menu.ui_scale", "menu.lang.auto", "menu.quit", "menu.restart", "menu.guide",
             "menu.auto_pause", "menu.section.save", "menu.section.display", "menu.section.sound", "menu.section.match",
-            "menu.section.scenario", "menu.scenario.regions", "menu.scenario.prototype", "menu.scenario.fictional", "menu.note.f5",
+            "menu.section.scenario", "menu.scenario.row", "scenario.category.light", "scenario.category.full", "menu.note.f5",
             "share.standings_title", "share.map_caption", "share.fallback_headline",
             "temporary_capital.moved", "temporary_capital.restored", "temporary_capital.lost", "temporary_capital.rule",
             "modifier.source.active", "modifier.rule.active", "modifier.rule.province_tag", "breakdown.income.rule",
@@ -571,6 +576,7 @@ mod tests {
             let japanese_before = (world.data_hash(), world.state_hash());
             set_active(Lang::En, &table);
             let name = |what: &str, text: String| assert!(!text.trim().is_empty() && !has_cjk(&text), "{rel}: {what} が英語でない: {text:?}");
+            name("scenario.name", scenario_text("scenario.name").unwrap_or_default());
             name("label.realm", label_realm(&world));
             name("label.state", label_state(&world));
             name("label.province", label_province(&world));

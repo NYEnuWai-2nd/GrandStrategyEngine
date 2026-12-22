@@ -189,6 +189,8 @@ pub const ICON_STROKE: f32 = 2.0;
 
 /// 全クリック / タップ対象の最小辺 (`8U`)。
 pub const MIN_TOUCH: f32 = 8.0 * U;
+/// シナリオ切替ボタン (名前 20 + バージョン 16 の 2 行) の高さ。
+pub const SCENARIO_BTN_H: f32 = 10.0 * U;
 /// ウィンドウ見出し帯の高さ・閉じるボタン (`32×32`)。
 pub const WIN_HEAD_H: f32 = 8.0 * U;
 pub const CLOSE_BTN: f32 = MIN_TOUCH;
@@ -654,6 +656,7 @@ mod tests {
             ("STRIP_H", STRIP_H),
             ("SWATCH", SWATCH),
             ("MIN_TOUCH", MIN_TOUCH),
+            ("SCENARIO_BTN_H", SCENARIO_BTN_H),
             ("WIN_HEAD_H", WIN_HEAD_H),
             ("CLOSE_BTN", CLOSE_BTN),
             ("FLAG_BOX", FLAG_BOX),
@@ -710,6 +713,7 @@ mod tests {
         }
         // 最小操作サイズ: 全クリック対象は 32 px 以上。
         for (name, v) in [
+            ("SCENARIO_BTN_H", SCENARIO_BTN_H),
             ("CLOSE_BTN", CLOSE_BTN),
             ("SPEED_BTN", SPEED_BTN),
             ("DIV_ROW_H", DIV_ROW_H),

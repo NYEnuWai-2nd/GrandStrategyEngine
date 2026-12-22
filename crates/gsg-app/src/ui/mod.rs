@@ -17,6 +17,7 @@ pub mod landmarks;
 pub mod loc;
 pub mod outcome;
 pub mod peace;
+pub mod scenario_title;
 pub mod screens;
 pub mod selection;
 pub mod theme;

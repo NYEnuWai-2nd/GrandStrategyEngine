@@ -52,7 +52,22 @@
 - **Wave 2（開発者導線・文書同期・CI/Web ガード）完了（2026-12-21）。**
   - **Step 2-A**: `README.md` の Linux 必要パッケージへ `libasound2-dev` 反映・M6/Wave 1 同期、`docs/architecture.md` ロードマップ同期、Web `index.html` と共有カードの GitHub リポジトリリンク、`pages.yml` / `tools/build_web.sh` の `wasm-opt` 後サイズ出力と 3.5 MiB 警告、`render.rs` / `main.rs` の `max_texture_dimension_2d` 超過警告＋1×1 リセット。
   - **Step 2-B**: `README.en.md` 新設＋`README.md` 相互リンク、`docs/scenario_quickstart.md`（最小シナリオ検証済み）・`docs/m6_reference.md`（M5b 講和＋M6 外交リファレンス）新設。
-- テスト **967 件通過**（2 ignored）、clippy（native / wasm32）警告なし。`assets/prototype`・`assets/examples/fictional_continent`・`Cargo.lock` 無変更、`data_hash`（`assets/` `0x412409b7a4d549b9`・`fictional_continent` `0xb1a464a88c0645b6`）・`diplomacy: None` の状態ハッシュは同じ、セーブ形式は **v10**（v5〜v9 互換）。
+- **M7a（土台の修正）完了（2026-12-22、ローカルのコミットまで）。** 指示書は `docs/milestone7a_instructions.md`。対局結果・`data_hash`・`state_hash`・セーブ形式は変わらない（3 シナリオ × シード `1..64` の `observe --json` が `5fad23b` と完全一致）。
+  - **イベント判定の集計**: `realm.land_count`・`realm.unit_count`・`realm.strength` を、`run_scripted` の「1. 発火」の間だけローカルの `OnceCell<RealmCounts>` から読む。3,000 県・60 国・イベント 1,000 件・365 日の合成データで `49.4 s → 2.9 s`（3 回の中央値、4 コアのクラウド環境）。`assets/japan_regions` のシード `1..256` は `4.52 s → 4.56 s`（5 回の中央値、差 1.1%）。
+  - **必須データの未知キーの拒否**: `realms`・`states`・`provinces`・`scenario`（`labels`・`calendar`）・`adjacencies` の 8 つの構造体に `deny_unknown_fields`。必須ファイルに注釈用のキーを書いた外部のシナリオは読めなくなる。
+  - **シナリオの表示名・バージョン・区分**: `scenario.json` の任意の `display`（ハッシュの対象外）と `loc/en.json` の `scenario.name`・`scenario.short_name`。取得は `ui/scenario_title.rs` に集約。`display` と `data_hash` の組を `bundled_scenarios_pin_display_and_data_hash_together` で固定した。
+  - **push の注意**: 未知キーの拒否と表示名のコミットは同じ push に含める（指示書の「共通ルール」）。
+  - **未確認**: 公開後の Web 版（切替ボタンとメニューのシナリオ欄、更新前のセーブの読み込み、wasm のサイズ）。
+- **M7a-2（首都陥落のデバフの修正）完了（2026-12-22、ローカルのコミットまで）。** 指示書は `docs/milestone7a2_instructions.md`。
+  - 式に `realm.capital`（その国の今の首都の県）を足し、日本 8 地方とシンプルモードの `capital_lost` の条件を `realm.capital == province` に変えた。取り込んだ他国の首都を奪われても付かず、取り返しても外れず、期限も延びない。強さ・期間・首都の収入ボーナスは変えていない。
+  - 2 シナリオを v1.1 に上げた。`data_hash` は `assets/prototype` が **`0x3586c1c8eed151c5`**、`assets/japan_regions` が **`0x84496a68bf4c1941`**。`assets/`・架空の大陸は不変。
+  - バランスは基準内で、値は調整していない。シンプルモードは勝率 23.0〜27.7%・時間切れ 5.1% / 6.6%、日本 8 地方は最大 21.1% / 22.3% / 21.0%・最小 4.7% / 4.7% / 4.4%・時間切れ 10.2% / 13.7% / 12.6%（`docs/balance_m5b.md`・`docs/balance_japan_regions.md` の追記）。
+  - **次のリリースノートに書くこと**: 日本 8 地方とシンプルモードは、v1.0 までのセーブとリプレイを読み込めない。読み込もうとすると案内が出て、対局中の状態は変わらない。
+- **PR #1 のレビュー対応（2026-12-22）。** 対局結果と `data_hash` は変わらない。
+  - 正式な表示名を「シンプルモード」/「Simple Mode」に戻した。「シンプル」/「Simple」は、幅の狭い切替ボタン用の `scenario.short_name` だけで使う。
+  - `display` で必須なのは `name` だけにした。`version`（`X.Y` か `X.Y.Z`）と `category` は任意で、書いたものだけを画面に出す。
+  - `RealmCounts` の参照を `.get()` に改めた。テスト **991 件通過**（2 ignored）、clippy（native / wasm32）警告なし。
+- M7a-2 時点のテスト **990 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7a 時点のテスト **981 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M6・Wave 2 の時点はテスト **967 件通過**（2 ignored）、clippy（native / wasm32）警告なし。`assets/prototype`・`assets/examples/fictional_continent`・`Cargo.lock` 無変更、`data_hash`（`assets/` `0x412409b7a4d549b9`・`fictional_continent` `0xb1a464a88c0645b6`）・`diplomacy: None` の状態ハッシュは同じ、セーブ形式は **v10**（v5〜v9 互換）。
 
 ## 決定済み（v0.2.0）
 
@@ -61,11 +76,12 @@
 
 ## 次の作業
 
-- **Wave 2 レビュー＆承認後のコミット / push**: Step 2-A・2-B の差分レビューとユーザー承認後のコミット・push。
-- **Web デモでの M6 外交実機確認（push 後）**: 公開版の日本 8 地方（既定 `#regions`）で、防衛同盟（提案・内訳・破棄確認・AI 提案カード）・包囲網（大国出現時の参加/離脱）・宣戦確認ダイアログの自動参戦予告・`844×390` レイアウト（日英）を確認。あわせてシンプルモード（`#simple` / 旧 `#prototype`）・架空の大陸（`#fictional`）への切替と非干渉も確認。
+- **M7b（外交マップ）**: 自国の戦争、他国どうしの戦争、同盟、停戦、包囲網を地図で見せるマップモード。`gsg-app` だけの変更で、範囲と表示の案は `docs/architecture.md` の「M7 の段階と依存関係」。指示書はこれから書く。
+- **M7a・M7a-2 の公開後の確認**: `#regions`・`#simple`・`#fictional` で起動し、陣営選択とメニューの名前・バージョン、日英の切り替え、更新前に保存したセーブを開いたときの案内（日本 8 地方とシンプルモードは読み込めず、架空の大陸は読める）、Actions に出る wasm のサイズ（3.5 MiB 以下）を確かめる。
+- **Web デモでの M6 外交実機確認**: 公開版の日本 8 地方（既定 `#regions`）で、防衛同盟（提案・内訳・破棄確認・AI 提案カード）・包囲網（大国出現時の参加/離脱）・宣戦確認ダイアログの自動参戦予告・`844×390` レイアウト（日英）を確認。あわせてシンプルモード（`#simple` / 旧 `#prototype`）・架空の大陸（`#fictional`）への切替と非干渉も確認。
 - 効果音・AI 降伏の実機確認: Web 版の基本動作は問題なし。スピーカーでの音色調整、音声ファイル差し替えの fetch / `decodeAudioData`、iOS Safari は引き続き未確認。
 - M5c の残り: 844×390 ではメニューの「操作ガイド」行がスクロールした先にある。結果共有カードでは小さな陣営の国名は省かれる。
-- 次の候補: 架空の大陸（`fictional_continent`）のバランス調整／シェーダーの重複解消／`gsg-app` モジュール分割／英語対応・Mod Overlay の残り／844×390 日本語陣営選択の 5 文字陣営名（`北海道...`・`西日本...` 等）の列幅見直し／1 県 1 国モード（Carbon で計画）／v0.3.0 リリース仕上げ。
+- 次の候補（M7 の合間に入れられるもの）: 架空の大陸（`fictional_continent`）のバランス調整／`docs/scenario_quickstart.md` の最小シナリオで戦争が起きない点の調整／Web 版の再生中の描画回数の上限／Web 版で選んだシナリオだけを読み込む改修／シェーダーの重複解消／`gsg-app` モジュール分割／英語対応・Mod Overlay の残り／844×390 日本語陣営選択の 5 文字陣営名（`北海道...`・`西日本...` 等）の列幅見直し／1 県 1 国モード（Carbon で計画）／v0.3.0 リリース仕上げ。
 
 ## 効果音 実装メモ（第 1 弾）
 
@@ -103,7 +119,8 @@
 - gsg-core に新しいクレートを足さない。
 - **公開リポジトリ**: `local_maps/`（HoI4/Mod 由来）、個人のパス、秘密情報をコミットしない。push 前に差分を確認する。
 - コミット・push はユーザーの承認を得てから。
-- 設計: シンプルで軽く。どのルールも画面上 1 行で説明できること。
+- 設計（日本シナリオ）: シンプルで軽く。どのルールも画面上 1 行で説明でき、1 局 10〜15 分で終わること。
+- 設計（エンジン）: 特定のゲームの概念は直書きせず、データで定義できる汎用部品にする。部品を使わないシナリオの計算量・RAM・対局結果を変えない。詳細は `docs/architecture.md` の「ゲームの方針とエンジンの方針の分離」。
 - GUI: 幾何学的、角は四角、4px グリッド、テーマのトークンのみ、タッチ前提（ホバーだけの情報なし）、アイコンは単色ピクトグラム。844×390 に収める。
 - 白は純白 #FFFFFF を使う（黄みのある紙白 #F0EEE8・#ECEAE4 等は使わない）。パネル内の段差が必要なときだけ黄みのない中立灰（#F7F7F7 / #EFEFEF）を使う。
 - ユーザーへの返答は日本語。
