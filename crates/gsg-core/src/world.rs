@@ -170,6 +170,13 @@ pub struct World {
     /// M7c-2: 日次に評価して保持する値 (動的状態。[`crate::stats`])。`place_modifiers` と合わせて、使う
     /// シナリオだけ `state_hash` に書き、`WorldSave` (v11) の対象。
     pub(crate) held: crate::stats::HeldValues,
+    /// M7d-1: プロジェクトの定義 (`data/projects.json`。静的データ)。ファイルがあるときだけ `data_hash` の対象。
+    pub(crate) projects: Arc<crate::projects::Projects>,
+    /// M7d-1: 進行中のプロジェクト (動的状態。`(陣営, プロジェクトの番号, 対象)` 昇順)。`projects.json` があるときだけ
+    /// `state_hash` に書き、`WorldSave` (v12) の対象。
+    pub(crate) active_projects: BTreeMap<crate::projects::ProjectKey, crate::projects::ProjectProgress>,
+    /// M7d-1: プロジェクトを完了した回数 (動的状態。`(陣営, プロジェクトの番号)` 昇順。0 回は持たない)。
+    pub(crate) project_done: BTreeMap<(RealmId, u16), u32>,
     /// M5a Step 4: 州の勝利点 (`provinces.json` の `victory_points`。`index == ProvinceId.0`、既定 0)。
     /// 1 つでも 0 でなければ `data_hash` の対象。
     pub(crate) province_vp: Vec<u32>,
@@ -287,6 +294,9 @@ impl World {
             active_modifiers: BTreeMap::new(),
             place_modifiers: BTreeMap::new(),
             held: crate::stats::HeldValues::default(),
+            projects: Arc::new(crate::projects::Projects::default()),
+            active_projects: BTreeMap::new(),
+            project_done: BTreeMap::new(),
             province_vp: vec![0],
             capital_tag: None,
             original_capitals: vec![None],
@@ -700,8 +710,8 @@ impl World {
     /// 1 ティック進める。処理順は (1) 時計 (`DayChanged` / `MonthChanged`) → (2) 戦闘の解決 →
     /// (3) ユニットの移動・占領 → (M5a) (2)(3) のイベントへの `on_actions` → (4) 日次処理 (日付が変わった
     /// tick のみ): 修正値の期限切れ → 収入 → 補充 (兵力の回復。イベントなし) → 勝敗判定 (`MatchEnded`) →
-    /// NPC AI (未決着のとき。AI が適用したコマンドのイベントもこの戻り値に含む。[`crate::ai`] を参照) →
-    /// `on_monthly` → イベント・ディシジョン → (M5a) 日次処理のイベントへの `on_actions`。
+    /// (M7d-1) プロジェクトの進み → NPC AI (未決着のとき。AI が適用したコマンドのイベントもこの戻り値に含む。[`crate::ai`] を参照) →
+    /// `on_monthly` → イベント・ディシジョン → (M7d-1) AI が始めるプロジェクト → (M5a) 日次処理のイベントへの `on_actions`。
     /// 最後に `TickAdvanced` を返す。占領が変わったときだけ `lookup_dirty` を立てる。
     pub fn step(&mut self) -> Vec<WorldEvent> {
         self.advance_ticks(1)

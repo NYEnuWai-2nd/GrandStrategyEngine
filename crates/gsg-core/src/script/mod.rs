@@ -15,7 +15,8 @@
 //! `resource.<id>` (資源の定義)・`realm.resource.<id>` (陣営の資源の量)・`unit_type.<id>`・
 //! `terrain.<id>` は M4d で宣言する静的データの名前として予約する。M4b-1 の時点で使えるのは
 //! 既定の資源 [`DEFAULT_RESOURCE_ID`] の量 `realm.resource.main` だけで、カスタム変数や式の名前には
-//! 使えない。
+//! 使えない。M7d-1 の `realm.project_done_count.<id>` (完了した回数) と `realm.project_active_count.<id>`
+//! (進行中の数。[`crate::projects`]) も予約する。
 //!
 //! # 型
 //! スカラー型だけ: `Fixed` / `Bool` / `Token` (`'name'`。`tokens` で宣言したものだけ) /
@@ -344,6 +345,10 @@ pub(crate) enum Builtin {
     StateHasModifier(u16),
     /// M7c-2: `province.has_modifier.<id>` (県の修正値の番号)。
     ProvinceHasModifier(u16),
+    /// M7d-1: `realm.project_done_count.<id>` (その陣営が完了した回数。プロジェクトの番号)。
+    RealmProjectDoneCount(u16),
+    /// M7d-1: `realm.project_active_count.<id>` (その陣営が進めている数。プロジェクトの番号)。
+    RealmProjectActiveCount(u16),
 }
 
 /// 組み込みのフィールドの表 (スコープ・名前・型・中身)。ここが組み込み状態の唯一の登録先。
@@ -391,7 +396,16 @@ pub(crate) const BUILTINS: &[(ScopeKind, &str, ValueType, Builtin)] = &[
 
 /// 予約済みの名前空間の先頭 (カスタム変数・式の名前に使えない)。
 pub(crate) const RESERVED_ROOTS: &[&str] =
-    &["resource", "unit_type", "terrain", "tag", "has_modifier", "stat"];
+    &[
+        "resource",
+        "unit_type",
+        "terrain",
+        "tag",
+        "has_modifier",
+        "stat",
+        "project_done_count",
+        "project_active_count",
+    ];
 
 /// フィールドの中身の出どころ。
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -500,6 +514,8 @@ pub struct Script {
     pub(crate) stat_ids: Vec<(ScopeKind, String)>,
     /// M7c-2: 変数の毎日の自動変化 (変数の宣言順)。
     pub(crate) daily: Vec<DailyChange>,
+    /// M7d-1: プロジェクトの id (昇順。添字がプロジェクトの番号。`realm.project_done_count.<id>` などを引く)。
+    pub(crate) project_ids: Vec<String>,
 }
 
 impl Script {
@@ -537,6 +553,10 @@ impl Script {
             Some(FieldSrc::Var(i)) => Some(*i),
             _ => None,
         }
+    }
+
+    fn project_index(&self, id: &str) -> Option<u16> {
+        self.project_ids.binary_search_by(|p| p.as_str().cmp(id)).ok().map(|k| k as u16)
     }
 
     /// フィールドの表を引く (組み込み → カスタム変数・式の順。両者の名前は重ならない)。
@@ -594,6 +614,20 @@ impl Script {
                         access: Access::Readonly,
                     });
                 }
+            }
+            let project = if let Some(id) = name.strip_prefix("project_done_count.") {
+                self.project_index(id).map(Builtin::RealmProjectDoneCount)
+            } else if let Some(id) = name.strip_prefix("project_active_count.") {
+                self.project_index(id).map(Builtin::RealmProjectActiveCount)
+            } else {
+                None
+            };
+            if let Some(b) = project {
+                return Some(FieldInfo {
+                    ty: ValueType::Fixed,
+                    src: FieldSrc::Builtin(b),
+                    access: Access::Readonly,
+                });
             }
         }
         match self.custom.get(&(scope, name.to_string()))? {
@@ -685,7 +719,7 @@ pub struct Bindings {
     pub unit: Option<UnitId>,
     /// M7c-1: 効果の列を始めた陣営 (`root`)。`with` や集計で `realm` が変わっても変わらない。
     pub root: Option<RealmId>,
-    /// M7c-1: 戦争・講和の相手 (`other`。`on_war_declared` と `on_peace` だけ)。
+    /// M7c-1: 戦争・講和の相手 (`other`。`on_war_declared` と `on_peace`)。M7d-1: 相手国が対象のプロジェクトでは、その相手国。
     pub other: Option<RealmId>,
 }
 

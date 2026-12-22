@@ -407,8 +407,9 @@ impl World {
     // ---- 日次処理 ----
 
     /// 1 日ぶんの日次処理: 修正値の期限切れ (M5a) → (M7c-2) 変数の自動変化・数値と条件の評価 → 停戦の明け (M5b) → 講和の提案の期限切れ (M5b Step 2) →
-    /// (M6) 同盟の提案の期限切れ・待ち期間の明け・包囲網の維持 → 収入 → 補充 → 脱落 → (M6) 外交の掃除 → 勝敗判定 → NPC AI →
-    /// `on_monthly` (M5a、月初だけ) → イベント・ディシジョン (モジュール説明と [`crate::ai`] を参照)。
+    /// (M6) 同盟の提案の期限切れ・待ち期間の明け・包囲網の維持 → 収入 → 補充 → 脱落 → (M6) 外交の掃除 → 勝敗判定 →
+    /// (M7d-1) プロジェクトの進み → NPC AI → `on_monthly` (M5a、月初だけ) → イベント・ディシジョン →
+    /// (M7d-1) AI が始めるプロジェクト (モジュール説明と [`crate::ai`] を参照)。
     pub(crate) fn run_daily(&mut self, events: &mut Vec<WorldEvent>) {
         self.expire_modifiers(events);
         // M7c-2: 変数の毎日の自動変化 → 数値の基礎値・条件・強さの評価 (使わないシナリオでは何もしない)。
@@ -428,9 +429,13 @@ impl World {
             self.expel_stranded_units(events);
         }
         self.check_victory(events);
+        // M7d-1: プロジェクトの進み (その日の数値と占領を使い、空いた枠を AI が同じ日に使えるように、AI の前)。
+        self.run_projects(events);
         self.run_ai(events);
         self.run_monthly_on_actions(events);
         self.run_scripted(events);
+        // M7d-1: AI が新しく始めるプロジェクト (AI の決定の後)。
+        self.run_ai_projects(events);
     }
 
     fn collect_income(&mut self) {
@@ -525,7 +530,7 @@ impl World {
 
     /// 陣営が滅んだか (モジュール説明の 3.): 陸地を 1 つも支配せず、AI の陣営なら部隊が残っていても、
     /// AI でない (プレイヤーの) 陣営なら部隊も 1 つも無いとき。
-    fn has_fallen(&self, side: RealmId) -> bool {
+    pub(crate) fn has_fallen(&self, side: RealmId) -> bool {
         if self.is_ai(side) {
             self.side_has_no_land(side)
         } else {

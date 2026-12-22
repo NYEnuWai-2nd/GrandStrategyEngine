@@ -580,14 +580,14 @@ pub(crate) enum PairCommand {
 pub const MAX_EFFECT_OPS: u32 = 200_000;
 
 /// M7c-1: 1 回の実行の残り ([`MAX_EFFECT_OPS`])。
-struct EffectBudget {
+pub(crate) struct EffectBudget {
     left: u32,
     /// 使い切って失敗を出した (以後の効果は黙って飛ばす)。
     exhausted: bool,
 }
 
 impl EffectBudget {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             left: MAX_EFFECT_OPS,
             exhausted: false,
@@ -739,10 +739,10 @@ pub struct AiChoiceCandidate {
 
 /// M7c-1: 型付けの時点で束縛されている実体 (`realm` と `root` は常に束縛)。
 #[derive(Copy, Clone, Debug, Default)]
-struct CompileScope {
-    province: bool,
-    state: bool,
-    other: bool,
+pub(crate) struct CompileScope {
+    pub province: bool,
+    pub state: bool,
+    pub other: bool,
 }
 
 impl CompileScope {
@@ -768,18 +768,32 @@ impl CompileScope {
     }
 }
 
-struct Ctx<'a> {
+/// 式と効果の型付け (`events.json` と M7d-1 の `projects.json` で共通)。
+pub(crate) struct Ctx<'a> {
     world: &'a World,
     /// 今の型付けで束縛されている実体 (M5a: 州を束縛する on_actions、M7c-1: `with`・`every`・`best`)。
-    scope: CompileScope,
+    pub scope: CompileScope,
     profiles: BTreeSet<String>,
     effect_names: BTreeMap<String, u16>,
     event_ids: BTreeMap<String, u16>,
-    errors: Vec<String>,
+    pub errors: Vec<String>,
 }
 
-impl Ctx<'_> {
-    fn expr(&mut self, at: &str, src: &str, want: ValueType) -> Option<Expr> {
+impl<'a> Ctx<'a> {
+    /// M7d-1: 読み込み済みの `events.json` の `scripted_effects` とイベントを参照する型付け。
+    pub(crate) fn for_loaded(world: &'a World) -> Self {
+        let data = &world.scripted;
+        Ctx {
+            world,
+            scope: CompileScope::default(),
+            profiles: profile_names(world),
+            effect_names: data.effects.iter().enumerate().map(|(i, (name, _))| (name.clone(), i as u16)).collect(),
+            event_ids: data.events.iter().enumerate().map(|(i, e)| (e.id.clone(), i as u16)).collect(),
+            errors: Vec::new(),
+        }
+    }
+
+    pub(crate) fn expr(&mut self, at: &str, src: &str, want: ValueType) -> Option<Expr> {
         let world = self.world;
         let tag = |t: &str| world.realm_by_tag(t);
         let c = Compiler {
@@ -803,7 +817,12 @@ impl Ctx<'_> {
         }
     }
 
-    fn weight(&mut self, at: &str, base: &Option<String>, by: &BTreeMap<String, String>) -> Weight {
+    pub(crate) fn weight(
+        &mut self,
+        at: &str,
+        base: &Option<String>,
+        by: &BTreeMap<String, String>,
+    ) -> Weight {
         let mut w = Weight::default();
         if let Some(src) = base {
             w.base = self.expr(&format!("{at}.ai_weight"), src, ValueType::Fixed);
@@ -826,7 +845,7 @@ impl Ctx<'_> {
         w
     }
 
-    fn effects(&mut self, at: &str, defs: &[EffectDef], depth: u32) -> Vec<Effect> {
+    pub(crate) fn effects(&mut self, at: &str, defs: &[EffectDef], depth: u32) -> Vec<Effect> {
         if depth > MAX_EFFECT_DEPTH {
             self.errors.push(format!(
                 "{at}: if の入れ子が深すぎます (最大 {MAX_EFFECT_DEPTH})"
@@ -1163,7 +1182,14 @@ impl Ctx<'_> {
     }
 }
 
-fn check_id(errors: &mut Vec<String>, seen: &mut BTreeSet<String>, kind: &str, id: &str) {
+/// AI 方針の名前 (`scenario.json` の `ai_profiles` と、常にある `default`)。
+fn profile_names(world: &World) -> BTreeSet<String> {
+    let mut profiles: BTreeSet<String> = world.scenario.ai_profiles.keys().cloned().collect();
+    profiles.insert("default".to_string());
+    profiles
+}
+
+pub(crate) fn check_id(errors: &mut Vec<String>, seen: &mut BTreeSet<String>, kind: &str, id: &str) {
     if !is_valid_id(id) {
         errors.push(format!(
             "{kind} の id `{id}` は英小文字で始まり英小文字・数字・_ だけの 32 文字以内にしてください"
@@ -1174,7 +1200,7 @@ fn check_id(errors: &mut Vec<String>, seen: &mut BTreeSet<String>, kind: &str, i
     }
 }
 
-fn resolve_cost(
+pub(crate) fn resolve_cost(
     world: &World,
     at: &str,
     cost: &Option<CostDef>,
@@ -1247,12 +1273,10 @@ pub(crate) fn compile(world: &World, file: &EventsFile) -> Result<Scripted, Vec<
             ));
         }
     }
-    let mut profiles: BTreeSet<String> = world.scenario.ai_profiles.keys().cloned().collect();
-    profiles.insert("default".to_string());
     let mut ctx = Ctx {
         world,
         scope: CompileScope::default(),
-        profiles,
+        profiles: profile_names(world),
         effect_names: file
             .scripted_effects
             .keys()
@@ -1493,7 +1517,7 @@ impl World {
         self.bool_result(crate::script::evaluate_with_counts(self, trigger, scope, counts))
     }
 
-    fn bool_result(&self, value: Result<Value, EvalError>) -> Result<bool, String> {
+    pub(crate) fn bool_result(&self, value: Result<Value, EvalError>) -> Result<bool, String> {
         match value {
             Ok(Value::Bool(b)) => Ok(b),
             Ok(v) => Err(format!("bool 以外の値 {}", self.format_value(v))),
@@ -1506,7 +1530,11 @@ impl World {
     }
 
     fn eval_fixed_in(&self, scope: Bindings, expr: &Expr) -> Result<Fixed, String> {
-        match crate::script::evaluate(self, expr, scope) {
+        self.fixed_result(crate::script::evaluate(self, expr, scope))
+    }
+
+    pub(crate) fn fixed_result(&self, value: Result<Value, EvalError>) -> Result<Fixed, String> {
+        match value {
             Ok(Value::Fixed(v)) => Ok(v),
             Ok(v) => Err(format!("fixed 以外の値 {}", self.format_value(v))),
             Err(e) => Err(e.to_string()),
@@ -1538,12 +1566,15 @@ impl World {
         Some(self.eval_bool(realm, expr).unwrap_or(false))
     }
 
-    fn weight_of(&self, realm: RealmId, w: &Weight) -> Result<Fixed, String> {
-        let expr = self
-            .ai_profile_name(realm)
+    /// `realm` の AI 方針で使う重みの式 (書かれていなければ `None` で、重みは 1)。
+    pub(crate) fn weight_expr<'w>(&self, realm: RealmId, w: &'w Weight) -> Option<&'w Expr> {
+        self.ai_profile_name(realm)
             .and_then(|n| w.by_profile.get(n))
-            .or(w.base.as_ref());
-        match expr {
+            .or(w.base.as_ref())
+    }
+
+    fn weight_of(&self, realm: RealmId, w: &Weight) -> Result<Fixed, String> {
+        match self.weight_expr(realm, w) {
             Some(e) => self.eval_fixed(realm, e),
             None => Ok(Fixed::ONE),
         }
@@ -1778,7 +1809,7 @@ impl World {
 
     /// 効果の列を `scope` (`realm` と `root` は必ず束縛。`on_province_controller_changed` は `province` も、
     /// M7c-1 の `with`・`every`・`best` の中は束縛し直した実体も) で実行する。
-    fn run_effects_in(
+    pub(crate) fn run_effects_in(
         &mut self,
         scope: Bindings,
         effects: &[Effect],

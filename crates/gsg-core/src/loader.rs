@@ -7,6 +7,7 @@
 //! - `data/units.json` (任意。初期ユニット配置。無ければユニットなし)
 //! - `data/unit_types.json` / `data/terrains.json` / `data/resources.json` (任意。M4d の部隊の種類・地形・資源。[`crate::catalog`])
 //! - `data/modifiers.json` (任意。M5a の修正値と州タグの対応。[`crate::modifiers`])。`provinces.json` の任意 `tags` も M5a
+//! - `data/projects.json` (任意。M7d-1 の日数のかかる仕事。[`crate::projects`])
 //! - `map/provinces.png` (8bit RGB PNG。無ければ旧名 `map/japan_provinces.png`)
 
 use std::collections::BTreeMap;
@@ -764,6 +765,16 @@ fn load_scripted(world: &mut World, dir: &Path) -> Result<(), LoadError> {
     Ok(())
 }
 
+/// M7d-1: `projects.json` の式と効果を型付けする (`events.json` の後)。
+fn compile_projects(world: &mut World, dir: &Path, file: &crate::projects::ProjectsFile) -> Result<(), LoadError> {
+    let data = crate::projects::compile(world, file).map_err(|errors| LoadError::Script {
+        file: dir.join(crate::projects::PROJECTS_FILE).display().to_string(),
+        errors,
+    })?;
+    world.projects = std::sync::Arc::new(data);
+    Ok(())
+}
+
 /// `dir` の `scenario.json` から表示名・バージョン・区分だけを読む。地図などはロードしない。
 ///
 /// 選んでいないシナリオの名前を一覧に出すために使う。`scenario.json` か `display` が無ければ `None`。
@@ -808,6 +819,8 @@ pub fn load_from_dir_with_warnings(
     load_units(&mut world, dir)?;
     // M5a: 修正値 (州タグの後、events.json の前)。
     load_modifiers(&mut world, dir)?;
+    // M7d-1: プロジェクトは、id だけを先に式へ渡し、型付けは events.json の後にする。
+    let projects = read_optional_json::<crate::projects::ProjectsFile>(&dir.join(crate::projects::PROJECTS_FILE))?;
     // M4d: 式から `realm.resource.<id>` を引けるように、資源の id を写しておく (install より前)。
     // M5a: 同じく `province.tag.<tag>` と `realm.has_modifier.<id>` の名前も写す。
     {
@@ -817,6 +830,7 @@ pub fn load_from_dir_with_warnings(
         script.modifier_ids = world.modifiers.modifiers.iter().map(|m| m.id.clone()).collect();
         script.modifier_scopes = world.modifiers.modifiers.iter().map(|m| m.scope).collect();
         script.stat_ids = world.modifiers.stats.iter().map(|s| (s.scope, s.id.clone())).collect();
+        script.project_ids = projects.as_ref().map(crate::projects::sorted_ids).unwrap_or_default();
     }
     let deferred = load_variables(&mut world, dir)?;
     // M7c-2: 数値と修正値の式の型付けと、循環の検査 (変数の後、events.json の前)。
@@ -833,6 +847,9 @@ pub fn load_from_dir_with_warnings(
     // M5b Step 2: 講和の重みの厭戦の式 (変数の後)。
     crate::peace::compile_weariness(&mut world)?;
     load_scripted(&mut world, dir)?;
+    if let Some(file) = &projects {
+        compile_projects(&mut world, dir, file)?;
+    }
     load_id_grid(&mut world, &map_file_path(dir))?;
     let extra: Vec<AdjacencyEntry> =
         read_optional_json(&dir.join(ADJACENCIES_FILE))?.unwrap_or_default();

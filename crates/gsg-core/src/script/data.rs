@@ -128,7 +128,7 @@ fn split_name(name: &str, allow_unit: bool) -> Result<(ScopeKind, String), Strin
     }
     if RESERVED_ROOTS.contains(&segs[0]) {
         return Err(format!(
-            "`{name}`: `{}.*` は資源・ユニット種別・地形・州タグ・修正値・数値の定義のために予約されています",
+            "`{name}`: `{}.*` は資源・ユニット種別・地形・州タグ・修正値・数値・プロジェクトの定義のために予約されています",
             segs[0]
         ));
     }
@@ -303,6 +303,8 @@ pub(crate) fn install(world: &mut World, file: VariablesFile) -> Result<Vec<Defe
         // M7c-2: 修正値のスコープと、宣言された数値の名前も同じ。
         modifier_scopes: world.script.modifier_scopes.clone(),
         stat_ids: world.script.stat_ids.clone(),
+        // M7d-1: プロジェクトの id も同じ。
+        project_ids: world.script.project_ids.clone(),
         ..Script::default()
     };
     if script.limits.max_steps == 0 {

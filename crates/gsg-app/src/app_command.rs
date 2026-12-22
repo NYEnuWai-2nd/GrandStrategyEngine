@@ -427,19 +427,19 @@ mod tests {
         assert_eq!(
             autocomplete_candidates(&w, ""),
             vec![
-                "adj", "ai", "ally", "annex", "battles", "choose", "clear", "coalition", "decide",
+                "adj", "ai", "ally", "annex", "battles", "cancel_project", "choose", "clear", "coalition", "decide",
                 "decisions", "disband", "eval", "hash", "help", "info", "leave_coalition", "mapmode",
-                "move", "path", "pause", "peace", "propose", "propose_ally", "realms", "recruit", "reload",
+                "move", "path", "pause", "peace", "projects", "propose", "propose_ally", "realms", "recruit", "reload",
                 "replay", "respond", "respond_ally", "setcontroller", "setowner", "setparent", "setstrength",
-                "setvar", "spawn", "speed", "stop", "tick", "unally", "units",
+                "setvar", "spawn", "speed", "start_project", "stop", "tick", "unally", "units",
                 "war"
             ]
         );
         assert_eq!(
             autocomplete_candidates(&w, "s"),
-            vec!["setcontroller", "setowner", "setparent", "setstrength", "setvar", "spawn", "speed", "stop"]
+            vec!["setcontroller", "setowner", "setparent", "setstrength", "setvar", "spawn", "speed", "start_project", "stop"]
         );
-        assert_eq!(autocomplete_candidates(&w, "p"), vec!["path", "pause", "peace", "propose", "propose_ally"]);
+        assert_eq!(autocomplete_candidates(&w, "p"), vec!["path", "pause", "peace", "projects", "propose", "propose_ally"]);
         assert_eq!(autocomplete_candidates(&w, "a"), vec!["adj", "ai", "ally", "annex"]);
         assert_eq!(autocomplete_candidates(&w, "t"), vec!["tick"]);
         assert_eq!(autocomplete_candidates(&w, "m"), vec!["mapmode", "move"]);

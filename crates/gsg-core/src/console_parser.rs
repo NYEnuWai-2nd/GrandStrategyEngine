@@ -25,12 +25,16 @@
 //! - `setstrength <unit_id> <value>` / `set_strength` (デバッグ: 兵力の設定)
 //! - `recruit <realm_tag> <province_id>` (部隊編成。資源を払う)
 //! - `realms` (問い合わせ: Realm ごとの資源・支配率と決着)
+//! - `projects [realm_tag]` (問い合わせ: M7d-1 のプロジェクトの枠・進行中・始められるもの)、
+//!   `start_project <realm_tag> <project_id> [target]` / `cancel_project <realm_tag> <project_id> [target]`
+//!   (対象はステートか県の番号、または相手国のタグ)
 //! - `ai <realm_tag> <on|off>` / `setai` / `set_ai` (AI 担当の切り替え)
 //!
 //! コマンド名・国タグは大文字小文字を区別しない。
 
 use crate::cession::PeaceTerms;
 use crate::command::SimCommand;
+use crate::projects::{ProjectTarget, ProjectTargetType};
 use crate::types::{ParseError, ProvinceId, RealmId, StateId, UnitId};
 use crate::world::World;
 
@@ -65,6 +69,8 @@ pub enum Query {
     },
     /// `decisions [realm_tag]` (M4b-2): 決定 (実行できるか) と保留中のイベントの一覧。
     Decisions(Option<RealmId>),
+    /// `projects [realm_tag]` (M7d-1): プロジェクトの枠・進行中のもの・始められるものの一覧。
+    Projects(Option<RealmId>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,6 +88,7 @@ const COMMAND_NAMES: &[&str] = &[
     "ally",
     "annex",
     "battles",
+    "cancel_project",
     "choose",
     "coalition",
     "decide",
@@ -94,6 +101,7 @@ const COMMAND_NAMES: &[&str] = &[
     "move",
     "path",
     "peace",
+    "projects",
     "propose",
     "propose_ally",
     "realms",
@@ -106,6 +114,7 @@ const COMMAND_NAMES: &[&str] = &[
     "setstrength",
     "setvar",
     "spawn",
+    "start_project",
     "stop",
     "unally",
     "units",
@@ -157,6 +166,9 @@ fn canonical_command(name: &str) -> Option<&'static str> {
         "decide" | "decision" | "execute_decision" => Some("decide"),
         "choose" | "choose_event_option" => Some("choose"),
         "decisions" | "events" => Some("decisions"),
+        "projects" => Some("projects"),
+        "start_project" => Some("start_project"),
+        "cancel_project" => Some("cancel_project"),
         _ => None,
     }
 }
@@ -182,7 +194,7 @@ fn arg_kind(command: &str, idx: usize) -> Option<ArgKind> {
             "ally" | "propose_ally" | "respond_ally" | "unally" | "coalition" | "leave_coalition",
             0 | 1,
         )
-        | ("units", 0) => Some(ArgKind::Realm),
+        | ("units" | "projects" | "start_project" | "cancel_project", 0) => Some(ArgKind::Realm),
         ("setcontroller", 0) | ("info", 0) | ("adj", 0) | ("spawn" | "move" | "recruit", 1) => {
             Some(ArgKind::ProvinceId)
         }
@@ -231,6 +243,9 @@ pub fn help_text() -> &'static str {
      \x20 decisions [TAG]                     決定と保留中のイベントを表示 / list decisions & pending events\n\
      \x20 decide <TAG> <decision_id>          決定を実行 / execute a decision\n\
      \x20 choose <TAG> <pending_id> <option>  イベントの選択肢を選ぶ (0 始まり) / choose an event option\n\
+     \x20 projects [TAG]                      プロジェクトの枠・進行中・始められるものを表示 / list projects\n\
+     \x20 start_project <TAG> <id> [target]   プロジェクトを始める (対象: 番号かタグ) / start a project\n\
+     \x20 cancel_project <TAG> <id> [target]  プロジェクトをやめる / cancel a project\n\
      \n\
      例 / Examples:\n\
      \x20 setowner 6 EJP\n\
@@ -346,6 +361,37 @@ fn unit_arg(command: &str, args: &[&str], world: &World) -> Result<UnitId, Parse
 
 fn province_id_arg(command: &str, args: &[&str], world: &World) -> Result<ProvinceId, ParseError> {
     province_arg(command, args, 0, "province_id", world)
+}
+
+/// M7d-1: プロジェクトの対象。書き方は `target_type` で決まる (ステートと県は番号、相手国はタグ、対象の無いものは
+/// 書かない)。無い id は対象なしとして渡し、コマンドの適用でエラーにする。
+fn project_target_arg(
+    world: &World,
+    command: &str,
+    args: &[&str],
+    project: &str,
+) -> Result<ProjectTarget, ParseError> {
+    let data = world.projects();
+    let Some(p) = data.index(project).and_then(|k| data.get(k)) else {
+        return Ok(ProjectTarget::None);
+    };
+    Ok(match p.target_type {
+        ProjectTargetType::None => {
+            expect_max(command, args, 2)?;
+            ProjectTarget::None
+        }
+        ProjectTargetType::State => {
+            let id = StateId(parse_u16(command, "state_id", arg(command, args, 2, "state_id")?)?);
+            if id.0 == 0 || world.state(id).is_none() {
+                return Err(ParseError::UnknownState(id));
+            }
+            ProjectTarget::State(id)
+        }
+        ProjectTargetType::Province => {
+            ProjectTarget::Province(province_arg(command, args, 2, "province_id", world)?)
+        }
+        ProjectTargetType::Realm => ProjectTarget::Realm(realm_arg(world, command, args, 2, "target_tag")?),
+    })
 }
 
 /// 先頭から `n` 語を飛ばした残り (式の中の空白をそのまま残す)。
@@ -618,6 +664,25 @@ pub fn parse_console_line(world: &World, input: &str) -> Result<ConsoleAction, P
             Ok(ConsoleAction::Sim(SimCommand::ExecuteDecision {
                 realm,
                 decision,
+            }))
+        }
+        "projects" => {
+            expect_max(command, &args, 1)?;
+            let realm = match args.first() {
+                None => None,
+                Some(_) => Some(realm_arg(world, command, &args, 0, "realm_tag")?),
+            };
+            Ok(ConsoleAction::Query(Query::Projects(realm)))
+        }
+        "start_project" | "cancel_project" => {
+            expect_max(command, &args, 3)?;
+            let realm = realm_arg(world, command, &args, 0, "realm_tag")?;
+            let project = arg(command, &args, 1, "project_id")?.to_string();
+            let target = project_target_arg(world, command, &args, &project)?;
+            Ok(ConsoleAction::Sim(if command == "start_project" {
+                SimCommand::StartProject { realm, project, target }
+            } else {
+                SimCommand::CancelProject { realm, project, target }
             }))
         }
         "choose" => {
@@ -969,10 +1034,10 @@ mod tests {
         assert_eq!(
             autocomplete_candidates(&w, ""),
             vec![
-                "adj", "ai", "ally", "annex", "battles", "choose", "coalition", "decide", "decisions",
-                "disband", "eval", "hash", "info", "leave_coalition", "move", "path", "peace", "propose",
+                "adj", "ai", "ally", "annex", "battles", "cancel_project", "choose", "coalition", "decide", "decisions",
+                "disband", "eval", "hash", "info", "leave_coalition", "move", "path", "peace", "projects", "propose",
                 "propose_ally", "realms", "recruit", "respond", "respond_ally", "setcontroller", "setowner",
-                "setparent", "setstrength", "setvar", "spawn", "stop", "unally", "units", "war"
+                "setparent", "setstrength", "setvar", "spawn", "start_project", "stop", "unally", "units", "war"
             ]
         );
         assert_eq!(
@@ -1111,7 +1176,7 @@ mod tests {
     fn autocompletes_adj_and_path() {
         let w = sample_world();
         assert_eq!(autocomplete_candidates(&w, "a"), vec!["adj", "ai", "ally", "annex"]);
-        assert_eq!(autocomplete_candidates(&w, "p"), vec!["path", "peace", "propose", "propose_ally"]);
+        assert_eq!(autocomplete_candidates(&w, "p"), vec!["path", "peace", "projects", "propose", "propose_ally"]);
         assert_eq!(
             autocomplete_candidates(&w, "adj "),
             vec!["adj 1", "adj 2", "adj 3"]
