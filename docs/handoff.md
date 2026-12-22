@@ -52,7 +52,13 @@
 - **Wave 2（開発者導線・文書同期・CI/Web ガード）完了（2026-12-21）。**
   - **Step 2-A**: `README.md` の Linux 必要パッケージへ `libasound2-dev` 反映・M6/Wave 1 同期、`docs/architecture.md` ロードマップ同期、Web `index.html` と共有カードの GitHub リポジトリリンク、`pages.yml` / `tools/build_web.sh` の `wasm-opt` 後サイズ出力と 3.5 MiB 警告、`render.rs` / `main.rs` の `max_texture_dimension_2d` 超過警告＋1×1 リセット。
   - **Step 2-B**: `README.en.md` 新設＋`README.md` 相互リンク、`docs/scenario_quickstart.md`（最小シナリオ検証済み）・`docs/m6_reference.md`（M5b 講和＋M6 外交リファレンス）新設。
-- テスト **967 件通過**（2 ignored）、clippy（native / wasm32）警告なし。`assets/prototype`・`assets/examples/fictional_continent`・`Cargo.lock` 無変更、`data_hash`（`assets/` `0x412409b7a4d549b9`・`fictional_continent` `0xb1a464a88c0645b6`）・`diplomacy: None` の状態ハッシュは同じ、セーブ形式は **v10**（v5〜v9 互換）。
+- **M7a（土台の修正）完了（2026-12-22、ローカルのコミットまで）。** 指示書は `docs/milestone7a_instructions.md`。対局結果・`data_hash`・`state_hash`・セーブ形式は変わらない（3 シナリオ × シード `1..64` の `observe --json` が `5fad23b` と完全一致）。
+  - **イベント判定の集計**: `realm.land_count`・`realm.unit_count`・`realm.strength` を、`run_scripted` の「1. 発火」の間だけローカルの `OnceCell<RealmCounts>` から読む。3,000 県・60 国・イベント 1,000 件・365 日の合成データで `49.4 s → 2.9 s`（3 回の中央値、4 コアのクラウド環境）。`assets/japan_regions` のシード `1..256` は `4.52 s → 4.56 s`（5 回の中央値、差 1.1%）。
+  - **必須データの未知キーの拒否**: `realms`・`states`・`provinces`・`scenario`（`labels`・`calendar`）・`adjacencies` の 8 つの構造体に `deny_unknown_fields`。必須ファイルに注釈用のキーを書いた外部のシナリオは読めなくなる。
+  - **シナリオの表示名・バージョン・区分**: `scenario.json` の任意の `display`（ハッシュの対象外）と `loc/en.json` の `scenario.name`・`scenario.short_name`。取得は `ui/scenario_title.rs` に集約。`display` と `data_hash` の組を `bundled_scenarios_pin_display_and_data_hash_together` で固定した。
+  - **push の注意**: 未知キーの拒否と表示名のコミットは同じ push に含める（指示書の「共通ルール」）。
+  - **未確認**: 公開後の Web 版（切替ボタンとメニューのシナリオ欄、更新前のセーブの読み込み、wasm のサイズ）。
+- M7a 時点のテスト **981 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M6・Wave 2 の時点はテスト **967 件通過**（2 ignored）、clippy（native / wasm32）警告なし。`assets/prototype`・`assets/examples/fictional_continent`・`Cargo.lock` 無変更、`data_hash`（`assets/` `0x412409b7a4d549b9`・`fictional_continent` `0xb1a464a88c0645b6`）・`diplomacy: None` の状態ハッシュは同じ、セーブ形式は **v10**（v5〜v9 互換）。
 
 ## 決定済み（v0.2.0）
 
@@ -61,7 +67,8 @@
 
 ## 次の作業
 
-- **M7a（土台の修正）**: 指示書は [`docs/milestone7a_instructions.md`](milestone7a_instructions.md)。イベント判定の集計、必須データの未知キーの拒否、シナリオの表示名・バージョン・区分。その直後に、首都陥落のデバフの不具合を直す M7a-2（[`docs/milestone7a2_instructions.md`](milestone7a2_instructions.md)）を行う。M7 全体の順番（M7a〜M7e）と依存関係は `docs/architecture.md` の「M7 の段階と依存関係」。
+- **M7a-2（首都陥落のデバフの修正）**: 指示書は [`docs/milestone7a2_instructions.md`](milestone7a2_instructions.md)。取り込んだ他国の首都を奪われても自国に `capital_lost` が付く不具合を直し、日本 8 地方とシンプルを v1.1 に上げる。M7 全体の順番（M7a〜M7e）と依存関係は `docs/architecture.md` の「M7 の段階と依存関係」。
+- **M7a の公開後の確認**: `#regions`・`#simple`・`#fictional` で起動し、陣営選択とメニューの名前・バージョン、日英の切り替え、更新前に保存したセーブの読み込み、Actions に出る wasm のサイズ（3.5 MiB 以下）を確かめる。
 - **Web デモでの M6 外交実機確認**: 公開版の日本 8 地方（既定 `#regions`）で、防衛同盟（提案・内訳・破棄確認・AI 提案カード）・包囲網（大国出現時の参加/離脱）・宣戦確認ダイアログの自動参戦予告・`844×390` レイアウト（日英）を確認。あわせてシンプルモード（`#simple` / 旧 `#prototype`）・架空の大陸（`#fictional`）への切替と非干渉も確認。
 - 効果音・AI 降伏の実機確認: Web 版の基本動作は問題なし。スピーカーでの音色調整、音声ファイル差し替えの fetch / `decodeAudioData`、iOS Safari は引き続き未確認。
 - M5c の残り: 844×390 ではメニューの「操作ガイド」行がスクロールした先にある。結果共有カードでは小さな陣営の国名は省かれる。
