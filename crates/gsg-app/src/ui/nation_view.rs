@@ -137,6 +137,9 @@ pub fn body_height(screen_h: f32, safe: theme::SafeInsets, compact: bool) -> f32
         .max(theme::NATION_ROW_H * 2.0)
 }
 
+/// 関係の行の国旗の大きさ (3:2)。
+const REL_FLAG: Vec2 = Vec2::new(36.0, 24.0);
+
 /// 外交の窓 (一覧か国家ビュー)。
 pub fn window(ctx: &egui::Context, c: &WindowCtx<'_>) -> (Option<NavAction>, Vec<InspectorAction>) {
     let mut nav = None;
@@ -175,28 +178,46 @@ pub fn window(ctx: &egui::Context, c: &WindowCtx<'_>) -> (Option<NavAction>, Vec
 struct Tag {
     text: String,
     color: egui::Color32,
-    dot: bool,
+    icon: Option<Picto>,
+}
+
+impl Tag {
+    fn width(&self, painter: &egui::Painter) -> f32 {
+        let icon_w = if self.icon.is_some() { widgets::GLYPH_PX + theme::SPACE_XS } else { 0.0 };
+        widgets::ceil4(widgets::text_width(painter, &self.text, &theme::small()) + icon_w + 2.0 * theme::SPACE_SM)
+    }
+
+    fn paint(&self, painter: &egui::Painter, atlas: &PictogramAtlas, rect: Rect) {
+        match self.icon {
+            Some(icon) => widgets::paint_status_icon_tag(painter, atlas, rect, icon, &self.text, self.color),
+            None => widgets::paint_status_tag(painter, rect, &self.text, self.color, Some(theme::SURFACE_SUNK)),
+        }
+    }
 }
 
 fn list_tag(world: &World, player: Option<RealmId>, r: RealmId) -> Option<Tag> {
-    let tag = |text: String, color, dot| Some(Tag { text, color, dot });
+    let tag = |text: String, color, icon| Some(Tag { text, color, icon });
     if world.is_realm_eliminated(r) {
-        return tag(eliminated_label(), theme::TEXT_SECONDARY, false);
+        return tag(eliminated_label(), theme::TEXT_SECONDARY, None);
     }
     let p = player?;
     if world.same_top_realm(p, r) {
-        tag(loc::t("hud.dip.you", "自陣営"), theme::TEXT_SECONDARY, false)
+        tag(loc::t("hud.dip.you", "自陣営"), theme::TEXT_SECONDARY, None)
     } else if world.at_war(p, r) {
-        tag(loc::t("hud.dip.at_war", "交戦中"), theme::DANGER, true)
+        tag(loc::t("hud.dip.at_war", "交戦中"), theme::DANGER, Some(Picto::Swords))
     } else if world.is_allied(p, r) {
-        tag(loc::t("hud.dip.allied", "同盟中"), theme::ACCENT, true)
+        tag(loc::t("hud.dip.allied", "同盟中"), theme::ACCENT, Some(Picto::Shield))
     } else if let Some(days) = peace::truce_days_left(world, p, r) {
-        tag(loc::tf("hud.dip.truce_tag", "停戦 あと{days}日", &[("days", &days.to_string())]), theme::TEXT_SECONDARY, false)
+        tag(loc::tf("hud.dip.truce_tag", "停戦 あと{days}日", &[("days", &days.to_string())]), theme::TEXT_SECONDARY, Some(Picto::Hourglass))
     } else if world.alliance_proposal_between(p, r).is_some_and(|x| x.to == world.top_realm(p)) {
-        tag(loc::t("nview.tag_proposal", "提案あり"), theme::ACCENT, true)
+        tag(loc::t("nview.tag_proposal", "提案あり"), theme::ACCENT, Some(Picto::Shield))
     } else {
         None
     }
+}
+
+fn truce_days_text(days: &str) -> String {
+    loc::tf("nview.truce_days", "{days}日", &[("days", days)])
 }
 
 fn eliminated_label() -> String {
@@ -226,7 +247,7 @@ fn list_page(ui: &mut egui::Ui, c: &WindowCtx<'_>, atlas: &PictogramAtlas, body_
         let tag_col = rows
             .iter()
             .filter_map(|(_, t)| t.as_ref())
-            .map(|t| widgets::ceil4(widgets::text_width(ui.painter(), &t.text, &theme::small()) + 2.0 * theme::SPACE_SM + theme::SPACE_MD))
+            .map(|t| t.width(ui.painter()))
             .fold(0.0, f32::max);
         for (r, tag) in rows {
             let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::NATION_ROW_H));
@@ -252,11 +273,7 @@ fn list_page(ui: &mut egui::Ui, c: &WindowCtx<'_>, atlas: &PictogramAtlas, body_
                     Pos2::new(tag_right - tag_col, row.center().y - theme::BADGE_H * 0.5),
                     Pos2::new(tag_right, row.center().y + theme::BADGE_H * 0.5),
                 );
-                if tag.dot {
-                    widgets::paint_status_dot_tag(painter, tag_r, &tag.text, tag.color);
-                } else {
-                    widgets::paint_status_tag(painter, tag_r, &tag.text, tag.color, Some(theme::SURFACE_SUNK));
-                }
+                tag.paint(painter, atlas, tag_r);
             }
             let ratio_right = tag_right - if tag_col > 0.0 { tag_col + theme::SPACE_SM } else { 0.0 };
             let ratio_w = widgets::text_width(painter, &ratio, &theme::mono_small());
@@ -276,46 +293,60 @@ fn list_page(ui: &mut egui::Ui, c: &WindowCtx<'_>, atlas: &PictogramAtlas, body_
 // 外交関係
 // ---------------------------------------------------------------------------
 
-/// 関係の 1 行 (種類の名前と、相手の国の押せる名前)。
+/// 関係の 1 行 (種類のアイコンと名前、相手の国の押せる国旗)。
 #[derive(Debug, PartialEq, Eq)]
 pub struct RelationRow {
+    pub icon: Picto,
     pub label: String,
-    /// `(相手の国, 名前の表示)`。定義順。
-    pub chips: Vec<(RealmId, String)>,
+    /// 定義順。
+    pub chips: Vec<RelationChip>,
+}
+
+/// 関係の相手 1 国。国旗だけで出し (旗の画像が無い国は国名も添える)、国名は長押し・ホバーと、押した先のページで見せる。
+#[derive(Debug, PartialEq, Eq)]
+pub struct RelationChip {
+    pub realm: RealmId,
+    /// 国旗の前の短い文字 (包囲網の標的の「対」)。
+    pub before: Option<String>,
+    /// 国旗の後の短い文字 (停戦の残り日数)。
+    pub after: Option<String>,
 }
 
 /// 最上位の陣営 `r` の外交関係。相手のいない種類は行を出さない。
-pub fn relation_rows(world: &World, r: RealmId, mode: UiMode) -> Vec<RelationRow> {
-    let name = |o: RealmId| realm_display(world, o, mode);
-    let others = |pairs: &BTreeSet<(RealmId, RealmId)>| -> Vec<RealmId> {
-        let set: BTreeSet<RealmId> = pairs
+pub fn relation_rows(world: &World, r: RealmId) -> Vec<RelationRow> {
+    let others = |pairs: &BTreeSet<(RealmId, RealmId)>| -> BTreeSet<RealmId> {
+        pairs
             .iter()
             .filter_map(|&(a, b)| if a == r { Some(b) } else if b == r { Some(a) } else { None })
-            .collect();
-        set.into_iter().collect()
+            .collect()
     };
-    let chips = |ids: Vec<RealmId>| -> Vec<(RealmId, String)> { ids.into_iter().map(|o| (o, name(o))).collect() };
+    let flags = |ids: BTreeSet<RealmId>| -> Vec<RelationChip> {
+        ids.into_iter().map(|realm| RelationChip { realm, before: None, after: None }).collect()
+    };
     let mut rows = Vec::new();
-    let mut push = |label: String, chips: Vec<(RealmId, String)>| {
+    let mut push = |icon: Picto, label: String, chips: Vec<RelationChip>| {
         if !chips.is_empty() {
-            rows.push(RelationRow { label, chips });
+            rows.push(RelationRow { icon, label, chips });
         }
     };
-    push(loc::t("nview.rel_war", "戦争"), chips(others(world.wars())));
-    push(loc::t("nview.rel_alliance", "同盟"), chips(others(world.alliances())));
-    let truces: Vec<(RealmId, String)> = world
+    push(Picto::Swords, loc::t("nview.rel_war", "戦争"), flags(others(world.wars())));
+    push(Picto::Shield, loc::t("nview.rel_alliance", "同盟"), flags(others(world.alliances())));
+    let truces = world
         .realms
         .iter()
         .filter(|o| o.id.0 != 0 && o.parent.is_none() && o.id != r)
-        .filter_map(|o| peace::truce_days_left(world, r, o.id).map(|d| (o.id, d)))
-        .map(|(o, d)| (o, loc::tf("nview.truce_chip", "{name} あと{days}日", &[("name", &name(o)), ("days", &d.to_string())])))
+        .filter_map(|o| {
+            let days = peace::truce_days_left(world, r, o.id)?.to_string();
+            Some(RelationChip { realm: o.id, before: None, after: Some(truce_days_text(&days)) })
+        })
         .collect();
-    push(loc::t("nview.rel_truce", "停戦"), truces);
-    if let Some(t) = world.coalition_of(r) {
-        push(loc::t("nview.rel_coalition", "包囲網"), vec![(t, loc::tf("nview.versus", "対{name}", &[("name", &name(t))]))]);
+    push(Picto::Hourglass, loc::t("nview.rel_truce", "停戦"), truces);
+    if let Some(realm) = world.coalition_of(r) {
+        let chip = RelationChip { realm, before: Some(loc::t("nview.versus", "対")), after: None };
+        push(Picto::Coalition, loc::t("nview.rel_coalition", "包囲網"), vec![chip]);
     }
     if let Some(members) = world.coalitions().get(&r) {
-        push(loc::t("nview.rel_targeted", "被包囲網"), chips(members.iter().copied().collect()));
+        push(Picto::Coalition, loc::t("nview.rel_targeted", "被包囲網"), flags(members.iter().copied().collect()));
     }
     rows
 }
@@ -497,35 +528,53 @@ fn nation_header(ui: &mut egui::Ui, c: &WindowCtx<'_>, r: RealmId, nav: &mut Opt
 }
 
 /// 状態の段: 支配率・部隊の数・自国との関係。
-fn status_row(ui: &mut egui::Ui, c: &WindowCtx<'_>, snap: &gsg_core::DiplomacySnapshot, r: RealmId) {
+fn status_row(ui: &mut egui::Ui, c: &WindowCtx<'_>, atlas: &PictogramAtlas, snap: &gsg_core::DiplomacySnapshot, r: RealmId) {
     let world = c.world;
     let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::INFO_ROW_H));
     let painter = ui.painter();
     widgets::paint_row_divider(painter, row);
     let ratio = format_percent1(snap.side_land_ratio(r));
     let units = world.units().iter().filter(|u| world.top_realm(u.owner) == r).count();
-    let mut x = row.left() + theme::SPACE_SM;
-    x += widgets::paint_text_left(painter, row, x, &loc::tf("hud.dip.ratio", "支配率 {ratio}", &[("ratio", &ratio)]), &theme::body(), theme::TEXT_PRIMARY);
-    x += theme::SPACE_MD;
-    widgets::paint_text_left(painter, row, x, &loc::tf("nview.units", "部隊 {n}", &[("n", &units.to_string())]), &theme::body(), theme::TEXT_PRIMARY);
     // 相手との関係 (脱落は観戦中も出す。中立なら何も出さない)。
     let tag = if snap.is_realm_eliminated(r) {
-        Some(Tag { text: eliminated_label(), color: theme::TEXT_SECONDARY, dot: false })
+        Some(Tag { text: eliminated_label(), color: theme::TEXT_SECONDARY, icon: None })
     } else {
-        // 一覧と同じ語を使う。提案中は状態ではないので出さない。
-        list_tag(world, c.player, r).filter(|t| t.text != loc::t("nview.tag_proposal", "提案あり"))
+        // 一覧と同じ語を使う。提案中は状態ではないので出さない。停戦は砂時計があるので日数だけにする。
+        list_tag(world, c.player, r).filter(|t| t.text != loc::t("nview.tag_proposal", "提案あり")).map(|t| match t.icon {
+            Some(Picto::Hourglass) => {
+                let days = c.player.and_then(|p| peace::truce_days_left(world, p, r)).unwrap_or(0).to_string();
+                Tag { text: truce_days_text(&days), ..t }
+            }
+            _ => t,
+        })
     };
+    let mut right = row.right() - theme::SPACE_SM;
     if let Some(tag) = tag {
-        let w = widgets::ceil4(widgets::text_width(painter, &tag.text, &theme::small()) + 2.0 * theme::SPACE_SM + theme::SPACE_MD);
+        let w = tag.width(painter);
         let tag_r = Rect::from_min_max(
-            Pos2::new(row.right() - theme::SPACE_SM - w, row.center().y - theme::BADGE_H * 0.5),
-            Pos2::new(row.right() - theme::SPACE_SM, row.center().y + theme::BADGE_H * 0.5),
+            Pos2::new(right - w, row.center().y - theme::BADGE_H * 0.5),
+            Pos2::new(right, row.center().y + theme::BADGE_H * 0.5),
         );
-        if tag.dot {
-            widgets::paint_status_dot_tag(painter, tag_r, &tag.text, tag.color);
-        } else {
-            widgets::paint_status_tag(painter, tag_r, &tag.text, tag.color, Some(theme::SURFACE_SUNK));
-        }
+        tag.paint(painter, atlas, tag_r);
+        right = tag_r.left();
+    }
+    // 幅が足りなければ「支配率」「部隊」の語を省き、上段のバーと同じアイコンと数だけにする。
+    let units = units.to_string();
+    let mut texts = [
+        (Picto::Crown, loc::tf("hud.dip.ratio", "支配率 {ratio}", &[("ratio", &ratio)])),
+        (Picto::Helmet, loc::tf("nview.units", "部隊 {n}", &[("n", &units)])),
+    ];
+    let icon_w = 2.0 * theme::SPACE_SM + widgets::GLYPH_PX;
+    let total: f32 = texts.iter().map(|(_, t)| icon_w + widgets::text_width(painter, t, &theme::body())).sum();
+    if row.left() + total > right {
+        texts[0].1 = ratio;
+        texts[1].1 = units;
+    }
+    let mut x = row.left();
+    for (icon, text) in &texts {
+        let cell = Rect::from_min_max(Pos2::new(x, row.top()), row.max);
+        x = widgets::paint_row_icon(painter, atlas, cell, *icon, theme::TEXT_PRIMARY);
+        x += widgets::paint_text_left(painter, row, x, text, &theme::body(), theme::TEXT_PRIMARY);
     }
 }
 
@@ -548,7 +597,7 @@ fn relations_head(ui: &mut egui::Ui, on_diplomacy_map: bool, atlas: &PictogramAt
     }
 }
 
-fn relations_body(ui: &mut egui::Ui, c: &WindowCtx<'_>, rows: &[RelationRow], nav: &mut Option<NavAction>) {
+fn relations_body(ui: &mut egui::Ui, c: &WindowCtx<'_>, atlas: &PictogramAtlas, rows: &[RelationRow], nav: &mut Option<NavAction>) {
     if rows.is_empty() {
         let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::INFO_ROW_H));
         let text = loc::t("nview.no_relations", "ほかの国との関係はありません");
@@ -558,53 +607,81 @@ fn relations_body(ui: &mut egui::Ui, c: &WindowCtx<'_>, rows: &[RelationRow], na
         return;
     }
     ui.add_space(theme::SPACE_XS);
+    let gfx = gfx::current(ui.ctx());
     let label_w = rows
         .iter()
         .map(|row| widgets::text_width(ui.painter(), &row.label, &theme::small()))
         .fold(0.0, f32::max);
-    let label_w = widgets::ceil4(label_w + theme::SPACE_SM);
+    let chip_left = widgets::ceil4(2.0 * theme::SPACE_SM + widgets::GLYPH_PX + label_w + theme::SPACE_SM);
+    let flag_of = |r: RealmId| c.world.realm(r).and_then(|x| gfx.flag(&x.tag));
+    // 旗の画像が無い国は、色と紋章だけでは見分けにくいので国名も添える。
+    let after_of = |chip: &RelationChip| -> Option<String> {
+        if flag_of(chip.realm).is_some() {
+            return chip.after.clone();
+        }
+        let name = realm_display(c.world, chip.realm, c.mode);
+        Some(chip.after.as_ref().map_or(name.clone(), |t| format!("{name} {t}")))
+    };
     for (i, rel) in rows.iter().enumerate() {
-        let full = ui.available_width();
-        let chip_left = theme::SPACE_SM + label_w;
-        let max_w = (full - chip_left - theme::SPACE_SM).max(theme::MIN_TOUCH);
-        // 名前の枠を左から詰め、入りきらなければ折り返す。
+        let max_w = (ui.available_width() - chip_left - theme::SPACE_SM).max(theme::MIN_TOUCH);
+        // 国旗の枠を左から詰め、入りきらなければ折り返す。
         let mut placed = Vec::new();
         let (mut x, mut line) = (0.0, 0usize);
-        for (_, text) in &rel.chips {
-            let w = widgets::ceil4(widgets::text_width(ui.painter(), text, &theme::small()) + 2.0 * theme::SPACE_SM)
-                .clamp(theme::MIN_TOUCH, max_w);
+        for chip in &rel.chips {
+            let text_w = |t: &Option<String>| t.as_ref().map_or(0.0, |t| widgets::text_width(ui.painter(), t, &theme::small()) + theme::SPACE_XS);
+            let after = after_of(chip);
+            let w = widgets::ceil4(REL_FLAG.x + 2.0 * theme::SPACE_XS + text_w(&chip.before) + text_w(&after)).min(max_w);
             if x > 0.0 && x + w > max_w {
                 x = 0.0;
                 line += 1;
             }
-            placed.push((x, line, w));
+            placed.push((x, line, w, after));
             x += w + theme::SPACE_XS;
         }
         let lines = line + 1;
         let h = lines as f32 * theme::MIN_TOUCH + (lines - 1) as f32 * theme::SPACE_XS;
         let row = widgets::snap_rect(widgets::full_width_rect(ui, h));
         let first = Rect::from_min_size(row.min, Vec2::new(row.width(), theme::MIN_TOUCH));
-        widgets::paint_text_left(ui.painter(), first, row.left() + theme::SPACE_SM, &rel.label, &theme::small(), theme::TEXT_SECONDARY);
-        for ((other, text), (dx, line, w)) in rel.chips.iter().zip(placed) {
-            let chip = widgets::snap_rect(Rect::from_min_size(
+        let label_x = widgets::paint_row_icon(ui.painter(), atlas, first, rel.icon, theme::TEXT_PRIMARY);
+        widgets::paint_text_left(ui.painter(), first, label_x, &rel.label, &theme::small(), theme::TEXT_SECONDARY);
+        for (chip, (dx, line, w, after)) in rel.chips.iter().zip(placed) {
+            let other = chip.realm;
+            let rect = widgets::snap_rect(Rect::from_min_size(
                 Pos2::new(row.left() + chip_left + dx, row.top() + line as f32 * (theme::MIN_TOUCH + theme::SPACE_XS)),
                 Vec2::new(w, theme::MIN_TOUCH),
             ));
-            let tip = HoiTooltip::new(realm_display(c.world, *other, c.mode))
-                .icon(Picto::Flag, theme::TEXT_PRIMARY)
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| d.insert_temp(relation_chip_id(other), rect));
+            let tip = HoiTooltip::new(realm_display(c.world, other, c.mode))
+                .icon(rel.icon, theme::TEXT_PRIMARY)
                 .hint(loc::t("nview.open_hint", "タップで国の情報を開く"));
-            let t = widgets::touch(ui, chip, ("dip_rel", i, other.0), tip, TouchKind::Action);
+            let t = widgets::touch(ui, rect, ("dip_rel", i, other.0), tip, TouchKind::Action);
             let painter = ui.painter();
             let look = widgets::cell_look(false, false, t.hovered || t.pressed);
-            widgets::paint_cell(painter, chip, look);
-            let g = widgets::layout_truncated(painter, text, &theme::small(), look.fg, (w - 2.0 * theme::SPACE_SM).max(1.0));
-            painter.galley(widgets::snap_pos(Pos2::new(chip.center().x - g.size().x * 0.5, chip.center().y - g.size().y * 0.5)), g, look.fg);
+            widgets::paint_cell(painter, rect, look);
+            let mut x = rect.left() + theme::SPACE_XS;
+            if let Some(text) = &chip.before {
+                x += widgets::paint_text_left(painter, rect, x, text, &theme::small(), look.fg) + theme::SPACE_XS;
+            }
+            let flag_r = Rect::from_min_size(Pos2::new(x, rect.center().y - REL_FLAG.y * 0.5), REL_FLAG);
+            widgets::paint_realm_flag_tex(painter, flag_r, realm_color(c.world, other), other.0, flag_of(other));
+            if let Some(text) = &after {
+                let x = flag_r.right() + theme::SPACE_XS;
+                let g = widgets::layout_truncated(painter, text, &theme::small(), look.fg, (rect.right() - theme::SPACE_XS - x).max(1.0));
+                painter.galley(widgets::snap_pos(Pos2::new(x, rect.center().y - g.size().y * 0.5)), g, look.fg);
+            }
             if t.fired {
-                *nav = Some(NavAction::Go(DipPage::Realm(*other)));
+                *nav = Some(NavAction::Go(DipPage::Realm(other)));
             }
         }
         ui.add_space(theme::SPACE_XS);
     }
+}
+
+/// テストが国旗の枠を押すための、最後に描いた位置の置き場。
+#[cfg(test)]
+pub fn relation_chip_id(r: RealmId) -> egui::Id {
+    egui::Id::unique(("dip_rel_rect", r.0))
 }
 
 fn realm_page(
@@ -619,12 +696,12 @@ fn realm_page(
     let world = c.world;
     let snap = gsg_core::DiplomacySnapshot::new(world);
     nation_header(ui, c, r, nav);
-    status_row(ui, c, &snap, r);
+    status_row(ui, c, atlas, &snap, r);
     relations_head(ui, c.on_diplomacy_map, atlas, r, nav);
     let ops = operations(world, &snap, c.player, r, c.mode);
     // 操作は下端に固定し、残りを関係の一覧にする。
     let list_h = (body_h - 2.0 * theme::INFO_ROW_H - ops_height(&ops)).max(theme::MIN_TOUCH);
-    let rows = relation_rows(world, r, c.mode);
+    let rows = relation_rows(world, r);
     egui::ScrollArea::vertical()
         .id_salt(("dip_relations", r.0))
         .max_height(list_h)
@@ -632,7 +709,7 @@ fn realm_page(
         .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
-            relations_body(ui, c, &rows, nav);
+            relations_body(ui, c, atlas, &rows, nav);
         });
     paint_operations(ui, c, atlas, &snap, r, &ops, actions);
 }

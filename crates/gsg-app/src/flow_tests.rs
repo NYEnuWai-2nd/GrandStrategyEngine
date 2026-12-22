@@ -2429,7 +2429,7 @@ fn peace_flow_declare_occupy_cede_and_see_the_truce_with_taps_only() {
     let texts = settle(&ctx, &mut app, size, &mut t);
     let screen = all_text(&texts);
     let days = app.world.scenario().rules.truce_days.expect("prototype は truce_days がある");
-    assert!(screen.contains(&format!("停戦 あと{days}日")), "停戦の残り日数:\n{screen}");
+    assert!(screen.lines().any(|l| l == "停戦") && screen.lines().any(|l| l == format!("{days}日")), "停戦の残り日数:\n{screen}");
     assert!(screen.contains("占領している") || !screen.contains("白紙講和"), "戦争が終わったので講和の 2 択は消える:\n{screen}");
     assert!(!screen.contains("白紙講和"), "{screen}");
     assert_eq!(texts.iter().filter(|(s, _)| s == "宣戦布告").count(), 0, "停戦中の CJP には宣戦布告のボタンを出さない");
@@ -5163,8 +5163,7 @@ fn regions_alliance_flow_propose_inspect_form_mark_and_break() {
         assert!(screen.contains(needle), "`{needle}`:\n{screen}");
     }
     let screen = all_text(&open_nation(&ctx, &mut app, kan, size, &mut t));
-    let kin_name = crate::ui::realm_display(&app.world, kin, UiMode::Player);
-    assert!(screen.contains("\n同盟\n") && screen.contains(&kin_name), "{screen}");
+    assert!(screen.lines().any(|l| l == "同盟") && relation_flag_shown(&ctx, &mut app, size, kin, &mut t), "{screen}");
     let hok = realm(&app, "HOK");
     let screen = all_text(&open_nation(&ctx, &mut app, hok, size, &mut t));
     assert!(screen.contains("同盟不可: 自国は同盟の上限（1/1）"), "{screen}");
@@ -5224,11 +5223,12 @@ fn regions_coalition_section_appears_with_a_great_power_and_joins_leaves_and_exp
     assert!(app.world.in_coalition(kan, chu));
     assert!(app.notices.iter().any(|n| n.text.contains("への包囲網に加わりました")), "{:?}", app.notices.iter().map(|n| &n.text).collect::<Vec<_>>());
     let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
-    for needle in ["被包囲網", "関東連邦", "包囲網から離脱"] {
+    for needle in ["被包囲網", "包囲網から離脱"] {
         assert!(screen.contains(needle), "`{needle}`:\n{screen}");
     }
+    assert!(relation_flag_shown(&ctx, &mut app, size, kan, &mut t), "加盟国の国旗");
     let screen = all_text(&open_nation(&ctx, &mut app, kan, size, &mut t));
-    assert!(screen.contains("包囲網") && screen.contains("対中部連合"), "{screen}");
+    assert!(screen.lines().any(|l| l == "包囲網") && screen.lines().any(|l| l == "対") && relation_flag_shown(&ctx, &mut app, size, chu, &mut t), "{screen}");
     open_nation(&ctx, &mut app, chu, size, &mut t);
     // 離脱 → 最後の加盟国が抜けたので解散の通知。
     tap_text(&ctx, &mut app, size, "包囲網から離脱", 0, &mut t);
@@ -5276,11 +5276,10 @@ fn regions_coalition_section_appears_with_a_great_power_and_joins_leaves_and_exp
     assert!(spec.player.is_none());
     assert!(screen.contains("包囲網（支配率 30% 以上）"), "{screen}");
     let mut all = screen;
-    for (r, wants) in [(chu2, ["被包囲網", "九州連合"]), (kyu, ["包囲網", "対中部連合"]), (kin2, ["同盟", "四国連合"])] {
+    for (r, label, other) in [(chu2, "被包囲網", kyu), (kyu, "包囲網", chu2), (kin2, "同盟", shk)] {
         let screen = all_text(&open_nation(&ctx2, &mut spec, r, size, &mut t2));
-        for needle in wants {
-            assert!(screen.contains(needle), "観戦でも事実は見える `{needle}`:\n{screen}");
-        }
+        assert!(screen.lines().any(|l| l == label), "観戦でも事実は見える `{label}`:\n{screen}");
+        assert!(relation_flag_shown(&ctx2, &mut spec, size, other, &mut t2), "観戦でも相手の国旗は見える");
         all.push_str(&screen);
     }
     for forbidden in ["包囲網に参加", "包囲網から離脱", "同盟を提案", "同盟を破棄", "参加不可", "自陣営への包囲網", "宣戦布告"] {
@@ -6124,6 +6123,22 @@ fn head_buttons(ctx: &egui::Context) -> (Pos2, Pos2) {
     (Pos2::new(w.left() + 16.0, y), Pos2::new(w.right() - 16.0, y))
 }
 
+/// いま出ている国家ビューの関係の行に、`r` の国旗があるか。
+fn relation_flag_shown(ctx: &egui::Context, app: &mut GsgApp, size: egui::Vec2, r: RealmId, t: &mut f64) -> bool {
+    let id = crate::ui::nation_view::relation_chip_id(r);
+    ctx.data_mut(|d| d.remove::<Rect>(id));
+    settle(ctx, app, size, t);
+    ctx.data(|d| d.get_temp::<Rect>(id)).is_some()
+}
+
+/// 国家ビューの関係の行にある国旗を押す。
+fn tap_relation(ctx: &egui::Context, app: &mut GsgApp, r: RealmId, t: &mut f64) {
+    assert!(relation_flag_shown(ctx, app, WIDE, r, t), "関係の行に国旗がある");
+    let rect = ctx.data(|d| d.get_temp::<Rect>(crate::ui::nation_view::relation_chip_id(r))).unwrap();
+    assert!(rect.width() >= 32.0 && rect.height() >= 32.0 && window_rect(ctx).contains_rect(rect), "{rect:?}");
+    tap(ctx, app, WIDE, rect.center(), t);
+}
+
 fn tap_cell(ctx: &egui::Context, app: &mut GsgApp, cell: &'static str, t: &mut f64) {
     settle(ctx, app, WIDE, t);
     let rect = hud::hud_cell_rect(ctx, cell).unwrap_or_else(|| panic!("{cell} がない"));
@@ -6154,13 +6169,12 @@ fn nation_view_opens_from_the_top_bar_list_chips_and_province_panel() {
     assert_eq!(page_of(&app), Some(DipPage::List));
     assert!(!app.diplomacy_nav.can_back());
 
-    // 一覧の行 → その国。国家ビューの関係の国名 → その国 (履歴に足す)。
+    // 一覧の行 → その国。国家ビューの関係の国旗 → その国 (履歴に足す)。
     let chu_name = name_of(&app, chu);
     tap_in_window(&ctx, &mut app, WIDE, &chu_name, &mut t);
     assert_eq!(page_of(&app), Some(DipPage::Realm(chu)));
     assert!(app.diplomacy_nav.can_back());
-    let kan_name = name_of(&app, kan);
-    tap_in_window(&ctx, &mut app, WIDE, &kan_name, &mut t);
+    tap_relation(&ctx, &mut app, kan, &mut t);
     assert_eq!(page_of(&app), Some(DipPage::Realm(kan)));
     assert!(app.diplomacy_nav.can_back());
 
@@ -6187,18 +6201,18 @@ fn nation_view_back_close_escape_and_button_follow_the_history_rules() {
     let mut app = regions_app("nview_history", "KAN");
     let (kan, chu) = (realm(&app, "KAN"), realm(&app, "CHU"));
     dev(&mut app, SimCommand::DeclareWar { a: kan, b: chu });
-    let (kan_name, chu_name) = (name_of(&app, kan), name_of(&app, chu));
+    let chu_name = name_of(&app, chu);
     let mut t = 1.0;
     let walk = |app: &mut GsgApp, t: &mut f64| {
         open_diplomacy(&ctx, app, WIDE, t);
         tap_in_window(&ctx, app, WIDE, &chu_name, t);
-        tap_in_window(&ctx, app, WIDE, &kan_name, t);
+        tap_relation(&ctx, app, kan, t);
         assert_eq!(page_of(app), Some(DipPage::Realm(kan)));
     };
 
     walk(&mut app, &mut t);
     // 見たページ (CHU) へ移ると、そこまで戻った扱い。
-    tap_in_window(&ctx, &mut app, WIDE, &chu_name, &mut t);
+    tap_relation(&ctx, &mut app, chu, &mut t);
     assert_eq!(page_of(&app), Some(DipPage::Realm(chu)));
     tap(&ctx, &mut app, WIDE, head_buttons(&ctx).0, &mut t);
     assert_eq!(page_of(&app), Some(DipPage::List), "‹ で 1 つ戻る");
@@ -6297,7 +6311,7 @@ fn nation_view_updates_in_place_and_offers_nothing_to_eliminated_or_spectators()
     assert!(screen.contains("\n同盟中\n") && screen.contains("同盟を破棄") && !screen.contains("\n宣戦布告\n"), "{screen}");
     dev(&mut app, SimCommand::BreakAlliance { a: kan, b: kin });
     let screen = window_text(&ctx, &mut app, WIDE, &mut t);
-    assert!(screen.contains("停戦 あと") && !screen.contains("同盟を破棄"), "{screen}");
+    assert!(screen.lines().any(|l| l == "停戦") && screen.lines().any(|l| l == "90日") && !screen.contains("同盟を破棄"), "{screen}");
     let chu = realm(&app, "CHU");
     app.diplomacy_nav.open(DipPage::Realm(chu));
     dev(&mut app, SimCommand::DeclareWar { a: kan, b: chu });
@@ -6305,7 +6319,7 @@ fn nation_view_updates_in_place_and_offers_nothing_to_eliminated_or_spectators()
     assert!(screen.contains("\n交戦中\n") && screen.contains("白紙講和"), "{screen}");
     dev(&mut app, SimCommand::MakePeace { a: kan, b: chu, terms: gsg_core::PeaceTerms::White });
     let screen = window_text(&ctx, &mut app, WIDE, &mut t);
-    assert!(screen.contains("停戦 あと") && !screen.contains("白紙講和"), "{screen}");
+    assert!(screen.lines().any(|l| l == "停戦") && !screen.contains("白紙講和"), "{screen}");
     let toh = realm(&app, "TOH");
     app.diplomacy_nav.open(DipPage::Realm(toh));
     let screen = window_text(&ctx, &mut app, WIDE, &mut t);
@@ -6620,5 +6634,20 @@ fn the_most_crowded_nation_view_fits_844x390_in_japanese_and_english() {
             }
         }
         assert!(scrolled.lines().any(|l| l == truce_row), "スクロールで続きが読める:\n{scrolled}");
+
+        // 状態の段: 支配率・部隊・停戦のタグが重ならない。
+        dev(&mut app, SimCommand::DeclareWar { a: kan, b: hok });
+        dev(&mut app, SimCommand::MakePeace { a: kan, b: hok, terms: gsg_core::PeaceTerms::White });
+        app.diplomacy_nav.open(DipPage::Realm(hok));
+        settle(&ctx, &mut app, PHONE, &mut t);
+        let y = window_rect(&ctx).top() + theme::WIN_HEAD_H + theme::INFO_ROW_H * 0.5;
+        let mut row: Vec<(String, Rect)> = visible_rects(&ctx, &mut app, PHONE, vec![], &mut t)
+            .into_iter()
+            .filter(|(_, r)| window_rect(&ctx).contains(r.center()) && (r.center().y - y).abs() < 8.0)
+            .collect();
+        row.sort_by(|a, b| a.1.left().total_cmp(&b.1.left()));
+        assert_eq!(row.len(), 3, "{row:?}");
+        // タグの前には 16 px の砂時計が入る。
+        assert!(row[0].1.right() < row[1].1.left() && row[1].1.right() + 20.0 <= row[2].1.left(), "{row:?}");
     }
 }

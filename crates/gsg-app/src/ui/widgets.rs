@@ -271,6 +271,19 @@ pub fn paint_status_dot_tag(painter: &egui::Painter, rect: Rect, label: &str, co
     paint_text_left(painter, r, x0 + dot_d + theme::SPACE_XS, label, &font, color);
 }
 
+/// 先頭に 16 px のピクトグラムを添えた状態タグ (`交戦中` など)。
+pub fn paint_status_icon_tag(painter: &egui::Painter, atlas: &PictogramAtlas, rect: Rect, icon: icons::Icon, label: &str, color: Color32) {
+    paint_glyph_label(painter, atlas, snap_rect(rect), Some((Glyph::Picto(icon), color)), label, &theme::small(), color);
+}
+
+/// 行の左端に 16 px のピクトグラムを縦の中央で描き、続く文字の左端の x を返す。
+pub fn paint_row_icon(painter: &egui::Painter, atlas: &PictogramAtlas, row: Rect, icon: icons::Icon, tint: Color32) -> f32 {
+    let center = Pos2::new(row.left() + theme::SPACE_SM + GLYPH_PX * 0.5, row.center().y);
+    let r = snap_rect(Rect::from_center_size(center, Vec2::splat(GLYPH_PX)));
+    icons::paint_icon(painter, atlas, icon, r, tint);
+    r.right() + theme::SPACE_SM
+}
+
 /// 条件未達・無効の非活性セル (④): `SURFACE_SUNK` + `HAIRLINE_STROKE` + `TEXT_SECONDARY`。
 pub fn paint_disabled_cell(painter: &egui::Painter, rect: Rect, label: &str, font: &FontId) {
     let r = snap_rect(rect);

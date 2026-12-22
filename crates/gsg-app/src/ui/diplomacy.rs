@@ -147,8 +147,8 @@ pub fn outlook_sentence(ok: bool, reason: &str) -> String {
 // 描画の小さな部品
 // ---------------------------------------------------------------------------
 
-/// 右端 `›` つきの全幅の操作ボタン (白地・黒枠。高さ `MIN_TOUCH`)。タップされたら `true`。
-fn action_row(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, label: &str, fg: egui::Color32, tip: HoiTooltip) -> bool {
+/// 左端のアイコンと右端 `›` つきの全幅の操作ボタン (白地・黒枠。高さ `MIN_TOUCH`)。タップされたら `true`。
+fn action_row(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, icon: Picto, label: &str, fg: egui::Color32, tip: HoiTooltip) -> bool {
     let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::MIN_TOUCH));
     let t = widgets::touch(ui, row, salt, tip, TouchKind::Action);
     let look = widgets::cell_look(false, false, t.hovered);
@@ -156,7 +156,7 @@ fn action_row(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, l
     let painter = ui.painter();
     let edge = row.right() - theme::SPACE_SM;
     widgets::paint_chevron_right(painter, row, edge, fg);
-    let x0 = row.left() + theme::SPACE_SM;
+    let x0 = widgets::paint_row_icon(painter, &icons::atlas(ui.ctx()), row, icon, fg);
     let g = widgets::layout_truncated(painter, label, &theme::body(), fg, (edge - widgets::CHEVRON_SLOT - x0).max(1.0));
     painter.galley(widgets::snap_pos(Pos2::new(x0, row.center().y - g.size().y * 0.5)), g, fg);
     t.fired
@@ -169,7 +169,7 @@ fn note_row(
     salt: impl std::hash::Hash + std::fmt::Debug,
     h: f32,
     fill: Option<egui::Color32>,
-    left: f32,
+    icon: Picto,
     text: &str,
     font: egui::FontId,
     color: egui::Color32,
@@ -181,7 +181,7 @@ fn note_row(
     if let Some(f) = fill {
         painter.rect_filled(row, egui::CornerRadius::ZERO, f);
     }
-    let x0 = row.left() + left;
+    let x0 = widgets::paint_row_icon(painter, &icons::atlas(ui.ctx()), row, icon, color);
     let g = widgets::layout_truncated(painter, text, &font, color, (row.right() - theme::SPACE_SM - x0).max(1.0));
     painter.galley(widgets::snap_pos(Pos2::new(x0, row.center().y - g.size().y * 0.5)), g, color);
 }
@@ -226,14 +226,14 @@ pub fn paint_coalition_section(ui: &mut egui::Ui, world: &World, snap: &gsg_core
         ui,
         head,
         "coal_head",
-        HoiTooltip::new(loc::t("coalition.title_tip", "包囲網")).icon(Picto::Shield, theme::TEXT_PRIMARY).line(rule.clone()),
+        HoiTooltip::new(loc::t("coalition.title_tip", "包囲網")).icon(Picto::Coalition, theme::TEXT_PRIMARY).line(rule.clone()),
         TouchKind::Reference,
     );
     {
         let painter = ui.painter();
         painter.rect_filled(head, egui::CornerRadius::ZERO, theme::SURFACE_SUNK);
         let ic = Rect::from_center_size(Pos2::new(head.left() + theme::SPACE_SM + 8.0, head.center().y), Vec2::splat(16.0));
-        icons::paint_icon(painter, &atlas, Picto::Shield, ic, theme::TEXT_PRIMARY);
+        icons::paint_icon(painter, &atlas, Picto::Coalition, ic, theme::TEXT_PRIMARY);
         let title = loc::tf("coalition.title", "包囲網（支配率 {pct} 以上）", &[("pct", &threshold_text(threshold))]);
         let x = ic.right() + theme::SPACE_SM;
         let g = widgets::layout_truncated(painter, &title, &theme::body(), theme::TEXT_PRIMARY, (head.right() - theme::SPACE_SM - x).max(1.0));
@@ -247,7 +247,7 @@ pub fn paint_coalition_section(ui: &mut egui::Ui, world: &World, snap: &gsg_core
         let ratio = format_percent1(snap.side_land_ratio(t));
         let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::MIN_TOUCH));
         let tip = HoiTooltip::new(loc::tf("coalition.members_title", "{name}への包囲網", &[("name", &name)]))
-            .icon(Picto::Shield, theme::TEXT_PRIMARY)
+            .icon(Picto::Coalition, theme::TEXT_PRIMARY)
             .line(rule.clone())
             .hint(loc::t("nview.open_hint", "タップで国の情報を開く"));
         let touch = widgets::touch(ui, row, ("coal_target", t.0), tip, TouchKind::Action);
@@ -318,11 +318,11 @@ pub fn paint_coalition_op(ui: &mut egui::Ui, world: &World, t: RealmId, mode: Ui
     match op {
         CoalitionOp::Leave => {
             let tip = HoiTooltip::new(loc::tf("coalition.leave_title", "{name}への包囲網から離脱", &[("name", &name)]))
-                .icon(Picto::Shield, theme::TEXT_PRIMARY)
+                .icon(Picto::Coalition, theme::TEXT_PRIMARY)
                 .line(loc::t("coalition.leave_line", "加盟をやめます"))
                 .note(loc::t("coalition.leave_note", "戦争中に離脱すると、仲間の領土にいる部隊は戻されます"))
                 .hint(loc::t("coalition.tap_hint", "タップで実行します"));
-            if action_row(ui, ("coal_leave", t.0), &loc::t("coalition.leave", "包囲網から離脱"), theme::TEXT_PRIMARY, tip) {
+            if action_row(ui, ("coal_leave", t.0), Picto::Coalition, &loc::t("coalition.leave", "包囲網から離脱"), theme::TEXT_PRIMARY, tip) {
                 actions.push(InspectorAction::LeaveCoalition(t));
             }
         }
@@ -332,7 +332,7 @@ pub fn paint_coalition_op(ui: &mut egui::Ui, world: &World, t: RealmId, mode: Ui
                 ("coal_blocked", t.0),
                 theme::MIN_TOUCH,
                 Some(theme::SURFACE_SUNK),
-                theme::SPACE_SM,
+                Picto::Coalition,
                 reason,
                 theme::small(),
                 theme::TEXT_SECONDARY,
@@ -341,10 +341,10 @@ pub fn paint_coalition_op(ui: &mut egui::Ui, world: &World, t: RealmId, mode: Ui
         }
         CoalitionOp::Join => {
             let tip = HoiTooltip::new(loc::tf("coalition.join_title", "{name}への包囲網に参加", &[("name", &name)]))
-                .icon(Picto::Shield, theme::TEXT_PRIMARY)
+                .icon(Picto::Coalition, theme::TEXT_PRIMARY)
                 .line(coalition_one_line_rule(world))
                 .hint(loc::t("coalition.tap_hint", "タップで実行します"));
-            if action_row(ui, ("coal_join", t.0), &loc::t("coalition.join", "包囲網に参加"), theme::TEXT_PRIMARY, tip) {
+            if action_row(ui, ("coal_join", t.0), Picto::Coalition, &loc::t("coalition.join", "包囲網に参加"), theme::TEXT_PRIMARY, tip) {
                 actions.push(InspectorAction::JoinCoalition(t));
             }
         }
@@ -431,7 +431,7 @@ pub fn paint_alliance_op(
                 .icon(Picto::Shield, theme::DANGER)
                 .line(loc::tf("alliance.break_line", "破棄すると {days} 日間は停戦になり、お互いの領内にいる部隊は追放されます", &[("days", &rules.break_truce_days.to_string())]))
                 .hint(loc::t("hud.dip.confirm_hint", "タップで確認ダイアログを開きます"));
-            if action_row(ui, ("alliance_break", r.0), &loc::t("alliance.break", "同盟を破棄"), theme::DANGER, tip) {
+            if action_row(ui, ("alliance_break", r.0), Picto::Shield, &loc::t("alliance.break", "同盟を破棄"), theme::DANGER, tip) {
                 actions.push(InspectorAction::BreakAlliance(r));
             }
         }
@@ -444,14 +444,14 @@ pub fn paint_alliance_op(
             let top = row.top() + widgets::snap((row.height() - btn_h) * 0.5);
             let no = Rect::from_min_size(Pos2::new(row.right() - theme::SPACE_SM - btn_w, top), Vec2::new(btn_w, btn_h));
             let yes = Rect::from_min_size(Pos2::new(no.left() - theme::SPACE_XS - btn_w, top), Vec2::new(btn_w, btn_h));
+            let atlas = icons::atlas(ui.ctx());
             let text = loc::tf("alliance.pending_you", "同盟の提案あり（あと {days} 日）", &[("days", &days)]);
             {
                 let painter = ui.painter();
-                let x0 = row.left() + theme::SPACE_SM;
+                let x0 = widgets::paint_row_icon(painter, &atlas, row, Picto::Shield, theme::TEXT_PRIMARY);
                 let g = widgets::layout_truncated(painter, &text, &theme::small(), theme::TEXT_PRIMARY, (yes.left() - theme::SPACE_SM - x0).max(1.0));
                 painter.galley(widgets::snap_pos(Pos2::new(x0, row.center().y - g.size().y * 0.5)), g, theme::TEXT_PRIMARY);
             }
-            let atlas = icons::atlas(ui.ctx());
             let yes_tip = HoiTooltip::new(loc::tf("alliance.accept_title", "{name}との同盟を受諾", &[("name", &name)]))
                 .icon(Picto::Shield, theme::TEXT_PRIMARY)
                 .line(alliance_one_line_rule())
@@ -468,10 +468,10 @@ pub fn paint_alliance_op(
         }
         AllianceOp::Waiting { days } => {
             let text = loc::tf("alliance.pending_them", "同盟を提案中（あと {days} 日）", &[("days", &days.to_string())]);
-            note_row(ui, ("alliance_wait", r.0), theme::MIN_TOUCH, Some(theme::SURFACE_SUNK), theme::SPACE_SM, &text, theme::small(), theme::TEXT_SECONDARY, text_tip(&name, &text));
+            note_row(ui, ("alliance_wait", r.0), theme::MIN_TOUCH, Some(theme::SURFACE_SUNK), Picto::Shield, &text, theme::small(), theme::TEXT_SECONDARY, text_tip(&name, &text));
         }
         AllianceOp::Blocked(text) => {
-            note_row(ui, ("alliance_limit", r.0), theme::MIN_TOUCH, Some(theme::SURFACE_SUNK), theme::SPACE_SM, text, theme::small(), theme::TEXT_SECONDARY, text_tip(&name, text));
+            note_row(ui, ("alliance_limit", r.0), theme::MIN_TOUCH, Some(theme::SURFACE_SUNK), Picto::Shield, text, theme::small(), theme::TEXT_SECONDARY, text_tip(&name, text));
         }
         AllianceOp::Propose => {
             // 提案できる: 講和の行と同じ作りの 2 行 (1 行目: 操作、2 行目: 受諾の見込み)。
@@ -519,7 +519,7 @@ pub fn paint_alliance_op(
                 painter.line_segment([Pos2::new(x, strip.top() + 1.5), Pos2::new(x, strip.bottom() - 1.5)], theme::HAIRLINE_STROKE);
                 widgets::paint_text_center(painter, inner, &loc::t("peace.inspect_btn", "内訳"), &theme::small(), theme::TEXT_PRIMARY);
             }
-            let x0 = row.left() + theme::SPACE_SM;
+            let x0 = widgets::paint_row_icon(painter, &icons::atlas(ui.ctx()), row, Picto::Shield, look.fg);
             let title = widgets::layout_truncated(painter, &loc::t("alliance.propose", "同盟を提案"), &theme::body(), look.fg, (right - x0).max(1.0));
             painter.galley(widgets::snap_pos(Pos2::new(x0, row.top() + 4.0)), title, look.fg);
             let line2 = Rect::from_min_size(Pos2::new(row.left(), row.top() + 24.0), Vec2::new(row.width(), 16.0));

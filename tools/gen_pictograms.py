@@ -30,16 +30,19 @@ ALL_ICONS = [
     "artillery",
     "cavalry",
     "city",
+    "coalition",
     "compass",
     "crown",
     "flag",
     "globe",
     "helmet",
+    "hourglass",
     "iron",
     "ledger",
     "map_pol",
     "map_reg",
     "map_ter",
+    "olive",
     "policy",
     "shield",
     "star",
@@ -338,11 +341,58 @@ def draw_city() -> Image.Image:
     return img
 
 
+def draw_hourglass() -> Image.Image:
+    """Hourglass (truce: a peace that runs out): two caps and two triangles meeting at a narrow neck."""
+    img, draw = _new_canvas()
+    draw.rectangle([_s(10.0), _s(3.0), _s(54.0), _s(10.0)], fill=255)
+    draw.rectangle([_s(10.0), _s(54.0), _s(54.0), _s(61.0)], fill=255)
+    draw.polygon(_pts([(14.0, 14.5), (50.0, 14.5), (34.5, 32.0), (50.0, 49.5), (14.0, 49.5), (29.5, 32.0)]), fill=255)
+    # Empty part of the upper bulb: the sand has started to fall.
+    draw.polygon(_pts([(23.0, 14.5), (41.0, 14.5), (36.5, 20.0), (27.5, 20.0)]), fill=0)
+    return img
+
+
+def draw_coalition() -> Image.Image:
+    """Coalition: four triangles closing in on one square from every side."""
+    img, draw = _new_canvas()
+    draw.rectangle([_s(24.0), _s(24.0), _s(40.0), _s(40.0)], fill=255)
+    for turn in range(4):
+        tri = [(19.0, 2.0), (45.0, 2.0), (32.0, 18.0)]
+        for _ in range(turn):
+            tri = [(64.0 - y, x) for x, y in tri]
+        draw.polygon(_pts(tri), fill=255)
+    return img
+
+
+def draw_olive() -> Image.Image:
+    """Olive branch (peace): a 45 degree stem with paired rhombus leaves and one leaf at the tip."""
+    img, draw = _new_canvas()
+    _thick_segment(draw, 6.0, 58.0, 44.0, 20.0, width=5.0, fill=255)
+
+    def leaf(x: float, y: float, dx: float, dy: float) -> None:
+        length, half = 22.0, 6.5
+        mx, my = x + dx * length * 0.5, y + dy * length * 0.5
+        draw.polygon(
+            _pts([(x, y), (mx - dy * half, my + dx * half), (x + dx * length, y + dy * length), (mx + dy * half, my - dx * half)]),
+            fill=255,
+        )
+
+    d = math.sqrt(0.5)
+    leaf(43.0, 21.0, d, -d)
+    for x, y in ((20.0, 44.0), (34.0, 30.0)):
+        leaf(x, y, 0.0, -1.0)
+        leaf(x, y, 1.0, 0.0)
+    return img
+
+
 GENERATORS: dict[str, Callable[[], Image.Image]] = {
     "artillery": draw_artillery,
     "cavalry": draw_cavalry,
     "city": draw_city,
+    "coalition": draw_coalition,
+    "hourglass": draw_hourglass,
     "iron": draw_iron,
+    "olive": draw_olive,
     "policy": draw_policy,
     "star": draw_star,
     "star_hollow": draw_star_hollow,

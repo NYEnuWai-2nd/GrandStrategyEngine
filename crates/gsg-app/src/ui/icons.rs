@@ -1,4 +1,4 @@
-//! 組み込みピクトグラム (19 種の 64×64 `.a8` アルファマスク) の読み込みと描画。
+//! 組み込みピクトグラム (22 種の 64×64 `.a8` アルファマスク) の読み込みと描画。
 //!
 //! 外部画像デコーダを増やさず `include_bytes!` で 4,096 bytes の生アルファマスクを埋め込み、
 //! 初回使用時に白 RGB + α テクスチャとして 1 回だけ `egui::Context` にアップロードする。
@@ -11,7 +11,7 @@ pub const ICON_DIM: usize = 64;
 /// 1 ファイルあたりの生バイト数 (`64 × 64`)。
 pub const ICON_BYTES: usize = ICON_DIM * ICON_DIM;
 
-/// UI で使う 19 種類のピクトグラム。
+/// UI で使う 22 種類のピクトグラム。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
     Supply,
@@ -36,10 +36,16 @@ pub enum Icon {
     City,
     /// 地図の臨時首都マーカー (中抜きの星)。州タグではなく動的な状態 (`World::temporary_capital_of`) から出る。
     StarHollow,
+    /// 停戦 (砂時計。残り日数がある)。
+    Hourglass,
+    /// 包囲網 (1 国を四方から囲む)。
+    Coalition,
+    /// 講和 (オリーブの枝)。
+    Olive,
 }
 
 impl Icon {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 22] = [
         Self::Supply,
         Self::Flag,
         Self::Crown,
@@ -59,6 +65,9 @@ impl Icon {
         Self::Star,
         Self::City,
         Self::StarHollow,
+        Self::Hourglass,
+        Self::Coalition,
+        Self::Olive,
     ];
 
     const fn index(self) -> usize {
@@ -82,6 +91,9 @@ impl Icon {
             Self::Star => 16,
             Self::City => 17,
             Self::StarHollow => 18,
+            Self::Hourglass => 19,
+            Self::Coalition => 20,
+            Self::Olive => 21,
         }
     }
 
@@ -106,6 +118,9 @@ impl Icon {
             Self::Star => "star",
             Self::City => "city",
             Self::StarHollow => "star_hollow",
+            Self::Hourglass => "hourglass",
+            Self::Coalition => "coalition",
+            Self::Olive => "olive",
         }
     }
 
@@ -130,18 +145,21 @@ impl Icon {
             Self::Star => include_bytes!("../../assets/icons/star.a8"),
             Self::City => include_bytes!("../../assets/icons/city.a8"),
             Self::StarHollow => include_bytes!("../../assets/icons/star_hollow.a8"),
+            Self::Hourglass => include_bytes!("../../assets/icons/hourglass.a8"),
+            Self::Coalition => include_bytes!("../../assets/icons/coalition.a8"),
+            Self::Olive => include_bytes!("../../assets/icons/olive.a8"),
         }
     }
 }
 
-/// 19 種のピクトグラムの GPU テクスチャハンドル一式 (`Arc` 共有のため軽量 `Clone`)。
+/// 22 種のピクトグラムの GPU テクスチャハンドル一式 (`Arc` 共有のため軽量 `Clone`)。
 #[derive(Clone)]
 pub struct PictogramAtlas {
-    textures: [TextureHandle; 19],
+    textures: [TextureHandle; 22],
 }
 
 impl PictogramAtlas {
-    /// 全 19 枚の 64×64 `.a8` マスクを白 RGB + α テクスチャとしてアップロードする。
+    /// 全 22 枚の 64×64 `.a8` マスクを白 RGB + α テクスチャとしてアップロードする。
     pub fn load(ctx: &egui::Context) -> Self {
         let textures = Icon::ALL.map(|icon| {
             let pixels: Vec<Color32> = icon
