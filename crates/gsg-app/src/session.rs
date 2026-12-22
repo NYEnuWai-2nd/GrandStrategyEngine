@@ -16,6 +16,7 @@ use crate::ui::inspect::{self, CardAction, CardMode, InspectPage};
 use crate::ui::console::LogKind;
 use crate::ui::diplomacy_map::MapView;
 use crate::ui::guide::GuideAction;
+use crate::ui::nation_view::{DipPage, NavAction};
 use crate::ui::hud::{
     self, DevBar, InspectorAction, InspectorCtx, LandBar, LeftFocus, MapStripState, Notice, PlayerBar, ResourceBar,
     ToastAction, ToastView,
@@ -229,7 +230,7 @@ impl GsgApp {
         self.diplomacy_scene.invalidate();
         self.selection.clear();
         self.army_panel_open = false;
-        self.diplomacy_open = false;
+        self.diplomacy_nav.close();
         self.inspect.reset();
         self.end_screen = EndScreen::None;
         self.share_card = None;
@@ -383,7 +384,7 @@ impl GsgApp {
 
     /// AI からの提案カード (講和・同盟) を出さない状態か。モーダル・出来事の窓・外交 / 履歴の窓・操作ガイドの間は出さない。
     fn proposal_card_blocked(&self, event_shown: bool) -> bool {
-        self.modal_active() || event_shown || self.diplomacy_open || self.log_open || self.guide.page.is_some()
+        self.modal_active() || event_shown || self.diplomacy_nav.is_open() || self.log_open || self.guide.page.is_some()
     }
 
     /// 講和の提案カードがいま出ているか (出ているときは同じ内容のトーストを重ねない)。
@@ -528,7 +529,7 @@ impl GsgApp {
         self.menu_open = false;
         self.log_open = false;
         self.army_panel_open = false;
-        self.diplomacy_open = false;
+        self.diplomacy_nav.close();
         self.decisions_open = false;
         self.inspect.reset();
         self.share_card = None;
@@ -575,7 +576,7 @@ impl GsgApp {
                 self.menu_open = false;
                 self.log_open = false;
                 self.army_panel_open = false;
-                self.diplomacy_open = false;
+                self.diplomacy_nav.close();
                 self.decisions_open = false;
                 self.inspect.reset();
                 self.end_screen = EndScreen::None;
@@ -1392,7 +1393,7 @@ impl GsgApp {
                     let open = self.diplomacy_legend_open(ctx);
                     self.diplomacy_legend = Some(!open);
                 }
-                HudAction::ResetDiplomacyCenter => self.diplomacy_pick = None,
+                HudAction::ResetDiplomacyCenter => self.reset_diplomacy_center(),
                 HudAction::ToggleConsole => self.console.toggle(ctx),
                 HudAction::Reload => self.run_line("reload"),
                 HudAction::ResetCamera => self.camera.reset(),
@@ -1419,7 +1420,12 @@ impl GsgApp {
                 HudAction::ToggleArmyPanel => {
                     let has_army = self.army_panel_open || !self.selection.is_empty();
                     let compact = theme::is_compact(ctx.content_rect().size());
-                    if compact && has_army && self.left_focus != LeftFocus::Army {
+                    if self.diplomacy_nav.is_open() {
+                        // 外交の窓に隠れている部隊パネルは、窓を閉じて前へ出す。
+                        self.diplomacy_nav.close();
+                        self.army_panel_open = true;
+                        self.left_focus = LeftFocus::Army;
+                    } else if compact && has_army && self.left_focus != LeftFocus::Army {
                         // 圧縮レイアウトで県パネルの裏に隠れている軍パネルは、閉じずに前へ出す。
                         self.army_panel_open = true;
                         self.left_focus = LeftFocus::Army;
@@ -1433,11 +1439,15 @@ impl GsgApp {
                     }
                 }
                 HudAction::ToggleDiplomacy => {
-                    self.diplomacy_open = !self.diplomacy_open;
-                    if self.diplomacy_open {
-                        self.close_other_popups(ctx, Popup::Diplomacy);
+                    let hidden = theme::is_compact(ctx.content_rect().size()) && self.inspect.is_open();
+                    if self.diplomacy_nav.is_open() && !hidden {
+                        self.diplomacy_nav.close();
+                    } else {
+                        // 圧縮レイアウトで内訳カードの裏に隠れているときも、一覧を開き直す。
+                        self.open_diplomacy(ctx, DipPage::List);
                     }
                 }
+                HudAction::OpenEnemies => self.open_enemies(ctx),
                 HudAction::ToggleDecisions => {
                     self.decisions_open = !self.decisions_open;
                     if self.decisions_open {
@@ -1450,8 +1460,15 @@ impl GsgApp {
                         self.close_other_popups(ctx, Popup::Log);
                     }
                 }
-                HudAction::FocusBattle => self.focus_active_battle(),
-                HudAction::FocusCapital => self.focus_player_territory(),
+                HudAction::FocusBattle => {
+                    // 選んだ県のパネルを見せるため、外交の窓を閉じる。
+                    self.diplomacy_nav.close();
+                    self.focus_active_battle();
+                }
+                HudAction::FocusCapital => {
+                    self.diplomacy_nav.close();
+                    self.focus_player_territory();
+                }
                 HudAction::Inspect(page) => self.toggle_inspect(ctx, page),
                 HudAction::Hover(page) => self.hover_inspect(page),
             }
@@ -1549,6 +1566,8 @@ impl GsgApp {
                 }
                 InspectorAction::Recruit { owner, province, unit_type } => self.recruit_at(owner, province, unit_type),
                 InspectorAction::DeclareWar(target) => self.confirm = Some(Confirm::DeclareWar(target)),
+                // 県パネルから開くときは、そのページだけの新しい履歴。ほかの枠は `show_overlays` が閉じる。
+                InspectorAction::OpenNation(r) => self.diplomacy_nav.open(DipPage::Realm(self.world.top_realm(r))),
                 InspectorAction::ProposePeace { target, terms } => self.propose_peace(target, terms),
                 InspectorAction::RespondPeace { from, accept } => self.respond_peace(from, accept),
                 InspectorAction::ProposeAlliance(target) => self.propose_alliance(target),
@@ -1781,11 +1800,61 @@ impl GsgApp {
 
     /// 外交マップの内容を今の関係に合わせる (変わっていなければ何もしない)。
     pub(crate) fn refresh_diplomacy_scene(&mut self) {
+        // 国のページが出ている間は、色分けの中心をその国にする (窓を閉じても中心は残る)。
+        let page = self.diplomacy_nav.realm().filter(|_| self.phase == Phase::Playing);
+        if let Some(r) = page {
+            self.diplomacy_pick = Some(r);
+        }
+        self.diplomacy_scene.set_keep_landless(page.is_some());
         let (pick, home) = match self.phase {
             Phase::NationSelect => (None, self.nation_choice),
             Phase::Playing => (self.diplomacy_pick, self.player),
         };
         self.diplomacy_scene.refresh(&self.world, pick, home);
+    }
+
+    /// 外交の窓をそのページだけの新しい履歴で開き、ほかの枠を閉じる。
+    pub(crate) fn open_diplomacy(&mut self, ctx: &egui::Context, page: DipPage) {
+        self.diplomacy_nav.open(page);
+        self.close_other_popups(ctx, Popup::Diplomacy);
+    }
+
+    /// 上端の「交戦」: 相手が 1 国ならその国、2 国以上なら一覧。開いていても閉じずに切り替える。
+    fn open_enemies(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.player else {
+            return;
+        };
+        let enemies: Vec<RealmId> = self.top_realms().into_iter().filter(|&r| r != p && self.world.at_war(p, r)).collect();
+        let page = match enemies[..] {
+            [only] => DipPage::Realm(only),
+            _ => DipPage::List,
+        };
+        self.open_diplomacy(ctx, page);
+    }
+
+    /// 凡例の「自国」: 中心を自国に戻し、国家ビューが開いていれば自国のページにする (観戦中は閉じる)。
+    fn reset_diplomacy_center(&mut self) {
+        self.diplomacy_pick = None;
+        if self.diplomacy_nav.realm().is_some() {
+            match self.player {
+                Some(p) => self.diplomacy_nav.go(DipPage::Realm(self.world.top_realm(p))),
+                None => self.diplomacy_nav.close(),
+            }
+        }
+    }
+
+    /// 外交の窓の中の移動。
+    fn apply_nav_action(&mut self, nav: NavAction) {
+        self.ui_sfx(Sfx::Tap);
+        match nav {
+            NavAction::Close => self.diplomacy_nav.close(),
+            NavAction::Back => self.diplomacy_nav.back(),
+            NavAction::Go(page) => self.diplomacy_nav.go(page),
+            NavAction::ShowOnMap(r) => {
+                self.set_map_mode(MapView::Diplomacy);
+                self.diplomacy_pick = Some(r);
+            }
+        }
     }
 
     /// 上部「部隊」ボタンの押下表示。圧縮レイアウトで軍パネルが県パネルの裏に隠れている間は押下にしない。
@@ -1800,7 +1869,9 @@ impl GsgApp {
         let compact = theme::is_compact(ctx.content_rect().size());
         if keep != Popup::Breakdown || compact {
             self.menu_open &= keep == Popup::Menu;
-            self.diplomacy_open &= keep == Popup::Diplomacy;
+            if keep != Popup::Diplomacy {
+                self.diplomacy_nav.close();
+            }
             self.decisions_open &= keep == Popup::Decisions;
             self.log_open &= keep == Popup::Log;
         }
@@ -1965,18 +2036,27 @@ impl GsgApp {
             self.log_open = false;
         }
 
-        let (close_dip, dip_actions) = hud::diplomacy_popup(
-            ctx,
-            &self.world,
-            self.player,
-            self.ui_mode,
-            self.diplomacy_open && !event_shown,
-            compact,
-        );
-        if close_dip {
-            self.diplomacy_open = false;
+        // 国家ビューの対象は常に最上位の陣営。圧縮レイアウトで内訳カードが出ている間は、窓を隠すだけにする。
+        self.diplomacy_nav.normalize(&self.world);
+        let page = self.diplomacy_nav.page().filter(|_| !event_shown && !(compact && self.inspect.is_open()));
+        if let Some(page) = page {
+            let (nav, dip_actions) = ui::nation_view::window(
+                ctx,
+                &ui::nation_view::WindowCtx {
+                    world: &self.world,
+                    player: self.player,
+                    mode: self.ui_mode,
+                    compact,
+                    page,
+                    on_diplomacy_map: self.map_mode == MapView::Diplomacy,
+                    can_back: self.diplomacy_nav.can_back(),
+                },
+            );
+            if let Some(nav) = nav {
+                self.apply_nav_action(nav);
+            }
+            self.apply_inspector_actions(dip_actions);
         }
-        self.apply_inspector_actions(dip_actions);
 
         // M4b-2: 政策ポップアップと出来事の窓。
         for a in screens::decisions_popup(ctx, &self.world, self.player, self.decisions_open && !event_shown, compact) {
@@ -2036,25 +2116,32 @@ impl GsgApp {
         let attack_preview = self.attack_preview_at(self.selected);
         let commandable: Vec<UnitId> =
             self.selection.ids().iter().copied().filter(|&u| self.can_command_unit(u)).collect();
-        let actions = hud::inspector(
-            ctx,
-            &InspectorCtx {
-                world: &self.world,
-                selected: self.selected,
-                selected_units: self.selection.ids(),
-                army_panel_open: self.army_panel_open,
-                mode: self.ui_mode,
-                player: self.player,
-                commandable: &commandable,
-                move_pick: self.move_pick,
-                screen,
-                compact,
-                left_focus: self.left_focus,
-                attack_preview,
-                breakdown: self.inspect.root_breakdown(),
-            },
-        );
-        self.apply_inspector_actions(actions);
+        // 外交の窓が開いている間は、左の県パネルと部隊パネルを出さない。
+        if !self.diplomacy_nav.is_open() {
+            let actions = hud::inspector(
+                ctx,
+                &InspectorCtx {
+                    world: &self.world,
+                    selected: self.selected,
+                    selected_units: self.selection.ids(),
+                    army_panel_open: self.army_panel_open,
+                    mode: self.ui_mode,
+                    player: self.player,
+                    commandable: &commandable,
+                    move_pick: self.move_pick,
+                    screen,
+                    compact,
+                    left_focus: self.left_focus,
+                    attack_preview,
+                    breakdown: self.inspect.root_breakdown(),
+                },
+            );
+            let opened = actions.iter().any(|a| matches!(a, InspectorAction::OpenNation(_)));
+            self.apply_inspector_actions(actions);
+            if opened {
+                self.close_other_popups(ctx, Popup::Diplomacy);
+            }
+        }
 
         if self.menu_open {
             let actions = screens::menu(
@@ -2114,9 +2201,8 @@ impl GsgApp {
             });
             if self.inspect.is_open() {
                 if compact {
-                    // 圧縮レイアウトでは、メニュー・外交・政策・履歴のどれかと同時には出さない。
+                    // 圧縮レイアウトでは、メニュー・政策・履歴のどれかと同時には出さない (外交の窓は隠すだけ)。
                     self.menu_open = false;
-                    self.diplomacy_open = false;
                     self.decisions_open = false;
                     self.log_open = false;
                 }
@@ -2488,7 +2574,7 @@ impl GsgApp {
             menu_open: self.menu_open,
             mode: self.ui_mode,
             army_visible: self.army_panel_open || !self.selection.is_empty(),
-            diplomacy_open: self.diplomacy_open,
+            diplomacy_open: self.diplomacy_nav.is_open(),
             decisions_open: self.decisions_open,
             decisions: self.world.scripted().is_present().then(|| {
                 self.player

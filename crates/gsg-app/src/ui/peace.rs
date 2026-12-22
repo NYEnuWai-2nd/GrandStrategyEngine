@@ -213,6 +213,7 @@ pub fn paint_option_rows(
     actions: &mut Vec<InspectorAction>,
 ) {
     let foe_name = realm_display(world, foe, mode);
+    let atlas = icons::atlas(ui.ctx());
     for opt in peace_options(world, player, foe) {
         let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::DIV_ROW_H));
         let inspectable = opt.enabled && opt.outlook.is_some();
@@ -267,7 +268,11 @@ pub fn paint_option_rows(
             painter.line_segment([Pos2::new(x, strip.top() + 1.5), Pos2::new(x, strip.bottom() - 1.5)], theme::HAIRLINE_STROKE);
             widgets::paint_text_center(painter, inner, &loc::t("peace.inspect_btn", "内訳"), &theme::small(), theme::TEXT_PRIMARY);
         }
-        let x0 = row.left() + theme::SPACE_SM;
+        let icon = match opt.terms {
+            PeaceTerms::White => Picto::Dove,
+            PeaceTerms::CedeOccupied => Picto::MapPol,
+        };
+        let x0 = widgets::paint_row_icon(painter, &atlas, row, icon, look.fg);
         let title = widgets::layout_truncated(painter, &opt.label, &theme::body(), look.fg, (right - x0).max(1.0));
         painter.galley(widgets::snap_pos(Pos2::new(x0, row.top() + 4.0)), title, look.fg);
         // 2 行目: 印 + 見込みの理由 (残りの幅に収める)。

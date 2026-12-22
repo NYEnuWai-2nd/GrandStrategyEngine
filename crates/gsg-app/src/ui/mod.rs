@@ -16,6 +16,7 @@ pub mod icons;
 pub mod inspect;
 pub mod landmarks;
 pub mod loc;
+pub mod nation_view;
 pub mod outcome;
 pub mod peace;
 pub mod scenario_title;

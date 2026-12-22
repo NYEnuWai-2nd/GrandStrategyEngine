@@ -9,6 +9,7 @@ use gsg_core::{ProvinceId, ProvinceKind, RealmId, SimCommand, UnitId};
 use crate::session::{Confirm, EndScreen, Phase};
 use crate::tests::{click_at, frame_text, japan_app, key, make_test_app, run_frame, screen_of, TestTempDir};
 use crate::ui::hud::{self, InspectorAction, ProvinceAction};
+use crate::ui::nation_view::DipPage;
 use crate::ui::UiMode;
 use crate::GsgApp;
 
@@ -282,12 +283,12 @@ fn declare_war_needs_confirmation_and_peace_is_offered_only_in_the_diplomacy_pan
     let mut app = playing_as("declare", "EJP");
     let (ejp, cjp) = (realm(&app, "EJP"), realm(&app, "CJP"));
     app.selected = land_of(&app, "CJP");
-    app.diplomacy_open = true;
+    app.diplomacy_nav.open(DipPage::Realm(cjp));
     run_frame(&ctx, &mut app, vec![]);
     let text = frame_text(&ctx, &mut app, vec![]);
     assert!(text.contains("宣戦布告"), "他陣営には宣戦布告ができる:\n{text}");
     assert!(!text.contains("部隊編成"), "{text}");
-    app.diplomacy_open = false;
+    app.diplomacy_nav.close();
 
     // ボタンは確認を出すだけ。World はまだ変わらない。
     let hash = app.world.state_hash();
@@ -314,7 +315,7 @@ fn declare_war_needs_confirmation_and_peace_is_offered_only_in_the_diplomacy_pan
     let after = frame_text(&ctx, &mut app, vec![]);
     assert!(after.contains("交戦中"), "{after}");
     assert!(!after.contains("宣戦布告") && !after.contains("講和"), "{after}");
-    app.diplomacy_open = true;
+    app.diplomacy_nav.open(DipPage::Realm(cjp));
     run_frame(&ctx, &mut app, vec![]);
     let panel = frame_text(&ctx, &mut app, vec![]);
     assert!(panel.contains("白紙講和") && panel.contains("占領地で講和"), "外交パネルに講和の 2 択:\n{panel}");
@@ -476,12 +477,14 @@ fn ui_state_never_changes_state_hash() {
     app.menu_open = true;
     app.log_open = true;
     app.army_panel_open = true;
-    app.diplomacy_open = true;
+    app.diplomacy_nav.open(DipPage::List);
     app.selected = own;
     app.selection.set_single(unit_of(&app, "EJP"));
     run_frame(&ctx, &mut app, vec![]);
+    app.diplomacy_nav.go(DipPage::Realm(realm(&app, "CJP")));
+    run_frame(&ctx, &mut app, vec![]);
     app.apply_inspector_actions(vec![InspectorAction::PickMoveTarget, InspectorAction::CancelMovePick, InspectorAction::CloseArmy, InspectorAction::CloseProvince]);
-    app.diplomacy_open = false;
+    app.diplomacy_nav.close();
     app.selected = foe;
     app.apply_inspector_actions(vec![InspectorAction::DeclareWar(realm(&app, "CJP"))]);
     app.resolve_confirm(false);
@@ -511,13 +514,20 @@ fn player_mode_screens_show_no_internal_ids_rgb_or_dev_tools() {
     app.begin_match(Some(realm(&app, "EJP")));
     app.selection.set_single(unit_of(&app, "EJP"));
     app.army_panel_open = true;
-    app.diplomacy_open = true;
     for province in [land_of(&app, "EJP"), land_of(&app, "CJP")] {
         app.selected = province;
         run_frame(&ctx, &mut app, vec![]);
         check("HUD・左右パネル", &frame_text(&ctx, &mut app, vec![]));
     }
-    app.diplomacy_open = false;
+    app.diplomacy_nav.open(DipPage::List);
+    run_frame(&ctx, &mut app, vec![]);
+    check("外交の一覧", &frame_text(&ctx, &mut app, vec![]));
+    for r in app.top_realms() {
+        app.diplomacy_nav.open(DipPage::Realm(r));
+        run_frame(&ctx, &mut app, vec![]);
+        check("国家ビュー", &frame_text(&ctx, &mut app, vec![]));
+    }
+    app.diplomacy_nav.close();
     app.menu_open = true;
     app.log_open = true;
     app.refresh_saves();
@@ -971,9 +981,14 @@ fn overlaps(a: Rect, b: Rect) -> bool {
 }
 
 fn assert_hud_clean(ctx: &egui::Context, size: egui::Vec2, label: &str) {
+    assert_hud_clean_of(ctx, size, label, 6);
+}
+
+/// `min` は、出ているはずの恒常 HUD の数 (外交の窓の間は、左のパネルが 1〜2 枚減る)。
+fn assert_hud_clean_of(ctx: &egui::Context, size: egui::Vec2, label: &str, min: usize) {
     let screen = Rect::from_min_size(Pos2::ZERO, size);
     let rects = persistent_rects(ctx);
-    assert!(rects.len() >= 6, "{label}: 恒常 HUD が足りない: {rects:?}");
+    assert!(rects.len() >= min, "{label}: 恒常 HUD が足りない: {rects:?}");
     for (name, r) in &rects {
         assert!(
             r.min.x >= screen.min.x - 0.5 && r.min.y >= screen.min.y - 0.5 && r.max.x <= screen.max.x + 0.5 && r.max.y <= screen.max.y + 0.5,
@@ -1028,14 +1043,22 @@ fn persistent_hud_areas_never_overlap_at_desktop_laptop_and_phone_sizes() {
         assert_hud_clean(&ctx, size, &format!("{label} 初期表示"));
 
         // 外交・履歴・メニューを開いても恒常 HUD は動かない (ポップアップは別レイヤー)。
-        app.diplomacy_open = true;
+        app.diplomacy_nav.open(DipPage::List);
         app.log_open = true;
         app.menu_open = true;
         for _ in 0..2 {
             run_frame_sized(&ctx, &mut app, size, vec![], t);
             t += 0.05;
         }
-        assert_hud_clean(&ctx, size, &format!("{label} ポップアップ後"));
+        assert_hud_clean_of(&ctx, size, &format!("{label} ポップアップ後"), 5);
+        let hidden = persistent_rects(&ctx);
+        assert!(!hidden.iter().any(|(n, _)| *n == "army_panel" || *n == "province_panel"), "{label}: 外交の窓の間は左のパネルを出さない");
+        app.diplomacy_nav.close();
+        for _ in 0..2 {
+            run_frame_sized(&ctx, &mut app, size, vec![], t);
+            t += 0.05;
+        }
+        assert_hud_clean(&ctx, size, &format!("{label} 外交の窓を閉じた後"));
         let compact = theme::is_compact(size);
         let rects = persistent_rects(&ctx);
         let has = |n: &str| rects.iter().any(|(name, _)| *name == n);
@@ -1126,7 +1149,7 @@ fn compact_army_button_brings_hidden_army_panel_forward_and_popups_are_exclusive
     app.apply_hud_actions(&ctx, vec![HudAction::ToggleMenu]);
     assert!(app.menu_open && !app.log_open, "メニューを開くと履歴は閉じる");
     app.apply_hud_actions(&ctx, vec![HudAction::ToggleDiplomacy]);
-    assert!(app.diplomacy_open && !app.menu_open, "外交を開くとメニューは閉じる");
+    assert!(app.diplomacy_nav.is_open() && !app.menu_open, "外交を開くとメニューは閉じる");
 }
 
 /// `area` を粗く走査して、ホバーすると Stage 1 のツールチップに `needle` が出る位置を探す。
@@ -1412,19 +1435,19 @@ fn long_press_on_a_button_pins_the_detail_popover_without_firing_the_action() {
     frame_at(&ctx, &mut app, vec![], t, NONE);
     let r2 = ctx.memory(|m| m.area_rect(hud::tl_row2_id())).expect("row2");
     let dip = find_hover_pos(&ctx, &mut app, r2, "外交・勢力一覧", &mut t);
-    assert!(!app.diplomacy_open);
+    assert!(!app.diplomacy_nav.is_open());
 
     // 0.2 秒のタップ → 主操作が発火する (外交を開く)。
     t = press_hold_release(&ctx, &mut app, dip, t + 1.0, 0.2);
-    assert!(app.diplomacy_open, "短いタップはボタンの主操作を発火する");
+    assert!(app.diplomacy_nav.is_open(), "短いタップはボタンの主操作を発火する");
     assert!(crate::ui::widgets::pinned_tip(&ctx).is_none());
-    app.diplomacy_open = false;
+    app.diplomacy_nav.close();
     frame_at(&ctx, &mut app, vec![], t + 0.1, NONE);
     t += 1.0;
 
     // 0.6 秒の長押し → 詳細ポップオーバーを固定し、主操作は発火しない。
     t = press_hold_release(&ctx, &mut app, dip, t, 0.6);
-    assert!(!app.diplomacy_open, "長押しでは主操作を発火しない");
+    assert!(!app.diplomacy_nav.is_open(), "長押しでは主操作を発火しない");
     let pinned = crate::ui::widgets::pinned_tip(&ctx).expect("長押しで詳細が固定される");
     assert_eq!(pinned.tip.title, "外交・勢力一覧");
     assert!(layer_visible(&ctx, egui::Order::Tooltip, egui::Id::unique("gsg_pinned_tip_area")), "ポップオーバーが描かれる");
@@ -2292,10 +2315,25 @@ fn occupy(app: &mut GsgApp, a: &str, b: &str, n: usize) -> Vec<ProvinceId> {
     picked
 }
 
-/// 外交パネルを開いて 2 フレーム回した画面の文字。
+/// 外交の一覧を開いて数フレーム回した画面の文字。
 fn open_diplomacy(ctx: &egui::Context, app: &mut GsgApp, size: egui::Vec2, t: &mut f64) -> Vec<(String, Rect)> {
-    app.diplomacy_open = true;
+    app.diplomacy_nav.open(DipPage::List);
     settle(ctx, app, size, t)
+}
+
+/// 国 `r` の国家ビューを開いて数フレーム回した画面の文字。
+fn open_nation(ctx: &egui::Context, app: &mut GsgApp, r: RealmId, size: egui::Vec2, t: &mut f64) -> Vec<(String, Rect)> {
+    app.diplomacy_nav.open(DipPage::Realm(r));
+    settle(ctx, app, size, t)
+}
+
+/// 外交の窓の中の文字 `needle` をタップする (地図の国名などを拾わない)。
+fn tap_in_window(ctx: &egui::Context, app: &mut GsgApp, size: egui::Vec2, needle: &str, t: &mut f64) {
+    let texts = settle(ctx, app, size, t);
+    let window = ctx.memory(|m| m.area_rect(hud::diplomacy_popup_id())).expect("外交の窓");
+    let hit = texts.iter().find(|(s, r)| s == needle && window.contains(r.center()));
+    let r = hit.unwrap_or_else(|| panic!("`{needle}` が外交の窓にない:\n{}", all_text(&texts))).1;
+    tap(ctx, app, size, r.center(), t);
 }
 
 #[test]
@@ -2308,12 +2346,14 @@ fn peace_flow_declare_occupy_cede_and_see_the_truce_with_taps_only() {
     let mut t = 1.0;
     settle(&ctx, &mut app, size, &mut t);
 
-    // 1. 「外交」→ CJP の「宣戦布告」→ 確認の「宣戦する」 (タップだけ)。
+    // 1. 「外交」→ 一覧の CJP → 国家ビューの「宣戦布告」→ 確認の「宣戦する」 (タップだけ)。
     tap_text(&ctx, &mut app, size, "外交", 0, &mut t);
-    assert!(app.diplomacy_open, "外交ボタンで外交パネルが開く");
+    assert!(app.diplomacy_nav.is_open(), "外交ボタンで外交の窓が開く");
     let foes: Vec<RealmId> = app.top_realms().into_iter().filter(|&r| r != ejp).collect();
-    let nth = foes.iter().position(|&r| r == cjp).expect("CJP は他陣営");
-    tap_text(&ctx, &mut app, size, "宣戦布告", nth, &mut t);
+    assert!(foes.contains(&cjp), "CJP は他陣営");
+    tap_in_window(&ctx, &mut app, size, "中日本同盟", &mut t);
+    assert_eq!(app.diplomacy_nav.realm(), Some(cjp));
+    tap_text(&ctx, &mut app, size, "宣戦布告", 0, &mut t);
     assert_eq!(app.confirm, Some(Confirm::DeclareWar(cjp)));
     tap_text(&ctx, &mut app, size, "宣戦する", 0, &mut t);
     assert!(app.world.at_war(ejp, cjp), "確認の「宣戦する」で宣戦布告が送られる");
@@ -2385,20 +2425,23 @@ fn peace_flow_declare_occupy_cede_and_see_the_truce_with_taps_only() {
     );
     assert!(app.notices.iter().any(|n| n.text.contains("戦争が終わりました") && n.text.contains("停戦")));
 
-    // 7. 停戦: 外交パネルに残り日数があり、宣戦布告のボタンは出ない。再び宣戦しようとしてもコアが拒否する。
+    // 7. 停戦: 国家ビューに残り日数があり、宣戦布告のボタンは出ない。再び宣戦しようとしてもコアが拒否する。
     let texts = settle(&ctx, &mut app, size, &mut t);
     let screen = all_text(&texts);
     let days = app.world.scenario().rules.truce_days.expect("prototype は truce_days がある");
-    assert!(screen.contains(&format!("停戦 あと{days}日")), "停戦の残り日数:\n{screen}");
+    assert!(screen.lines().any(|l| l == "停戦") && screen.lines().any(|l| l == format!("{days}日")), "停戦の残り日数:\n{screen}");
     assert!(screen.contains("占領している") || !screen.contains("白紙講和"), "戦争が終わったので講和の 2 択は消える:\n{screen}");
     assert!(!screen.contains("白紙講和"), "{screen}");
-    let cjp_row_war_buttons = texts.iter().filter(|(s, _)| s == "宣戦布告").count();
-    assert_eq!(cjp_row_war_buttons, foes.len() - 1, "停戦中の CJP には宣戦布告のボタンを出さない");
+    assert_eq!(texts.iter().filter(|(s, _)| s == "宣戦布告").count(), 0, "停戦中の CJP には宣戦布告のボタンを出さない");
+    for &other in foes.iter().filter(|&&r| r != cjp) {
+        let texts = open_nation(&ctx, &mut app, other, size, &mut t);
+        assert_eq!(texts.iter().filter(|(s, _)| s == "宣戦布告").count(), 1, "停戦していない相手には出る");
+    }
     app.declare_war_on(cjp);
     assert!(!app.world.at_war(ejp, cjp));
     assert!(app.last_notice().is_some_and(|n| n.error && n.text.contains("停戦中")), "{:?}", app.last_notice());
     // 県パネルにも停戦が出る (宣戦ボタンの代わり)。
-    app.diplomacy_open = false;
+    app.diplomacy_nav.close();
     app.selected = land_of(&app, "CJP");
     let texts = settle(&ctx, &mut app, size, &mut t);
     let screen = all_text(&texts);
@@ -2420,7 +2463,7 @@ fn white_peace_button_returns_occupied_provinces_and_a_full_cession_flips_the_st
     let mut t = 1.0;
     // 弱い相手に占領されている状況: CJP が EJP の 2 県を占領。EJP の見込みは自由だが白紙は押せる。
     let lost = occupy(&mut app, "CJP", "EJP", 2);
-    open_diplomacy(&ctx, &mut app, size, &mut t);
+    open_nation(&ctx, &mut app, cjp, size, &mut t);
     // 白紙講和を提案 (相手が受けるかは判定どおり)。
     let verdict = gsg_core::peace_acceptance(&app.world, ejp, cjp, gsg_core::PeaceTerms::White);
     tap_text(&ctx, &mut app, size, "白紙講和", 0, &mut t);
@@ -2832,14 +2875,14 @@ fn guide_switches_between_pointer_and_touch_wording() {
     assert!(screen.contains("タップで選択") && screen.contains("長押しドラッグで範囲選択"), "{screen}");
     app.guide.page = Some(2);
     let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
-    assert!(screen.contains("左上の「外交」をタップ → 講和を提案"), "{screen}");
+    assert!(screen.contains("左上の「外交」→ 相手の国をタップ → 講和を提案"), "{screen}");
 
     // マウスだけの操作が続くと PC 表記へ戻る。
     t += 2.0;
     text_rects(&ctx, &mut app, size, vec![egui::Event::PointerMoved(Pos2::new(400.0, 300.0))], t);
     assert_eq!(app.guide.input, InputKind::Pointer);
     let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
-    assert!(screen.contains("左上の「外交」をクリック → 講和を提案"), "{screen}");
+    assert!(screen.contains("左上の「外交」→ 相手の国をクリック → 講和を提案"), "{screen}");
 }
 
 #[test]
@@ -3029,23 +3072,26 @@ fn diplomacy_status_tags_are_not_boxed_like_the_declare_war_button() {
     let mut app = playing_as("dip_tags", "EJP");
     let (ejp, cjp) = (realm(&app, "EJP"), realm(&app, "CJP"));
     app.world.apply_command(SimCommand::DeclareWar { a: ejp, b: cjp }).unwrap();
-    app.diplomacy_open = true;
     let mut t = 1.0;
     let size = egui::vec2(1280.0, 800.0);
-    let texts = settle(&ctx, &mut app, size, &mut t);
-    let screen = all_text(&texts);
+    let wjp = realm(&app, "WJP");
+    let list = open_diplomacy(&ctx, &mut app, size, &mut t);
+    let list_rects = filled_rects(&ctx, &mut app, size, t + 0.05);
+    t += 0.1;
+    let war = open_nation(&ctx, &mut app, cjp, size, &mut t);
+    let rects = filled_rects(&ctx, &mut app, size, t + 0.05);
+    t += 0.1;
+    let neutral = open_nation(&ctx, &mut app, wjp, size, &mut t);
+    let screen = format!("{}\n{}\n{}", all_text(&list), all_text(&war), all_text(&neutral));
     for want in ["自陣営", "交戦中", "宣戦布告", "白紙講和", "占領地で講和"] {
-        assert!(screen.contains(want), "外交パネルに `{want}`:\n{screen}");
+        assert!(screen.contains(want), "外交の窓に `{want}`:\n{screen}");
     }
     // 状態タグ (自陣営・交戦中) は、ボタン (宣戦布告) より背が低い。
-    let height_of = |needle: &str| texts.iter().find(|(s, _)| s == needle).map(|(_, r)| r.height());
-    assert!(height_of("交戦中").is_some() && height_of("宣戦布告").is_some());
+    let height_of = |texts: &[(String, Rect)], needle: &str| texts.iter().find(|(s, _)| s == needle).map(|(_, r)| r.height());
+    assert!(height_of(&list, "交戦中").is_some() && height_of(&neutral, "宣戦布告").is_some());
     // 講和の 2 行は白地のボタン: 文字の下に黒枠 (BTN_STROKE) の矩形があり、右端に `›` が描かれる。
-    let rects = filled_rects(&ctx, &mut app, size, t + 0.05);
-    let (white, sunk) = (
-        rects.iter().filter(|(r, c)| *c == theme::SURFACE_BG && r.height() >= theme::DIV_ROW_H - 1.0 && r.height() <= theme::DIV_ROW_H + 1.0).count(),
-        rects.iter().filter(|(_, c)| *c == theme::SURFACE_SUNK).count(),
-    );
+    let white = rects.iter().filter(|(r, c)| *c == theme::SURFACE_BG && r.height() >= theme::DIV_ROW_H - 1.0 && r.height() <= theme::DIV_ROW_H + 1.0).count();
+    let sunk = list_rects.iter().filter(|(_, c)| *c == theme::SURFACE_SUNK).count();
     assert!(white >= 2, "押せる講和の 2 行は SURFACE_BG の行: {white}");
     assert!(sunk >= 1, "状態タグ (自陣営) は SURFACE_SUNK: {sunk}");
 }
@@ -3079,7 +3125,7 @@ fn popups_are_mutually_exclusive_on_desktop_and_compact() {
         text_rects(&ctx, &mut app, size, vec![], t);
         t += 0.05;
         text_rects(&ctx, &mut app, size, vec![], t);
-        let open = |app: &GsgApp| [app.menu_open, app.diplomacy_open, app.decisions_open, app.log_open];
+        let open = |app: &GsgApp| [app.menu_open, app.diplomacy_nav.is_open(), app.decisions_open, app.log_open];
         for (action, idx) in [
             (HudAction::ToggleDiplomacy, 1),
             (HudAction::ToggleDecisions, 2),
@@ -3093,7 +3139,7 @@ fn popups_are_mutually_exclusive_on_desktop_and_compact() {
             assert_eq!(flags.iter().filter(|&&f| f).count(), 1, "{size:?}: 窓は常に 1 つだけ {flags:?}");
         }
         // 履歴のトースト → 履歴を開くときも、ほかの窓を閉じる。
-        app.diplomacy_open = true;
+        app.diplomacy_nav.open(DipPage::List);
         app.notify("テストの通知", false);
         for _ in 0..3 {
             t += 0.05;
@@ -3110,13 +3156,13 @@ fn event_modal_gets_a_scrim_behind_it_blocks_taps_and_hides_the_left_popups() {
     crate::ui::theme::apply(&ctx);
     let mut app = playing_as("event_scrim", "EJP");
     let id = stage_player_event(&mut app);
-    app.diplomacy_open = true;
+    app.diplomacy_nav.open(DipPage::List);
     let mut t = 1.0;
     let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
     assert!(layer_visible(&ctx, egui::Order::Foreground, screens::event_modal_id()), "出来事の窓が出る:\n{screen}");
     assert!(layer_visible(&ctx, egui::Order::Foreground, widgets::scrim_id()), "背面に暗幕が出る");
     assert!(!layer_visible(&ctx, egui::Order::Foreground, hud::diplomacy_popup_id()), "出来事の窓の間は左のポップアップを隠す");
-    assert!(app.diplomacy_open, "隠すだけで、フラグは残す");
+    assert!(app.diplomacy_nav.is_open(), "隠すだけで、開いた状態は残す");
     // 重なり順: 暗幕 < 出来事の窓 (どちらも前面。暗幕の上に窓が載る)。
     let order: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
     let pos = |id| order.iter().position(|l| *l == egui::LayerId::new(egui::Order::Foreground, id)).expect("層がある");
@@ -3129,13 +3175,13 @@ fn event_modal_gets_a_scrim_behind_it_blocks_taps_and_hides_the_left_popups() {
     }
 
     // 暗幕の上のタップは背後の HUD に届かない (外交ボタンを押しても何も起きない)。
-    app.diplomacy_open = false;
+    app.diplomacy_nav.close();
     let r2 = ctx.memory(|m| m.area_rect(hud::tl_row2_id())).expect("row2");
     let dip = Pos2::new(r2.left() + 20.0, r2.center().y);
     let cell = hud::hud_cell_rect(&ctx, "tl_dip").expect("外交セル");
     assert!(cell.contains(dip) || r2.contains(dip));
     tap(&ctx, &mut app, size, cell.center(), &mut t);
-    assert!(!app.diplomacy_open, "暗幕が背後のタップを止める");
+    assert!(!app.diplomacy_nav.is_open(), "暗幕が背後のタップを止める");
     // 暗幕を押しても窓は前面のまま (暗幕が窓の上へ出てしまわない)。
     let corner = Pos2::new(20.0, 780.0);
     tap(&ctx, &mut app, size, corner, &mut t);
@@ -3145,7 +3191,7 @@ fn event_modal_gets_a_scrim_behind_it_blocks_taps_and_hides_the_left_popups() {
     assert!(app.world.pending_events().iter().any(|p| p.id == id), "暗幕のタップで出来事は選ばれない");
 
     // 出来事を後回しにすると、暗幕が消えて左のポップアップが戻る。
-    app.diplomacy_open = true;
+    app.diplomacy_nav.open(DipPage::List);
     app.events_later.insert(id);
     settle(&ctx, &mut app, size, &mut t);
     assert!(!layer_visible(&ctx, egui::Order::Foreground, widgets::scrim_id()), "窓が無ければ暗幕も無い");
@@ -3229,7 +3275,7 @@ fn a_peace_proposal_does_not_toast_while_its_card_is_shown_but_does_when_it_is_h
     assert!(app.toast_pending.is_none(), "カードが同じ内容を出すのでトーストは出さない: {:?}", app.toast_pending);
     // 外交の窓を開いてカードが隠れる状態では、トーストで知らせる。
     app.world.apply_command(SimCommand::RespondPeace { from: cjp, to: ejp, accept: false }).ok();
-    app.diplomacy_open = true;
+    app.diplomacy_nav.open(DipPage::List);
     app.toast_pending = None;
     if app.world.peace_proposal_between(ejp, cjp).is_none() {
         propose(&mut app);
@@ -3261,7 +3307,7 @@ fn the_toast_avoids_the_open_popups_in_the_compact_layout() {
         let mut app = playing_as("toast_avoid", "EJP");
         let mut t = 1.0;
         match which {
-            0 => app.diplomacy_open = true,
+            0 => app.diplomacy_nav.open(DipPage::List),
             1 => app.decisions_open = true,
             _ => app.menu_open = true,
         }
@@ -3315,7 +3361,7 @@ fn peace_rows_preview_the_acceptance_factors_on_hover_and_pin_them_with_a_tap() 
     app.run_line("war EJP CJP");
     occupy(&mut app, "EJP", "CJP", 2);
     let mut t = 1.0;
-    open_diplomacy(&ctx, &mut app, size, &mut t);
+    open_nation(&ctx, &mut app, cjp, size, &mut t);
     let texts = settle(&ctx, &mut app, size, &mut t);
     let hit = texts.iter().filter(|(s, _)| s == "内訳").map(|(_, r)| r.center()).next().expect("講和の行の「内訳」");
 
@@ -4942,7 +4988,10 @@ fn switching_the_language_translates_scenario_names_on_every_screen_and_keeps_th
     // 外交パネル (相手の陣営名)。
     let en_all = all_text(&open_diplomacy(&ctx, &mut app, size, &mut t));
     assert!(en_all.contains("Central Japan") && !en_all.contains("中日本同盟"), "{en_all}");
-    app.diplomacy_open = false;
+    let cjp = realm(&app, "CJP");
+    let en_all = all_text(&open_nation(&ctx, &mut app, cjp, size, &mut t));
+    assert!(en_all.contains("Central Japan") && !en_all.contains("中日本同盟"), "{en_all}");
+    app.diplomacy_nav.close();
 
     // 出来事の窓。
     stage_player_event(&mut app);
@@ -5054,11 +5103,21 @@ fn regions_alliance_flow_propose_inspect_form_mark_and_break() {
     let v = gsg_core::alliance_acceptance(&app.world, kan, kin);
     assert!(v.accept && diplomacy::is_inspectable_verdict(&v), "共通の敵 + 脅威で受けそう: {v:?}");
 
-    // 外交パネル: 自陣営は 同盟: 0/1、AI の行には 提案ボタンと 見込み (常に見える) が出る。
+    // 一覧は包囲網の見出しだけを持ち、操作は置かない。AI の国家ビューには 提案ボタンと 見込み (常に見える) が出る。
     let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
-    for needle in ["同盟: 0/1", "同盟を提案", "相手は受けそう（共通の敵がいる）", "相手は受けない", "内訳", "包囲網（支配率 30% 以上）"] {
+    assert!(screen.contains("包囲網（支配率 30% 以上）") && !screen.contains("同盟を提案"), "{screen}");
+    let screen = all_text(&open_nation(&ctx, &mut app, kan, size, &mut t));
+    assert!(!screen.contains("\n同盟\n"), "同盟する前の自国に同盟の行はない:\n{screen}");
+    let screen = all_text(&open_nation(&ctx, &mut app, kin, size, &mut t));
+    for needle in ["同盟を提案", "相手は受けそう（共通の敵がいる）", "内訳"] {
         assert!(screen.contains(needle), "`{needle}`:\n{screen}");
     }
+    let mut unlikely = false;
+    for r in app.top_realms().into_iter().filter(|&r| r != kan && r != kin) {
+        unlikely |= all_text(&open_nation(&ctx, &mut app, r, size, &mut t)).contains("相手は受けない");
+    }
+    assert!(unlikely, "受けない相手の国家ビューには、その見込みが出る");
+    open_nation(&ctx, &mut app, kin, size, &mut t);
 
     // 見込みの内訳: 値の符号は「＋ = 前向き = 良い」(講和と逆)。
     let page = InspectPage::Alliance { proposer: kan, target: kin };
@@ -5089,29 +5148,28 @@ fn regions_alliance_flow_propose_inspect_form_mark_and_break() {
     let shown = all_text(&text_rects(&ctx, &mut app, size, vec![], t + 0.05));
     assert!(shown.contains("同盟の見込み") && shown.contains("共通の敵"), "{shown}");
 
-    // 行のタップで提案 (本物の 1 タップ)。KIN は AI なので KAN 以外の AI の提案行のうち KIN の位置を数える。
-    let proposable: Vec<RealmId> = app
-        .top_realms()
-        .into_iter()
-        .filter(|&r| r != kan && !app.world.at_war(kan, r))
-        .collect();
-    let nth = proposable.iter().position(|&r| r == kin).expect("KIN の行");
+    // 行のタップで提案 (本物の 1 タップ)。
     app.audio.begin_frame(1.0);
-    tap_text(&ctx, &mut app, size, "同盟を提案", nth, &mut t);
+    tap_text(&ctx, &mut app, size, "同盟を提案", 0, &mut t);
     assert!(app.world.is_allied(kan, kin), "受諾されて同盟が成立する");
     assert!(app.notices.iter().any(|n| n.text.contains("同盟を結びました") && !n.error), "{:?}", app.notices);
     assert!(app.audio.take_recorded_sfx().contains(&Sfx::Peace), "同盟の成立は和音");
     settle(&ctx, &mut app, size, &mut t);
     assert!(!app.inspect.is_open(), "不適格 (すでに同盟) になったので見込みのページは自動で閉じる");
 
-    // 同盟中: タグ・自陣営の同盟数・破棄ボタン。県パネルは「同盟中」と静かな注記。
+    // 同盟中: タグ・破棄ボタン。自国の同盟の行に相手が並び、ほかの相手には上限の理由が出る。県パネルは「同盟中」と静かな注記。
     let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
-    for needle in ["同盟中", "同盟: 1/1", "同盟を破棄"] {
+    for needle in ["同盟中", "同盟を破棄"] {
         assert!(screen.contains(needle), "`{needle}`:\n{screen}");
     }
+    let screen = all_text(&open_nation(&ctx, &mut app, kan, size, &mut t));
+    assert!(screen.lines().any(|l| l == "同盟") && relation_flag_shown(&ctx, &mut app, size, kin, &mut t), "{screen}");
+    let hok = realm(&app, "HOK");
+    let screen = all_text(&open_nation(&ctx, &mut app, hok, size, &mut t));
+    assert!(screen.contains("同盟不可: 自国は同盟の上限（1/1）"), "{screen}");
     let kin_land = land_of(&app, "KIN");
     assert_eq!(hud::province_action(&app.world, Some(kan), kin_land), ProvinceAction::Allied { with: kin });
-    app.diplomacy_open = false;
+    app.diplomacy_nav.close();
     app.selected = kin_land;
     let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
     assert!(screen.contains("同盟中") && screen.contains("同盟国の領土です（通行・補充できます）"), "{screen}");
@@ -5120,7 +5178,7 @@ fn regions_alliance_flow_propose_inspect_form_mark_and_break() {
     // 破棄は確認ダイアログ → 承認で停戦 (90 日) に入る。
     app.selected = ProvinceId(0);
     app.audio.begin_frame(5.0);
-    let _ = open_diplomacy(&ctx, &mut app, size, &mut t);
+    let _ = open_nation(&ctx, &mut app, kin, size, &mut t);
     tap_text(&ctx, &mut app, size, "同盟を破棄", 0, &mut t);
     assert_eq!(app.confirm, Some(Confirm::BreakAlliance(kin)));
     let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
@@ -5146,27 +5204,32 @@ fn regions_coalition_section_appears_with_a_great_power_and_joins_leaves_and_exp
     let screen = all_text(&open_diplomacy(&ctx, &mut app, size, &mut t));
     assert!(!screen.contains("包囲網"), "大国がいなければ包囲網の文言は一切出ない:\n{screen}");
 
-    // 中部連合が大国 (30% 以上) になると、外交パネルの最上部にセクションが出る。
+    // 中部連合が大国 (30% 以上) になると、一覧の最上部にセクションが出る。参加と離脱は標的の国家ビューで行う。
     grow_to(&mut app, "CHU", "0.31", &["KAN"]);
     let texts = settle(&ctx, &mut app, size, &mut t);
     let screen = all_text(&texts);
-    for needle in ["包囲網（支配率 30% 以上）", "加盟: なし", "包囲網に参加"] {
-        assert!(screen.contains(needle), "`{needle}`:\n{screen}");
-    }
+    assert!(screen.contains("包囲網（支配率 30% 以上）") && !screen.contains("包囲網に参加"), "{screen}");
     let head_y = texts.iter().find(|(s, _)| s.starts_with("包囲網（支配率")).map(|(_, r)| r.center().y).unwrap();
     let first_realm_y = texts.iter().find(|(s, _)| s == "北海道連合").map(|(_, r)| r.center().y).unwrap();
     assert!(head_y < first_realm_y, "セクションは陣営の一覧より上");
     // 画面 1 行ルールはツールチップだけでなく、長押しの詳細にも出る (ホバー限定ではない)。
     assert_eq!(diplomacy::coalition_one_line_rule(&app.world), "陸地の 30% 以上を持つ大国には包囲網を作れます。仲間が戦えば一斉に参戦します");
 
+    // 標的の国家ビュー: 加盟国はまだいない (被包囲網の行がない)。
+    let screen = all_text(&open_nation(&ctx, &mut app, chu, size, &mut t));
+    assert!(screen.contains("包囲網に参加") && !screen.contains("被包囲網"), "{screen}");
     // 参加 → 加盟国に自陣営、離脱ボタンが出る。
     tap_text(&ctx, &mut app, size, "包囲網に参加", 0, &mut t);
     assert!(app.world.in_coalition(kan, chu));
     assert!(app.notices.iter().any(|n| n.text.contains("への包囲網に加わりました")), "{:?}", app.notices.iter().map(|n| &n.text).collect::<Vec<_>>());
     let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
-    for needle in ["加盟: 関東連邦（1）", "包囲網から離脱", "包囲網: 対中部連合"] {
+    for needle in ["被包囲網", "包囲網から離脱"] {
         assert!(screen.contains(needle), "`{needle}`:\n{screen}");
     }
+    assert!(relation_flag_shown(&ctx, &mut app, size, kan, &mut t), "加盟国の国旗");
+    let screen = all_text(&open_nation(&ctx, &mut app, kan, size, &mut t));
+    assert!(screen.lines().any(|l| l == "包囲網") && screen.lines().any(|l| l == "対") && relation_flag_shown(&ctx, &mut app, size, chu, &mut t), "{screen}");
+    open_nation(&ctx, &mut app, chu, size, &mut t);
     // 離脱 → 最後の加盟国が抜けたので解散の通知。
     tap_text(&ctx, &mut app, size, "包囲網から離脱", 0, &mut t);
     assert!(!app.world.in_coalition(kan, chu) && app.world.coalitions().is_empty());
@@ -5211,11 +5274,16 @@ fn regions_coalition_section_appears_with_a_great_power_and_joins_leaves_and_exp
     crate::ui::theme::apply(&ctx2);
     let screen = all_text(&open_diplomacy(&ctx2, &mut spec, size, &mut t2));
     assert!(spec.player.is_none());
-    for needle in ["包囲網（支配率 30% 以上）", "加盟: 九州連合（1）", "同盟: 四国連合", "包囲網: 対中部連合"] {
-        assert!(screen.contains(needle), "観戦でも事実は見える `{needle}`:\n{screen}");
+    assert!(screen.contains("包囲網（支配率 30% 以上）"), "{screen}");
+    let mut all = screen;
+    for (r, label, other) in [(chu2, "被包囲網", kyu), (kyu, "包囲網", chu2), (kin2, "同盟", shk)] {
+        let screen = all_text(&open_nation(&ctx2, &mut spec, r, size, &mut t2));
+        assert!(screen.lines().any(|l| l == label), "観戦でも事実は見える `{label}`:\n{screen}");
+        assert!(relation_flag_shown(&ctx2, &mut spec, size, other, &mut t2), "観戦でも相手の国旗は見える");
+        all.push_str(&screen);
     }
-    for forbidden in ["包囲網に参加", "包囲網から離脱", "同盟を提案", "同盟を破棄", "参加不可", "自陣営への包囲網"] {
-        assert!(!screen.contains(forbidden), "観戦に操作は出ない `{forbidden}`:\n{screen}");
+    for forbidden in ["包囲網に参加", "包囲網から離脱", "同盟を提案", "同盟を破棄", "参加不可", "自陣営への包囲網", "宣戦布告"] {
+        assert!(!all.contains(forbidden), "観戦に操作は出ない `{forbidden}`:\n{all}");
     }
 }
 
@@ -5231,7 +5299,7 @@ fn declare_war_confirm_previews_defending_allies_and_coalitions_without_false_no
     let base = |app: &GsgApp, target: RealmId| {
         crate::ui::loc::tf(
             "confirm.war.body",
-            "{realm}に宣戦布告します。戦争は外交パネルの講和で終えられます{suffix}。よろしいですか？",
+            "{realm}に宣戦布告します。戦争は「外交 → 相手の国」の講和で終えられます{suffix}。よろしいですか？",
             &[("realm", &crate::ui::realm_display(&app.world, target, UiMode::Player)), ("suffix", &crate::ui::peace::truce_suffix(&app.world))],
         )
     };
@@ -5373,10 +5441,10 @@ fn peace_card_has_priority_over_the_alliance_card_and_toast_kinds_do_not_cancel_
     let prop = app.world.alliance_proposal_between(kan, kin).expect("保留中");
     assert!(screen.contains(&format!("期限 {}", peace::date_text(&app.world, prop.expires_day))), "{screen}");
     // カードは非モーダル。外交の窓を開けば隠れ、閉じればまた出る。
-    app.diplomacy_open = true;
+    app.diplomacy_nav.open(DipPage::List);
     settle(&ctx, &mut app, size, &mut t);
     assert!(!alliance_card(&ctx), "外交の窓の間は出さない");
-    app.diplomacy_open = false;
+    app.diplomacy_nav.close();
     settle(&ctx, &mut app, size, &mut t);
     assert!(alliance_card(&ctx));
 
@@ -5509,7 +5577,7 @@ fn an_alliance_toast_shown_while_the_card_was_hidden_disappears_when_the_card_ap
     let mut app = regions_app("alliance_toast_hidden", "KAN");
     let (kan, kin) = (realm(&app, "KAN"), realm(&app, "KIN"));
     let mut t = 1.0;
-    app.diplomacy_open = true;
+    app.diplomacy_nav.open(DipPage::List);
     settle(&ctx, &mut app, size, &mut t);
     app.toast_pending = None;
     let events = app.apply_sim(SimCommand::ProposeAlliance { from: kin, to: kan }).unwrap().events;
@@ -5519,7 +5587,7 @@ fn an_alliance_toast_shown_while_the_card_was_hidden_disappears_when_the_card_ap
     assert!(app.toast.as_ref().is_some_and(|x| x.kind == ToastKind::AllianceCard), "表示中");
     assert!(!layer_visible(&ctx, egui::Order::Foreground, diplomacy::proposal_card_id()));
     // 外交の窓を閉じるとカードが出て、同じ内容のトーストは重ねない。
-    app.diplomacy_open = false;
+    app.diplomacy_nav.close();
     settle(&ctx, &mut app, size, &mut t);
     assert!(layer_visible(&ctx, egui::Order::Foreground, diplomacy::proposal_card_id()));
     assert!(app.toast.is_none(), "{:?}", app.toast);
@@ -5539,11 +5607,15 @@ fn the_prototype_scenario_has_no_diplomacy_ui_and_keeps_the_old_war_confirmation
     for forbidden in ["同盟を", "同盟:", "同盟中", "包囲網", "内訳"] {
         assert!(!screen.contains(forbidden), "外交の無いシナリオに `{forbidden}` は出ない:\n{screen}");
     }
+    let screen = all_text(&open_nation(&ctx, &mut app, cjp, size, &mut t));
     assert!(screen.contains("宣戦布告"), "{screen}");
+    for forbidden in ["同盟を", "同盟:", "同盟中", "包囲網", "内訳"] {
+        assert!(!screen.contains(forbidden), "外交の無いシナリオに `{forbidden}` は出ない:\n{screen}");
+    }
     // 宣戦の確認文は従来のまま。
     let base = crate::ui::loc::tf(
         "confirm.war.body",
-        "{realm}に宣戦布告します。戦争は外交パネルの講和で終えられます{suffix}。よろしいですか？",
+        "{realm}に宣戦布告します。戦争は「外交 → 相手の国」の講和で終えられます{suffix}。よろしいですか？",
         &[("realm", &crate::ui::realm_display(&app.world, cjp, UiMode::Player)), ("suffix", &crate::ui::peace::truce_suffix(&app.world))],
     );
     assert_eq!(diplomacy::declare_war_confirm_body(&app.world, Some(ejp), cjp, UiMode::Player), base);
@@ -5603,27 +5675,31 @@ fn english_diplomacy_screens_notes_errors_and_cards_have_no_japanese_and_fit_844
     app.report_tick_events(&events);
     let mut t = 1.0;
 
-    // 外交パネル (圧縮レイアウト): 英語でも日本語が混ざらず、行が右端を超えない。
-    let texts = open_diplomacy(&ctx, &mut app, size, &mut t);
-    let pop = ctx.memory(|m| m.area_rect(hud::diplomacy_popup_id())).expect("外交パネル");
-    assert!(Rect::from_min_size(Pos2::ZERO, size).contains_rect(pop), "画面内: {pop:?}");
-    let screen = all_text(&texts);
-    for (s, r) in &texts {
-        // 1 文字の漢字は、地図や旗の頭文字 (シナリオ定義の短縮名) で、パネルの文言ではない。
-        if pop.contains(r.center()) && s.chars().count() > 1 {
-            assert!(!has_cjk(s), "英語表示に日本語が混ざる: `{s}`");
-            assert!(r.right() <= pop.right() + 0.5 && r.left() >= pop.left() - 0.5, "`{s}` {r:?} がパネル {pop:?} からはみ出す");
+    // 外交の窓 (圧縮レイアウト): 一覧と国家ビューは、英語でも日本語が混ざらず、行が右端を超えない。
+    let chg = realm(&app, "CHG");
+    let pages = [DipPage::List, DipPage::Realm(kan), DipPage::Realm(chg), DipPage::Realm(kin), DipPage::Realm(chu), DipPage::Realm(toh), DipPage::Realm(kyu)];
+    let mut screen = String::new();
+    for page in pages {
+        app.diplomacy_nav.open(page);
+        let texts = settle(&ctx, &mut app, size, &mut t);
+        let pop = ctx.memory(|m| m.area_rect(hud::diplomacy_popup_id())).expect("外交の窓");
+        assert!(Rect::from_min_size(Pos2::ZERO, size).contains_rect(pop), "画面内: {page:?} {pop:?}");
+        for (s, r) in &texts {
+            // 1 文字の漢字は、地図や旗の頭文字 (シナリオ定義の短縮名) で、パネルの文言ではない。
+            if pop.contains(r.center()) && s.chars().count() > 1 {
+                assert!(!has_cjk(s), "英語表示に日本語が混ざる: `{s}`");
+                assert!(r.right() <= pop.right() + 0.5 && r.left() >= pop.left() - 0.5, "`{s}` {r:?} が窓 {pop:?} からはみ出す");
+            }
         }
+        screen.push_str(&all_text(&texts));
+        screen.push('\n');
     }
-    for needle in ["Coalition (land share 30%+)", "Allies: 0/1", "Propose Alliance", "Break"] {
-        if needle == "Break" {
-            continue;
-        }
+    for needle in ["Coalition (land share 30%+)", "Propose Alliance"] {
         assert!(screen.contains(needle), "`{needle}`:\n{screen}");
     }
 
     // 提案カード (圧縮レイアウト・英語): 受諾 / 拒否。
-    app.diplomacy_open = false;
+    app.diplomacy_nav.close();
     let texts = settle(&ctx, &mut app, size, &mut t);
     let card = ctx.memory(|m| m.area_rect(diplomacy::proposal_card_id())).expect("同盟のカード");
     assert!(Rect::from_min_size(Pos2::ZERO, size).contains_rect(card));
@@ -5785,13 +5861,20 @@ fn diplomacy_map_opens_on_the_player_and_recenters_by_tap() {
     tap_text(&ctx, &mut app, size, "自国", 0, &mut t);
     assert_eq!(app.diplomacy_scene.center(), Some(ejp));
 
-    // ほかのモードへ移って開き直しても、自国から始まる。
+    // ほかのモードへ移って開き直しても、自国から始まる (国家ビューを閉じていれば)。
     tap(&ctx, &mut app, size, pos, &mut t);
+    app.diplomacy_nav.close();
     app.run_line("mapmode country");
     assert_eq!(app.focused_realm_id(), 0, "国家モードでは輪郭を出さない");
     app.run_line("mapmode diplomacy");
     settle(&ctx, &mut app, size, &mut t);
     assert_eq!(app.diplomacy_scene.center(), Some(ejp));
+    // 国家ビューを開いたままほかのモードから切り替えたら、開いている国が中心になる。
+    app.run_line("mapmode country");
+    app.diplomacy_nav.open(DipPage::Realm(kyu));
+    app.run_line("mapmode diplomacy");
+    settle(&ctx, &mut app, size, &mut t);
+    assert_eq!(app.diplomacy_scene.center(), Some(kyu));
     assert_eq!(app.world.state_hash(), before, "表示の操作で state_hash は変わらない");
 }
 
@@ -5975,4 +6058,596 @@ fn diplomacy_map_without_diplomacy_rules_and_in_spectate() {
     let screen = all_text(&settle(&ctx, &mut app, size, &mut t));
     assert_eq!((app.diplomacy_scene.center(), app.focused_realm_id()), (None, 0));
     assert!(screen.contains("地図の国をタップ") && !screen.contains("中心の国"), "{screen}");
+}
+
+// ---------------------------------------------------------------------------
+// 国家ビュー (docs/nation_view_instructions.md の「テスト」1〜9)
+// ---------------------------------------------------------------------------
+
+const WIDE: egui::Vec2 = egui::vec2(1280.0, 800.0);
+const PHONE: egui::Vec2 = egui::vec2(844.0, 390.0);
+
+/// クリップの中に見えている文字だけを返す (スクロールで隠れた行を「出ている」と数えない)。
+fn visible_rects(ctx: &egui::Context, app: &mut GsgApp, size: egui::Vec2, events: Vec<egui::Event>, t: &mut f64) -> Vec<(String, Rect)> {
+    fn collect(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            egui::Shape::Text(t) => {
+                let r = Rect::from_min_size(t.pos, t.galley.size());
+                if clip.contains(r.center()) {
+                    out.push((t.galley.text().to_string(), r));
+                }
+            }
+            egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, clip, out)),
+            _ => {}
+        }
+    }
+    *t += 0.05;
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+        events,
+        time: Some(*t),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| app.update_frame(ui, std::time::Instant::now()));
+    out.textures_delta.clear();
+    let mut texts = Vec::new();
+    out.shapes.iter().for_each(|cs| collect(&cs.shape, cs.clip_rect, &mut texts));
+    texts
+}
+
+fn window_rect(ctx: &egui::Context) -> Rect {
+    ctx.memory(|m| m.area_rect(hud::diplomacy_popup_id())).expect("外交の窓")
+}
+
+/// 外交の窓に見えている文字 (改行区切り。行の一致を確かめられるよう前後にも改行を付ける)。
+fn window_text(ctx: &egui::Context, app: &mut GsgApp, size: egui::Vec2, t: &mut f64) -> String {
+    settle(ctx, app, size, t);
+    let texts = visible_rects(ctx, app, size, vec![], t);
+    let window = window_rect(ctx);
+    let inside: Vec<&str> = texts.iter().filter(|(_, r)| window.contains(r.center())).map(|(s, _)| s.as_str()).collect();
+    format!("\n{}\n", inside.join("\n"))
+}
+
+fn page_of(app: &GsgApp) -> Option<DipPage> {
+    app.diplomacy_nav.page()
+}
+
+fn name_of(app: &GsgApp, r: RealmId) -> String {
+    crate::ui::realm_display(&app.world, r, UiMode::Player)
+}
+
+/// 窓の見出しの左端 (`‹`) と右端 (`×`) のボタンの中央。
+fn head_buttons(ctx: &egui::Context) -> (Pos2, Pos2) {
+    let w = window_rect(ctx);
+    let y = w.top() + crate::ui::theme::WIN_HEAD_H * 0.5;
+    (Pos2::new(w.left() + 16.0, y), Pos2::new(w.right() - 16.0, y))
+}
+
+/// いま出ている国家ビューの関係の行に、`r` の国旗があるか。
+fn relation_flag_shown(ctx: &egui::Context, app: &mut GsgApp, size: egui::Vec2, r: RealmId, t: &mut f64) -> bool {
+    let id = crate::ui::nation_view::relation_chip_id(r);
+    ctx.data_mut(|d| d.remove::<Rect>(id));
+    settle(ctx, app, size, t);
+    ctx.data(|d| d.get_temp::<Rect>(id)).is_some()
+}
+
+/// 国家ビューの関係の行にある国旗を押す。
+fn tap_relation(ctx: &egui::Context, app: &mut GsgApp, r: RealmId, t: &mut f64) {
+    assert!(relation_flag_shown(ctx, app, WIDE, r, t), "関係の行に国旗がある");
+    let rect = ctx.data(|d| d.get_temp::<Rect>(crate::ui::nation_view::relation_chip_id(r))).unwrap();
+    assert!(rect.width() >= 32.0 && rect.height() >= 32.0 && window_rect(ctx).contains_rect(rect), "{rect:?}");
+    tap(ctx, app, WIDE, rect.center(), t);
+}
+
+fn tap_cell(ctx: &egui::Context, app: &mut GsgApp, cell: &'static str, t: &mut f64) {
+    settle(ctx, app, WIDE, t);
+    let rect = hud::hud_cell_rect(ctx, cell).unwrap_or_else(|| panic!("{cell} がない"));
+    tap(ctx, app, WIDE, rect.center(), t);
+}
+
+#[test]
+fn nation_view_opens_from_the_top_bar_list_chips_and_province_panel() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = regions_app("nview_entries", "KAN");
+    let (kan, chu, kin) = (realm(&app, "KAN"), realm(&app, "CHU"), realm(&app, "KIN"));
+    let mut t = 1.0;
+
+    // 「外交」: 一覧を開き、もう一度押すと閉じる。
+    tap_cell(&ctx, &mut app, "tl_dip", &mut t);
+    assert_eq!(page_of(&app), Some(DipPage::List));
+    tap_cell(&ctx, &mut app, "tl_dip", &mut t);
+    assert_eq!(page_of(&app), None);
+
+    // 「交戦」: 相手が 1 国ならその国、2 国以上なら一覧。開いていても閉じずに切り替える。どちらも新しい履歴。
+    dev(&mut app, SimCommand::DeclareWar { a: kan, b: chu });
+    tap_cell(&ctx, &mut app, "tl_enemy", &mut t);
+    assert_eq!(page_of(&app), Some(DipPage::Realm(chu)));
+    assert!(!app.diplomacy_nav.can_back());
+    dev(&mut app, SimCommand::DeclareWar { a: kan, b: kin });
+    tap_cell(&ctx, &mut app, "tl_enemy", &mut t);
+    assert_eq!(page_of(&app), Some(DipPage::List));
+    assert!(!app.diplomacy_nav.can_back());
+
+    // 一覧の行 → その国。国家ビューの関係の国旗 → その国 (履歴に足す)。
+    let chu_name = name_of(&app, chu);
+    tap_in_window(&ctx, &mut app, WIDE, &chu_name, &mut t);
+    assert_eq!(page_of(&app), Some(DipPage::Realm(chu)));
+    assert!(app.diplomacy_nav.can_back());
+    tap_relation(&ctx, &mut app, kan, &mut t);
+    assert_eq!(page_of(&app), Some(DipPage::Realm(kan)));
+    assert!(app.diplomacy_nav.can_back());
+
+    // 県パネルの国名の行 → 県を支配している国。そのページだけの新しい履歴。閉じると県パネルに戻る。
+    app.diplomacy_nav.close();
+    app.selected = land_of(&app, "KIN");
+    let texts = settle(&ctx, &mut app, WIDE, &mut t);
+    let panel = ctx.memory(|m| m.area_rect(hud::province_panel_id())).expect("県パネル");
+    let kin_name = name_of(&app, kin);
+    let row = texts.iter().find(|(s, r)| *s == kin_name && panel.contains(r.center())).unwrap_or_else(|| panic!("国名の行:\n{}", all_text(&texts))).1;
+    tap(&ctx, &mut app, WIDE, row.center(), &mut t);
+    assert_eq!(page_of(&app), Some(DipPage::Realm(kin)));
+    assert!(!app.diplomacy_nav.can_back());
+    assert!(!area_visible(&ctx, hud::province_panel_id()), "窓の間は県パネルを出さない");
+    app.diplomacy_nav.close();
+    settle(&ctx, &mut app, WIDE, &mut t);
+    assert!(area_visible(&ctx, hud::province_panel_id()), "閉じると県パネルに戻る");
+}
+
+#[test]
+fn nation_view_back_close_escape_and_button_follow_the_history_rules() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = regions_app("nview_history", "KAN");
+    let (kan, chu) = (realm(&app, "KAN"), realm(&app, "CHU"));
+    dev(&mut app, SimCommand::DeclareWar { a: kan, b: chu });
+    let chu_name = name_of(&app, chu);
+    let mut t = 1.0;
+    let walk = |app: &mut GsgApp, t: &mut f64| {
+        open_diplomacy(&ctx, app, WIDE, t);
+        tap_in_window(&ctx, app, WIDE, &chu_name, t);
+        tap_relation(&ctx, app, kan, t);
+        assert_eq!(page_of(app), Some(DipPage::Realm(kan)));
+    };
+
+    walk(&mut app, &mut t);
+    // 見たページ (CHU) へ移ると、そこまで戻った扱い。
+    tap_relation(&ctx, &mut app, chu, &mut t);
+    assert_eq!(page_of(&app), Some(DipPage::Realm(chu)));
+    tap(&ctx, &mut app, WIDE, head_buttons(&ctx).0, &mut t);
+    assert_eq!(page_of(&app), Some(DipPage::List), "‹ で 1 つ戻る");
+    assert!(!app.diplomacy_nav.can_back());
+
+    walk(&mut app, &mut t);
+    tap(&ctx, &mut app, WIDE, head_buttons(&ctx).1, &mut t);
+    assert_eq!(page_of(&app), None, "× は全部閉じる");
+
+    walk(&mut app, &mut t);
+    t += 0.05;
+    text_rects(&ctx, &mut app, WIDE, vec![key_event(egui::Key::Escape)], t);
+    assert_eq!(page_of(&app), None, "Esc は全部閉じる");
+
+    walk(&mut app, &mut t);
+    tap_cell(&ctx, &mut app, "tl_dip", &mut t);
+    assert_eq!(page_of(&app), None, "「外交」ボタンは全部閉じる");
+
+    // 対局の開始・やり直しでは閉じる。
+    walk(&mut app, &mut t);
+    app.restart();
+    assert_eq!(page_of(&app), None);
+}
+
+#[test]
+fn nation_view_shows_only_the_operations_for_each_relation_and_sends_the_same_commands() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = regions_app("nview_ops", "KAN");
+    let [kan, kin, toh, chg, hok, shk] = ["KAN", "KIN", "TOH", "CHG", "HOK", "SHK"].map(|t| realm(&app, t));
+    dev(&mut app, SimCommand::DeclareWar { a: kan, b: chg });
+    dev(&mut app, SimCommand::FormAlliance { a: kan, b: hok });
+    dev(&mut app, SimCommand::DeclareWar { a: kan, b: shk });
+    dev(&mut app, SimCommand::MakePeace { a: kan, b: shk, terms: gsg_core::PeaceTerms::White });
+    let mut t = 1.0;
+    // (国, 出るもの, 出ないもの)
+    let all = ["\n宣戦布告\n", "同盟を提案", "同盟を破棄", "白紙講和", "占領地で講和", "\n受諾\n", "\n拒否\n", "包囲網に参加", "同盟不可"];
+    let check = |app: &mut GsgApp, r: RealmId, wants: &[&str], t: &mut f64| {
+        app.diplomacy_nav.open(DipPage::Realm(r));
+        let screen = window_text(&ctx, app, WIDE, t);
+        for item in all {
+            assert_eq!(screen.contains(item), wants.contains(&item), "{}: `{item}`:\n{screen}", name_of(app, r));
+        }
+    };
+    check(&mut app, kan, &[], &mut t);
+    check(&mut app, chg, &["白紙講和", "占領地で講和"], &mut t);
+    check(&mut app, hok, &["同盟を破棄"], &mut t);
+    check(&mut app, shk, &[], &mut t);
+    // 中立: 上限 (1) に達しているので、提案の代わりに理由。
+    check(&mut app, kin, &["\n宣戦布告\n", "同盟不可"], &mut t);
+    dev(&mut app, SimCommand::BreakAlliance { a: kan, b: hok });
+    check(&mut app, kin, &["\n宣戦布告\n", "同盟を提案"], &mut t);
+    let events = app.apply_sim(SimCommand::ProposeAlliance { from: toh, to: kan }).unwrap().events;
+    app.report_tick_events(&events);
+    check(&mut app, toh, &["\n宣戦布告\n", "\n受諾\n", "\n拒否\n"], &mut t);
+
+    // 出した操作は、今と同じコマンドを送る。
+    tap_in_window(&ctx, &mut app, WIDE, "拒否", &mut t);
+    assert!(app.world.alliance_proposal_between(kan, toh).is_none() && !app.world.is_allied(kan, toh));
+    app.diplomacy_nav.open(DipPage::Realm(kin));
+    tap_in_window(&ctx, &mut app, WIDE, "宣戦布告", &mut t);
+    assert_eq!(app.confirm, Some(Confirm::DeclareWar(kin)));
+}
+
+/// `r` の陣営の州をすべて `to` に譲り、部隊を解散する。
+fn eliminate(app: &mut GsgApp, r: RealmId, to: RealmId) {
+    let states: Vec<_> = app
+        .world
+        .states
+        .iter()
+        .filter(|s| s.provinces.iter().any(|&p| app.world.province_owner(p) == r))
+        .map(|s| s.id)
+        .collect();
+    for state in states {
+        dev(app, SimCommand::SetOwner { state, realm: to });
+    }
+    let units: Vec<UnitId> = app.world.units().iter().filter(|u| u.owner == r).map(|u| u.id).collect();
+    for unit in units {
+        dev(app, SimCommand::DisbandUnit { unit });
+    }
+}
+
+#[test]
+fn nation_view_updates_in_place_and_offers_nothing_to_eliminated_or_spectators() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = regions_app("nview_live", "KAN");
+    let (kan, kin) = (realm(&app, "KAN"), realm(&app, "KIN"));
+    let mut t = 1.0;
+    app.diplomacy_nav.open(DipPage::Realm(kin));
+    let screen = window_text(&ctx, &mut app, WIDE, &mut t);
+    assert!(screen.contains("\n宣戦布告\n"), "{screen}");
+    // 同盟・講和・滅亡で、同じ窓の中身が変わる。
+    dev(&mut app, SimCommand::FormAlliance { a: kan, b: kin });
+    let screen = window_text(&ctx, &mut app, WIDE, &mut t);
+    assert!(screen.contains("\n同盟中\n") && screen.contains("同盟を破棄") && !screen.contains("\n宣戦布告\n"), "{screen}");
+    dev(&mut app, SimCommand::BreakAlliance { a: kan, b: kin });
+    let screen = window_text(&ctx, &mut app, WIDE, &mut t);
+    assert!(screen.lines().any(|l| l == "停戦") && screen.lines().any(|l| l == "90日") && !screen.contains("同盟を破棄"), "{screen}");
+    let chu = realm(&app, "CHU");
+    app.diplomacy_nav.open(DipPage::Realm(chu));
+    dev(&mut app, SimCommand::DeclareWar { a: kan, b: chu });
+    let screen = window_text(&ctx, &mut app, WIDE, &mut t);
+    assert!(screen.contains("\n交戦中\n") && screen.contains("白紙講和"), "{screen}");
+    dev(&mut app, SimCommand::MakePeace { a: kan, b: chu, terms: gsg_core::PeaceTerms::White });
+    let screen = window_text(&ctx, &mut app, WIDE, &mut t);
+    assert!(screen.lines().any(|l| l == "停戦") && !screen.contains("白紙講和"), "{screen}");
+    let toh = realm(&app, "TOH");
+    app.diplomacy_nav.open(DipPage::Realm(toh));
+    let screen = window_text(&ctx, &mut app, WIDE, &mut t);
+    assert!(screen.contains("\n宣戦布告\n") && !screen.contains("脱落"), "{screen}");
+    eliminate(&mut app, toh, kan);
+    assert!(app.world.is_realm_eliminated(toh));
+    let screen = window_text(&ctx, &mut app, WIDE, &mut t);
+    assert_eq!(page_of(&app), Some(DipPage::Realm(toh)), "滅んでも窓は閉じない");
+    assert!(screen.contains("\n脱落\n") && !screen.contains("\n宣戦布告\n") && !screen.contains("同盟を"), "{screen}");
+    app.diplomacy_nav.open(DipPage::List);
+    let screen = window_text(&ctx, &mut app, WIDE, &mut t);
+    assert!(screen.contains("\n脱落\n") && !screen.contains("宣戦布告"), "一覧には操作がない:\n{screen}");
+
+    // 観戦中はどの国にも操作がない。
+    app.begin_match(None);
+    for r in app.top_realms() {
+        app.diplomacy_nav.open(DipPage::Realm(r));
+        let screen = window_text(&ctx, &mut app, WIDE, &mut t);
+        for item in ["宣戦布告", "同盟を", "講和", "包囲網に参加"] {
+            assert!(!screen.contains(item), "観戦に `{item}` は出ない:\n{screen}");
+        }
+    }
+}
+
+/// 地図の上で、外交の窓にも HUD にも隠れない位置か。
+fn on_open_map(p: Pos2) -> bool {
+    p.x > 340.0 && p.x < 1000.0 && p.y > 120.0 && p.y < 700.0
+}
+
+#[test]
+fn diplomacy_map_page_and_center_stay_together_for_every_kind_of_click() {
+    use crate::ui::diplomacy_map::MapView;
+    use crate::ui::{battles, hud::OverlayView, units};
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("nview_map", "EJP");
+    let (ejp, cjp) = (realm(&app, "EJP"), realm(&app, "CJP"));
+    app.camera.reset();
+    let mut t = 1.0;
+    app.set_map_mode(MapView::Diplomacy);
+    settle(&ctx, &mut app, WIDE, &mut t);
+    fn view(app: &GsgApp) -> OverlayView<'_> {
+        OverlayView { camera: &app.camera, rect: app.last_map_rect, map_size: app.map_size() }
+    }
+    let marker_of = |app: &GsgApp, r: RealmId| {
+        units::build_unit_markers(&view(app), &app.world, app.selection.ids())
+            .into_iter()
+            .find(|m| on_open_map(m.pos) && m.units.iter().all(|&u| app.world.unit(u).is_some_and(|u| u.owner == r)))
+            .map(|m| (m.pos, m.province))
+    };
+    let owner = |app: &GsgApp, p: ProvinceId| app.world.top_realm(app.world.province_owner(p));
+    let together = |app: &GsgApp, what: &str| {
+        let r = app.diplomacy_nav.realm().unwrap_or_else(|| panic!("{what}: 国のページが出る"));
+        assert_eq!(app.diplomacy_scene.center(), Some(r), "{what}: 中心と一致");
+        r
+    };
+
+    // 他国の部隊の記号は国として扱う。県も部隊も選ばない。
+    let (pos, province) = marker_of(&app, cjp).expect("地図の上の CJP の部隊");
+    let selected = app.selected;
+    tap(&ctx, &mut app, WIDE, pos, &mut t);
+    assert_eq!(together(&app, "他国の部隊"), owner(&app, province));
+    assert!(app.selection.is_empty() && app.selected == selected);
+
+    assert!(!all_text(&settle(&ctx, &mut app, WIDE, &mut t)).contains("地図で見る"), "外交マップの間は出さない");
+
+    // 自国の部隊は今と同じく選択し、窓を閉じて部隊パネルを出す (中心はその場所の国)。
+    let (pos, province) = marker_of(&app, ejp).expect("地図の上の EJP の部隊");
+    tap(&ctx, &mut app, WIDE, pos, &mut t);
+    assert!(!app.selection.is_empty(), "自国の部隊は選択");
+    settle(&ctx, &mut app, WIDE, &mut t);
+    assert_eq!(page_of(&app), None, "窓を閉じる");
+    assert_eq!(app.diplomacy_scene.center(), Some(owner(&app, province)));
+    assert!(area_visible(&ctx, hud::army_panel_id()), "部隊パネルで移動を命令できる");
+
+    // 一覧・関係の国名・‹ で移っても中心が付いてくる。一覧では直前のまま。
+    app.selection.clear();
+    app.diplomacy_nav.open(DipPage::Realm(cjp));
+    settle(&ctx, &mut app, WIDE, &mut t);
+    app.diplomacy_nav.open(DipPage::List);
+    settle(&ctx, &mut app, WIDE, &mut t);
+    assert_eq!(app.diplomacy_scene.center(), Some(cjp), "一覧では中心は直前のまま");
+    app.diplomacy_nav.go(DipPage::Realm(ejp));
+    settle(&ctx, &mut app, WIDE, &mut t);
+    together(&app, "一覧の行");
+    app.diplomacy_nav.go(DipPage::Realm(cjp));
+    app.diplomacy_nav.back();
+    settle(&ctx, &mut app, WIDE, &mut t);
+    assert_eq!(together(&app, "‹"), ejp);
+
+    // 窓を閉じても中心は変えない。
+    app.diplomacy_nav.open(DipPage::Realm(cjp));
+    settle(&ctx, &mut app, WIDE, &mut t);
+    app.diplomacy_nav.close();
+    settle(&ctx, &mut app, WIDE, &mut t);
+    assert_eq!(app.diplomacy_scene.center(), Some(cjp));
+
+    // 移動先を選んでいる間は、移動先になる (窓は開かない)。
+    let own = unit_of(&app, "EJP");
+    app.selection.set_single(own);
+    app.apply_inspector_actions(vec![InspectorAction::PickMoveTarget]);
+    let (pos, _) = marker_of(&app, cjp).expect("CJP の部隊");
+    tap(&ctx, &mut app, WIDE, pos, &mut t);
+    assert_eq!(page_of(&app), None, "移動先の選択では国を開かない");
+    assert_eq!(app.selection.ids(), &[own]);
+
+    // 戦場のバッジはその場所の国。
+    app.selection.clear();
+    app.run_line("war EJP CJP");
+    app.selection.set_single(own);
+    app.order_selected_units_move(ProvinceId(23));
+    for _ in 0..400 {
+        if !app.world.battles().is_empty() {
+            break;
+        }
+        app.run_line("tick 1");
+    }
+    app.selection.clear();
+    settle(&ctx, &mut app, WIDE, &mut t);
+    let badge = battles::build_battle_markers(&view(&app), &app.world).into_iter().next().expect("戦闘がある");
+    assert!(on_open_map(badge.badge_center()), "{:?}", badge.badge_center());
+    tap(&ctx, &mut app, WIDE, badge.badge_center(), &mut t);
+    assert_eq!(together(&app, "戦場のバッジ"), owner(&app, badge.province));
+
+    // 海を押したら閉じる。
+    tap(&ctx, &mut app, WIDE, Pos2::new(700.0, 740.0), &mut t);
+    assert_eq!((page_of(&app), app.selected), (None, ProvinceId(0)));
+
+    // 凡例の「自国」は、中心を自国へ戻し、開いている国家ビューも自国にする。
+    app.diplomacy_nav.open(DipPage::Realm(cjp));
+    settle(&ctx, &mut app, WIDE, &mut t);
+    tap_text(&ctx, &mut app, WIDE, "自国", 0, &mut t);
+    assert_eq!(together(&app, "自国"), ejp);
+
+    // ほかのモードでは国家ビューを開いても地図は変わらず、「地図で見る」で切り替わる。カメラは動かさない。
+    app.diplomacy_nav.close();
+    app.set_map_mode(gsg_core::MapMode::Country);
+    app.diplomacy_nav.open(DipPage::Realm(cjp));
+    settle(&ctx, &mut app, WIDE, &mut t);
+    assert_eq!(app.map_mode, gsg_core::MapMode::Country);
+    let camera = (app.camera.uv_to_screen([0.5, 0.5], app.last_map_rect, app.map_size()), app.camera.uv_to_screen([0.0, 0.0], app.last_map_rect, app.map_size()));
+    tap_in_window(&ctx, &mut app, WIDE, "地図で見る", &mut t);
+    assert_eq!(app.map_mode, MapView::Diplomacy);
+    assert_eq!(together(&app, "地図で見る"), cjp);
+    assert_eq!(camera, (app.camera.uv_to_screen([0.5, 0.5], app.last_map_rect, app.map_size()), app.camera.uv_to_screen([0.0, 0.0], app.last_map_rect, app.map_size())));
+
+    // 無所属の土地を押したら閉じる。
+    app.diplomacy_nav.close();
+    settle(&ctx, &mut app, WIDE, &mut t);
+    let target = app
+        .world
+        .provinces
+        .iter()
+        .find(|p| p.id.0 != 0 && p.kind == ProvinceKind::Land && app.world.units_at(p.id).next().is_none() && on_open_map(screen_of(&app, p.id.0)))
+        .map(|p| p.id)
+        .expect("地図の上の空き陸県");
+    // 同梱のデータには無所属の土地がないので、表示の確認のために所有者を直接外す。
+    app.world.states.iter_mut().find(|s| s.provinces.contains(&target)).expect("州").owner = RealmId(0);
+    assert_eq!(app.world.province_owner(target), RealmId(0));
+    app.diplomacy_nav.open(DipPage::Realm(cjp));
+    settle(&ctx, &mut app, WIDE, &mut t);
+    let pos = screen_of(&app, target.0);
+    tap(&ctx, &mut app, WIDE, pos, &mut t);
+    assert_eq!(page_of(&app), None, "無所属の土地");
+}
+
+#[test]
+fn side_panels_hide_while_the_window_is_open_and_a_map_press_brings_them_back() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("nview_panels", "EJP");
+    app.camera.reset();
+    let own = unit_of(&app, "EJP");
+    app.selection.set_single(own);
+    app.selected = land_of(&app, "EJP");
+    let mut t = 1.0;
+    let panels = |ctx: &egui::Context| (area_visible(ctx, hud::army_panel_id()), area_visible(ctx, hud::province_panel_id()));
+    settle(&ctx, &mut app, WIDE, &mut t);
+    assert_eq!(panels(&ctx), (true, true));
+    open_diplomacy(&ctx, &mut app, WIDE, &mut t);
+    assert_eq!(panels(&ctx), (false, false));
+    app.diplomacy_nav.close();
+    settle(&ctx, &mut app, WIDE, &mut t);
+    assert_eq!(panels(&ctx), (true, true), "閉じると戻る");
+
+    // 上端の「部隊」と国旗は、窓を閉じて結果を見せる (選択は消さない)。
+    open_diplomacy(&ctx, &mut app, WIDE, &mut t);
+    app.apply_hud_actions(&ctx, vec![hud::HudAction::ToggleArmyPanel]);
+    settle(&ctx, &mut app, WIDE, &mut t);
+    assert_eq!((page_of(&app), app.selection.ids()), (None, &[own][..]));
+    assert_eq!(panels(&ctx), (true, true), "部隊パネルが前に出る");
+    app.army_panel_open = false;
+    open_diplomacy(&ctx, &mut app, WIDE, &mut t);
+    app.apply_hud_actions(&ctx, vec![hud::HudAction::FocusCapital]);
+    assert_eq!(page_of(&app), None);
+
+    // ふつうの地図で県を押すと、窓を閉じてそのパネルを出す。
+    open_diplomacy(&ctx, &mut app, WIDE, &mut t);
+    let province = app
+        .world
+        .provinces
+        .iter()
+        .find(|p| p.id.0 != 0 && p.kind == ProvinceKind::Land && app.world.units_at(p.id).next().is_none() && on_open_map(screen_of(&app, p.id.0)))
+        .map(|p| p.id)
+        .expect("地図の上の空き陸県");
+    let pos = screen_of(&app, province.0);
+    tap(&ctx, &mut app, WIDE, pos, &mut t);
+    assert_eq!((page_of(&app), app.selected), (None, province));
+    assert_eq!(panels(&ctx), (false, true));
+}
+
+#[test]
+fn compact_breakdown_hides_the_nation_view_and_returns_to_it() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = playing_as("nview_breakdown", "EJP");
+    let cjp = realm(&app, "CJP");
+    app.run_line("war EJP CJP");
+    occupy(&mut app, "EJP", "CJP", 2);
+    let mut t = 1.0;
+    open_nation(&ctx, &mut app, cjp, PHONE, &mut t);
+    tap_in_window(&ctx, &mut app, PHONE, "内訳", &mut t);
+    assert!(app.inspect.is_open());
+    assert!(!layer_visible(&ctx, egui::Order::Foreground, hud::diplomacy_popup_id()), "カードの間は窓を隠す");
+    assert_eq!(page_of(&app), Some(DipPage::Realm(cjp)), "隠すだけ");
+
+    // カードの裏に隠れている間の「外交」は、見えない窓を閉じるのではなく一覧を出す。
+    let nav = app.diplomacy_nav.clone();
+    let card = app.inspect.clone();
+    app.apply_hud_actions(&ctx, vec![hud::HudAction::ToggleDiplomacy]);
+    assert_eq!((page_of(&app), app.inspect.is_open()), (Some(DipPage::List), false));
+    (app.diplomacy_nav, app.inspect) = (nav, card);
+    settle(&ctx, &mut app, PHONE, &mut t);
+    t += 0.05;
+    text_rects(&ctx, &mut app, PHONE, vec![key_event(egui::Key::Escape)], t);
+    settle(&ctx, &mut app, PHONE, &mut t);
+    assert!(!app.inspect.is_open(), "Esc はまずカードを閉じる (nav={:?} pinned={})", page_of(&app), crate::ui::widgets::pinned_tip(&ctx).is_some());
+    assert!(layer_visible(&ctx, egui::Order::Foreground, hud::diplomacy_popup_id()), "閉じると窓が戻る");
+    assert_eq!(page_of(&app), Some(DipPage::Realm(cjp)));
+}
+
+#[test]
+fn the_most_crowded_nation_view_fits_844x390_in_japanese_and_english() {
+    use crate::ui::theme;
+    for english in [false, true] {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut app = regions_app("nview_crowded", "KAN");
+        let _en = english.then(|| EnglishScenarioLoc::on(&mut app));
+        let [kan, chu, kin, toh, kyu, shk, hok] = ["KAN", "CHU", "KIN", "TOH", "KYU", "SHK", "HOK"].map(|t| realm(&app, t));
+        grow_to(&mut app, "CHU", "0.31", &["KAN", "KIN", "TOH", "KYU", "SHK"]);
+        for member in [kan, kin, toh] {
+            dev(&mut app, SimCommand::JoinCoalition { realm: member, target: chu });
+        }
+        for foe in [kan, kyu, kin, toh] {
+            if !app.world.at_war(chu, foe) {
+                dev(&mut app, SimCommand::DeclareWar { a: chu, b: foe });
+            }
+        }
+        dev(&mut app, SimCommand::FormAlliance { a: chu, b: shk });
+        dev(&mut app, SimCommand::DeclareWar { a: chu, b: hok });
+        dev(&mut app, SimCommand::MakePeace { a: chu, b: hok, terms: gsg_core::PeaceTerms::White });
+        assert!(app.world.in_coalition(kan, chu) && app.world.at_war(kan, chu));
+
+        let mut t = 1.0;
+        app.diplomacy_nav.open(DipPage::Realm(chu));
+        settle(&ctx, &mut app, PHONE, &mut t);
+        let texts = visible_rects(&ctx, &mut app, PHONE, vec![], &mut t);
+        let window = window_rect(&ctx);
+        assert!(Rect::from_min_size(Pos2::ZERO, PHONE).contains_rect(window), "{window:?}");
+        let inside: Vec<(String, Rect)> = texts.into_iter().filter(|(_, r)| window.contains(r.center())).collect();
+        let screen = all_text(&inside);
+        let (white, cede, leave, war_row, truce_row) = if english {
+            ("White Peace", "Peace with Cession", "Leave", "War", "Truce")
+        } else {
+            ("白紙講和", "占領地で講和", "包囲網から離脱", "戦争", "停戦")
+        };
+        for needle in [white, cede, leave] {
+            let (_, r) = inside.iter().find(|(s, _)| s.contains(needle)).unwrap_or_else(|| panic!("`{needle}` が見える:\n{screen}"));
+            assert!(r.bottom() <= window.bottom() + 0.5 && r.bottom() <= PHONE.y, "{needle} {r:?}");
+        }
+        let row = inside.iter().find(|(s, _)| s == war_row).unwrap_or_else(|| panic!("関係が 1 行見える:\n{screen}"));
+        let first_op = inside.iter().find(|(s, _)| s.contains(white)).unwrap().1;
+        assert!(row.1.bottom() <= first_op.top(), "関係の行は操作の上");
+        // 1 文字は、窓の外の地図の国名や旗の頭文字。
+        for (s, r) in inside.iter().filter(|(s, _)| s.chars().count() > 1) {
+            assert!(r.left() >= window.left() - 0.5 && r.right() <= window.right() + 0.5, "`{s}` {r:?} が窓 {window:?} からはみ出す");
+            assert!(!english || !has_cjk(s), "英語表示に日本語が混ざる: `{s}`");
+        }
+        // 続きはスクロールで読める (停戦の行は最初は隠れている)。
+        assert!(!inside.iter().any(|(s, _)| s == truce_row), "{screen}");
+        let at = Pos2::new(window.center().x, row.1.center().y);
+        let mut scrolled = String::new();
+        for _ in 0..6 {
+            let events = vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -200.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                },
+            ];
+            visible_rects(&ctx, &mut app, PHONE, events, &mut t);
+        }
+        settle(&ctx, &mut app, PHONE, &mut t);
+        for (s, r) in visible_rects(&ctx, &mut app, PHONE, vec![], &mut t) {
+            if window.contains(r.center()) {
+                scrolled.push_str(&s);
+                scrolled.push('\n');
+            }
+        }
+        assert!(scrolled.lines().any(|l| l == truce_row), "スクロールで続きが読める:\n{scrolled}");
+
+        // 状態の段: 支配率・部隊・停戦のタグが重ならない。
+        dev(&mut app, SimCommand::DeclareWar { a: kan, b: hok });
+        dev(&mut app, SimCommand::MakePeace { a: kan, b: hok, terms: gsg_core::PeaceTerms::White });
+        app.diplomacy_nav.open(DipPage::Realm(hok));
+        settle(&ctx, &mut app, PHONE, &mut t);
+        let y = window_rect(&ctx).top() + theme::WIN_HEAD_H + theme::INFO_ROW_H * 0.5;
+        let mut row: Vec<(String, Rect)> = visible_rects(&ctx, &mut app, PHONE, vec![], &mut t)
+            .into_iter()
+            .filter(|(_, r)| window_rect(&ctx).contains(r.center()) && (r.center().y - y).abs() < 8.0)
+            .collect();
+        row.sort_by(|a, b| a.1.left().total_cmp(&b.1.left()));
+        assert_eq!(row.len(), 3, "{row:?}");
+        // タグの前には 16 px の砂時計が入る。
+        assert!(row[0].1.right() < row[1].1.left() && row[1].1.right() + 20.0 <= row[2].1.left(), "{row:?}");
+    }
 }
