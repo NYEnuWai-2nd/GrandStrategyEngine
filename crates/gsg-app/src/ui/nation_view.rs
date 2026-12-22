@@ -355,10 +355,11 @@ pub fn operations(world: &World, snap: &gsg_core::DiplomacySnapshot, player: Opt
     }
     if world.at_war(p, r) {
         ops.push(Op::Peace);
-    } else if peace::truce_days_left(world, p, r).is_none() {
-        if !world.is_allied(p, r) {
+    } else {
+        if !world.is_allied(p, r) && peace::truce_days_left(world, p, r).is_none() {
             ops.push(Op::Declare);
         }
+        // 停戦中の可否は `alliance_op` が決める (届いている提案への答えは停戦中でも出す)。
         if let Some(a) = diplomacy::alliance_op(world, snap, p, r) {
             ops.push(Op::Alliance(a));
         }
