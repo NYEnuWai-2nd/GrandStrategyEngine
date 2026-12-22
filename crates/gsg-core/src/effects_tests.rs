@@ -49,6 +49,17 @@ fn dir_with(events: &str) -> TempDir {
     dir
 }
 
+/// 外交 (`rules.diplomacy`) のあるシナリオ。
+fn load_with_diplomacy(events: &str) -> World {
+    let dir = dir_with(events);
+    let scenario = SCENARIO.replace(
+        r#""truce_days": 30"#,
+        r#""truce_days": 30, "diplomacy": { "coalition_threshold": 0.3, "coalition_dissolve_ratio": 0.2 }"#,
+    );
+    std::fs::write(dir.join("data/scenario.json"), scenario).unwrap();
+    World::load_from_dir(dir).unwrap_or_else(|e| panic!("{e}"))
+}
+
 fn load(events: &str) -> World {
     World::load_from_dir(dir_with(events)).unwrap_or_else(|e| panic!("{e}"))
 }
@@ -488,6 +499,72 @@ fn set_parent_none_makes_independent() {
     assert!(decide(&mut w, CCC, "free").is_err());
 }
 
+/// 外交の効果が、`SimCommand` を直接適用したときと同じ状態と出来事になる。
+#[test]
+fn diplomacy_command_effects_match_sim_commands() {
+    let form = SimCommand::FormAlliance { a: CCC, b: DDD };
+    let war = SimCommand::DeclareWar { a: CCC, b: DDD };
+    // AAA の支配率は 3/8、CCC は 1/8 なので、CCC は AAA への包囲網に加われる。
+    let join = SimCommand::JoinCoalition {
+        realm: CCC,
+        target: AAA,
+    };
+    let cases: Vec<(&str, Option<SimCommand>, SimCommand)> = vec![
+        (
+            r#"{ "effect": "form_alliance", "target": "@DDD" }"#,
+            None,
+            form.clone(),
+        ),
+        (
+            r#"{ "effect": "propose_alliance", "target": "@DDD" }"#,
+            None,
+            SimCommand::ProposeAlliance { from: CCC, to: DDD },
+        ),
+        (
+            r#"{ "effect": "break_alliance", "target": "@DDD" }"#,
+            Some(form),
+            SimCommand::BreakAlliance { a: CCC, b: DDD },
+        ),
+        (
+            r#"{ "effect": "join_coalition", "target": "@AAA" }"#,
+            None,
+            join.clone(),
+        ),
+        (
+            r#"{ "effect": "leave_coalition", "target": "@AAA" }"#,
+            Some(join),
+            SimCommand::LeaveCoalition {
+                realm: CCC,
+                target: AAA,
+            },
+        ),
+        (
+            r#"{ "effect": "propose_peace", "target": "@DDD", "terms": "cede_occupied" }"#,
+            Some(war),
+            SimCommand::ProposePeace {
+                from: CCC,
+                to: DDD,
+                terms: crate::cession::PeaceTerms::CedeOccupied,
+            },
+        ),
+    ];
+    for (effect, setup, cmd) in cases {
+        let mut a = load_with_diplomacy(&decision("act", effect));
+        if let Some(setup) = setup {
+            apply(&mut a, setup);
+        }
+        let mut b = a.clone();
+        let before = a.state_hash();
+        let ev_a = decide(&mut a, CCC, "act").unwrap();
+        let ev_b = apply(&mut b, cmd);
+        assert_ne!(b.state_hash(), before, "{effect}: 状態が変わるはず");
+        // 先頭は DecisionTaken。
+        assert_eq!(ev_a[1..], ev_b[..], "{effect}");
+        b.decision_uses = a.decision_uses.clone();
+        assert_eq!(a.state_hash(), b.state_hash(), "{effect}");
+    }
+}
+
 // ---- on_peace ----
 
 const PEACE: &str = r#"{ "on_actions": { "on_peace": [
@@ -549,6 +626,34 @@ fn automatic_war_end_does_not_run_on_peace() {
         },
     );
     assert!(ev.iter().any(|e| matches!(e, WorldEvent::WarEnded { .. })));
+    assert!(!ev
+        .iter()
+        .any(|e| matches!(e, WorldEvent::PeaceConcluded { .. })));
+    assert_eq!(counter(&w), f(0));
+}
+
+#[test]
+fn capitulation_does_not_run_on_peace() {
+    let mut w = load(PEACE);
+    // AI の CCC が唯一の県を失うと、日次処理で降伏して戦争が自動で終わる。
+    apply(
+        &mut w,
+        SimCommand::SetRealmAi {
+            realm: CCC,
+            enabled: true,
+        },
+    );
+    apply(&mut w, SimCommand::DeclareWar { a: AAA, b: CCC });
+    apply(
+        &mut w,
+        SimCommand::SetController {
+            province: ProvinceId(7),
+            realm: AAA,
+        },
+    );
+    let ev = steps(&mut w, 2 * DAY);
+    assert!(ev.contains(&WorldEvent::RealmEliminated { realm: CCC }));
+    assert!(ev.contains(&WorldEvent::WarEnded { a: AAA, b: CCC }));
     assert!(!ev
         .iter()
         .any(|e| matches!(e, WorldEvent::PeaceConcluded { .. })));

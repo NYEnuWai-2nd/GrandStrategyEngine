@@ -77,7 +77,7 @@
   - `SimCommand` を呼ぶ効果 10 種: `set_state_owner`・`set_province_controller`・`annex`・`set_parent`・`propose_peace`・`form_alliance`・`propose_alliance`・`break_alliance`・`join_coalition`・`leave_coalition`。
   - 講和の成立: `MakePeace` の成功で `WorldEvent::PeaceConcluded { a, b, terms }` をイベント列の最後に出し、`on_peace` を `a` → `b` で走らせる。`SetParent`・`Annex`・降伏の自動終了では出ない。`gsg-cli run` のイベント集計に `PeaceConcluded` が加わる。
   - 「仕事の完了」と「遷都」のフックは、発火する場所ができる M7d・M7e で足す。
-- M7c-1 時点のテスト **1019 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7b 時点のテスト **999 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7a-2 時点のテスト **990 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7a 時点のテスト **981 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M6・Wave 2 の時点はテスト **967 件通過**（2 ignored）、clippy（native / wasm32）警告なし。`assets/prototype`・`assets/examples/fictional_continent`・`Cargo.lock` 無変更、`data_hash`（`assets/` `0x412409b7a4d549b9`・`fictional_continent` `0xb1a464a88c0645b6`）・`diplomacy: None` の状態ハッシュは同じ、セーブ形式は **v10**（v5〜v9 互換）。
+- M7c-1 時点のテスト **1021 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7b 時点のテスト **999 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7a-2 時点のテスト **990 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7a 時点のテスト **981 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M6・Wave 2 の時点はテスト **967 件通過**（2 ignored）、clippy（native / wasm32）警告なし。`assets/prototype`・`assets/examples/fictional_continent`・`Cargo.lock` 無変更、`data_hash`（`assets/` `0x412409b7a4d549b9`・`fictional_continent` `0xb1a464a88c0645b6`）・`diplomacy: None` の状態ハッシュは同じ、セーブ形式は **v10**（v5〜v9 互換）。
 
 ## 決定済み（v0.2.0）
 
