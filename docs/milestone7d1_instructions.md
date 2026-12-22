@@ -42,7 +42,7 @@
 - 効果からプロジェクトを始める・やめること。
 - 同梱シナリオのデータの変更。
 
-### 決定と提案
+### 決定
 
 | 項目 | 扱い |
 | :--- | :--- |
@@ -56,12 +56,12 @@
 | 画面の入口は、上端の専用ボタン 1 つと、県パネルの行 | 決定（2026-12-22） |
 | 相手国が対象のものは、国家ビューから始める。国家ビューは先に別の PR で作る | 決定（2026-12-22） |
 | 開いた画面の中は、グループ（建設・研究など）ごとのタブに分ける | 決定（2026-12-22） |
-| AI の選び方は決定と同じ（`ai_weight` が最大のものを 1 日に 1 つ） | 提案 |
-| 枠が途中で減っても、進行中のものは続ける。新しく始められないだけ | 提案 |
-| 全体に共通の「完了のフック」は作らず、プロジェクトごとの `on_complete` で足りるとする | 提案 |
-| 欄の名前（`groups`・`slots`・`work`・`speed` など） | 提案 |
+| AI の選び方は決定と同じ（`ai_weight` が最大のものを 1 日に 1 つ） | 決定（2026-12-22） |
+| 枠が途中で減っても、進行中のものは続ける。新しく始められないだけ | 決定（2026-12-22） |
+| 全体に共通の「完了のフック」は作らず、プロジェクトごとの `on_complete` で足りるとする | 決定（2026-12-22） |
+| 欄と式の名前は Step 1 と Step 3 のとおり。対象の種類は `target_type`、式で読む回数は `_count` を付ける | 決定（2026-12-22） |
 
-**「提案」の行は、ユーザーが承認するまで実装しない。** 実装中に決める必要が出た仕様は、実装せずに報告する。
+「提案」の行は残っていない。実装中に決める必要が出た仕様は、実装せずに報告する。
 
 ## 共通ルール
 
@@ -96,7 +96,7 @@
     { "id": "construction", "slots": "1 + floor(realm.land_count / 10)" }
   ],
   "projects": [
-    { "id": "build_factory", "group": "construction", "target": "state",
+    { "id": "build_factory", "group": "construction", "target_type": "state",
       "work": 120, "speed": "state.stat.construction_speed", "cost": 60,
       "available": "state.factories < 5",
       "on_complete": [
@@ -119,7 +119,7 @@
 | 欄 | 既定 | 意味 |
 | :--- | :--- | :--- |
 | `id` / `group` | 必須 | id と、属するグループ |
-| `target` | `none` | 対象の種類（`none`・`state`・`province`・`realm`） |
+| `target_type` | `none` | 対象の種類（`none`・`state`・`province`・`realm`）。既存のデータの `target`（対象そのもの）とは別の欄 |
 | `work` | 必須 | 必要な量（0 より大きい数）。`speed` が 1 なら日数と同じ |
 | `speed` | `1` | 1 日の進み（数か `fixed` の式）。毎日評価し、0 より小さければ 0 |
 | `cost` | 0 | 始めるときに払う資源（書き方は決定と同じ） |
@@ -130,7 +130,7 @@
 | `ai_weight` / `ai_weight_by_profile` | 1 / 空 | 決定と同じ |
 | `name` | `project.<id>` | 表示名のキー。説明は `project.<id>.desc` |
 
-- 式と効果で束縛されるのは、始めた陣営（`realm` と `root`）と、対象（`state`・`province`。`target: "realm"` の相手は `other`）。
+- 式と効果で束縛されるのは、始めた陣営（`realm` と `root`）と、対象（`state`・`province`。`target_type: "realm"` の相手は `other`）。
 - `scripted_effects` を `call` できる。`events.json` と同じ場所で型付けする。
 - 誤り（知らないグループ、型の違い、束縛されていない対象、範囲外の数）は、まとめてロードエラーにする。
 
@@ -181,7 +181,7 @@
 
 ## Step 3: 式・AI・道具（Core）
 
-- **式**: `realm.project_done.<id>`（完了した回数）と `realm.project_active.<id>`（進行中の数）を足す。「研究 A が終わると B を始められる」は `available` に書ける。`project_done`・`project_active` は予約語にする。
+- **式**: `realm.project_done_count.<id>`（完了した回数）と `realm.project_active_count.<id>`（進行中の数）を足す。「研究 A が終わると B を始められる」は `available` に書ける。`project_done_count`・`project_active_count` は予約語にする。
 - **AI**: 決定と同じ選び方。枠が空いているグループのプロジェクトと対象の組のうち、`ai_weight` が最大で 0 より大きいものを、1 日に 1 つ始める。同点は、定義の順、次に対象の ID が小さい順。AI は自分からはやめない。
 - **速さ**: 枠が空いていないグループと、費用を払えないプロジェクトは、対象を調べる前に飛ばす。
 - **道具**: コンソールに `projects`・`start_project`・`cancel_project`、`gsg-mcp` に `list_projects` を足す。`observe` は完了の数を陣営ごとに数える（定義があるシナリオだけ出す）。
@@ -202,7 +202,7 @@
 1. **完了の目安**のとおりに動く。画面で始める・見る・やめるができる。
 2. 枠: 上限で始められない。完了した日に AI が次を始める。枠が減っても続く。
 3. 占領で止まり、奪い返すと続きから進む。講和で失うと消え、`on_cancel` が 1 度だけ動く。ステートの一部だけの占領。
-4. 費用と返金、`once`、前提つきのプロジェクト（`project_done`）。
+4. 費用と返金、`once`、前提つきのプロジェクト（`project_done_count`）。
 5. 同じ日に複数が完了し、一方の効果が他方の対象や陣営を消す場合。
 6. 定義の書き順で、AI の同点の決め方以外の結果が変わらない。
 7. 進行中・停止中・完了の直前に、セーブ → ロード → 続行が、続けて動かした場合と一致する。リプレイも一致する。
@@ -219,12 +219,12 @@ cargo run --release -p gsg-cli -- observe --assets <同梱 3 シナリオ> --see
 
 `observe --json` が 3 シナリオとも変更前とバイト単位で一致し、4 アセットの `data_hash` が変わらず、日本 8 地方のシード `1..256` の時間の差が 5% 以内なら合格。合成データ（3,000 県・300 ステート・60 国、プロジェクト 20 種）の 1 日あたりの時間も測る。
 
-文書は `docs/m7d1_reference.md`（書き方）を新しく作り、`m4b1_reference.md`・`m4b2_reference.md`・`architecture.md`・`handoff.md` を直す。`architecture.md` の「仕事」は「プロジェクト」にそろえる。
+文書は `docs/m7d1_reference.md`（書き方）を新しく作り（`on_cancel` は、自分でやめたときだけでなく、対象を失って消えたときにも動くとはっきり書く）、`m4b1_reference.md`・`m4b2_reference.md`・`architecture.md`・`handoff.md` を直す。`architecture.md` の「仕事」は「プロジェクト」にそろえる。
 
 ## 報告に含めること
 
 - 影響調査で「現状」と違っていた点と、指示から変えた点。
-- 「提案」のまま残っていて、判断が要る点。
+- 指示書にない仕様で、判断が要る点。
 - 変更したファイル、テストの件数、`data_hash`、`observe` の比較結果、速度。
 - データの書き方の例と、一覧・詳細・県パネルの画像（日英、1920×1200 と 844×390）。
 - 確認できなかった項目。
