@@ -137,7 +137,7 @@ fn handshake_list_and_tools() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["validate_assets", "simulate", "observe", "list_decisions"]);
+    assert_eq!(names, ["validate_assets", "simulate", "observe", "list_decisions", "list_projects"]);
 
     let v = &replies[2]["result"]["structuredContent"];
     assert_eq!(v["ok"], true);
@@ -446,9 +446,10 @@ fn all_tools_declare_output_schema_matching_results() {
         call(3, "simulate", json!({ "assets": proto, "seed": 0, "ticks": 240 })),
         call(4, "observe", json!({ "assets": proto, "seeds": "0..0" })),
         call(5, "list_decisions", json!({ "assets": proto })),
+        call(6, "list_projects", json!({ "assets": proto })),
     ]);
     let tools = replies[0]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
     for (tool, reply) in tools.iter().zip(replies[1..].iter()) {
         let name = tool["name"].as_str().unwrap();
         let schema = tool.get("outputSchema").unwrap_or_else(|| panic!("{name} に outputSchema がない"));
@@ -493,6 +494,55 @@ fn list_decisions_unknown_realm_lists_valid_tags() {
     assert_eq!(evals.len(), 1);
     let eval_msg = evals[0]["error"].as_str().unwrap();
     assert!(eval_msg.contains("XXX") && eval_msg.contains("EJP"), "eval に有効な国タグ一覧がない: {eval_msg}");
+}
+
+#[test]
+fn list_projects_returns_definitions_slots_and_targets() {
+    let temp = TempDir::new("gsg_mcp_projects");
+    copy_dir_recursive(Path::new(&assets("prototype")), &temp.0);
+    fs::write(
+        temp.0.join("data/projects.json"),
+        r#"{ "groups": [ { "id": "construction", "slots": "1 + 1" } ],
+             "projects": [
+               { "id": "road", "group": "construction", "target_type": "state", "work": 3, "speed": "1 + 1", "cost": 0 },
+               { "id": "plan", "group": "construction", "work": 3, "available": "false" } ] }"#,
+    )
+    .unwrap();
+    let replies = initialized_session(&[
+        json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/list" }),
+        call(1, "list_projects", json!({ "assets": temp.0, "realm": "EJP" })),
+        call(2, "list_projects", json!({ "assets": assets("prototype") })),
+        call(3, "list_projects", json!({ "assets": temp.0, "realm": "XXX" })),
+        call(4, "observe", json!({ "assets": temp.0, "seeds": "1..1", "days": 10 })),
+    ]);
+    let tools = replies[0]["result"]["tools"].as_array().unwrap();
+    let schema = &tools.iter().find(|t| t["name"] == "list_projects").unwrap()["outputSchema"];
+    let observe_schema = &tools.iter().find(|t| t["name"] == "observe").unwrap()["outputSchema"];
+    let replies = &replies[1..];
+    let d = &replies[0]["result"]["structuredContent"];
+    assert_matches_schema(d, schema, "list_projects");
+    assert_matches_schema(&replies[3]["result"]["structuredContent"], observe_schema, "observe");
+    assert_eq!(d["groups"][0]["name"], "project_group.construction");
+    // 定義の順で返す (番号の順ではない)。
+    assert_eq!(d["projects"][0]["id"], "road");
+    assert_eq!(d["projects"][0]["target_type"], "state");
+    assert_eq!(d["projects"][1]["available"], "false");
+    assert_eq!(d["slots"], json!([{ "realm": "EJP", "group": "construction", "slots": 2, "reason": null }]));
+    let availability = d["availability"].as_array().unwrap();
+    assert_eq!(availability.len(), 2);
+    assert_eq!(availability[0]["available"], true, "{d}");
+    assert!(!availability[0]["targets"].as_array().unwrap().is_empty());
+    assert_eq!(availability[1]["available"], false);
+    assert!(availability[1]["reason"].is_string());
+    assert!(!d["lines"].as_array().unwrap().is_empty());
+
+    let none = &replies[1]["result"]["structuredContent"];
+    assert_eq!(none["projects"], json!([]));
+    assert_eq!(none["availability"], json!([]));
+    assert_eq!(replies[2]["result"]["isError"], true);
+    // `observe` は、定義のあるシナリオだけ完了の数を出す。
+    let text = replies[3]["result"]["structuredContent"].to_string();
+    assert!(text.contains("projects_completed"), "{text}");
 }
 
 #[test]
