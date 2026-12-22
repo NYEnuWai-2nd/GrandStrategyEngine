@@ -46,6 +46,7 @@ use ui::diplomacy_map::{MapView, Scene};
 use ui::hud::{self, LeftFocus, Notice, OverlayView};
 use ui::loc::{Lang, LangPref};
 use ui::nation_view::{DipNav, DipPage};
+use ui::projects::ProjectNav;
 use ui::selection::{BoxGesture, GestureOutcome, UnitSelection};
 use ui::theme;
 use ui::units::UnitMarker;
@@ -271,6 +272,14 @@ fn ln(mode: UiMode, key: &str, ja: &str, args: &[(&str, &str)]) -> String {
     }
 }
 
+/// 通知に出す仕事の名前 (`名前（対象）`)。定義から消えていれば id。
+fn project_event_name(world: &World, id: &str, target: gsg_core::ProjectTarget, mode: UiMode) -> String {
+    match world.projects().index(id) {
+        Some(k) => ui::projects::full_name(world, k, target, mode),
+        None => id.to_string(),
+    }
+}
+
 /// ワールドイベントの通知文 (コンソール・HUD 共通)。
 ///
 /// 文末は「〜しました」「〜されました」に揃える。開発者モードは内部 ID (`ユニット #1` / `大阪 (27)` /
@@ -368,6 +377,29 @@ fn event_note(world: &World, e: &gsg_core::WorldEvent, mode: UiMode) -> Option<S
                 UiMode::Developer => data.decision_index(id).map_or_else(|| id.clone(), |i| data.decisions[i].name.clone()),
             };
             ln(mode, "note.decision_taken", "{realm}は政策「{name}」を実行しました", &[("realm", &realm(r)), ("name", &name)])
+        }
+        WorldEvent::ProjectStarted { realm: r, ref project, target } => {
+            if !mode.is_developer() {
+                return None;
+            }
+            format!("{}が{}を始めました", realm(r), project_event_name(world, project, target, mode))
+        }
+        WorldEvent::ProjectCompleted { realm: r, ref project, target } => {
+            let name = project_event_name(world, project, target, mode);
+            match mode {
+                UiMode::Developer => format!("{}の{name}が完了しました", realm(r)),
+                UiMode::Player => ln(mode, "projects.note.completed", "{name}が完了しました", &[("name", &name)]),
+            }
+        }
+        WorldEvent::ProjectCancelled { realm: r, ref project, target, reason } => {
+            let name = project_event_name(world, project, target, mode);
+            match mode {
+                UiMode::Developer => format!("{}の{name}が消えました ({})", realm(r), reason.code()),
+                UiMode::Player if reason == gsg_core::ProjectCancelReason::TargetLost => {
+                    ln(mode, "projects.note.target_lost", "対象を失い、{name}が中止になりました", &[("name", &name)])
+                }
+                UiMode::Player => return None,
+            }
         }
         WorldEvent::ScriptEffectFailed { realm: r, ref source, ref reason } => match mode {
             UiMode::Developer => format!("{}の効果 ({source}) を飛ばしました: {reason}", realm(r)),
@@ -626,6 +658,8 @@ struct GsgApp {
     army_panel_open: bool,
     /// 外交の窓の見てきたページ (空なら閉じている)。表示だけの状態。
     diplomacy_nav: DipNav,
+    /// M7d-1: 日数のかかる仕事の窓のページと、前回開いたタブ (表示だけの状態)。
+    project_nav: ProjectNav,
     /// M4b-2: 政策 (決定) ポップアップを開いているか。
     decisions_open: bool,
     /// M4b-2: 対局のリプレイの記録 (外部から入ったコマンドだけを載せる)。
@@ -840,6 +874,7 @@ impl GsgApp {
             log_open: false,
             army_panel_open: false,
             diplomacy_nav: DipNav::default(),
+            project_nav: ProjectNav::default(),
             decisions_open: false,
             replay: None,
             replay_data_hash: 0,
@@ -1316,6 +1351,8 @@ impl GsgApp {
                 self.menu_open = false;
             } else if self.diplomacy_nav.is_open() {
                 self.diplomacy_nav.close();
+            } else if self.project_nav.is_open() {
+                self.project_nav.close();
             } else if self.decisions_open {
                 self.decisions_open = false;
             } else if self.log_open {
@@ -1524,6 +1561,7 @@ impl GsgApp {
             if let GestureOutcome::Box(selected_rect) = gesture {
                 self.apply_box_selection(&ctx, selected_rect, &markers);
                 if !self.selection.is_empty() {
+                    self.project_nav.close();
                     self.diplomacy_nav.close();
                 }
             }
@@ -1552,6 +1590,7 @@ impl GsgApp {
                         };
                         self.finish_move_pick(to);
                     } else if self.map_mode == MapView::Diplomacy {
+                        self.project_nav.close();
                         // 外交マップ: 国を押すと国家ビュー。県は選ばない。
                         if let Some(b) = ui::battles::hit_battle_badge(&battle_markers, pos) {
                             self.open_country_at(&ctx, b.province);
@@ -1572,8 +1611,9 @@ impl GsgApp {
                             self.open_country_at(&ctx, province);
                         }
                     } else {
-                        // ふつうの地図で県か部隊を押すと、外交の窓を閉じてそのパネルを出す。
+                        // ふつうの地図で県か部隊を押すと、外交と仕事の窓を閉じてそのパネルを出す。
                         self.diplomacy_nav.close();
+                        self.project_nav.close();
                         if let Some(b) = ui::battles::hit_battle_badge(&battle_markers, pos) {
                             self.selected = b.province;
                             self.selection.clear();
@@ -2116,6 +2156,7 @@ pub(crate) mod tests {
             log_open: false,
             army_panel_open: false,
             diplomacy_nav: DipNav::default(),
+            project_nav: ProjectNav::default(),
             decisions_open: false,
             replay: None,
             replay_data_hash: 0,

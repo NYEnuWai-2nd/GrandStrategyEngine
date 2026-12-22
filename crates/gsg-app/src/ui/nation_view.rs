@@ -14,7 +14,7 @@ use super::diplomacy::{self, AllianceOp, CoalitionOp};
 use super::hud::{self, InspectorAction};
 use super::icons::{self, Icon as Picto, PictogramAtlas};
 use super::widgets::{self, Glyph, HoiTooltip, TouchKind};
-use super::{format_percent1, gfx, loc, peace, realm_color, realm_display, theme, UiMode};
+use super::{format_percent1, gfx, loc, peace, projects, realm_color, realm_display, theme, UiMode};
 
 // ---------------------------------------------------------------------------
 // 窓のページと履歴
@@ -362,6 +362,8 @@ pub enum Op {
     Peace,
     Alliance(AllianceOp),
     Coalition(CoalitionOp),
+    /// M7d-1: この国が対象の仕事を開く行 (進行中の数, 始められる数)。
+    Projects(usize, usize),
 }
 
 impl Op {
@@ -370,7 +372,7 @@ impl Op {
             Op::Declare => theme::ACTION_H,
             Op::Peace => 2.0 * theme::DIV_ROW_H + OPS_PAD,
             Op::Alliance(a) => a.height(),
-            Op::Coalition(_) => theme::MIN_TOUCH,
+            Op::Coalition(_) | Op::Projects(..) => theme::MIN_TOUCH,
         }
     }
 }
@@ -397,6 +399,9 @@ pub fn operations(world: &World, snap: &gsg_core::DiplomacySnapshot, player: Opt
     }
     if let Some(c) = diplomacy::coalition_op(world, snap, p, r, mode) {
         ops.push(Op::Coalition(c));
+    }
+    if let Some((running, startable)) = projects::realm_counts(world, p, r) {
+        ops.push(Op::Projects(running, startable));
     }
     ops
 }
@@ -435,6 +440,7 @@ fn paint_operations(
                 Op::Peace => peace::paint_option_rows(ui, world, p, r, mode, actions),
                 Op::Alliance(a) => diplomacy::paint_alliance_op(ui, world, snap, p, r, mode, a, actions),
                 Op::Coalition(a) => diplomacy::paint_coalition_op(ui, world, r, mode, a, actions),
+                Op::Projects(running, startable) => projects_button(ui, c, atlas, r, *running, *startable, actions),
             }
         }
     });
@@ -475,6 +481,33 @@ fn declare_button(
         tip,
     ) {
         actions.push(InspectorAction::DeclareWar(r));
+    }
+}
+
+/// この国が対象の仕事の行 (画面に出す名前と、進行中の数か始められる数)。押すと仕事の窓が開く。
+fn projects_button(
+    ui: &mut egui::Ui,
+    c: &WindowCtx<'_>,
+    atlas: &PictogramAtlas,
+    r: RealmId,
+    running: usize,
+    startable: usize,
+    actions: &mut Vec<InspectorAction>,
+) {
+    let title = projects::title(c.world);
+    let count = if running > 0 {
+        loc::tf("projects.row_running", "進行中 {n}", &[("n", &running.to_string())])
+    } else {
+        loc::tf("projects.row_startable", "{n} 件", &[("n", &startable.to_string())])
+    };
+    let label = format!("{title}  {count}");
+    let tip = HoiTooltip::new(title)
+        .icon(Picto::Progress, theme::TEXT_PRIMARY)
+        .summary(count, theme::TEXT_PRIMARY)
+        .hint(loc::t("projects.open_hint", "タップで詳細を開く"));
+    let rect = widgets::snap_rect(widgets::full_width_rect(ui, theme::MIN_TOUCH));
+    if widgets::label_button(ui, ("dip_projects", r.0), atlas, rect, Some(Glyph::Picto(Picto::Progress)), &label, false, false, tip) {
+        actions.push(InspectorAction::OpenProjects(projects::Place::Realm(r)));
     }
 }
 

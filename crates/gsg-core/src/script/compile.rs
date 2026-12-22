@@ -167,6 +167,38 @@ impl Expr {
             }
         }
     }
+
+    /// この式が直接読む、宣言された数値 (M7c-2) と、その持ち主を表す式 (読む順)。
+    /// 集計の中は持ち主が 1 つに決まらないので含めない。
+    pub(crate) fn stat_reads<'a>(&'a self, out: &mut Vec<(u16, &'a Expr)>) {
+        match self {
+            Expr::Const(_) | Expr::Bound(..) => {}
+            Expr::Field { base, src, .. } => {
+                if let Some(b) = base {
+                    b.stat_reads(out);
+                    if let FieldSrc::Stat(s) = src {
+                        out.push((*s, b));
+                    }
+                }
+            }
+            Expr::Unary(_, a, _) => a.stat_reads(out),
+            Expr::Binary(_, a, b, _) => {
+                a.stat_reads(out);
+                b.stat_reads(out);
+            }
+            Expr::If(c, a, b, _) => {
+                c.stat_reads(out);
+                a.stat_reads(out);
+                b.stat_reads(out);
+            }
+            Expr::Call(_, args, _) => args.iter().for_each(|a| a.stat_reads(out)),
+            Expr::Agg { init, .. } => {
+                if let Some(i) = init {
+                    i.stat_reads(out);
+                }
+            }
+        }
+    }
 }
 
 /// 型付けの文脈。

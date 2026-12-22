@@ -15,7 +15,7 @@
 use gsg_core::script::{ScopeKey, ScopeKind};
 use gsg_core::{
     compose_modifier, Fixed, ModifierBreakdown, ModifierContribution, ModifierKind, ModifierSource, ModifierTarget,
-    ProvinceId, RealmId, ResourceId, Stat, StatGood, StatId, StatUnit, World,
+    ProjectTarget, ProvinceId, RealmId, ResourceId, Stat, StatGood, StatId, StatUnit, World,
 };
 
 use super::icons::Icon as Picto;
@@ -565,7 +565,60 @@ pub fn province_stats(world: &World, province: ProvinceId, mode: UiMode) -> Vec<
 
 /// M7c-2: 県のパネルの「数値」から開く一覧。行を押すと、その数値の内訳へ進む。
 pub fn stats_view(world: &World, province: ProvinceId, mode: UiMode) -> CardView {
-    let mut body: Vec<Line> = province_stats(world, province, mode)
+    let mut body = stat_lines(world, province_stats(world, province, mode), mode);
+    if body.is_empty() {
+        body.push(Line::text(loc::t("stats.none", "ここに出す数値はありません")));
+    }
+    CardView {
+        icon: kind_picto(ModifierKind::Stat(StatId(0))),
+        title: stats_label(),
+        subtitle: Some(province_display(world, province, mode)),
+        switchers: Vec::new(),
+        head: Vec::new(),
+        body,
+        foot: Vec::new(),
+    }
+}
+
+/// M7d-1: 仕事の 1 日の進みを決めている、画面に出す数値と実体。
+pub fn project_speed_stats(world: &World, realm: RealmId, project: usize, target: ProjectTarget, mode: UiMode) -> Vec<(StatId, ScopeKey)> {
+    let mut out = world.project_speed_stats(realm, project, target);
+    out.retain(|&(id, key)| {
+        world.is_evaluated_entity(key)
+            && world.modifiers().stat(id).is_some_and(|s| s.display.is_some() || mode.is_developer())
+    });
+    out
+}
+
+/// M7d-1: 「1日の進み」から開くページ。数値が 1 つならその内訳、2 つ以上なら一覧。無ければ `None`。
+pub fn project_speed_page(world: &World, realm: RealmId, project: usize, target: ProjectTarget, mode: UiMode) -> Option<InspectPage> {
+    match project_speed_stats(world, realm, project, target, mode)[..] {
+        [] => None,
+        [(id, key)] => Some(InspectPage::Breakdown(BreakdownState::new(BreakdownTarget::stat(world, id, key)))),
+        _ => Some(InspectPage::ProjectSpeed { realm, project, target }),
+    }
+}
+
+/// M7d-1: 仕事の 1 日の進みを決めている数値の一覧。
+pub fn project_speed_view(world: &World, realm: RealmId, project: usize, target: ProjectTarget, mode: UiMode) -> CardView {
+    let mut body = stat_lines(world, project_speed_stats(world, realm, project, target, mode), mode);
+    if body.is_empty() {
+        body.push(Line::text(loc::t("stats.none", "ここに出す数値はありません")));
+    }
+    CardView {
+        icon: Picto::Progress,
+        title: loc::t("projects.speed", "1日の進み"),
+        subtitle: Some(super::projects::full_name(world, project, target, mode)),
+        switchers: Vec::new(),
+        head: Vec::new(),
+        body,
+        foot: Vec::new(),
+    }
+}
+
+/// 数値の一覧の行。押すと、その数値の内訳へ進む。
+fn stat_lines(world: &World, stats: Vec<(StatId, ScopeKey)>, mode: UiMode) -> Vec<Line> {
+    stats
         .into_iter()
         .filter_map(|(id, key)| {
             let s = world.modifiers().stat(id)?;
@@ -584,19 +637,7 @@ pub fn stats_view(world: &World, province: ProvinceId, mode: UiMode) -> CardView
                 go: Some(InspectPage::Breakdown(BreakdownState::new(BreakdownTarget::stat(world, id, key)))),
             }))
         })
-        .collect();
-    if body.is_empty() {
-        body.push(Line::text(loc::t("stats.none", "ここに出す数値はありません")));
-    }
-    CardView {
-        icon: kind_picto(ModifierKind::Stat(StatId(0))),
-        title: stats_label(),
-        subtitle: Some(province_display(world, province, mode)),
-        switchers: Vec::new(),
-        head: Vec::new(),
-        body,
-        foot: Vec::new(),
-    }
+        .collect()
 }
 
 /// 一覧と県のパネルの行の見出し。

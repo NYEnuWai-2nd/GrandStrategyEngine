@@ -34,6 +34,8 @@ pub enum InspectPage {
     Source { state: BreakdownState, modifier: String, source: ModifierSource },
     /// M7c-2: 県から見える、シナリオが宣言した数値の一覧 (支配国・ステート・県)。
     Stats { province: gsg_core::ProvinceId },
+    /// M7d-1: 仕事の 1 日の進みを決めている数値の一覧 (2 つ以上あるとき)。
+    ProjectSpeed { realm: RealmId, project: usize, target: gsg_core::ProjectTarget },
     /// 講和の提案の受諾の見込みの内訳 (`proposer` が `target` に `terms` を提案したとき)。
     Peace { proposer: RealmId, target: RealmId, terms: PeaceTerms },
     /// 受諾の見込みの 1 要因 (値と 1 行の決まり)。
@@ -127,6 +129,7 @@ pub fn build(world: &World, page: &InspectPage, mode: UiMode) -> CardView {
         InspectPage::Breakdown(state) => breakdown::build_view(world, *state, mode),
         InspectPage::Source { state, modifier, source } => breakdown::source_view(world, *state, modifier, source, mode),
         InspectPage::Stats { province } => breakdown::stats_view(world, *province, mode),
+        InspectPage::ProjectSpeed { realm, project, target } => breakdown::project_speed_view(world, *realm, *project, *target, mode),
         InspectPage::Peace { proposer, target, terms } => peace::build_view(world, *proposer, *target, *terms, mode),
         InspectPage::PeaceTerm { proposer, target, terms, term } => {
             peace::term_view(world, *proposer, *target, *terms, *term, mode)
@@ -549,6 +552,7 @@ fn left_limit(ctx: &egui::Context) -> f32 {
         (egui::Order::Middle, super::hud::province_panel_id()),
         (egui::Order::Foreground, super::hud::diplomacy_popup_id()),
         (egui::Order::Foreground, super::screens::decisions_popup_id()),
+        (egui::Order::Foreground, super::projects::popup_id()),
     ]
     .into_iter()
     .filter_map(|(order, id)| widgets::visible_rect(ctx, order, id))

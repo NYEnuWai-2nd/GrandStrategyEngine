@@ -6,8 +6,9 @@ use std::sync::Arc;
 use super::{Amount, Project, ProjectTarget, ProjectTargetType, Projects};
 use crate::catalog::ResourceId;
 use crate::fixed::Fixed;
-use crate::script::{evaluate_with_counts, Bindings, Expr, RealmCounts};
+use crate::script::{evaluate_with_counts, Bindings, Expr, RealmCounts, ScopeKey, Value};
 use crate::scripted::{Effect, EffectBudget};
+use crate::stats::StatId;
 use crate::types::{CommandError, ProvinceId, ProvinceKind, RealmId, StateId, WorldEvent};
 use crate::world::World;
 
@@ -132,6 +133,30 @@ impl World {
     /// 今日の 1 日の進み (0 以上。占領で止まっているかどうかは見ない)。式の評価に失敗したら、その理由。
     pub fn project_speed(&self, realm: RealmId, project: usize, target: ProjectTarget) -> Result<Fixed, String> {
         self.project_speed_with(realm, project, target, &OnceCell::new())
+    }
+
+    /// 1 日の進みの式が直接読む、宣言された数値 (M7c-2) と実体 (読む順、重複なし)。画面の「速さの内訳」用。
+    /// 進みが定数か、集計の中だけで読むなら空。`if` の選ばれなかった側で読むものも含む。
+    pub fn project_speed_stats(&self, realm: RealmId, project: usize, target: ProjectTarget) -> Vec<(StatId, ScopeKey)> {
+        let Some(Amount::Expr(e)) = self.projects.get(project).map(|p| &p.speed) else {
+            return Vec::new();
+        };
+        let mut reads = Vec::new();
+        e.stat_reads(&mut reads);
+        let counts = OnceCell::new();
+        let mut out = Vec::new();
+        for (stat, holder) in reads {
+            let key = match evaluate_with_counts(self, holder, bindings(realm, target), &counts) {
+                Ok(Value::Realm(r)) => ScopeKey::Realm(r),
+                Ok(Value::State(s)) => ScopeKey::State(s),
+                Ok(Value::Province(p)) => ScopeKey::Province(p),
+                _ => continue,
+            };
+            if !out.contains(&(StatId(stat), key)) {
+                out.push((StatId(stat), key));
+            }
+        }
+        out
     }
 
     /// 今日の速さのままなら、あと何日で終わるか (進めていないものは、始めてからの日数)。

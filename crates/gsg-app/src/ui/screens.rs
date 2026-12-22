@@ -1086,7 +1086,14 @@ pub enum ConfirmResult {
     No,
 }
 
-pub fn confirm_dialog(ctx: &egui::Context, title: &str, message: &str, yes_label: &str, danger: bool) -> Option<ConfirmResult> {
+pub fn confirm_dialog(
+    ctx: &egui::Context,
+    title: &str,
+    message: &str,
+    yes_label: &str,
+    no_label: &str,
+    danger: bool,
+) -> Option<ConfirmResult> {
     let mut result = None;
     let width = modal_width(ctx, 96.0 * theme::U);
     panel(ctx, "gsg_confirm", egui::Order::Foreground, egui::Align2::CENTER_CENTER, Vec2::ZERO, width, |ui| {
@@ -1120,7 +1127,7 @@ pub fn confirm_dialog(ctx: &egui::Context, title: &str, message: &str, yes_label
         if widgets::button(ui, yes, "confirm_yes", yes_label, style).clicked() {
             result = Some(ConfirmResult::Yes);
         }
-        if widgets::button(ui, no, "confirm_no", &loc::t("confirm.cancel", "やめる"), ButtonStyle::NORMAL).clicked() {
+        if widgets::button(ui, no, "confirm_no", no_label, ButtonStyle::NORMAL).clicked() {
             result = Some(ConfirmResult::No);
         }
     });
