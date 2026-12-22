@@ -43,7 +43,9 @@ ALL_ICONS = [
     "map_pol",
     "map_reg",
     "map_ter",
+    "pause",
     "policy",
+    "progress",
     "shield",
     "star",
     "star_hollow",
@@ -341,6 +343,22 @@ def draw_city() -> Image.Image:
     return img
 
 
+def draw_progress() -> Image.Image:
+    """Work in progress: three offset bars (a schedule), distinct from a hamburger menu."""
+    img, draw = _new_canvas()
+    for x0, x1, y in ((4, 44, 6), (16, 60, 26), (8, 36, 46)):
+        draw.rectangle([_s(x0), _s(y), _s(x1) - 1, _s(y + 12) - 1], fill=255)
+    return img
+
+
+def draw_pause() -> Image.Image:
+    """Paused: two heavy vertical bars."""
+    img, draw = _new_canvas()
+    for x in (10, 38):
+        draw.rectangle([_s(x), _s(6), _s(x + 16) - 1, _s(58) - 1], fill=255)
+    return img
+
+
 def draw_hourglass() -> Image.Image:
     """Hourglass (truce: a peace that runs out): two caps and two triangles meeting at a narrow neck."""
     img, draw = _new_canvas()
@@ -407,6 +425,8 @@ GENERATORS: dict[str, Callable[[], Image.Image]] = {
     "coalition": draw_coalition,
     "dove": draw_dove,
     "hourglass": draw_hourglass,
+    "pause": draw_pause,
+    "progress": draw_progress,
     "iron": draw_iron,
     "policy": draw_policy,
     "star": draw_star,

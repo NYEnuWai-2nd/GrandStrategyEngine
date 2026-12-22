@@ -549,6 +549,7 @@ fn left_limit(ctx: &egui::Context) -> f32 {
         (egui::Order::Middle, super::hud::province_panel_id()),
         (egui::Order::Foreground, super::hud::diplomacy_popup_id()),
         (egui::Order::Foreground, super::screens::decisions_popup_id()),
+        (egui::Order::Foreground, super::projects::popup_id()),
     ]
     .into_iter()
     .filter_map(|(order, id)| widgets::visible_rect(ctx, order, id))

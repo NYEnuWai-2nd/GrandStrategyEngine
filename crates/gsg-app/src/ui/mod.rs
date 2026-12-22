@@ -19,6 +19,7 @@ pub mod loc;
 pub mod nation_view;
 pub mod outcome;
 pub mod peace;
+pub mod projects;
 pub mod scenario_title;
 pub mod screens;
 pub mod selection;

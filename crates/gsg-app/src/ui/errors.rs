@@ -41,6 +41,12 @@ pub fn command_error_text(world: &World, e: &CommandError) -> String {
         CommandError::NotAtWar { .. } => loc::t("error.not_at_war", "戦争中ではありません"),
         CommandError::NoPeaceProposal { .. } => loc::t("error.no_peace_proposal", "講和の提案はありません（期限切れかもしれません）"),
         CommandError::DecisionUnavailable { reason, .. } => scrub_debug(world, reason),
+        CommandError::ProjectUnavailable { reason, .. } => {
+            translate_project_reason(reason).unwrap_or_else(|| scrub_debug(world, reason))
+        }
+        CommandError::ProjectNotActive(_) | CommandError::UnknownProject(_) => {
+            loc::t("error.project.not_active", "もう進めていません")
+        }
         // M6: 外交 (同盟・包囲網)。内部 ID (`国 N`) は出さず、日本語の 1 行 (英語表示では英語) にする。
         CommandError::DiplomacyDisabled => loc::t("diplomacy.error.disabled", "このシナリオでは外交（同盟・包囲網）を使えません"),
         CommandError::Allied { .. } => loc::t("diplomacy.error.allied", "同盟国には宣戦できません（先に同盟を破棄してください）"),
@@ -165,6 +171,34 @@ pub fn decision_block_text(world: &World, realm: RealmId, cost: &[Fixed], reason
         }
     }
     scrub_debug(world, reason)
+}
+
+/// `World::project_check` の理由 (日本語のみ) を画面の文言にする。知らないものは `None`。
+fn translate_project_reason(reason: &str) -> Option<String> {
+    let (key, text) = match reason {
+        "陣営がありません" => ("error.decision.no_realm", "陣営がありません"),
+        "宗主のいる陣営は始められません" => ("error.project.subject", "宗主のいる陣営は始められません"),
+        "決着がついています" => ("error.decision.match_ended", "決着がついています"),
+        "脱落しています" => ("error.decision.eliminated", "脱落しています"),
+        "同じ対象で進めています" => ("error.project.running", "同じ対象で進めています"),
+        "枠が空いていません" => ("error.project.no_slot", "枠が空いていません"),
+        "完了済みです (1 回だけ)" => ("error.project.done", "完了済みです (1 回だけ)"),
+        "別の対象で進めています (1 回だけ)" => ("error.project.once_running", "別の対象で進めています (1 回だけ)"),
+        "条件を満たしていません (表示されない)" | "条件を満たしていません" => {
+            ("error.decision.condition_not_met", "条件を満たしていません")
+        }
+        "自分の国は対象にできません" => ("error.project.own_realm", "自分の国は対象にできません"),
+        "独立していないか、脱落した国は対象にできません" => ("error.project.gone_realm", "独立していないか、脱落した国は対象にできません"),
+        "自国の領土ではありません" => ("error.project.not_owned", "自国の領土ではありません"),
+        "占領されています" => ("error.project.occupied", "占領されています"),
+        _ => return None,
+    };
+    Some(loc::t(key, text))
+}
+
+/// プロジェクトを始められない理由の 1 行。資源不足は不足した資源と必要量・現在量を添える。
+pub fn project_block_text(world: &World, realm: RealmId, cost: &[Fixed], reason: &str) -> String {
+    translate_project_reason(reason).unwrap_or_else(|| decision_block_text(world, realm, cost, reason))
 }
 
 #[cfg(test)]

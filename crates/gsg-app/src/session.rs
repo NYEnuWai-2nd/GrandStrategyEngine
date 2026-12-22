@@ -8,6 +8,7 @@ use eframe::egui;
 use gsg_core::{
     CommandError, Fixed, PeaceTerms, ProvinceId, ProvinceKind, RealmId, SimCommand, ResourceId, UnitId, UnitTypeId,
     WorldEvent,
+    ProjectCancelReason, ProjectTarget,
 };
 
 use crate::audio::{self, AudioSettings, Sfx};
@@ -17,6 +18,7 @@ use crate::ui::console::LogKind;
 use crate::ui::diplomacy_map::MapView;
 use crate::ui::guide::GuideAction;
 use crate::ui::nation_view::{DipPage, NavAction};
+use crate::ui::projects::{Action as ProjectAction, Page as ProjectPage};
 use crate::ui::hud::{
     self, DevBar, InspectorAction, InspectorCtx, LandBar, LeftFocus, MapStripState, Notice, PlayerBar, ResourceBar,
     ToastAction, ToastView,
@@ -43,6 +45,8 @@ enum Popup {
     Menu,
     Diplomacy,
     Decisions,
+    /// M7d-1: 日数のかかる仕事の窓。
+    Projects,
     Log,
     /// インスペクトカード (内訳・講和の見込み)。
     Breakdown,
@@ -59,6 +63,8 @@ pub enum Confirm {
     DeclareWar(RealmId),
     /// M6: 同盟の破棄 (停戦と部隊の追放を伴うので確認する)。
     BreakAlliance(RealmId),
+    /// M7d-1: 進行中の仕事をやめる (費用と進み具合を失うので確認する)。
+    CancelProject { project: usize, target: gsg_core::ProjectTarget },
     Restart,
     /// 「ゲームを終了」: 承認されたら `quit_requested` を立て、`update_frame` が `ViewportCommand::Close` を送る。
     Quit,
@@ -231,6 +237,7 @@ impl GsgApp {
         self.selection.clear();
         self.army_panel_open = false;
         self.diplomacy_nav.close();
+        self.project_nav.close();
         self.inspect.reset();
         self.end_screen = EndScreen::None;
         self.share_card = None;
@@ -384,7 +391,7 @@ impl GsgApp {
 
     /// AI からの提案カード (講和・同盟) を出さない状態か。モーダル・出来事の窓・外交 / 履歴の窓・操作ガイドの間は出さない。
     fn proposal_card_blocked(&self, event_shown: bool) -> bool {
-        self.modal_active() || event_shown || self.diplomacy_nav.is_open() || self.log_open || self.guide.page.is_some()
+        self.modal_active() || event_shown || self.diplomacy_nav.is_open() || self.project_nav.is_open() || self.log_open || self.guide.page.is_some()
     }
 
     /// 講和の提案カードがいま出ているか (出ているときは同じ内容のトーストを重ねない)。
@@ -530,6 +537,7 @@ impl GsgApp {
         self.log_open = false;
         self.army_panel_open = false;
         self.diplomacy_nav.close();
+        self.project_nav.close();
         self.decisions_open = false;
         self.inspect.reset();
         self.share_card = None;
@@ -577,6 +585,7 @@ impl GsgApp {
                 self.log_open = false;
                 self.army_panel_open = false;
                 self.diplomacy_nav.close();
+                self.project_nav.close();
                 self.decisions_open = false;
                 self.inspect.reset();
                 self.end_screen = EndScreen::None;
@@ -1332,6 +1341,21 @@ impl GsgApp {
                     }
                     continue;
                 }
+                // M7d-1: 自国の完了と、対象を失って消えたことだけを知らせる (ほかは開発者モードのログだけ)。
+                WorldEvent::ProjectStarted { realm, .. }
+                | WorldEvent::ProjectCompleted { realm, .. }
+                | WorldEvent::ProjectCancelled { realm, .. } => {
+                    if let Some(text) = event_note(&self.world, e, UiMode::Developer) {
+                        self.console.push(LogKind::Info, text);
+                    }
+                    let lost = matches!(e, WorldEvent::ProjectCancelled { reason: ProjectCancelReason::TargetLost, .. });
+                    if self.is_player_side(realm) && (lost || matches!(e, WorldEvent::ProjectCompleted { .. })) {
+                        if let Some(text) = event_note(&self.world, e, self.ui_mode) {
+                            self.push_notice(text, lost, false);
+                        }
+                    }
+                    continue;
+                }
                 _ => continue,
             };
             if let Some(text) = event_note(&self.world, e, UiMode::Developer) {
@@ -1420,9 +1444,10 @@ impl GsgApp {
                 HudAction::ToggleArmyPanel => {
                     let has_army = self.army_panel_open || !self.selection.is_empty();
                     let compact = theme::is_compact(ctx.content_rect().size());
-                    if self.diplomacy_nav.is_open() {
-                        // 外交の窓に隠れている部隊パネルは、窓を閉じて前へ出す。
+                    if self.diplomacy_nav.is_open() || self.project_nav.is_open() {
+                        // 外交・仕事の窓に隠れている部隊パネルは、窓を閉じて前へ出す。
                         self.diplomacy_nav.close();
+                        self.project_nav.close();
                         self.army_panel_open = true;
                         self.left_focus = LeftFocus::Army;
                     } else if compact && has_army && self.left_focus != LeftFocus::Army {
@@ -1454,6 +1479,15 @@ impl GsgApp {
                         self.close_other_popups(ctx, Popup::Decisions);
                     }
                 }
+                HudAction::ToggleProjects => {
+                    let hidden = theme::is_compact(ctx.content_rect().size()) && self.inspect.is_open();
+                    if self.project_nav.is_open() && !hidden {
+                        self.project_nav.close();
+                    } else {
+                        self.project_nav.open(ProjectPage::List);
+                        self.close_other_popups(ctx, Popup::Projects);
+                    }
+                }
                 HudAction::ToggleLog => {
                     self.log_open = !self.log_open;
                     if self.log_open {
@@ -1463,10 +1497,12 @@ impl GsgApp {
                 HudAction::FocusBattle => {
                     // 選んだ県のパネルを見せるため、外交の窓を閉じる。
                     self.diplomacy_nav.close();
+                    self.project_nav.close();
                     self.focus_active_battle();
                 }
                 HudAction::FocusCapital => {
                     self.diplomacy_nav.close();
+                    self.project_nav.close();
                     self.focus_player_territory();
                 }
                 HudAction::Inspect(page) => self.toggle_inspect(ctx, page),
@@ -1568,6 +1604,14 @@ impl GsgApp {
                 InspectorAction::DeclareWar(target) => self.confirm = Some(Confirm::DeclareWar(target)),
                 // 県パネルから開くときは、そのページだけの新しい履歴。ほかの枠は `show_overlays` が閉じる。
                 InspectorAction::OpenNation(r) => self.diplomacy_nav.open(DipPage::Realm(self.world.top_realm(r))),
+                InspectorAction::OpenProjects(place) => {
+                    let page = ProjectPage::Place(place);
+                    match place {
+                        // 国家ビューから開くときは、戻ると国家ビュー。
+                        ui::projects::Place::Realm(_) => self.project_nav.open_from_nation(page, self.diplomacy_nav.clone()),
+                        ui::projects::Place::Province(_) => self.project_nav.open(page),
+                    }
+                }
                 InspectorAction::ProposePeace { target, terms } => self.propose_peace(target, terms),
                 InspectorAction::RespondPeace { from, accept } => self.respond_peace(from, accept),
                 InspectorAction::ProposeAlliance(target) => self.propose_alliance(target),
@@ -1857,6 +1901,57 @@ impl GsgApp {
         }
     }
 
+    /// 仕事の窓の中の操作。
+    fn apply_project_action(&mut self, action: ProjectAction) {
+        self.ui_sfx(Sfx::Tap);
+        match action {
+            ProjectAction::Close => self.project_nav.close(),
+            ProjectAction::Back => {
+                if let Some(origin) = self.project_nav.back() {
+                    self.diplomacy_nav = origin;
+                }
+            }
+            ProjectAction::Tab(i) => self.project_nav.tab = i,
+            ProjectAction::Open(page) => self.project_nav.push(page),
+            ProjectAction::Start { project, target } => self.start_project(project, target),
+            ProjectAction::Cancel { project, target } => self.confirm = Some(Confirm::CancelProject { project, target }),
+        }
+    }
+
+    pub(crate) fn start_project(&mut self, project: usize, target: ProjectTarget) {
+        let (Some(player), Some(id)) = (self.player, self.world.projects().get(project).map(|p| p.id.clone())) else {
+            return;
+        };
+        self.run_project_command(SimCommand::StartProject { realm: player, project: id, target });
+    }
+
+    pub(crate) fn cancel_project(&mut self, project: usize, target: ProjectTarget) {
+        let (Some(player), Some(id)) = (self.player, self.world.projects().get(project).map(|p| p.id.clone())) else {
+            return;
+        };
+        self.run_project_command(SimCommand::CancelProject { realm: player, project: id, target });
+    }
+
+    /// 開始と中止。結果は一覧にそのまま出るので、通知は失敗だけ (完了と対象を失ったことは日次の出来事で知らせる)。
+    /// 済んだら 1 つ前の画面へ戻る。
+    fn run_project_command(&mut self, command: SimCommand) {
+        match self.apply_sim(command) {
+            Ok(result) => {
+                self.console.push(LogKind::Success, result.message);
+                self.report_tick_events(&result.events);
+                if matches!(self.project_nav.page(), Some(ProjectPage::Detail { .. })) {
+                    if let Some(origin) = self.project_nav.back() {
+                        self.diplomacy_nav = origin;
+                    }
+                }
+            }
+            Err(e) => {
+                self.console.push(LogKind::Error, ui::error_chain(&e));
+                self.notify(ui::errors::command_error_text(&self.world, &e), true);
+            }
+        }
+    }
+
     /// 上部「部隊」ボタンの押下表示。圧縮レイアウトで軍パネルが県パネルの裏に隠れている間は押下にしない。
     pub(crate) fn army_button_active(&self, compact: bool) -> bool {
         let has_army = self.army_panel_open || !self.selection.is_empty();
@@ -1871,6 +1966,9 @@ impl GsgApp {
             self.menu_open &= keep == Popup::Menu;
             if keep != Popup::Diplomacy {
                 self.diplomacy_nav.close();
+            }
+            if keep != Popup::Projects {
+                self.project_nav.close();
             }
             self.decisions_open &= keep == Popup::Decisions;
             self.log_open &= keep == Popup::Log;
@@ -2055,7 +2153,23 @@ impl GsgApp {
             if let Some(nav) = nav {
                 self.apply_nav_action(nav);
             }
+            let opened_projects = dip_actions.iter().any(|a| matches!(a, InspectorAction::OpenProjects(_)));
             self.apply_inspector_actions(dip_actions);
+            if opened_projects {
+                self.close_other_popups(ctx, Popup::Projects);
+            }
+        }
+
+        // M7d-1: 日数のかかる仕事の窓。出来事の窓の間は隠し、圧縮レイアウトでは内訳カードの裏に出さない。
+        self.project_nav.normalize(&self.world);
+        if let (Some(player), true) = (self.player, self.project_nav.is_open() && !event_shown && !(compact && self.inspect.is_open())) {
+            let action = ui::projects::window(
+                ctx,
+                &ui::projects::WindowCtx { world: &self.world, player, mode: self.ui_mode, compact, nav: &self.project_nav },
+            );
+            if let Some(action) = action {
+                self.apply_project_action(action);
+            }
         }
 
         // M4b-2: 政策ポップアップと出来事の窓。
@@ -2116,8 +2230,8 @@ impl GsgApp {
         let attack_preview = self.attack_preview_at(self.selected);
         let commandable: Vec<UnitId> =
             self.selection.ids().iter().copied().filter(|&u| self.can_command_unit(u)).collect();
-        // 外交の窓が開いている間は、左の県パネルと部隊パネルを出さない。
-        if !self.diplomacy_nav.is_open() {
+        // 外交の窓と仕事の窓が開いている間は、左の県パネルと部隊パネルを出さない。
+        if !self.diplomacy_nav.is_open() && !self.project_nav.is_open() {
             let actions = hud::inspector(
                 ctx,
                 &InspectorCtx {
@@ -2136,10 +2250,14 @@ impl GsgApp {
                     breakdown: self.inspect.root_breakdown(),
                 },
             );
-            let opened = actions.iter().any(|a| matches!(a, InspectorAction::OpenNation(_)));
+            let opened = actions.iter().find_map(|a| match a {
+                InspectorAction::OpenNation(_) => Some(Popup::Diplomacy),
+                InspectorAction::OpenProjects(_) => Some(Popup::Projects),
+                _ => None,
+            });
             self.apply_inspector_actions(actions);
-            if opened {
-                self.close_other_popups(ctx, Popup::Diplomacy);
+            if let Some(popup) = opened {
+                self.close_other_popups(ctx, popup);
             }
         }
 
@@ -2302,6 +2420,12 @@ impl GsgApp {
                     ui::loc::t("confirm.break_alliance.yes", "破棄する"),
                     true,
                 ),
+                Confirm::CancelProject { project, target } => (
+                    ui::loc::t("projects.confirm.title", "中止の確認"),
+                    ui::projects::cancel_confirm_body(&self.world, project, target, self.ui_mode),
+                    ui::loc::t("projects.confirm.yes", "中止する"),
+                    true,
+                ),
                 Confirm::Restart => (
                     ui::loc::t("menu.restart", "最初からやり直す"),
                     ui::loc::t("confirm.restart.body", "現在の対局を破棄して、陣営の選択からやり直します。セーブしていない進行は失われます。よろしいですか？"),
@@ -2315,7 +2439,12 @@ impl GsgApp {
                     true,
                 ),
             };
-            match screens::confirm_dialog(ctx, &title, &message, &yes, danger) {
+            // 中止の確認は「中止する」と並ぶので、戻る側は「戻る」にする (ほかは「やめる」)。
+            let no = match confirm {
+                Confirm::CancelProject { .. } => ui::loc::t("projects.confirm.no", "戻る"),
+                _ => ui::loc::t("confirm.cancel", "やめる"),
+            };
+            match screens::confirm_dialog(ctx, &title, &message, &yes, &no, danger) {
                 Some(ConfirmResult::Yes) => self.resolve_confirm(true),
                 Some(ConfirmResult::No) => self.resolve_confirm(false),
                 None => {}
@@ -2349,6 +2478,7 @@ impl GsgApp {
         match confirm {
             Confirm::DeclareWar(target) => self.declare_war_on(target),
             Confirm::BreakAlliance(target) => self.break_alliance(target),
+            Confirm::CancelProject { project, target } => self.cancel_project(project, target),
             Confirm::Restart => self.restart(),
             Confirm::Quit => self.quit_requested = true,
         }
@@ -2576,6 +2706,10 @@ impl GsgApp {
             army_visible: self.army_panel_open || !self.selection.is_empty(),
             diplomacy_open: self.diplomacy_nav.is_open(),
             decisions_open: self.decisions_open,
+            projects: self.player.filter(|_| ui::projects::enabled(&self.world)).map(|p| {
+                (ui::projects::title(&self.world), self.world.active_projects(p).count())
+            }),
+            projects_open: self.project_nav.is_open(),
             decisions: self.world.scripted().is_present().then(|| {
                 self.player
                     .map_or(0, |p| self.world.pending_events().iter().filter(|e| e.realm == p).count())

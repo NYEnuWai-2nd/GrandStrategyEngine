@@ -55,6 +55,7 @@ pub enum HudAction {
     OpenEnemies,
     /// M4b-2: 政策と出来事のポップアップ。
     ToggleDecisions,
+    ToggleProjects,
     ToggleLog,
     FocusBattle,
     FocusCapital,
@@ -143,6 +144,9 @@ pub struct TopBarState {
     pub decisions_open: bool,
     /// M4b-2: `events.json` があるシナリオなら自陣営の決めていない出来事の数 (無ければ `None` でボタンを出さない)。
     pub decisions: Option<usize>,
+    /// M7d-1: 日数のかかる仕事の定義があるシナリオなら (画面に出す名前, 進行中の数)。無ければ `None` でボタンを出さない。
+    pub projects: Option<(String, usize)>,
+    pub projects_open: bool,
     pub log_open: bool,
     pub total_battles: usize,
     /// 圧縮レイアウト (`w < 960 || h < 540`)。
@@ -533,6 +537,20 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                     cell.danger = waiting > 0;
                     if status_cell(ui, &atlas, "tl_decisions", cell) {
                         actions.push(HudAction::ToggleDecisions);
+                    }
+                }
+                if let Some((title, running)) = &state.projects {
+                    let label = if *running > 0 { format!("{title} {running}") } else { title.clone() };
+                    let tip = HoiTooltip::new(title.clone())
+                        .icon(Picto::Progress, theme::TEXT_PRIMARY)
+                        .summary(loc::tf("projects.tip_running", "進行中 {n} 件", &[("n", &running.to_string())]), theme::TEXT_PRIMARY)
+                        .hint(loc::t("hud.tip.toggle_list", "タップで一覧を開閉"));
+                    let mut cell = StatusCell::new(TouchKind::Action, tip)
+                        .glyph(Glyph::Picto(Picto::Progress), theme::TEXT_PRIMARY)
+                        .seg(Seg::new(label, theme::body(), theme::TEXT_PRIMARY));
+                    cell.active = state.projects_open;
+                    if status_cell(ui, &atlas, "tl_projects", cell) {
+                        actions.push(HudAction::ToggleProjects);
                     }
                 }
                 let mut log = StatusCell::new(
@@ -1109,7 +1127,14 @@ pub fn toast(ctx: &egui::Context, view: &ToastView<'_>, compact: bool) -> ToastA
     // UI Rev4 Step 2: 開いているポップアップ (外交・決定・メニュー・履歴) も避ける。トーストの帯と縦に重なるものだけ、
     // 画面の左半分にあれば右へ寄せ、右半分にあれば右端を縮める。
     let band = Rect::from_min_size(Pos2::new(0.0, top), Vec2::new(screen.width(), theme::MIN_TOUCH + 2.0 * theme::PANEL_BORDER_WIDTH));
-    for id in [diplomacy_popup_id(), super::screens::decisions_popup_id(), super::screens::menu_area_id(), log_popup_id()] {
+    let popups = [
+        diplomacy_popup_id(),
+        super::screens::decisions_popup_id(),
+        super::projects::popup_id(),
+        super::screens::menu_area_id(),
+        log_popup_id(),
+    ];
+    for id in popups {
         let Some(r) = widgets::visible_rect(ctx, egui::Order::Foreground, id).filter(|r| r.intersects(band)) else {
             continue;
         };
@@ -1725,6 +1750,8 @@ pub enum InspectorAction {
     DeclareWar(RealmId),
     /// 国家ビューを開く (県パネルの国名の行)。
     OpenNation(RealmId),
+    /// M7d-1: 仕事の窓を場所で絞って開く (県パネルの行・国家ビューの操作の行)。
+    OpenProjects(super::projects::Place),
     /// M5b: 戦争中の相手へ講和を提案する (白紙 / 占領地の割譲)。相手が AI なら答えはその場で返る。
     ProposePeace { target: RealmId, terms: gsg_core::PeaceTerms },
     /// M5b: 相手 (`from`) からの講和の提案に答える (提案カードの受諾 / 拒否)。
@@ -2336,6 +2363,30 @@ fn truce_note(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, t
 
 // ---- 3. 左下: 県ビュー (`bottom: 0, left: 0, width: 280`。この県の事実だけ) ----
 
+/// 県パネルの仕事の行 (アイコン・画面に出す名前・進行中の数か始められる数・`›`)。タップされたら `true`。
+fn projects_row(ui: &mut egui::Ui, atlas: &PictogramAtlas, title: &str, running: usize, startable: usize) -> bool {
+    let rect = widgets::snap_rect(widgets::full_width_rect(ui, theme::INFO_ROW_H));
+    let value = if running > 0 {
+        loc::tf("projects.row_running", "進行中 {n}", &[("n", &running.to_string())])
+    } else {
+        loc::tf("projects.row_startable", "{n} 件", &[("n", &startable.to_string())])
+    };
+    let tip = HoiTooltip::new(title.to_string())
+        .icon(Picto::Progress, theme::TEXT_PRIMARY)
+        .summary(value.clone(), theme::TEXT_PRIMARY)
+        .hint(loc::t("projects.open_hint", "タップで詳細を開く"));
+    let t = widgets::touch(ui, rect, "prov_projects", tip, TouchKind::Action);
+    let painter = ui.painter();
+    paint_row_base(painter, rect, true, t.hovered || t.pressed, false);
+    let right = paint_row_chevron(painter, rect, true, t.hovered || t.pressed);
+    let x = widgets::paint_row_icon(painter, atlas, rect, Picto::Progress, theme::TEXT_PRIMARY);
+    let value_w = widgets::text_width(painter, &value, &theme::mono_small());
+    widgets::paint_text_right(painter, rect, right, &value, &theme::mono_small(), theme::TEXT_PRIMARY);
+    let g = widgets::layout_truncated(painter, title, &theme::body(), theme::TEXT_PRIMARY, (right - value_w - theme::SPACE_SM - x).max(20.0));
+    painter.galley(widgets::snap_pos(Pos2::new(x, rect.center().y - g.size().y * 0.5)), g, theme::TEXT_PRIMARY);
+    t.fired
+}
+
 /// 県の日収 (`物資/日`。M4d では資源ごと)。資源が無効なら `None`。
 pub fn province_income_text(world: &World, prov: ProvinceId) -> Option<String> {
     world.resources_enabled().then(|| loc::tf("hud.income_per_day", "+{amounts}/日", &[("amounts", &amounts_text(world, &world.province_daily_yield(prov)))]))
@@ -2648,7 +2699,15 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                     let t = info_row_touch(ui, "prov_stats", &label, &value, theme::TEXT_PRIMARY, TouchKind::Inspect, true, tip);
                     push_inspector_inspect(&mut actions, &t, InspectPage::Stats { province: p.id });
                 }
-                if let Some(t) = world.province_terrain(p.id).filter(|_| !(c.compact && (!tags.is_empty() || show_vp || !stats.is_empty()))) {
+                // 2c. M7d-1: この県とそのステートが対象の仕事。始めるものも進んでいるものも無ければ出さない。
+                let works = super::projects::province_counts(world, c.player, p.id);
+                if let Some((running, startable)) = works {
+                    let title = super::projects::title(world);
+                    if projects_row(ui, &atlas, &title, running, startable) {
+                        actions.push(InspectorAction::OpenProjects(super::projects::Place::Province(p.id)));
+                    }
+                }
+                if let Some(t) = world.province_terrain(p.id).filter(|_| !(c.compact && (!tags.is_empty() || show_vp || !stats.is_empty() || works.is_some()))) {
                     if let Some(tex) = gfx.terrain(&t.id) {
                         let h = if c.compact { 68.0 } else { 88.0 };
                         let row = widgets::full_width_rect(ui, h + 4.0);

@@ -1,4 +1,4 @@
-//! 組み込みピクトグラム (22 種の 64×64 `.a8` アルファマスク) の読み込みと描画。
+//! 組み込みピクトグラム (24 種の 64×64 `.a8` アルファマスク) の読み込みと描画。
 //!
 //! 外部画像デコーダを増やさず `include_bytes!` で 4,096 bytes の生アルファマスクを埋め込み、
 //! 初回使用時に白 RGB + α テクスチャとして 1 回だけ `egui::Context` にアップロードする。
@@ -11,7 +11,7 @@ pub const ICON_DIM: usize = 64;
 /// 1 ファイルあたりの生バイト数 (`64 × 64`)。
 pub const ICON_BYTES: usize = ICON_DIM * ICON_DIM;
 
-/// UI で使う 22 種類のピクトグラム。
+/// UI で使う 24 種類のピクトグラム。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
     Supply,
@@ -42,10 +42,14 @@ pub enum Icon {
     Coalition,
     /// 講和 (平和の鳩)。
     Dove,
+    /// 日数のかかる仕事 (ずらした 3 本の棒)。
+    Progress,
+    /// 停止中 (2 本の縦棒)。
+    Pause,
 }
 
 impl Icon {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 24] = [
         Self::Supply,
         Self::Flag,
         Self::Crown,
@@ -68,6 +72,8 @@ impl Icon {
         Self::Hourglass,
         Self::Coalition,
         Self::Dove,
+        Self::Progress,
+        Self::Pause,
     ];
 
     const fn index(self) -> usize {
@@ -94,6 +100,8 @@ impl Icon {
             Self::Hourglass => 19,
             Self::Coalition => 20,
             Self::Dove => 21,
+            Self::Progress => 22,
+            Self::Pause => 23,
         }
     }
 
@@ -121,6 +129,8 @@ impl Icon {
             Self::Hourglass => "hourglass",
             Self::Coalition => "coalition",
             Self::Dove => "dove",
+            Self::Progress => "progress",
+            Self::Pause => "pause",
         }
     }
 
@@ -148,14 +158,16 @@ impl Icon {
             Self::Hourglass => include_bytes!("../../assets/icons/hourglass.a8"),
             Self::Coalition => include_bytes!("../../assets/icons/coalition.a8"),
             Self::Dove => include_bytes!("../../assets/icons/dove.a8"),
+            Self::Progress => include_bytes!("../../assets/icons/progress.a8"),
+            Self::Pause => include_bytes!("../../assets/icons/pause.a8"),
         }
     }
 }
 
-/// 22 種のピクトグラムの GPU テクスチャハンドル一式 (`Arc` 共有のため軽量 `Clone`)。
+/// 24 種のピクトグラムの GPU テクスチャハンドル一式 (`Arc` 共有のため軽量 `Clone`)。
 #[derive(Clone)]
 pub struct PictogramAtlas {
-    textures: [TextureHandle; 22],
+    textures: [TextureHandle; 24],
 }
 
 impl PictogramAtlas {
