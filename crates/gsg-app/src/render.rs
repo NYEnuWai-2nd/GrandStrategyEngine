@@ -662,6 +662,20 @@ mod tests {
         }
     }
 
+    /// 二重輪郭 (C2) は、強調する国があるときにマップモードや県境までの距離で省かない。
+    /// 輪郭の半径は海岸線・国境より広いので、国境の判定で画素を絞ると輪郭の外側が欠ける。
+    #[test]
+    fn focus_outline_is_not_skipped_by_map_mode_or_border_distance() {
+        let guard = MAP_SHADER_SOURCE
+            .lines()
+            .find(|l| l.trim_start().starts_with("if (u.focused_realm_id"))
+            .expect("二重輪郭の分岐");
+        assert_eq!(guard.trim(), "if (u.focused_realm_id != 0u) {");
+        for later in ["let r_focus_in =", "let r_focus_out ="] {
+            assert!(MAP_SHADER_SOURCE.contains(later), "{later}");
+        }
+    }
+
     /// WGSL のモジュール定数 `name` の値 (u32 リテラル) を naga で読む。
     fn wgsl_u32_const(module: &naga::Module, name: &str) -> u32 {
         let (_, c) = module

@@ -241,12 +241,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let r_state = mix(0.90, 1.25, detail_t);
 
     // 海岸線: 8方向の海/陸クロス割合から滑らかな線幅を算出 (二値の太い縁取り・小島潰れを防止)。
-    // 外交マップで輪郭を調べる画素を絞るのに、隣の県が近くにあるかも覚えておく。
-    var near_border = false;
     var coast_hits = 0.0;
     for (var i = 0; i < 8; i++) {
         let n = id_at(uv + dirs8[i] * (r_coast * u.uv_per_px));
-        near_border = near_border || n != id;
         if (is_sea != is_sea_id(n)) {
             coast_hits += 1.0;
         }
@@ -265,7 +262,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let impassable = (prov_flags(id) & PROV_FLAG_IMPASSABLE) != 0u;
     for (var i = 0; i < 8; i++) {
         let n = id_at(uv + dirs8[i] * (r_country * u.uv_per_px));
-        near_border = near_border || n != id;
         if (n != id && !is_sea && !is_sea_id(n)) {
             let hn = hier(n);
             if (hn.y != h.y) {
@@ -318,7 +314,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     var focus_white_alpha = 0.0;
     var focus_black_alpha = 0.0;
-    if (u.focused_realm_id != 0u && (near_border || (u.flags & FLAG_DIPLOMACY) == 0u)) {
+    if (u.focused_realm_id != 0u) {
         // 同じ県の中では結果が変わらないので、ID だけを比べて LUT の参照を省く。
         let in_focus = is_focused_realm(id);
         let r_focus_in = mix(1.35, 1.85, detail_t);
