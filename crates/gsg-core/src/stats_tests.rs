@@ -258,6 +258,46 @@ fn state_controller_prefers_the_owner_then_the_lowest_id_on_ties() {
     assert_eq!(w.state_controller(StateId(0)), RealmId(0));
 }
 
+/// `scripted_effects` に渡るのは呼び出したときの陣営だけ。ステートと県の修正値は、中で束縛した場所に付く。
+#[test]
+fn place_modifiers_in_scripted_effects_attach_to_places_bound_inside() {
+    let events = |body: &str| {
+        format!(
+            r#"{{ "scripted_effects": {{ "fortify": [ {body} ] }},
+              "decisions": [
+                {{ "id": "top", "name": "top", "effects": [ {{ "effect": "call", "name": "fortify" }} ] }},
+                {{ "id": "province", "name": "province", "effects": [
+                  {{ "effect": "best", "over": "provinces", "limit": "province.owner != realm", "score": "0",
+                     "effects": [ {{ "effect": "call", "name": "fortify" }} ] }} ] }},
+                {{ "id": "realm", "name": "realm", "effects": [
+                  {{ "effect": "with", "realm": "@BBB", "effects": [ {{ "effect": "call", "name": "fortify" }} ] }} ] }} ] }}"#
+        )
+    };
+    let mods = r#"{ "modifiers": [
+        { "id": "alert", "effects": [ { "target": "unit_attack", "mult": 0.1 } ] },
+        { "id": "rail", "scope": "state", "effects": [ { "target": "resource_income", "add": 1 } ] },
+        { "id": "fort", "scope": "province", "effects": [ { "target": "unit_defense", "mult": 0.5 } ] } ] }"#;
+    let body = r#"{ "effect": "add_modifier", "id": "alert" },
+        { "effect": "every", "over": "states", "limit": "state.owner == realm",
+          "effects": [ { "effect": "add_modifier", "id": "rail" } ] },
+        { "effect": "every", "over": "provinces", "limit": "province.owner == realm and province.is_land",
+          "effects": [ { "effect": "add_modifier", "id": "fort", "days": 3 } ] }"#;
+    // 他国の県を束縛した場所から呼んでも、付くのは呼び出したときの陣営の場所。
+    for (id, holder, state, lands) in [("top", AAA, 1, [1, 2, 3]), ("province", AAA, 1, [1, 2, 3]), ("realm", BBB, 2, [4, 5, 6])] {
+        let mut w = load(mods, Some(&events(body)));
+        let ev = decide(&mut w, AAA, id);
+        assert!(failures(&ev).is_empty(), "{id}: {ev:?}");
+        assert!(w.has_active_modifier(holder, "alert"), "{id}");
+        assert_eq!(w.active_modifiers().len(), 1, "{id}");
+        let places: Vec<_> = w.place_modifiers().keys().map(|&(_, key)| key).collect();
+        let want: Vec<_> = lands.map(pr).into_iter().chain([st(state)]).collect();
+        assert_eq!(places, want, "{id}");
+    }
+    // 中で束縛しない書き方は、県の中からしか呼ばなくてもロードエラー。
+    let e = load_err(mods, VARS, Some(&events(r#"{ "effect": "add_modifier", "id": "fort" }"#)));
+    assert!(e.contains("scripted_effects.fortify") && e.contains("province が束縛されていません"), "{e}");
+}
+
 // ---- 3. 循環と順序 ----
 
 #[test]
