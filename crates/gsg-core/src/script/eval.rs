@@ -447,6 +447,26 @@ impl Evaluator<'_> {
         match src {
             FieldSrc::Builtin(b) => self.builtin(b, owner),
             FieldSrc::Formula(i) => self.formula(i, owner),
+            FieldSrc::Stat(i) => {
+                let key = match owner {
+                    Some(Value::Realm(r)) => {
+                        self.check_realm(r)?;
+                        ScopeKey::Realm(r)
+                    }
+                    Some(Value::Province(p)) => {
+                        self.check_province(p)?;
+                        ScopeKey::Province(p)
+                    }
+                    Some(Value::State(s)) => {
+                        self.check_state(s)?;
+                        ScopeKey::State(s)
+                    }
+                    _ => return Err(EvalError::MissingEntity("数値の持ち主".into())),
+                };
+                w.stat_value(crate::stats::StatId(i), key)
+                    .map(Value::Fixed)
+                    .ok_or_else(|| EvalError::MissingEntity("ロードが終わる前の数値 (stat)".into()))
+            }
             FieldSrc::Var(i) => {
                 let key = match (scope, owner) {
                     (ScopeKind::Global, _) => ScopeKey::Global,
@@ -512,6 +532,13 @@ impl Evaluator<'_> {
                 _ => Err(EvalError::MissingEntity("province".into())),
             }
         };
+        let state = |owner: Option<Value>| -> Result<StateId, EvalError> {
+            match owner {
+                Some(Value::State(s)) if w.state(s).is_some() => Ok(s),
+                Some(Value::State(s)) => Err(EvalError::MissingEntity(format!("state {}", s.0))),
+                _ => Err(EvalError::MissingEntity("state".into())),
+            }
+        };
         let unit = |owner: Option<Value>| -> Result<&crate::types::Unit, EvalError> {
             match owner {
                 Some(Value::Unit(u)) => w
@@ -550,7 +577,7 @@ impl Evaluator<'_> {
                 )
             }
             Builtin::RealmHasModifier(k) => {
-                Value::Bool(w.active_modifiers.contains_key(&(realm(owner)?, k)))
+                Value::Bool(w.modifier_in_effect(k, ScopeKey::Realm(realm(owner)?)))
             }
             Builtin::RealmLandCount => {
                 let r = realm(owner)?;
@@ -576,6 +603,13 @@ impl Evaluator<'_> {
                     .map(|&p| u64::from(w.province_victory_points(p)))
                     .sum();
                 fx(total as i64)
+            }
+            Builtin::StateController => Value::Realm(w.state_controller(state(owner)?)),
+            Builtin::StateHasModifier(k) => {
+                Value::Bool(w.modifier_in_effect(k, ScopeKey::State(state(owner)?)))
+            }
+            Builtin::ProvinceHasModifier(k) => {
+                Value::Bool(w.modifier_in_effect(k, ScopeKey::Province(province(owner)?)))
             }
             Builtin::ProvinceVictoryPoints => {
                 fx(i64::from(w.province_victory_points(province(owner)?)))

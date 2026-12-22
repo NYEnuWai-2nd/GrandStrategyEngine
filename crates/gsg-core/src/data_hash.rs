@@ -529,6 +529,10 @@ pub(crate) fn compute(world: &World) -> u64 {
 /// `alliance_proposals` (件数、`(from, to)` 昇順に from・to・期限の日)、待ち期間があるときだけ `alliance_cooldowns`
 /// (件数、`(a, b)` 昇順に a・b・明ける日)、包囲網があるときだけ `coalitions` (件数、標的の昇順に標的・加盟国の件数・
 /// 加盟国の昇順の ID) を追記する。外交を使わない軌跡のハッシュは M5b Step 2 と同じ。
+///
+/// M7c-2 (版は 7 のまま): ステート・県の修正値か、日次に評価する式 (数値の基礎値・修正値の条件と強さ) が定義されて
+/// いるときだけ、見出し `stats` に続けて、ステートと県の修正値 (件数、`(修正値の番号, 実体)` 昇順)、修正値の番号ごとの
+/// 効いている実体と強さ、数値の番号ごとの基礎値を追記する。数値の合成結果は、他の対象から決まるので含めない。
 pub const STATE_HASH_VERSION: u32 = 7;
 
 fn opt_id(h: &mut Fnv1a, id: Option<u16>) {
@@ -700,6 +704,14 @@ pub(crate) fn compute_state(world: &World) -> u64 {
         h.string("modifiers");
         let mut buf = Vec::new();
         world.modifiers_hash_bytes(&mut buf);
+        h.u64(buf.len() as u64);
+        h.write(&buf);
+    }
+    // M7c-2: ステートと県の修正値・日次に評価した値 (使う定義があるときだけ)。
+    if world.modifiers.has_place_state() {
+        h.string("stats");
+        let mut buf = Vec::new();
+        world.stats_hash_bytes(&mut buf);
         h.u64(buf.len() as u64);
         h.write(&buf);
     }

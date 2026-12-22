@@ -238,6 +238,31 @@ pub struct Realm {
     pub parent: Option<RealmId>,
 }
 
+/// M7c-2: 修正値を付けたステートか県。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModifierPlace {
+    State(StateId),
+    Province(ProvinceId),
+}
+
+impl ModifierPlace {
+    pub(crate) fn key(self) -> crate::script::ScopeKey {
+        match self {
+            ModifierPlace::State(s) => crate::script::ScopeKey::State(s),
+            ModifierPlace::Province(p) => crate::script::ScopeKey::Province(p),
+        }
+    }
+
+    pub(crate) fn from_key(key: crate::script::ScopeKey) -> Option<Self> {
+        match key {
+            crate::script::ScopeKey::State(s) => Some(ModifierPlace::State(s)),
+            crate::script::ScopeKey::Province(p) => Some(ModifierPlace::Province(p)),
+            crate::script::ScopeKey::Global | crate::script::ScopeKey::Realm(_) => None,
+        }
+    }
+}
+
 /// ワールド状態の変化通知。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorldEvent {
@@ -438,6 +463,19 @@ pub enum WorldEvent {
     /// M5a: 修正値が陣営から外れた (`expired` = 期限切れ。`false` は `remove_modifier`)。
     ModifierRemoved {
         realm: RealmId,
+        modifier: String,
+        expired: bool,
+    },
+    /// M7c-2: ステートか県に修正値が付いた (`until_day` はこの日の日次処理で外れる。`None` = 無期限)。
+    /// 条件つきの修正値 (`when`) の変化では出さない。
+    PlaceModifierAdded {
+        place: ModifierPlace,
+        modifier: String,
+        until_day: Option<u64>,
+    },
+    /// M7c-2: ステートか県から修正値が外れた (`expired` = 期限切れ。`false` は `remove_modifier`)。
+    PlaceModifierRemoved {
+        place: ModifierPlace,
         modifier: String,
         expired: bool,
     },

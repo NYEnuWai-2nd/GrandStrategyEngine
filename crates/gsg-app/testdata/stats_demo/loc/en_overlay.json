@@ -1,0 +1,11 @@
+{
+  "stat.research_output": "Research Output",
+  "stat.construction_speed": "Construction Speed",
+  "stat.construction_speed.desc": "Building time is inversely proportional to this value.",
+  "stat.repair_cost": "Repair Cost",
+  "modifier.war_exhausted": "War Exhaustion",
+  "modifier.war_exhausted.desc": "A long war has thinned the workforce and slowed building. It starts at 20 weariness and grows with it.",
+  "modifier.war_economy": "War Economy",
+  "modifier.rail_hub": "Rail Hub",
+  "modifier.old_castle": "Old Castle"
+}

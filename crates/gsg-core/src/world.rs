@@ -165,6 +165,11 @@ pub struct World {
     /// M5a: 動的に付いている修正値 (動的状態。`(陣営, 修正値の番号)` 昇順)。
     /// `modifiers.json` があるときだけ `state_hash` に書き、`WorldSave` (v6) の対象。
     pub(crate) active_modifiers: BTreeMap<(RealmId, u16), crate::modifiers::ActiveModifier>,
+    /// M7c-2: ステートと県に付いている修正値 (動的状態。`(修正値の番号, 実体)` 昇順)。
+    pub(crate) place_modifiers: BTreeMap<(u16, ScopeKey), crate::modifiers::ActiveModifier>,
+    /// M7c-2: 日次に評価して保持する値 (動的状態。[`crate::stats`])。`place_modifiers` と合わせて、使う
+    /// シナリオだけ `state_hash` に書き、`WorldSave` (v11) の対象。
+    pub(crate) held: crate::stats::HeldValues,
     /// M5a Step 4: 州の勝利点 (`provinces.json` の `victory_points`。`index == ProvinceId.0`、既定 0)。
     /// 1 つでも 0 でなければ `data_hash` の対象。
     pub(crate) province_vp: Vec<u32>,
@@ -280,6 +285,8 @@ impl World {
             province_tags: vec![Vec::new()],
             modifiers: Arc::new(crate::modifiers::Modifiers::default()),
             active_modifiers: BTreeMap::new(),
+            place_modifiers: BTreeMap::new(),
+            held: crate::stats::HeldValues::default(),
             province_vp: vec![0],
             capital_tag: None,
             original_capitals: vec![None],

@@ -388,6 +388,32 @@ fn event_note(world: &World, e: &gsg_core::WorldEvent, mode: UiMode) -> Option<S
         WorldEvent::ModifierRemoved { realm: r, ref modifier, expired } => {
             modifier_note(world, if expired { "expired" } else { "removed" }, &realm(r), modifier, None, mode)
         }
+        // M7c-2: ステートと県の修正値 (開発者モードのログだけ)。
+        WorldEvent::PlaceModifierAdded { place: at, ref modifier, .. }
+        | WorldEvent::PlaceModifierRemoved { place: at, ref modifier, .. } => {
+            if !mode.is_developer() {
+                return None;
+            }
+            let name = match at {
+                gsg_core::ModifierPlace::Province(p) => place(p),
+                gsg_core::ModifierPlace::State(s) => {
+                    format!("{} ({})", world.state(s).map_or("?", |s| s.name.as_str()), s.0)
+                }
+            };
+            let kind = match *e {
+                WorldEvent::PlaceModifierAdded { until_day: None, .. } => "added_forever",
+                WorldEvent::PlaceModifierAdded { .. } => "added",
+                WorldEvent::PlaceModifierRemoved { expired: true, .. } => "expired",
+                _ => "removed",
+            };
+            let days = match *e {
+                WorldEvent::PlaceModifierAdded { until_day, .. } => {
+                    until_day.map(|d| d.saturating_sub(world.clock().day_index()))
+                }
+                _ => None,
+            };
+            modifier_note(world, kind, &name, modifier, days, mode)
+        }
         // M5a Step 4: 遷都 (本来の首都を失った陣営の臨時首都ができた・移った) と、本来の首都の奪還 (臨時首都が消えた)。
         WorldEvent::TemporaryCapitalChanged { realm: r, to, .. } => {
             let name = realm(r);
@@ -1397,6 +1423,7 @@ impl GsgApp {
             defender_bonus: bonus,
             attacker: attacker_owner.unwrap_or(attacker),
             defender: defender_owner,
+            province: prov,
         })
     }
 

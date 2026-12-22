@@ -1,0 +1,7 @@
+{
+  "variables": [
+    { "name": "realm.war_weariness", "type": "fixed", "default": 0, "min": 0, "max": 100,
+      "daily": "if(realm.war_count > 0, 0.5, -0.2)" },
+    { "name": "state.damage", "type": "fixed", "default": 0, "min": 0, "max": 10 }
+  ]
+}

@@ -814,8 +814,17 @@ pub fn load_from_dir_with_warnings(
         script.resource_ids = world.catalog.resources.iter().skip(1).map(|r| r.id.clone()).collect();
         script.tag_ids = world.tag_names.clone();
         script.modifier_ids = world.modifiers.modifiers.iter().map(|m| m.id.clone()).collect();
+        script.modifier_scopes = world.modifiers.modifiers.iter().map(|m| m.scope).collect();
+        script.stat_ids = world.modifiers.stats.iter().map(|s| (s.scope, s.id.clone())).collect();
     }
     load_variables(&mut world, dir)?;
+    // M7c-2: 数値と修正値の式の型付けと、循環の検査 (変数の後、events.json の前)。
+    if world.modifiers.is_present() {
+        crate::stats::link(&mut world).map_err(|errors| LoadError::Script {
+            file: dir.join(crate::modifiers::MODIFIERS_FILE).display().to_string(),
+            errors,
+        })?;
+    }
     // M5b Step 2: 講和の重みの厭戦の式 (変数の後)。
     crate::peace::compile_weariness(&mut world)?;
     load_scripted(&mut world, dir)?;
@@ -844,8 +853,13 @@ pub fn load_from_dir_with_warnings(
     world.id_texture_dirty = true;
     world.lookup_dirty = true;
     world.asset_data_hash = Some(world.data_hash());
+    // M7c-2: 数値と条件の最初の評価 (失敗は診断に残る)。`on_startup` が変数を変えうるので、その後にも評価する。
+    world.evaluate_held(&mut Vec::new());
     // M5a: `on_startup` (アセットの data_hash を控えた後。失敗は診断に残る)。
     world.run_startup_on_actions();
+    if world.scripted.has_on_action(crate::scripted::OnAction::Startup) {
+        world.evaluate_held(&mut Vec::new());
+    }
     Ok((world, warnings))
 }
 

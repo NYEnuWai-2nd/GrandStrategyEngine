@@ -1,0 +1,28 @@
+{
+  "stats": [
+    { "id": "research_output", "scope": "realm", "base": "1 + realm.land_count / 20", "min": 0,
+      "display": { "good": "up", "unit": "per_day", "decimals": 1 } },
+    { "id": "construction_speed", "scope": "state", "side": "owner", "base": 1, "min": 0.1, "max": 3,
+      "display": { "good": "up", "unit": "percent", "decimals": 0 } },
+    { "id": "repair_cost", "scope": "province", "side": "controller", "base": 5,
+      "display": { "good": "down", "unit": "number", "decimals": 1 } },
+    { "id": "unrest", "scope": "state", "side": "controller", "base": "state.damage" }
+  ],
+  "modifiers": [
+    { "id": "capital", "effects": [ { "target": "resource_income", "add": 0.6 } ] },
+    { "id": "metropolis", "effects": [ { "target": "resource_income", "add": 0.2 } ] },
+    { "id": "temporary_capital", "effects": [ { "target": "resource_income", "add": 0.3 } ] },
+    { "id": "capital_lost", "effects": [ { "target": "unit_attack", "mult": -0.15 }, { "target": "unit_defense", "mult": -0.15 } ] },
+    { "id": "war_exhausted", "when": "realm.war_weariness >= 20",
+      "effects": [ { "target": "stat.construction_speed", "mult": "-(realm.war_weariness - 10) / 100" },
+                   { "target": "stat.research_output", "mult": -0.1 } ] },
+    { "id": "war_economy", "when": "realm.war_count > 0",
+      "effects": [ { "target": "stat.construction_speed", "add": 0.1 } ] },
+    { "id": "rail_hub", "scope": "state",
+      "effects": [ { "target": "stat.construction_speed", "mult": 0.15 }, { "target": "stat.repair_cost", "mult": -0.2 } ] },
+    { "id": "old_castle", "scope": "province",
+      "effects": [ { "target": "unit_defense", "mult": 0.3 }, { "target": "resource_income", "add": 0.5 } ] }
+  ],
+  "province_tags": { "capital": ["capital", "old_castle"], "metropolis": ["metropolis"],
+                     "@temporary_capital": ["temporary_capital"] }
+}

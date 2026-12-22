@@ -59,7 +59,7 @@ struct Fx {
     cjp_cap: ProvinceId,
 }
 
-fn copy_dir(from: &Path, to: &Path) {
+pub(super) fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {
         let e = e.unwrap();
@@ -153,7 +153,7 @@ fn fixture(name: &str, data: Data) -> Fx {
 
 // ---- 画面の操作の補助 ----
 
-fn frame_sized(ctx: &egui::Context, app: &mut GsgApp, size: egui::Vec2, events: Vec<egui::Event>, time: f64) -> Vec<(String, Rect)> {
+pub(super) fn frame_sized(ctx: &egui::Context, app: &mut GsgApp, size: egui::Vec2, events: Vec<egui::Event>, time: f64) -> Vec<(String, Rect)> {
     fn collect(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
         match shape {
             egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()))),
@@ -177,7 +177,7 @@ fn frame_sized(ctx: &egui::Context, app: &mut GsgApp, size: egui::Vec2, events: 
 }
 
 /// 1 フレームの描画の中で `needle` を含む最初の文字列の中心 (ツールチップ・ホバーに頼らず位置を知る)。
-fn find_text(ctx: &egui::Context, app: &mut GsgApp, size: egui::Vec2, needle: &str, t: &mut f64) -> Pos2 {
+pub(super) fn find_text(ctx: &egui::Context, app: &mut GsgApp, size: egui::Vec2, needle: &str, t: &mut f64) -> Pos2 {
     *t += 0.05;
     let texts = frame_sized(ctx, app, size, vec![], *t);
     texts
@@ -188,7 +188,7 @@ fn find_text(ctx: &egui::Context, app: &mut GsgApp, size: egui::Vec2, needle: &s
 }
 
 /// 指 1 本のタップ (押して 0.1 秒で離す。ホバーの前振りは無い: 押下と同じフレームでポインタが現れる)。
-fn tap(ctx: &egui::Context, app: &mut GsgApp, size: egui::Vec2, pos: Pos2, t: &mut f64) {
+pub(super) fn tap(ctx: &egui::Context, app: &mut GsgApp, size: egui::Vec2, pos: Pos2, t: &mut f64) {
     *t += 0.05;
     frame_sized(ctx, app, size, vec![egui::Event::PointerMoved(pos), button(pos, true, NONE)], *t);
     *t += 0.05;
@@ -203,14 +203,14 @@ fn tap(ctx: &egui::Context, app: &mut GsgApp, size: egui::Vec2, pos: Pos2, t: &m
     frame_sized(ctx, app, size, vec![], *t);
 }
 
-const DESKTOP: egui::Vec2 = egui::vec2(1280.0, 800.0);
-const COMPACT: egui::Vec2 = egui::vec2(844.0, 390.0);
+pub(super) const DESKTOP: egui::Vec2 = egui::vec2(1280.0, 800.0);
+pub(super) const COMPACT: egui::Vec2 = egui::vec2(844.0, 390.0);
 
-fn card_visible(ctx: &egui::Context) -> bool {
+pub(super) fn card_visible(ctx: &egui::Context) -> bool {
     layer_visible(ctx, egui::Order::Foreground, inspect::card_id())
 }
 
-fn card_rect(ctx: &egui::Context) -> Rect {
+pub(super) fn card_rect(ctx: &egui::Context) -> Rect {
     ctx.memory(|m| m.area_rect(inspect::card_id())).expect("内訳カードがある")
 }
 

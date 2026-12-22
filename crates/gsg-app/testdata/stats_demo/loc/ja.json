@@ -1,0 +1,15 @@
+{
+  "stat.research_output": "研究力",
+  "stat.construction_speed": "建設速度",
+  "stat.construction_speed.desc": "建設にかかる日数は、この値に反比例します。",
+  "stat.repair_cost": "修理費",
+  "modifier.war_exhausted": "厭戦",
+  "modifier.war_exhausted.desc": "長引く戦争で働き手が減り、建設が進みません。厭戦度が 20 になると始まり、上がるほど強まります。",
+  "modifier.war_economy": "戦時経済",
+  "modifier.rail_hub": "鉄道の結節点",
+  "modifier.old_castle": "古城",
+  "modifier.capital": "首都",
+  "modifier.metropolis": "大都市",
+  "modifier.capital_lost": "首都陥落",
+  "modifier.temporary_capital": "臨時首都"
+}

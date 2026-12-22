@@ -32,6 +32,8 @@ pub enum InspectPage {
     Breakdown(BreakdownState),
     /// 内訳の中の 1 つの修正値 (出どころ・期限・効果・1 行の決まり)。
     Source { state: BreakdownState, modifier: String, source: ModifierSource },
+    /// M7c-2: 県から見える、シナリオが宣言した数値の一覧 (支配国・ステート・県)。
+    Stats { province: gsg_core::ProvinceId },
     /// 講和の提案の受諾の見込みの内訳 (`proposer` が `target` に `terms` を提案したとき)。
     Peace { proposer: RealmId, target: RealmId, terms: PeaceTerms },
     /// 受諾の見込みの 1 要因 (値と 1 行の決まり)。
@@ -124,6 +126,7 @@ pub fn build(world: &World, page: &InspectPage, mode: UiMode) -> CardView {
     match page {
         InspectPage::Breakdown(state) => breakdown::build_view(world, *state, mode),
         InspectPage::Source { state, modifier, source } => breakdown::source_view(world, *state, modifier, source, mode),
+        InspectPage::Stats { province } => breakdown::stats_view(world, *province, mode),
         InspectPage::Peace { proposer, target, terms } => peace::build_view(world, *proposer, *target, *terms, mode),
         InspectPage::PeaceTerm { proposer, target, terms, term } => {
             peace::term_view(world, *proposer, *target, *terms, *term, mode)

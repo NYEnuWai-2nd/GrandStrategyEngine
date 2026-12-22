@@ -232,12 +232,18 @@ impl World {
             .get(usize::from(realm.0))
             .copied()
             .unwrap_or(0);
-        self.income_for(realm, resource, count)
+        self.income_for(realm, resource, count, self.place_income_delta(realm, resource).0)
     }
 
     /// M4d: 陸地 1 つが支配者にもたらす 1 日あたりの量 (資源の添字ごと。`province_daily_income` と
     /// その土地の `production` の和。`base_daily_income` は含まない)。GUI の県ビュー用。
+    /// M7c-2: ステートと県の修正値 (`resource_income`) を合成した値。
     pub fn province_daily_yield(&self, province: ProvinceId) -> Vec<Fixed> {
+        if self.modifiers.place_income {
+            return (0..self.catalog.resources.len())
+                .map(|i| self.province_income(province, ResourceId(i as u16)).0)
+                .collect();
+        }
         let mut out: Vec<Fixed> = self.catalog.resources.iter().map(|r| r.province_daily_income).collect();
         if let Some(list) = self.province_production.get(usize::from(province.0)) {
             for &(rid, v) in list {
@@ -264,18 +270,21 @@ impl World {
 
     /// 収入 = `base_daily_income + province_daily_income × 支配数 + 支配している土地の production` に
     /// M5a の `resource_income` を合成した値 (陸地を 1 つも支配していなければ 0)。
-    fn income_for(&self, realm: RealmId, resource: ResourceId, count: u32) -> Fixed {
+    /// `places` は、ステートと県の修正値による県の産出の増減の合計 (M7c-2。[`World::place_income_deltas`])。
+    fn income_for(&self, realm: RealmId, resource: ResourceId, count: u32, places: Fixed) -> Fixed {
         if count == 0 {
             return Fixed::ZERO;
         }
         let raw = self.raw_income_for(realm, resource, count);
-        self.modified_value(
+        self.modified_value_in(
             realm,
+            None,
             crate::modifiers::ModifierTarget::with_resource(
                 crate::modifiers::ModifierKind::ResourceIncome,
                 resource,
             ),
             raw,
+            places,
         )
     }
 
@@ -397,11 +406,14 @@ impl World {
 
     // ---- 日次処理 ----
 
-    /// 1 日ぶんの日次処理: 修正値の期限切れ (M5a) → 停戦の明け (M5b) → 講和の提案の期限切れ (M5b Step 2) →
+    /// 1 日ぶんの日次処理: 修正値の期限切れ (M5a) → (M7c-2) 変数の自動変化・数値と条件の評価 → 停戦の明け (M5b) → 講和の提案の期限切れ (M5b Step 2) →
     /// (M6) 同盟の提案の期限切れ・待ち期間の明け・包囲網の維持 → 収入 → 補充 → 脱落 → (M6) 外交の掃除 → 勝敗判定 → NPC AI →
     /// `on_monthly` (M5a、月初だけ) → イベント・ディシジョン (モジュール説明と [`crate::ai`] を参照)。
     pub(crate) fn run_daily(&mut self, events: &mut Vec<WorldEvent>) {
         self.expire_modifiers(events);
+        // M7c-2: 変数の毎日の自動変化 → 数値の基礎値・条件・強さの評価 (使わないシナリオでは何もしない)。
+        self.apply_daily_changes(events);
+        self.evaluate_held(events);
         self.expire_truces();
         self.expire_peace_proposals(events);
         // M6: 同盟の提案の期限切れ → 待ち期間の明け → 包囲網の解散・資格の喪失。
@@ -445,9 +457,11 @@ impl World {
                 continue;
             }
             let max = r.max;
+            let places = self.place_income_deltas(resource);
             for (i, &count) in counts.iter().enumerate().skip(1) {
                 let realm = RealmId(i as u16);
-                let income = self.income_for(realm, resource, count);
+                let local = places.get(i).map_or(Fixed::ZERO, |&(delta, _)| delta);
+                let income = self.income_for(realm, resource, count, local);
                 if income <= Fixed::ZERO {
                     continue;
                 }

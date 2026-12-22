@@ -24,10 +24,10 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use super::compile::Compiler;
+use super::compile::{Compiler, StaticRef};
 use super::eval::evaluate;
 use super::{
-    Access, Bindings, FieldSrc, Formula, InitialAssign, Script, ScopeKey, ScopeKind, TokenId, Value,
+    Access, Bindings, DailyChange, FieldSrc, Formula, InitialAssign, Script, ScopeKey, ScopeKind, TokenId, Value,
     ValueType, VarDecl, BUILTINS, RESERVED_ROOTS,
 };
 use crate::fixed::Fixed;
@@ -71,6 +71,9 @@ pub struct VarDef {
     pub max: Option<Fixed>,
     #[serde(default)]
     pub access: Access,
+    /// M7c-2: 1 日の変化 (fixed の式。日次処理の最初に足して `min`・`max` で止める)。
+    #[serde(default)]
+    pub daily: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -125,7 +128,7 @@ fn split_name(name: &str, allow_unit: bool) -> Result<(ScopeKind, String), Strin
     }
     if RESERVED_ROOTS.contains(&segs[0]) {
         return Err(format!(
-            "`{name}`: `{}.*` は資源・ユニット種別・地形・州タグ・修正値の定義のために予約されています",
+            "`{name}`: `{}.*` は資源・ユニット種別・地形・州タグ・修正値・数値の定義のために予約されています",
             segs[0]
         ));
     }
@@ -294,6 +297,9 @@ pub(crate) fn install(world: &mut World, file: VariablesFile) -> Result<(), Vec<
         // M5a: ローダーが先に写した州タグ・修正値の名前も引き継ぐ (`province.tag.<tag>` / `realm.has_modifier.<id>`)。
         tag_ids: world.script.tag_ids.clone(),
         modifier_ids: world.script.modifier_ids.clone(),
+        // M7c-2: 修正値のスコープと、宣言された数値の名前も同じ。
+        modifier_scopes: world.script.modifier_scopes.clone(),
+        stat_ids: world.script.stat_ids.clone(),
         ..Script::default()
     };
     if script.limits.max_steps == 0 {
@@ -302,6 +308,7 @@ pub(crate) fn install(world: &mut World, file: VariablesFile) -> Result<(), Vec<
 
     // ---- variables ----
     let mut names: BTreeSet<(ScopeKind, String)> = BTreeSet::new();
+    let mut daily: Vec<(u32, String)> = Vec::new();
     for def in &file.variables {
         let (scope, field) = match split_name(&def.name, false) {
             Ok(x) => x,
@@ -343,6 +350,13 @@ pub(crate) fn install(world: &mut World, file: VariablesFile) -> Result<(), Vec<
             errors.push(format!("default: {e}"));
         }
         let index = script.vars.len() as u32;
+        if let Some(src) = &def.daily {
+            if def.ty == ValueType::Fixed {
+                daily.push((index, src.clone()));
+            } else {
+                errors.push(format!("`{}`: daily は fixed 型だけに使えます", def.name));
+            }
+        }
         script.custom.insert((scope, field), FieldSrc::Var(index));
         script.vars.push(decl);
     }
@@ -374,11 +388,26 @@ pub(crate) fn install(world: &mut World, file: VariablesFile) -> Result<(), Vec<
         pending.push(index);
     }
     let mut compiled = Vec::new();
+    let mut changes = Vec::new();
     {
         let c = Compiler {
             script: &script,
             tag: &tag,
         };
+        for (var, source) in daily {
+            let decl = &script.vars[var as usize];
+            match c.compile_for_scope(&source, decl.scope) {
+                Ok(expr) if expr.ty() == ValueType::Fixed => {
+                    changes.push(DailyChange { var, source, expr });
+                }
+                Ok(e) => errors.push(format!(
+                    "`{}`: daily には fixed 型の式が要りますが、{} 型です",
+                    decl.name,
+                    e.ty()
+                )),
+                Err(e) => errors.push(format!("`{}`: daily: {e}", decl.name)),
+            }
+        }
         for &i in &pending {
             let f = &script.formulas[i as usize];
             match c.compile_for_scope(&f.source, f.scope) {
@@ -393,6 +422,7 @@ pub(crate) fn install(world: &mut World, file: VariablesFile) -> Result<(), Vec<
             }
         }
     }
+    script.daily = changes;
     for (i, e) in compiled {
         script.formulas[i as usize].expr = e;
     }
@@ -494,8 +524,14 @@ fn find_cycle(script: &Script) -> Option<String> {
         .iter()
         .map(|f| {
             let mut v = Vec::new();
-            f.expr.formula_refs(&mut v);
-            v
+            f.expr.static_refs(&mut v);
+            v.into_iter()
+                .filter_map(|r| match r {
+                    StaticRef::Formula(i) => Some(i),
+                    // 数値と修正値を通る循環は、それらの式を型付けした後に調べる (`modifiers::link`)。
+                    StaticRef::Stat(_) | StaticRef::Modifier(_) => None,
+                })
+                .collect()
         })
         .collect();
     // 0 = 未訪問, 1 = 訪問中, 2 = 完了

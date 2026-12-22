@@ -2,7 +2,7 @@
 //! 評価 (`eval.rs`) では型の誤りが起きないようにする。
 
 use super::parser::{parse, BinOp, Syn, UnOp};
-use super::{Bindings, FieldInfo, FieldSrc, Script, ScopeKind, ScriptError, Value, ValueType};
+use super::{Bindings, Builtin, FieldInfo, FieldSrc, Script, ScopeKind, ScriptError, Value, ValueType};
 use crate::types::RealmId;
 use crate::world::World;
 
@@ -76,6 +76,17 @@ pub(crate) enum Bound {
     Other,
 }
 
+/// 式が読む、ほかの式から決まる値 ([`Expr::static_refs`])。
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StaticRef {
+    /// 式で定義する値 (`formulas`)。
+    Formula(u32),
+    /// M7c-2: シナリオが宣言した数値 (`stats`)。
+    Stat(u16),
+    /// M7c-2: 修正値が付いているか (`has_modifier`)。`when` を持つ修正値だけが、式から決まる。
+    Modifier(u16),
+}
+
 /// 型付きの式。
 #[derive(Clone, Debug)]
 pub(crate) enum Expr {
@@ -115,34 +126,41 @@ impl Expr {
         }
     }
 
-    /// この式が直接読む「式で定義する値」(循環の検出用)。
-    pub(crate) fn formula_refs(&self, out: &mut Vec<u32>) {
+    /// この式が直接読む、ほかの式から決まる値 (循環の検出と評価の順序用)。
+    pub(crate) fn static_refs(&self, out: &mut Vec<StaticRef>) {
         match self {
             Expr::Const(_) | Expr::Bound(..) => {}
             Expr::Field { base, src, .. } => {
-                if let FieldSrc::Formula(i) = src {
-                    out.push(*i);
+                match src {
+                    FieldSrc::Formula(i) => out.push(StaticRef::Formula(*i)),
+                    FieldSrc::Stat(s) => out.push(StaticRef::Stat(*s)),
+                    FieldSrc::Builtin(
+                        Builtin::RealmHasModifier(m)
+                        | Builtin::StateHasModifier(m)
+                        | Builtin::ProvinceHasModifier(m),
+                    ) => out.push(StaticRef::Modifier(*m)),
+                    FieldSrc::Builtin(_) | FieldSrc::Var(_) => {}
                 }
                 if let Some(b) = base {
-                    b.formula_refs(out);
+                    b.static_refs(out);
                 }
             }
-            Expr::Unary(_, a, _) => a.formula_refs(out),
+            Expr::Unary(_, a, _) => a.static_refs(out),
             Expr::Binary(_, a, b, _) => {
-                a.formula_refs(out);
-                b.formula_refs(out);
+                a.static_refs(out);
+                b.static_refs(out);
             }
             Expr::If(c, a, b, _) => {
-                c.formula_refs(out);
-                a.formula_refs(out);
-                b.formula_refs(out);
+                c.static_refs(out);
+                a.static_refs(out);
+                b.static_refs(out);
             }
-            Expr::Call(_, args, _) => args.iter().for_each(|a| a.formula_refs(out)),
+            Expr::Call(_, args, _) => args.iter().for_each(|a| a.static_refs(out)),
             Expr::Agg { init, body, .. } => {
                 if let Some(i) = init {
-                    i.formula_refs(out);
+                    i.static_refs(out);
                 }
-                body.formula_refs(out);
+                body.static_refs(out);
             }
         }
     }

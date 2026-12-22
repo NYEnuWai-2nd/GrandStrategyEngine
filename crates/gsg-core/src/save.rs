@@ -61,7 +61,14 @@
 //! v9 → v10 (M6): alliances (同盟)・alliance_proposals (同盟の提案)・alliance_cooldowns (提案の待ち期間)・
 //!   coalitions (包囲網) を追加 (どれも無ければ書かない。v9 は「どれも無し」として読む。`rules.diplomacy` の
 //!   無いシナリオのセーブにあれば拒否する)
+//! v10 → v11 (M7c-2): place_modifiers (ステートと県に付いた修正値)・held_modifiers (日次に評価した条件と強さ)・
+//!   stat_bases (日次に評価した数値の基礎値) を追加 (どれも無ければ書かない。v10 は「どれも無し」として読む)
 //! ```
+//!
+//! `place_modifiers` の 1 件は `{ "place": { "state": 3 }, "id": "devastated", "until_day": 120, "source": "..." }`、
+//! `held_modifiers` の 1 件は `{ "id": "war_exhausted", "targets": [{ "target": 1, "strengths": ["-0.2"] }] }`
+//! (`target` は修正値のスコープの ID)、`stat_bases` の 1 件は `{ "id": "morale", "values": ["0", "1.5"] }`
+//! (ID 0 からの全件) ([`crate::stats`])。
 //!
 //! `alliances` の 1 件は `{ "a": 1, "b": 2 }`、`alliance_proposals` の 1 件は `{ "from": 2, "to": 1, "expires_day": 150 }`、
 //! `alliance_cooldowns` の 1 件は `{ "a": 1, "b": 3, "until_day": 300 }`、`coalitions` の 1 件は
@@ -99,7 +106,7 @@ use crate::fixed::Fixed;
 use crate::replay::{format_hash, hex_u64};
 use crate::rng::SimRng;
 use crate::types::{
-    Battle, BattleId, MatchOutcome, Movement, ProvinceId, ProvinceKind, RealmId, StateId, Unit,
+    Battle, BattleId, MatchOutcome, ModifierPlace, Movement, ProvinceId, ProvinceKind, RealmId, StateId, Unit,
     UnitId,
 };
 use crate::script::Value;
@@ -112,7 +119,8 @@ use crate::world::World;
 /// v7: M5a Step 4 (`temporary_capitals` と `ai_war_jitter`)。v8: M5b Step 1 (`owner_overrides` と `truces`)。
 /// v9: M5b Step 2 (`war_started` と `peace_proposals`)。
 /// v10: M6 (`alliances`・`alliance_proposals`・`alliance_cooldowns`・`coalitions`)。
-pub const SAVE_FORMAT_VERSION: u32 = 10;
+/// v11: M7c-2 (`place_modifiers`・`held_modifiers`・`stat_bases`)。
+pub const SAVE_FORMAT_VERSION: u32 = 11;
 /// 読める最も古いセーブ形式 (v5 は「動的な修正値なし」として読む)。
 pub const OLDEST_SUPPORTED_SAVE_FORMAT_VERSION: u32 = 5;
 
@@ -314,6 +322,53 @@ pub struct WorldSave {
     /// M6 (v10): 包囲網 (標的の昇順。無ければ書かない)。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub coalitions: Vec<SavedCoalition>,
+    /// M7c-2 (v11): ステートと県に付いた修正値 (`(修正値の番号, 実体)` 昇順。無ければ書かない)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub place_modifiers: Vec<SavedPlaceModifier>,
+    /// M7c-2 (v11): 日次に評価した修正値の条件と強さ (修正値の番号の昇順。効いている実体が無いものは書かない)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_modifiers: Vec<SavedHeldModifier>,
+    /// M7c-2 (v11): 日次に評価した数値の基礎値 (数値の番号の昇順。式で決まるものだけ)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stat_bases: Vec<SavedStatBases>,
+}
+
+/// セーブの、ステートと県の修正値 1 件。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedPlaceModifier {
+    pub place: ModifierPlace,
+    pub id: String,
+    pub until_day: Option<u64>,
+    pub source: String,
+}
+
+/// セーブの、日次に評価した修正値 1 件。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedHeldModifier {
+    pub id: String,
+    /// 効いている実体 (ID 昇順)。
+    pub targets: Vec<SavedHeldTarget>,
+}
+
+/// [`SavedHeldModifier`] の実体 1 つ。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedHeldTarget {
+    /// 修正値のスコープの ID。
+    pub target: u16,
+    /// 式で決まる強さ (修正値の `effects` に書いた順。無ければ書かない)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strengths: Vec<Fixed>,
+}
+
+/// セーブの、日次に評価した数値の基礎値 1 件 (`values` は ID 0 からの全件)。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedStatBases {
+    pub id: String,
+    pub values: Vec<Fixed>,
 }
 
 /// セーブの同盟 1 件 (`a < b` の最上位陣営の組)。
@@ -700,6 +755,46 @@ impl World {
                     members: members.iter().copied().collect(),
                 })
                 .collect(),
+            place_modifiers: self
+                .place_modifiers
+                .iter()
+                .filter_map(|(&(m, key), a)| {
+                    Some(SavedPlaceModifier {
+                        place: ModifierPlace::from_key(key)?,
+                        id: self.modifiers.modifiers[usize::from(m)].id.clone(),
+                        until_day: a.until_day,
+                        source: a.source.clone(),
+                    })
+                })
+                .collect(),
+            held_modifiers: self
+                .held
+                .modifiers
+                .iter()
+                .zip(&self.modifiers.modifiers)
+                .filter(|(held, _)| !held.is_empty())
+                .map(|(held, md)| SavedHeldModifier {
+                    id: md.id.clone(),
+                    targets: held
+                        .iter()
+                        .map(|(key, strengths)| SavedHeldTarget {
+                            target: key.id().unwrap_or(0) as u16,
+                            strengths: strengths.to_vec(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+            stat_bases: self
+                .held
+                .bases
+                .iter()
+                .zip(&self.modifiers.stats)
+                .filter(|(values, _)| !values.is_empty())
+                .map(|(values, s)| SavedStatBases {
+                    id: s.id.clone(),
+                    values: values.clone(),
+                })
+                .collect(),
         }
     }
 
@@ -749,6 +844,92 @@ impl World {
         }
         staged.lookup_dirty = true;
         *self = staged;
+        Ok(())
+    }
+
+    /// M7c-2 (v11): ステートと県の修正値と、日次に評価した値。v10 以前のセーブには無い (無しとして読む)。
+    fn restore_stats(&mut self, save: &WorldSave) -> Result<(), String> {
+        if save.save_format_version < 11
+            && !(save.place_modifiers.is_empty()
+                && save.held_modifiers.is_empty()
+                && save.stat_bases.is_empty())
+        {
+            return invalid("v10 以前のセーブに place_modifiers / held_modifiers / stat_bases があります");
+        }
+        let mods = std::sync::Arc::clone(&self.modifiers);
+        let mut places = std::collections::BTreeMap::new();
+        for (i, p) in save.place_modifiers.iter().enumerate() {
+            let at = format!("place_modifiers[{i}]");
+            let m = mods
+                .index(&p.id)
+                .ok_or_else(|| format!("{at}: 修正値 `{}` はありません", p.id))?;
+            let md = &mods.modifiers[usize::from(m)];
+            let key = p.place.key();
+            if md.scope != key.kind() || md.when.is_some() || !self.is_evaluated_entity(key) {
+                return invalid(format!("{at}: 修正値 `{}` はこの場所に付けられません", p.id));
+            }
+            if places.keys().next_back().is_some_and(|&k| k >= (m, key)) {
+                return invalid(format!("{at} が昇順でない (または重複している) です"));
+            }
+            places.insert(
+                (m, key),
+                crate::modifiers::ActiveModifier {
+                    until_day: p.until_day,
+                    source: p.source.clone(),
+                },
+            );
+        }
+        self.place_modifiers = places;
+
+        self.held.modifiers.iter_mut().for_each(|h| h.clear());
+        let mut prev = None;
+        for (i, h) in save.held_modifiers.iter().enumerate() {
+            let at = format!("held_modifiers[{i}]");
+            let m = mods
+                .index(&h.id)
+                .filter(|&m| mods.modifiers[usize::from(m)].is_evaluated())
+                .ok_or_else(|| format!("{at}: `{}` は日次に評価する修正値ではありません", h.id))?;
+            if prev.is_some_and(|p| p >= m) || h.targets.is_empty() {
+                return invalid(format!("{at} が昇順でないか、重複しているか、空です"));
+            }
+            prev = Some(m);
+            let md = &mods.modifiers[usize::from(m)];
+            for t in &h.targets {
+                let key = crate::script::ScopeKey::of(md.scope, t.target)
+                    .filter(|_| t.target != 0 && usize::from(t.target) < self.entity_count(md.scope))
+                    .ok_or_else(|| format!("{at}: 実体 {} は不正です", t.target))?;
+                if t.strengths.len() != md.strengths.len() {
+                    return invalid(format!(
+                        "{at}: 強さの数 {} が修正値の {} と合いません",
+                        t.strengths.len(),
+                        md.strengths.len()
+                    ));
+                }
+                let held = &mut self.held.modifiers[usize::from(m)];
+                if held.keys().next_back().is_some_and(|&k| k >= key) {
+                    return invalid(format!("{at}.targets が昇順でない (または重複している) です"));
+                }
+                held.insert(key, t.strengths.clone().into_boxed_slice());
+            }
+        }
+
+        self.held.bases.iter_mut().for_each(|b| b.clear());
+        let mut prev = None;
+        for (i, b) in save.stat_bases.iter().enumerate() {
+            let at = format!("stat_bases[{i}]");
+            let s = mods
+                .stat_index(&b.id)
+                .filter(|&s| mods.stats[usize::from(s.0)].base_source.is_some())
+                .ok_or_else(|| format!("{at}: `{}` は基礎値を評価する数値ではありません", b.id))?;
+            if prev.is_some_and(|p| p >= s) {
+                return invalid(format!("{at} が昇順でない (または重複している) です"));
+            }
+            prev = Some(s);
+            if b.values.len() != self.entity_count(mods.stats[usize::from(s.0)].scope) {
+                return invalid(format!("{at}: 値の数 {} が実体の数と合いません", b.values.len()));
+            }
+            self.held.bases[usize::from(s.0)] = b.values.clone();
+        }
         Ok(())
     }
 
@@ -1183,6 +1364,8 @@ impl World {
             );
         }
         self.active_modifiers = active;
+
+        self.restore_stats(save)?;
 
         // M5a Step 4 (v7): 臨時首都。v6 のセーブには無い (無しとして読む)。支配・所有から計算し直した
         // 値と一致しなければ拒否する。

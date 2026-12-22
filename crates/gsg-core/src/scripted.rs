@@ -30,6 +30,8 @@
 //! - `fire_event` {`event`}: イベントを起こす (trigger・once・cooldown は見ない)。
 //! - `add_modifier` {`id`, `days` (省略時は無期限)} / `remove_modifier` {`id`} (M5a): 陣営に
 //!   `modifiers.json` の修正値を付ける・外す ([`crate::modifiers`])。付け直すと期限を更新する。
+//!   (M7c-2) 付ける先は修正値の `scope` で決まり、ステートと県の修正値は、束縛中のステート・県に付ける
+//!   (束縛されていない場所ではロードエラー)。
 //! - `if` {`limit`, `then`, `else`}・`call` {`name`}。
 //!
 //! ## 対象を変える効果 (M7c-1)
@@ -101,7 +103,7 @@ use crate::fixed::Fixed;
 use crate::script::{
     Access, Bindings, Compiler, EvalError, Expr, RealmCounts, ScopeKey, ScopeKind, Value, ValueType,
 };
-use crate::types::{CommandError, ProvinceKind, RealmId, WorldEvent};
+use crate::types::{CommandError, ModifierPlace, ProvinceKind, RealmId, WorldEvent};
 use crate::world::World;
 
 /// イベント・ディシジョンの定義ファイル (アセットからの相対パス)。
@@ -1130,14 +1132,34 @@ impl Ctx<'_> {
         Some(Effect::Command(CommandEffect::Pair { kind, target }))
     }
 
+    /// 付け外しする修正値の番号 (`when` を持つものと、付ける先が束縛されていないものはエラー)。
     fn modifier(&mut self, at: &str, id: &str) -> Option<u16> {
-        let found = self.world.modifiers.index(id);
-        if found.is_none() {
+        let Some(m) = self.world.modifiers.index(id) else {
             self.errors.push(format!(
                 "{at}: 修正値 `{id}` は modifiers.json にありません"
             ));
+            return None;
+        };
+        let md = self.world.modifiers.get(m)?;
+        if md.when.is_some() {
+            self.errors.push(format!(
+                "{at}: 修正値 `{id}` は when を持つので付け外しできません (条件を満たす所すべてに効きます)"
+            ));
+            return None;
         }
-        found
+        let bound = match md.scope {
+            ScopeKind::State => self.scope.state,
+            ScopeKind::Province => self.scope.province,
+            _ => true,
+        };
+        if !bound {
+            self.errors.push(format!(
+                "{at}: 修正値 `{id}` は {0} スコープですが、ここでは {0} が束縛されていません (every・best・with の中で書いてください)",
+                md.scope.name()
+            ));
+            return None;
+        }
+        Some(m)
     }
 }
 
@@ -1681,8 +1703,22 @@ impl World {
         );
     }
 
+    /// 修正値の付け外しの相手 (陣営の修正値なら `None` で、束縛中の `realm` に付ける。M7c-2)。
+    fn modifier_place(&self, m: u16, scope: Bindings) -> Result<Option<ModifierPlace>, String> {
+        let unbound = |what: &str| format!("{what} が束縛されていません");
+        Ok(match self.modifiers.get(m).map(|md| md.scope) {
+            Some(ScopeKind::State) => {
+                Some(ModifierPlace::State(scope.state.ok_or_else(|| unbound("state"))?))
+            }
+            Some(ScopeKind::Province) => Some(ModifierPlace::Province(
+                scope.province.ok_or_else(|| unbound("province"))?,
+            )),
+            _ => None,
+        })
+    }
+
     /// 効果・trigger の失敗: `ScriptEffectFailed` を出し、診断にも残す (M5a)。
-    fn effect_failed(
+    pub(crate) fn effect_failed(
         &mut self,
         realm: RealmId,
         source: String,
@@ -1906,10 +1942,18 @@ impl World {
                 Ok(())
             }
             Effect::AddModifier { modifier, days } => {
-                self.add_modifier(realm, *modifier, *days, source, events)
+                match self.modifier_place(*modifier, scope)? {
+                    Some(place) => {
+                        self.add_place_modifier(place, *modifier, *days, source, events)
+                    }
+                    None => self.add_modifier(realm, *modifier, *days, source, events),
+                }
             }
             Effect::RemoveModifier { modifier } => {
-                self.remove_modifier(realm, *modifier, events);
+                match self.modifier_place(*modifier, scope)? {
+                    Some(place) => self.remove_place_modifier(place, *modifier, false, events),
+                    None => self.remove_modifier(realm, *modifier, events),
+                }
                 Ok(())
             }
             Effect::With {
