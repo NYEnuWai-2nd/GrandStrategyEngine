@@ -455,6 +455,11 @@ impl World {
         self.prune_battles(&mut events);
         let (expelled, stranded_disbanded) = self.expel_stranded_units(&mut events);
         self.start_truce(key);
+        events.push(WorldEvent::PeaceConcluded {
+            a: key.0,
+            b: key.1,
+            terms,
+        });
         Ok((
             format!(
                 "{} と {} が講和しました ({}占領解除 {} / 移動取消 {} / 追放 {}{})",

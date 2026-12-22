@@ -322,6 +322,7 @@ fn event_kind_name(event: &WorldEvent) -> Option<&'static str> {
         WorldEvent::UnitMoveBlocked { .. } => Some("UnitMoveBlocked"),
         WorldEvent::WarDeclared { .. } => Some("WarDeclared"),
         WorldEvent::WarEnded { .. } => Some("WarEnded"),
+        WorldEvent::PeaceConcluded { .. } => Some("PeaceConcluded"),
         WorldEvent::BattleStarted { .. } => Some("BattleStarted"),
         WorldEvent::UnitJoinedBattle { .. } => Some("UnitJoinedBattle"),
         WorldEvent::UnitLeftBattle { .. } => Some("UnitLeftBattle"),

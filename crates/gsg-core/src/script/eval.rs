@@ -31,6 +31,8 @@ struct Env {
     unit: Option<UnitId>,
     this: Option<Value>,
     acc: Option<Value>,
+    root: Option<RealmId>,
+    other: Option<RealmId>,
 }
 
 impl Env {
@@ -48,6 +50,8 @@ impl Env {
             unit: b.unit,
             this,
             acc: None,
+            root: b.root,
+            other: b.other,
         }
     }
 
@@ -59,6 +63,8 @@ impl Env {
             unit: None,
             this: Some(v),
             acc: None,
+            root: None,
+            other: None,
         };
         e.bind(v);
         e
@@ -208,6 +214,8 @@ impl Evaluator<'_> {
                 let v = match b {
                     Bound::This => env.this,
                     Bound::Acc => env.acc,
+                    Bound::Root => env.root.map(Value::Realm),
+                    Bound::Other => env.other.map(Value::Realm),
                     Bound::Scope(ScopeKind::Realm) => env.realm.map(Value::Realm),
                     Bound::Scope(ScopeKind::Province) => env.province.map(Value::Province),
                     Bound::Scope(ScopeKind::State) => env.state.map(Value::State),
@@ -554,6 +562,20 @@ impl Evaluator<'_> {
                         .filter(|p| p.kind == ProvinceKind::Land && p.controller == Some(r))
                         .count() as i64),
                 }
+            }
+            Builtin::StateVictoryPoints => {
+                let st = match owner {
+                    Some(Value::State(s)) => w
+                        .state(s)
+                        .ok_or_else(|| EvalError::MissingEntity(format!("state {}", s.0)))?,
+                    _ => return Err(EvalError::MissingEntity("state".into())),
+                };
+                let total: u64 = st
+                    .provinces
+                    .iter()
+                    .map(|&p| u64::from(w.province_victory_points(p)))
+                    .sum();
+                fx(total as i64)
             }
             Builtin::ProvinceVictoryPoints => {
                 fx(i64::from(w.province_victory_points(province(owner)?)))

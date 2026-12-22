@@ -1,4 +1,4 @@
-# 引継書（2026-12-21 時点、v0.2.0 公開後・M6 完了・Wave 1 最適化完了）
+# 引継書（2026-12-22 時点、v0.2.0 公開後・M7c-1 完了）
 
 次の作業者（人・エージェント）が、このファイルだけで続きを始められるようにまとめる。詳細は各 `docs/milestone*_instructions.md` を参照。
 
@@ -80,7 +80,19 @@
   - 同梱シナリオの `shaders/map.wgsl` の複製を廃止し、海の色を `scenario.json` の `display.sea_color`（表示専用、ハッシュの対象外）にした。外部のシナリオは今までどおり独自の `shaders/map.wgsl` を置ける。
   - 負荷（ソフトウェア描画、1920×1200、地図の描画だけの中央値、全体表示）: 日本 8 地方の外交マップは 46.6 ms → 63.9 ms、80 国・線 90 本の合成データは 83.5 ms → 92.5 ms。陣営選択の 65.3 ms・106.7 ms と同じか短い。上の M7b の数値は修正前のもの。実際の GPU では未計測。
   - テスト **1004 件通過**（2 ignored）、clippy（native / wasm32）警告なし。
-- M7b 時点のテスト **999 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7a-2 時点のテスト **990 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7a 時点のテスト **981 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M6・Wave 2 の時点はテスト **967 件通過**（2 ignored）、clippy（native / wasm32）警告なし。`assets/prototype`・`assets/examples/fictional_continent`・`Cargo.lock` 無変更、`data_hash`（`assets/` `0x412409b7a4d549b9`・`fictional_continent` `0xb1a464a88c0645b6`）・`diplomacy: None` の状態ハッシュは同じ、セーブ形式は **v10**（v5〜v9 互換）。
+- **M7c-1（県・ステート・相手国への効果）完了（2026-12-22、ローカルのコミットまで）。** 指示書は `docs/milestone7c1_instructions.md`、書き方は `docs/m4b2_reference.md` の「対象を変える効果」「コマンドを呼ぶ効果」。`gsg-core` だけの変更で、同梱シナリオのデータ・`data_hash`・`state_hash`・セーブ形式（v10）・対局結果は変わらない（3 シナリオ × シード `1..64` の `observe --json` が `f9de606` と完全一致）。
+  - 対象を変える効果 `with`（`realm`・`province`・`state` を束縛し直す）・`every`（条件に合うものすべて、ID 昇順）・`best`（式の値が最大の 1 つ、同点は ID 最小）。対象は効果を実行する前に決める。1 回の実行の上限 `MAX_EFFECT_OPS`（200,000）。
+  - `set_variable` で `province`・`state` スコープの変数を書ける（束縛されている場所だけ。ロード時に検査）。組み込みの `state.victory_points`。
+  - 式の束縛名 `root`（効果の列を始めた陣営）と `other`（戦争・講和の相手。`on_war_declared` と `on_peace` だけ）。
+  - `SimCommand` を呼ぶ効果 10 種: `set_state_owner`・`set_province_controller`・`annex`・`set_parent`・`propose_peace`・`form_alliance`・`propose_alliance`・`break_alliance`・`join_coalition`・`leave_coalition`。
+  - 講和の成立: `MakePeace` の成功で `WorldEvent::PeaceConcluded { a, b, terms }` をイベント列の最後に出し、`on_peace` を `a` → `b` で走らせる。`SetParent`・`Annex`・降伏の自動終了では出ない。`gsg-cli run` のイベント集計に `PeaceConcluded` が加わる。
+  - 「仕事の完了」と「遷都」のフックは、発火する場所ができる M7d・M7e で足す。
+- **PR #3 のレビュー対応（2026-12-22）。** 指摘 2 件は文書とテストだけの変更で、動作は変えていない。あわせて `scripted_effects` の不具合を 1 件直した。
+  - `docs/m6_reference.md` を、外交系の効果 8 種類と `on_peace`（相手は `other`）に合わせた。
+  - 入れ子の効果の中の `this` は、今までどおり最も具体的な束縛（県 → ステート → 陣営）を指す。`docs/m4b2_reference.md` に規則と書き方（内側では `realm`・`province`・`state` を名前で書く）を足し、テストで固定した。
+  - `scripted_effects` を県やステートを束縛した場所から `call` すると、中の `this` が県やステートになって効果が失敗する不具合を直した。`call` は `realm` と `root` だけを渡す（型付けのときと同じ束縛）。同梱シナリオでは使っていないので、対局結果は変わらない。
+  - テスト **1029 件通過**（2 ignored）、clippy（native / wasm32）警告なし。
+- M7c-1 時点のテスト **1021 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7b 時点のテスト **999 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7a-2 時点のテスト **990 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7a 時点のテスト **981 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M6・Wave 2 の時点はテスト **967 件通過**（2 ignored）、clippy（native / wasm32）警告なし。`assets/prototype`・`assets/examples/fictional_continent`・`Cargo.lock` 無変更、`data_hash`（`assets/` `0x412409b7a4d549b9`・`fictional_continent` `0xb1a464a88c0645b6`）・`diplomacy: None` の状態ハッシュは同じ、セーブ形式は **v10**（v5〜v9 互換）。
 
 ## 決定済み（v0.2.0）
 
@@ -89,7 +101,7 @@
 
 ## 次の作業
 
-- **M7c（県・ステート・相手国への効果）**: イベント・決定の効果から、県とステートの変数への書き込み、相手国への効果、既存の `SimCommand` の呼び出しをできるようにする。範囲は `docs/architecture.md` の「M7 の段階と依存関係」。指示書はこれから書く。
+- **M7c-2（数値と修正値）**: シナリオが宣言する数値、式で決まる修正値の強さ、ステートと県への修正値と効く相手、合成後の値を式から読む機能、条件つきの修正値、変数の毎日の自動変化。範囲は `docs/architecture.md` の「M7 の段階と依存関係」。指示書はこれから書く。指示書の前に、1 日 1 回評価した修正値の強さをセーブと `state_hash` に入れるか、数値どうしの依存の循環の検査、今ある 6 種の修正値をどのスコープまで広げるか、の 3 点を決める。
 - **M7b の公開後の確認**: Web 版とスマホの実機で、外交マップの色・線・凡例の読みやすさと、国のタップでの切り替えを確かめる。
 - **M7a・M7a-2 の公開後の確認**: `#regions`・`#simple`・`#fictional` で起動し、陣営選択とメニューの名前・バージョン、日英の切り替え、更新前に保存したセーブを開いたときの案内（日本 8 地方とシンプルモードは読み込めず、架空の大陸は読める）、Actions に出る wasm のサイズ（3.5 MiB 以下）を確かめる。
 - **Web デモでの M6 外交実機確認**: 公開版の日本 8 地方（既定 `#regions`）で、防衛同盟（提案・内訳・破棄確認・AI 提案カード）・包囲網（大国出現時の参加/離脱）・宣戦確認ダイアログの自動参戦予告・`844×390` レイアウト（日英）を確認。あわせてシンプルモード（`#simple` / 旧 `#prototype`）・架空の大陸（`#fictional`）への切替と非干渉も確認。

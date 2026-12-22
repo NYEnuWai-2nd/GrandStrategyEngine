@@ -2,7 +2,7 @@
 
 > **English Quick Summary**
 >
-> This reference documents the data schema, expressions, commands, console aliases, observer statistics, and save/hash compatibility for M5b peace (`rules.truce_days`, `rules.peace_proposal_days`, `ai_profiles.<name>.peace`) and M6 diplomacy (`rules.diplomacy`, `ai_profiles.<name>.alliance`). Both systems are opt-in and non-interfering: omitting `rules.diplomacy` disables every diplomacy command (`CommandError::DiplomacyDisabled`) and leaves `data_hash`, `state_hash`, saves, AI, and UI untouched, whereas writing even an empty `"diplomacy": {}` activates defaults and changes `data_hash`. Peace acceptance uses `score < threshold`; alliance acceptance uses `score >= threshold` against the **target** realm's profile. Scripts currently expose only the `make_peace` effect — there are no alliance/coalition effects or peace/alliance/coalition `on_actions` hooks. Current save format is **v10** (reads v5–v10); `STATE_HASH_VERSION` remains **7** with conditional sections appended only when non-empty.
+> This reference documents the data schema, expressions, commands, console aliases, observer statistics, and save/hash compatibility for M5b peace (`rules.truce_days`, `rules.peace_proposal_days`, `ai_profiles.<name>.peace`) and M6 diplomacy (`rules.diplomacy`, `ai_profiles.<name>.alliance`). Both systems are opt-in and non-interfering: omitting `rules.diplomacy` disables every diplomacy command (`CommandError::DiplomacyDisabled`) and leaves `data_hash`, `state_hash`, saves, AI, and UI untouched, whereas writing even an empty `"diplomacy": {}` activates defaults and changes `data_hash`. Peace acceptance uses `score < threshold`; alliance acceptance uses `score >= threshold` against the **target** realm's profile. Scripts can call the diplomacy commands as effects: `declare_war`, `make_peace`, `propose_peace`, `form_alliance`, `propose_alliance`, `break_alliance`, `join_coalition`, and `leave_coalition` (section 4.2). The `on_peace` hook runs once for each side when a peace is concluded, with the opponent bound to `other`; there are no hooks for alliances or coalitions. Current save format is **v10** (reads v5–v10); `STATE_HASH_VERSION` remains **7** with conditional sections appended only when non-empty.
 
 この文書は M5b（割譲講和・停戦・受諾判定・AI 提案）と M6（防衛同盟・包囲網・自動参戦）のデータ形式と操作・統計・セーブ互換性をまとめる。設計の正本は [docs/architecture.md](architecture.md)、他のデータ形式は [docs/m4b1_reference.md](m4b1_reference.md)・[docs/m4d_reference.md](m4d_reference.md)・[docs/m4b2_reference.md](m4b2_reference.md) を参照。
 
@@ -111,12 +111,36 @@
 
 ### 4.2 スクリプト効果・`on_actions`（`crates/gsg-core/src/scripted.rs`）
 
-- 外交系のスクリプト効果は **`make_peace`** のみ:
-  ```json
-  { "effect": "make_peace", "target": "@KIN", "terms": "cede_occupied" }
-  ```
-  `terms` は省略可（既定 `"white"`、`"cede_occupied"` で割譲講和）。
-- **未実装の明記**: **同盟・包囲網を操作するスクリプト効果（`form_alliance` 等）は存在しない。** また `on_actions`（現在 `on_startup` / `on_monthly` / `on_war_declared` / `on_province_controller_changed` / `on_realm_eliminated` / `on_province_owner_changed` の 6 種）に、**講和・同盟・包囲網専用のフックは存在しない。**
+外交系の効果は次の 8 種類。どれも束縛中の `realm` が行い、同じ名前の `SimCommand` と同じ検証を受ける。拒否されたら、その効果だけが失敗する（`ScriptEffectFailed`）。書き方と、対象を変える効果（`with`・`every`・`best`）は [docs/m4b2_reference.md](m4b2_reference.md) を参照。
+
+| 効果 | 引数 | 内容 |
+| :--- | :--- | :--- |
+| `declare_war` | `target` | 宣戦する（停戦中・同盟中などは失敗） |
+| `make_peace` | `target`, `terms?`（省略で `"white"`、`"cede_occupied"` で割譲） | 受諾判定なしで講和する |
+| `propose_peace` | `target`, `terms?` | 講和を提案する。AI は即時に判定し、プレイヤーには提案として保留する（M7c-1） |
+| `form_alliance` | `target` | 同盟を結ばせる。上限・停戦・待ち期間・受諾判定を飛ばす（M7c-1） |
+| `propose_alliance` | `target` | 同盟を提案する。AI は即時に判定し、プレイヤーには提案として保留する（M7c-1） |
+| `break_alliance` | `target` | 同盟を破棄し、`break_truce_days` の停戦を始める（M7c-1） |
+| `join_coalition` | `target`（包囲網の標的） | `target` への包囲網に加わる（M7c-1） |
+| `leave_coalition` | `target`（包囲網の標的） | `target` への包囲網から抜ける（M7c-1） |
+
+```json
+{ "effect": "make_peace", "target": "@KIN", "terms": "cede_occupied" }
+{ "effect": "join_coalition", "target": "@KAN" }
+```
+
+- `target` は realm 型の式。`rules.diplomacy` の無いシナリオでは、同盟と包囲網の 5 種類は `DiplomacyDisabled` で失敗する。
+- 提案への回答（`respond_peace`・`respond_alliance`）を行う効果は無い。
+
+外交に関わる `on_actions` は次の 2 つ。
+
+| フック | いつ | `realm` と `other` |
+| :--- | :--- | :--- |
+| `on_war_declared` | 宣戦のとき（自動参戦を含む） | 両者について 1 回ずつ。相手が `other` |
+| `on_peace`（M7c-1） | 講和が成立したとき（`WorldEvent::PeaceConcluded`） | 両者について 1 回ずつ（ID の小さい方から）。相手が `other` |
+
+- `on_peace` は、`make_peace` のコマンドと効果、受諾された講和の提案のどれで講和しても走る。併合・属国化・降伏による戦争の自動終了では走らない。
+- **同盟と包囲網のフック（成立・破棄・加盟・解散）は無い。** フックの一覧は [docs/architecture.md](architecture.md) の `on_actions` を参照。
 
 ### 4.3 `SimCommand` JSON 形式（`crates/gsg-core/src/command.rs`）
 
