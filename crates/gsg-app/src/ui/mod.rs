@@ -7,6 +7,7 @@ pub mod breakdown;
 pub mod console;
 pub mod country_labels;
 pub mod diplomacy;
+pub mod diplomacy_map;
 pub mod errors;
 pub mod guide;
 pub mod gfx;

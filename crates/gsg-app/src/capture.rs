@@ -29,7 +29,7 @@ const fn shot(name: &'static str, setup: Option<usize>, size: (f32, f32)) -> Sho
 }
 
 /// UI Rev3 のレビュー用の場面。主要画面は 1920×1200、メインのプレイ画面は 1280×720 / 844×390 の変種も撮る。
-const SHOTS: [Shot; 60] = [
+const SHOTS: [Shot; 62] = [
     shot("01_nation_select", Some(0), DESKTOP),
     shot("01_nation_select_1280x720", None, LAPTOP),
     shot("01_nation_select_844x390", None, PHONE),
@@ -99,19 +99,25 @@ const SHOTS: [Shot; 60] = [
     shot("32_inspect_back_stack_844x390", Some(32), PHONE),
     shot("33_scrim_confirm", Some(33), DESKTOP),
     shot("33_scrim_confirm_844x390", Some(33), PHONE),
+    // M7b: 外交マップ (外交ルールのないシナリオ。戦争・停戦・占領地だけ)。
+    shot("34_diplomacy_map", Some(34), DESKTOP),
+    shot("34_diplomacy_map_844x390", None, PHONE),
 ];
 
 /// 日本の試作シナリオ以外 (EJP・CJP が無い。例: 架空の大陸) で撮る場面。
-const GENERIC_SHOTS: [Shot; 5] = [
+const GENERIC_SHOTS: [Shot; 7] = [
     shot("01_nation_select", Some(0), DESKTOP),
     shot("01_nation_select_844x390", None, PHONE),
     shot("02_play_player_mode", Some(1), DESKTOP),
     shot("02_play_player_mode_844x390", None, PHONE),
     shot("09_developer_mode", Some(10), DESKTOP),
+    // M7b: 外交マップ (先頭の 3 陣営の戦争と停戦)。
+    shot("11_diplomacy_map", Some(110), DESKTOP),
+    shot("11_diplomacy_map_844x390", None, PHONE),
 ];
 
 /// M6 Step 3: 日本 8 地方 (外交有効シナリオ) で撮る場面。
-const DIPLOMACY_SHOTS: [Shot; 14] = [
+const DIPLOMACY_SHOTS: [Shot; 21] = [
     shot("01_nation_select", Some(0), DESKTOP),
     shot("01_nation_select_844x390", None, PHONE),
     shot("02_diplomacy_panel", Some(100), DESKTOP),
@@ -126,6 +132,14 @@ const DIPLOMACY_SHOTS: [Shot; 14] = [
     shot("06_declare_war_confirm_callers_844x390", None, PHONE),
     shot("07_allied_province_panel", Some(105), DESKTOP),
     shot("07_allied_province_panel_844x390", None, PHONE),
+    // M7b: 外交マップ (戦争・同盟・包囲網・停戦・占領地が同時にある状態)。凡例は、広い画面で開き、844×390 で閉じて始まる。
+    shot("08_diplomacy_map", Some(106), DESKTOP),
+    shot("08_diplomacy_map_1280x720", None, LAPTOP),
+    shot("08_diplomacy_map_844x390", None, PHONE),
+    shot("09_diplomacy_map_legend_844x390", Some(107), PHONE),
+    shot("09_diplomacy_map_zoom2_844x390", Some(109), PHONE),
+    shot("10_diplomacy_map_other_center", Some(108), DESKTOP),
+    shot("10_diplomacy_map_other_center_844x390", None, PHONE),
 ];
 
 const SETTLE_FRAMES: u32 = 8;
@@ -485,6 +499,28 @@ fn win_all_but_smallest_state(app: &mut GsgApp) -> Result<gsg_core::StateId, Str
         return Err("支配率の勝利で決着しませんでした (victory_land_ratio が無いデータです)".to_string());
     }
     Ok(smallest)
+}
+
+/// `a` と `b` を停戦中 (停戦のないルールなら戦争中)、`b` と `c` を戦争中にして、外交マップを開く。
+fn stage_plain_diplomacy(app: &mut GsgApp, [a, b, c]: [&str; 3]) -> Result<(), String> {
+    let (a, b, c) = (req_realm(app, a)?, req_realm(app, b)?, req_realm(app, c)?);
+    app.ui_mode = crate::ui::UiMode::Player;
+    app.show_adjacency_overlay = false;
+    for (x, y, wanted) in [(a, b, false), (b, c, true)] {
+        if !app.world.at_war(x, y) {
+            app.apply_sim(SimCommand::DeclareWar { a: x, b: y }).map_err(|e| format!("DeclareWar failed: {e}"))?;
+        }
+        // 停戦のないルール (架空の大陸) では、戦争のままにして色を見せる。
+        if !wanted && app.world.scenario().rules.truce_days.is_some() {
+            app.apply_sim(SimCommand::MakePeace { a: x, b: y, terms: gsg_core::PeaceTerms::White })
+                .map_err(|e| format!("MakePeace failed: {e}"))?;
+        }
+    }
+    app.selected = ProvinceId(0);
+    app.toast = None;
+    app.toast_pending = None;
+    app.set_map_mode(crate::ui::diplomacy_map::MapView::Diplomacy);
+    Ok(())
 }
 
 /// EJP と CJP を戦争状態にする (試作シナリオは最初から交戦中のことがあるので、その場合はそのまま)。
@@ -944,6 +980,66 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
             app.diplomacy_open = false;
             app.toast = None;
             app.toast_pending = None;
+        }
+        // M7b: 外交マップ。TOH から見て、同盟 (HOK)・戦争 (KAN)・停戦 (KYU)、よその戦争 (KYU 対 CHG、KAN 対 SHK)、
+        // KAN への包囲網 (CHG・SHK)、占領地 (TOH が占領した KAN の県) が同時にある。
+        106 => {
+            stage_kan_hegemony(app, "TOH")?;
+            let [hok, toh, kan, chg, shk, kyu] = ["HOK", "TOH", "KAN", "CHG", "SHK", "KYU"].map(|t| req_realm(app, t));
+            let (hok, toh, kan, chg, shk, kyu) = (hok?, toh?, kan?, chg?, shk?, kyu?);
+            let occupied = app
+                .world
+                .provinces
+                .iter()
+                .find(|p| p.id.0 != 0 && p.kind == gsg_core::ProvinceKind::Land && app.world.province_owner(p.id) == kan)
+                .map(|p| p.id)
+                .ok_or_else(|| "KAN の陸地プロヴィンスがありません".to_string())?;
+            for command in [
+                SimCommand::DeclareWar { a: toh, b: kyu },
+                SimCommand::MakePeace { a: toh, b: kyu, terms: gsg_core::PeaceTerms::White },
+                SimCommand::JoinCoalition { realm: chg, target: kan },
+                SimCommand::JoinCoalition { realm: shk, target: kan },
+                SimCommand::DeclareWar { a: toh, b: kan },
+                SimCommand::FormAlliance { a: hok, b: toh },
+                SimCommand::DeclareWar { a: shk, b: kan },
+                SimCommand::DeclareWar { a: kyu, b: chg },
+                SimCommand::SetController { province: occupied, realm: toh },
+            ] {
+                app.apply_sim(command.clone()).map_err(|e| format!("{command:?} failed: {e}"))?;
+            }
+            app.camera.reset();
+            app.toast = None;
+            app.toast_pending = None;
+            app.set_map_mode(crate::ui::diplomacy_map::MapView::Diplomacy);
+        }
+        107 => app.diplomacy_legend = Some(true),
+        108 => {
+            app.diplomacy_legend = None;
+            app.camera.reset();
+            app.diplomacy_pick = Some(req_realm(app, "CHG")?);
+        }
+        109 => {
+            app.diplomacy_legend = None;
+            let shk = req_realm(app, "SHK")?;
+            app.focus_realm_camera(shk);
+            app.camera.zoom = 2.4;
+        }
+        // M7b: 外交ルールのないシナリオの外交マップ。EJP が CJP と戦争中、WJP と停戦中、WJP と KYU が戦争中。
+        34 => {
+            peace_scene(app, 3)?;
+            app.camera.reset();
+            stage_plain_diplomacy(app, ["EJP", "WJP", "KYU"])?;
+        }
+        // 架空の大陸など、先頭の 3 陣営で同じ状態を作る。
+        110 => {
+            let tops = app.top_realms();
+            let [a, b, c] = tops.first_chunk::<3>().copied().ok_or_else(|| "陣営が 3 つありません".to_string())?;
+            let tag = |r| app.world.realm(r).map(|r| r.tag.clone()).unwrap_or_default();
+            let tags = [tag(a), tag(b), tag(c)];
+            app.restart();
+            app.begin_match(Some(a));
+            app.camera.reset();
+            stage_plain_diplomacy(app, [&tags[0], &tags[1], &tags[2]])?;
         }
         // 架空の大陸などの開発者モード (内部 ID と隣接線)。
         10 => {

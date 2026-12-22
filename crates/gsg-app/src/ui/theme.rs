@@ -106,6 +106,24 @@ pub const PANEL_SHADOW: Shadow = Shadow {
 
 /// マップ描画前 / 非表示領域の海背景 (`#9AB2C6`、白パネルと高コントラスト)。
 pub const MAP_BG: Color32 = Color32::from_rgb(0x9A, 0xB2, 0xC6);
+// ---- 外交マップ (M7b)。中心の国から見た関係の塗り分け。明るさの順を 中心 < 戦争 < 同盟 < そのほか < 停戦 に離し、
+// 戦争は斜線、中心の国は二重輪郭も併用して、色だけに頼らない。----
+pub const DIPLO_CENTER: Color32 = Color32::from_rgb(0x2F, 0x6D, 0xB5);
+pub const DIPLO_WAR: Color32 = Color32::from_rgb(0xDE, 0x62, 0x56);
+/// 戦争中の国の斜線の濃いほう。
+pub const DIPLO_WAR_STRIPE: Color32 = Color32::from_rgb(0xA8, 0x2A, 0x22);
+pub const DIPLO_ALLY: Color32 = Color32::from_rgb(0x5F, 0xB0, 0x7A);
+pub const DIPLO_TRUCE: Color32 = Color32::from_rgb(0xF6, 0xD8, 0x6B);
+pub const DIPLO_NEUTRAL: Color32 = Color32::from_rgb(0xC4, 0xC7, 0xCB);
+/// 包囲網の枠 (地図の枠は `map.wgsl` の `COALITION_COLOR`)。
+pub const DIPLO_COALITION: Color32 = Color32::from_rgb(0x6A, 0x2C, 0x91);
+/// 戦争・同盟の線の太さ (中心の国がかかわる線 / ほかの国どうしの線)。
+pub const DIPLO_LINE: f32 = 5.0;
+pub const DIPLO_LINE_THIN: f32 = 3.0;
+/// 線の中ほどに置く記号の 1 辺 (同上)。
+pub const DIPLO_BADGE: f32 = 5.0 * U;
+pub const DIPLO_BADGE_SMALL: f32 = 4.0 * U;
+
 // ---- ブランド (Step 3: 外側の「表紙」だけで使う。対局中の HUD には置かない) ----
 
 /// ブランド朱色 (`#FF5426`)。用途はロゴマークの首都領域・共有カード下端の `ENGINE` 文字・Web ローディング進捗バーのみ。
@@ -229,6 +247,8 @@ pub const SPEED_BTN: f32 = MIN_TOUCH;
 pub const MM_TILE_W: f32 = 12.0 * U;
 pub const MM_TILE_H: f32 = 11.0 * U;
 pub const MM_ICON: f32 = 18.0;
+/// 右下の帯の外寸の高さ (タイル + 上下の余白 2 px + 枠 2 px)。
+pub const MM_STRIP_H: f32 = MM_TILE_H + 2.0 * U;
 
 // ---- トースト ----
 pub const TOAST_W: f32 = 120.0 * U;

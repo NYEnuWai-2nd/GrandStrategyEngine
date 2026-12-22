@@ -3,7 +3,7 @@
 //! - GPU リソース ([`MapGpu`]) は `egui_wgpu::Renderer::callback_resources` に 1 つだけ保持し、
 //!   フレーム間で再利用する。
 //! - ID テクスチャは `world.id_texture_dirty`、3 つの LUT は `world.lookup_dirty` が立っているか、
-//!   アプリが保持するマップモードが最後に転送した LUT のモードと違うときだけ [`sync_world`] で転送し、
+//!   アプリが保持するマップモード (外交マップでは関係の世代も) が最後に転送した LUT と違うときだけ [`sync_world`] で転送し、
 //!   転送後にフラグを下ろす (マップモードは `World` の外にあるので、モード変更の検知は `MapGpu` が持つ)。
 //!   パン・ズーム・ホバー・アイドルでは 64 bytes の uniform バッファ以外は一切転送しない。
 //! - 実際の描画は [`MapCallback`] (`egui_wgpu::CallbackTrait`) が CentralPanel の矩形へ行う。
@@ -13,6 +13,7 @@ use eframe::egui_wgpu::{self, wgpu};
 use gsg_core::{MapMode, World, LUT_HEIGHT, LUT_WIDTH};
 
 use crate::camera::Camera2D;
+use crate::ui::diplomacy_map::Scene;
 
 /// シェーダーソース (ビルド時埋め込み)。
 pub const MAP_SHADER_SOURCE: &str = include_str!("../../../assets/shaders/map.wgsl");
@@ -44,6 +45,8 @@ pub const FLAG_SRGB_TARGET: u32 = 1;
 pub const FLAG_WRAP_X: u32 = 2;
 /// [`MapUniforms::flags`]: 縦方向 (Y) ループ有効。
 pub const FLAG_WRAP_Y: u32 = 4;
+/// [`MapUniforms::flags`]: 外交マップ (包囲網の枠を描き、ステート境を省く)。
+pub const FLAG_DIPLOMACY: u32 = 8;
 
 const _: () = assert!(std::mem::size_of::<MapUniforms>() == 64);
 const _: () = assert!(std::mem::size_of::<MapUniforms>().is_multiple_of(16));
@@ -144,8 +147,31 @@ pub struct MapGpu {
     bind_group: wgpu::BindGroup,
     srgb_target: bool,
     stats: GpuStats,
-    /// 最後に転送した primary LUT のマップモード (`None` = 未転送)。
-    lut_mode: Option<MapMode>,
+    /// 最後に転送した LUT の種類 (`None` = 未転送)。
+    lut_key: Option<LutKey>,
+}
+
+/// 地図の塗り方。外交マップは、中心の国から見た関係をまとめた [`Scene`] を渡す。
+#[derive(Clone, Copy)]
+pub enum MapLayer<'a> {
+    Core(MapMode),
+    Diplomacy(&'a Scene),
+}
+
+/// 転送済みの LUT と比べるためのキー。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LutKey {
+    Core(MapMode),
+    Diplomacy { generation: u64 },
+}
+
+impl MapLayer<'_> {
+    fn key(self) -> LutKey {
+        match self {
+            MapLayer::Core(mode) => LutKey::Core(mode),
+            MapLayer::Diplomacy(scene) => LutKey::Diplomacy { generation: scene.generation() },
+        }
+    }
 }
 
 fn lut_extent() -> wgpu::Extent3d {
@@ -318,7 +344,7 @@ impl MapGpu {
             bind_group,
             srgb_target: target_format.is_srgb(),
             stats: GpuStats::default(),
-            lut_mode: None,
+            lut_key: None,
         }
     }
 
@@ -360,12 +386,12 @@ impl MapGpu {
     }
 
     /// LUT を再転送する必要があるか (`World` の dirty フラグ、またはマップモード変更)。
-    fn lut_needs_upload(&self, world: &World, mode: MapMode) -> bool {
-        world.lookup_dirty || self.lut_mode != Some(mode)
+    fn lut_needs_upload(&self, world: &World, layer: MapLayer<'_>) -> bool {
+        world.lookup_dirty || self.lut_key != Some(layer.key())
     }
 
     /// dirty フラグ / マップモード変更に応じて ID テクスチャ / LUT を転送し、フラグを下ろす。
-    fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &mut World, mode: MapMode) {
+    fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &mut World, layer: MapLayer<'_>) {
         if world.id_texture_dirty {
             let (w, h) = (world.map_width, world.map_height);
             let max_dim = device.limits().max_texture_dimension_2d;
@@ -418,8 +444,8 @@ impl MapGpu {
             world.id_texture_dirty = false;
         }
 
-        if self.lut_needs_upload(world, mode) {
-            let tables = display_lookup(world, mode);
+        if self.lut_needs_upload(world, layer) {
+            let tables = layer_lookup(world, layer);
             write_texture(queue, &self.primary_lut, &tables.primary, 4, lut_extent());
             write_texture(queue, &self.secondary_lut, &tables.secondary, 4, lut_extent());
             write_texture(
@@ -431,9 +457,17 @@ impl MapGpu {
             );
             write_texture(queue, &self.flags_lut, &tables.flags, 1, lut_extent());
             self.stats.lut_upload_count += 1;
-            self.lut_mode = Some(mode);
+            self.lut_key = Some(layer.key());
             world.lookup_dirty = false;
         }
+    }
+}
+
+/// `layer` の表示用の LUT。
+pub fn layer_lookup(world: &World, layer: MapLayer<'_>) -> gsg_core::LookupTables {
+    match layer {
+        MapLayer::Core(mode) => display_lookup(world, mode),
+        MapLayer::Diplomacy(scene) => scene.lookup(world),
     }
 }
 
@@ -474,12 +508,12 @@ pub fn init(render_state: &egui_wgpu::RenderState) {
 /// ワールドの dirty フラグとアプリのマップモードを見て、必要なときだけ GPU 転送する。転送統計を返す。
 ///
 /// `queue.write_texture` はキューに積まれ、同フレームの egui 描画 submit より前に反映される。
-pub fn sync_world(render_state: &egui_wgpu::RenderState, world: &mut World, mode: MapMode) -> GpuStats {
+pub fn sync_world(render_state: &egui_wgpu::RenderState, world: &mut World, layer: MapLayer<'_>) -> GpuStats {
     let mut renderer = render_state.renderer.write();
     match renderer.callback_resources.get_mut::<MapGpu>() {
         Some(gpu) => {
-            if world.id_texture_dirty || gpu.lut_needs_upload(world, mode) {
-                gpu.sync(&render_state.device, &render_state.queue, world, mode);
+            if world.id_texture_dirty || gpu.lut_needs_upload(world, layer) {
+                gpu.sync(&render_state.device, &render_state.queue, world, layer);
             }
             gpu.stats
         }
@@ -605,6 +639,27 @@ mod tests {
     fn uniform_layout_matches_wgsl() {
         assert_uniform_layout(MAP_SHADER_SOURCE);
         assert_uniform_layout(include_str!("../../../assets/prototype/shaders/map.wgsl"));
+        assert_uniform_layout(include_str!("../../../assets/japan_regions/shaders/map.wgsl"));
+    }
+
+    /// uniform の `flags` のビットが、同梱の 3 つのシェーダーと一致する。
+    #[test]
+    fn uniform_flags_match_every_bundled_shader() {
+        for source in [
+            MAP_SHADER_SOURCE,
+            include_str!("../../../assets/prototype/shaders/map.wgsl"),
+            include_str!("../../../assets/japan_regions/shaders/map.wgsl"),
+        ] {
+            let module = naga::front::wgsl::parse_str(source).expect("WGSL parse error");
+            for (name, flag) in [
+                ("FLAG_SRGB_TARGET", FLAG_SRGB_TARGET),
+                ("FLAG_WRAP_X", FLAG_WRAP_X),
+                ("FLAG_WRAP_Y", FLAG_WRAP_Y),
+                ("FLAG_DIPLOMACY", FLAG_DIPLOMACY),
+            ] {
+                assert_eq!(wgsl_u32_const(&module, name), flag, "{name}");
+            }
+        }
     }
 
     /// WGSL のモジュール定数 `name` の値 (u32 リテラル) を naga で読む。

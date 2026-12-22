@@ -26,12 +26,13 @@ struct Uniforms {
 @group(0) @binding(1) var id_tex: texture_2d<u32>;          // R16Uint: ProvinceId
 @group(0) @binding(2) var primary_lut: texture_2d<f32>;     // Rgba8Unorm: rgb = 表示色, a = 占領中
 @group(0) @binding(3) var secondary_lut: texture_2d<f32>;   // Rgba8Unorm: rgb = 占領国色
-@group(0) @binding(4) var hierarchy_lut: texture_2d<u32>;   // Rgba16Uint: state, owner, controller, flags
+@group(0) @binding(4) var hierarchy_lut: texture_2d<u32>;   // Rgba16Uint: state, owner, controller, flags (上位 8 bit は外交マップの包囲網の番号)
 @group(0) @binding(5) var flags_lut: texture_2d<u32>;       // R8Uint: ProvinceKind フラグ
 
 const FLAG_SRGB_TARGET: u32 = 1u;
 const FLAG_WRAP_X: u32 = 2u;
 const FLAG_WRAP_Y: u32 = 4u;
+const FLAG_DIPLOMACY: u32 = 8u;       // 外交マップ: 包囲網の枠を描き (hierarchy.w の上位 8 bit が番号)、ステート境を省く
 
 const PROV_FLAG_SEA: u32 = 1u;        // gsg_core::PROVINCE_FLAG_SEA (海・湖・ID 0)
 const PROV_FLAG_LAKE: u32 = 2u;       // gsg_core::PROVINCE_FLAG_LAKE (SEA と併用)
@@ -51,6 +52,12 @@ const FRONT_COLOR: vec3<f32> = vec3<f32>(0.680, 0.110, 0.110);
 const SELECT_STATE_EDGE_COLOR: vec3<f32> = vec3<f32>(0.950, 0.480, 0.040);
 const FOCUS_INNER_COLOR: vec3<f32> = vec3<f32>(1.000, 1.000, 1.000); // 純白 #FFFFFF
 const FOCUS_OUTER_COLOR: vec3<f32> = vec3<f32>(0.067, 0.067, 0.067); // 墨黒 #111111
+
+// 外交マップの包囲網の枠: 紫と白の破線 (gsg-app の theme::DIPLO_COALITION と同じ紫)。
+const COALITION_COLOR: vec3<f32> = vec3<f32>(0.416, 0.173, 0.569);
+const COALITION_GAP_COLOR: vec3<f32> = vec3<f32>(1.000, 1.000, 1.000);
+// 枠の太さ (スクリーン論理ポイント)。
+const R_COALITION: f32 = 3.2;
 
 // 境界線の基準半径 (スクリーン論理ポイント)。ズームアウト時は細くして潰れを防ぐ。
 const R_PROVINCE: f32 = 0.65;
@@ -234,9 +241,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let r_state = mix(0.90, 1.25, detail_t);
 
     // 海岸線: 8方向の海/陸クロス割合から滑らかな線幅を算出 (二値の太い縁取り・小島潰れを防止)。
+    // 外交マップで輪郭を調べる画素を絞るのに、隣の県が近くにあるかも覚えておく。
+    var near_border = false;
     var coast_hits = 0.0;
     for (var i = 0; i < 8; i++) {
         let n = id_at(uv + dirs8[i] * (r_coast * u.uv_per_px));
+        near_border = near_border || n != id;
         if (is_sea != is_sea_id(n)) {
             coast_hits += 1.0;
         }
@@ -255,6 +265,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let impassable = (prov_flags(id) & PROV_FLAG_IMPASSABLE) != 0u;
     for (var i = 0; i < 8; i++) {
         let n = id_at(uv + dirs8[i] * (r_country * u.uv_per_px));
+        near_border = near_border || n != id;
         if (n != id && !is_sea && !is_sea_id(n)) {
             let hn = hier(n);
             if (hn.y != h.y) {
@@ -289,9 +300,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sel_state_alpha = 0.90 * smoothstep(0.05, 0.35, sel_state_hits / 8.0);
     let sel_alpha = 0.95 * smoothstep(0.05, 0.35, sel_hits / 8.0);
 
+    // 包囲網の枠: 同じ番号の県の集まりの内側に引く。フラグのないモードでは何も調べない。
+    var coalition_alpha = 0.0;
+    if ((u.flags & FLAG_DIPLOMACY) != 0u) {
+        let mark = h.w >> 8u;
+        if (mark != 0u) {
+            var hits = 0.0;
+            for (var i = 0; i < 8; i++) {
+                let n = id_at(uv + dirs8[i] * (R_COALITION * u.uv_per_px));
+                if (n != id && (hier(n).w >> 8u) != mark) {
+                    hits += 1.0;
+                }
+            }
+            coalition_alpha = 0.96 * smoothstep(0.02, 0.20, hits / 8.0);
+        }
+    }
+
     var focus_white_alpha = 0.0;
     var focus_black_alpha = 0.0;
-    if (u.focused_realm_id != 0u) {
+    if (u.focused_realm_id != 0u && (near_border || (u.flags & FLAG_DIPLOMACY) == 0u)) {
+        // 同じ県の中では結果が変わらないので、ID だけを比べて LUT の参照を省く。
         let in_focus = is_focused_realm(id);
         let r_focus_in = mix(1.35, 1.85, detail_t);
         let r_focus_out = mix(1.50, 2.05, detail_t);
@@ -299,14 +327,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             var far_hits = 0.0;
             for (var i = 0; i < 8; i++) {
                 let n = id_at(uv + dirs8[i] * (r_focus_in * u.uv_per_px));
-                if (!is_focused_realm(n)) {
+                if (n != id && !is_focused_realm(n)) {
                     far_hits += 1.0;
                 }
             }
             var near_hits = 0.0;
             for (var i = 0; i < 4; i++) {
                 let n = id_at(uv + dirs8[i] * (0.5 * r_focus_in * u.uv_per_px));
-                if (!is_focused_realm(n)) {
+                if (n != id && !is_focused_realm(n)) {
                     near_hits += 1.0;
                 }
             }
@@ -316,14 +344,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             var far_hits = 0.0;
             for (var i = 0; i < 8; i++) {
                 let n = id_at(uv + dirs8[i] * (r_focus_out * u.uv_per_px));
-                if (is_focused_realm(n)) {
+                if (n != id && is_focused_realm(n)) {
                     far_hits += 1.0;
                 }
             }
             var near_hits = 0.0;
             for (var i = 0; i < 4; i++) {
                 let n = id_at(uv + dirs8[i] * (0.5 * r_focus_out * u.uv_per_px));
-                if (is_focused_realm(n)) {
+                if (n != id && is_focused_realm(n)) {
                     near_hits += 1.0;
                 }
             }
@@ -335,11 +363,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var state_hits = 0.0;
     var prov_hits = 0.0;
     if (!is_sea) {
-        // ステート境は 8 方向サンプルで斜め境界も途切れずくっきり描く。
-        for (var i = 0; i < 8; i++) {
-            let n = id_at(uv + dirs8[i] * (r_state * u.uv_per_px));
-            if (n != id && !is_sea_id(n) && hier(n).x != h.x) {
-                state_hits += 1.0;
+        // ステート境は 8 方向サンプルで斜め境界も途切れずくっきり描く。外交マップでは関係の色を優先して省く。
+        if ((u.flags & FLAG_DIPLOMACY) == 0u) {
+            for (var i = 0; i < 8; i++) {
+                let n = id_at(uv + dirs8[i] * (r_state * u.uv_per_px));
+                if (n != id && !is_sea_id(n) && hier(n).x != h.x) {
+                    state_hits += 1.0;
+                }
             }
         }
         for (var i = 0; i < 4; i++) {
@@ -382,6 +412,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     color = mix(color, COAST_COLOR, coast_alpha);
     color = mix(color, SELECT_STATE_EDGE_COLOR, sel_state_alpha);
     color = mix(color, sel_prov_edge_color, sel_alpha);
+    let coalition_dash = smoothstep(0.45 - aa, 0.45 + aa, tri2);
+    color = mix(color, mix(COALITION_GAP_COLOR, COALITION_COLOR, coalition_dash), coalition_alpha);
     color = mix(color, FOCUS_OUTER_COLOR, focus_black_alpha);
     color = mix(color, FOCUS_INNER_COLOR, focus_white_alpha);
 

@@ -98,7 +98,7 @@ When `--assets <dir>` is omitted, the app searches for a directory containing `d
 | Drag / Wheel / Pinch | Pan / zoom the map centered on the cursor. |
 | `Esc` | Close open card or menu → clear unit selection → close army panel → clear province selection. |
 | `Space` / `+` / `-` | Pause/resume / adjust speed (`1..5`). |
-| `1` / `2` / `3` | Switch map mode: Realm / State / Province. |
+| `1` / `2` / `3` / `4` | Switch map mode: Realm / State / Province / Diplomacy. The diplomacy map colors allies (green), enemies (red stripes), and truces (yellow), and links realms that are at war or allied. Click a realm to see its relations. |
 | `Home` / `R` | Reset camera. |
 | `F5` / `F9` | Quick save / quick load (on Web, use the `☰` menu to quick save since `F5` reloads the page). |
 | `☰` → How to Play | Reopen the 3-card onboarding guide. |

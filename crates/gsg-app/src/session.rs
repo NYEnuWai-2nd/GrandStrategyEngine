@@ -14,6 +14,7 @@ use crate::audio::{self, AudioSettings, Sfx};
 use crate::ui::breakdown;
 use crate::ui::inspect::{self, CardAction, CardMode, InspectPage};
 use crate::ui::console::LogKind;
+use crate::ui::diplomacy_map::MapView;
 use crate::ui::guide::GuideAction;
 use crate::ui::hud::{
     self, DevBar, InspectorAction, InspectorCtx, LandBar, LeftFocus, MapStripState, Notice, PlayerBar, ResourceBar,
@@ -224,6 +225,7 @@ impl GsgApp {
         self.mute_bell_for_restored_event();
         self.tick_driver.paused = true;
         self.selected = ProvinceId(0);
+        self.diplomacy_pick = None;
         self.selection.clear();
         self.army_panel_open = false;
         self.diplomacy_open = false;
@@ -517,6 +519,7 @@ impl GsgApp {
         // セーブの続きは再生で検証できないので、記録だけ取り直す (`ReplayRecorder::resume`)。
         self.cut_replay("セーブを読み込んだ");
         self.validate_ids();
+        self.diplomacy_pick = None;
         self.active_path = None;
         self.move_pick = false;
         self.confirm = None;
@@ -1376,6 +1379,11 @@ impl GsgApp {
             }
             match action {
                 HudAction::SetMapMode(mode) => self.set_map_mode(mode),
+                HudAction::ToggleDiplomacyLegend => {
+                    let open = self.diplomacy_legend_open(ctx);
+                    self.diplomacy_legend = Some(!open);
+                }
+                HudAction::ResetDiplomacyCenter => self.diplomacy_pick = None,
                 HudAction::ToggleConsole => self.console.toggle(ctx),
                 HudAction::Reload => self.run_line("reload"),
                 HudAction::ResetCamera => self.camera.reset(),
@@ -1757,6 +1765,20 @@ impl GsgApp {
         }
     }
 
+    /// 外交マップの凡例を開いているか。操作するまでは、広い画面で開き、圧縮レイアウトで閉じておく。
+    pub(crate) fn diplomacy_legend_open(&self, ctx: &egui::Context) -> bool {
+        self.diplomacy_legend.unwrap_or_else(|| !theme::is_compact(ctx.content_rect().size()))
+    }
+
+    /// 外交マップの内容を今の関係に合わせる (変わっていなければ何もしない)。
+    pub(crate) fn refresh_diplomacy_scene(&mut self) {
+        let (pick, home) = match self.phase {
+            Phase::NationSelect => (None, self.nation_choice),
+            Phase::Playing => (self.diplomacy_pick, self.player),
+        };
+        self.diplomacy_scene.refresh(&self.world, pick, home);
+    }
+
     /// 上部「部隊」ボタンの押下表示。圧縮レイアウトで軍パネルが県パネルの裏に隠れている間は押下にしない。
     pub(crate) fn army_button_active(&self, compact: bool) -> bool {
         let has_army = self.army_panel_open || !self.selection.is_empty();
@@ -1846,6 +1868,23 @@ impl GsgApp {
             &MapStripState { map_mode: self.map_mode, labels: self.localized_labels() },
         );
         self.apply_hud_actions(ctx, strip);
+        if self.map_mode == MapView::Diplomacy {
+            self.refresh_diplomacy_scene();
+            let labels = self.localized_labels();
+            let actions = ui::diplomacy_map::legend(
+                ctx,
+                &ui::diplomacy_map::LegendState {
+                    world: &self.world,
+                    scene: &self.diplomacy_scene,
+                    player: self.player,
+                    mode: self.ui_mode,
+                    open: self.diplomacy_legend_open(ctx),
+                    bottom: theme::MM_STRIP_H - theme::PANEL_BORDER_WIDTH,
+                    width: hud::map_strip_outer_width(ctx, &labels),
+                },
+            );
+            self.apply_hud_actions(ctx, actions);
+        }
 
         let dev_actions = hud::dev_strip(ctx, &top_state);
         self.apply_hud_actions(ctx, dev_actions);
