@@ -688,6 +688,129 @@ fn eliminated_realms_are_not_evaluated() {
     assert!(w.held.modifiers[0].is_empty());
 }
 
+#[test]
+fn breakdowns_of_eliminated_realms_have_no_rows_and_add_up_to_zero() {
+    let mods = r#"{ "stats": [ { "id": "s", "scope": "realm", "base": 2, "min": 1 } ],
+      "modifiers": [ { "id": "m", "effects": [ { "target": "stat.s", "add": 3 } ] } ] }"#;
+    let mut w = load(mods, None);
+    let (s, m) = (w.modifiers().stat_index("s").unwrap(), w.modifiers().index("m").unwrap());
+    w.add_modifier(CCC, m, None, "test", &mut Vec::new()).unwrap();
+    let b = w.stat_breakdown(s, realm(CCC));
+    assert_eq!((b.base, b.total_add, b.value, b.contributions.len()), (fx("2"), fx("3"), fx("5"), 1));
+    control(&mut w, 7, BBB);
+    steps(&mut w, DAY * 2);
+    assert!(w.eliminated_realms().contains(&CCC));
+    let b = w.stat_breakdown(s, realm(CCC));
+    assert_eq!((b.base, b.total_add, b.value, b.contributions.len()), (Fixed::ZERO, Fixed::ZERO, Fixed::ZERO, 0));
+}
+
+#[test]
+fn a_modifier_attached_to_many_places_reports_its_failure_once_a_day() {
+    let mods = r#"{ "modifiers": [ { "id": "bad", "scope": "province",
+      "effects": [ { "target": "unit_defense", "mult": "1 / province.fort_level" } ] } ] }"#;
+    let events = r#"{ "decisions": [ { "id": "d", "name": "d", "effects": [
+      { "effect": "every", "over": "provinces", "limit": "province.owner == realm",
+        "effects": [ { "effect": "add_modifier", "id": "bad" } ] } ] } ] }"#;
+    let mut w = load(mods, Some(events));
+    let count = |ev: &[WorldEvent]| failures(ev).iter().filter(|f| f.0.starts_with("modifier bad")).count();
+    let ev = decide(&mut w, AAA, "d");
+    assert!(w.place_modifiers().len() >= 2, "複数の県に付いた");
+    assert_eq!(count(&ev), 1, "{ev:?}");
+    // 同じ日に別の陣営が付けても、増えない。次の日には、また 1 件だけ知らせる。
+    assert_eq!(count(&decide(&mut w, BBB, "d")), 0);
+    assert_eq!(count(&steps(&mut w, DAY)), 1);
+    let save = w.to_save();
+    assert_eq!(count(&steps(&mut w, DAY)), 1);
+    // セーブを読み直したら、その日にもう一度知らせる。
+    assert_eq!(count(&decide(&mut w, AAA, "d")), 0);
+    w.apply_save(&save).unwrap();
+    assert_eq!(count(&decide(&mut w, AAA, "d")), 1);
+}
+
+#[test]
+fn removal_events_carry_the_strength_that_was_in_effect() {
+    // 強さの符号が、期限切れの日にちょうど変わる。
+    let mods = r#"{ "modifiers": [ { "id": "swing", "effects": [
+      { "target": "unit_attack", "mult": "realm.weariness / 100 - 0.2" }, { "target": "unit_defense", "add": 1 } ] } ] }"#;
+    let lost = |ev: &[WorldEvent]| {
+        ev.iter()
+            .find_map(|e| match e {
+                WorldEvent::ModifierRemoved { lost, .. } => Some(lost.iter().map(|&(_, a, m)| (a, m)).collect::<Vec<_>>()),
+                _ => None,
+            })
+            .expect("外れた")
+    };
+    let mut w = load(mods, None);
+    let m = w.modifiers().index("swing").unwrap();
+    w.add_modifier(AAA, m, Some(1), "test", &mut Vec::new()).unwrap();
+    set(&mut w, "realm.weariness", realm(AAA), "50");
+    let was = vec![(Fixed::ZERO, fx("-0.2")), (Fixed::ONE, Fixed::ZERO)];
+    assert_eq!(lost(&steps(&mut w, DAY)), was, "期限切れ");
+    set(&mut w, "realm.weariness", realm(AAA), "0");
+    w.add_modifier(AAA, m, None, "test", &mut Vec::new()).unwrap();
+    let mut ev = Vec::new();
+    w.remove_modifier(AAA, m, &mut ev);
+    assert_eq!(lost(&ev), was, "解除");
+    // 同じ日に付け直したら、付け直したときの強さ。
+    set(&mut w, "realm.weariness", realm(AAA), "50");
+    w.add_modifier(AAA, m, None, "test", &mut Vec::new()).unwrap();
+    let mut ev = Vec::new();
+    w.remove_modifier(AAA, m, &mut ev);
+    assert_eq!(lost(&ev)[0], (Fixed::ZERO, fx("0.3")));
+}
+
+#[test]
+fn initial_values_can_read_stats_after_the_other_initial_values() {
+    let vars = |initial: &str| {
+        let body = VARS.trim_end().strip_suffix('}').unwrap();
+        format!(r#"{body}, "formulas": [ {{ "name": "realm.pace", "type": "fixed", "expr": "realm.stat.construction_speed * 10" }} ],
+            "initial": [ {initial} ] }}"#)
+    };
+    // 書いた順番によらず、厭戦度 → 数値 → 数値を読む初期値の順に決まる。式と has_modifier を通しても読める。
+    let a = r#"{ "variable": "realm.weariness", "target": "AAA", "value": "30" }"#;
+    let b = r#"{ "variable": "realm.morale", "target": "AAA", "value": "realm.pace" }"#;
+    let c = r#"{ "variable": "state.damage", "target": 1, "value": "if(state.owner.has_modifier.war_exhausted, 4, 1)" }"#;
+    let worlds: Vec<World> = [[a, b, c], [c, b, a]]
+        .iter()
+        .map(|i| World::load_from_dir(dir(WEARINESS, &vars(&i.join(",")), None)).unwrap_or_else(|e| panic!("{e}")))
+        .collect();
+    for w in &worlds {
+        assert_eq!(var(w, "realm.morale", realm(AAA)), fx("8"), "10 × (1 - 0.2)");
+        assert_eq!(var(w, "state.damage", st(1)), fx("4"));
+        assert_eq!(stat(w, "construction_speed", realm(AAA)), fx("0.8"));
+        assert!(w.diagnostics().is_empty());
+    }
+    assert_eq!(worlds[0].state_hash(), worlds[1].state_hash());
+    assert_eq!(worlds[0].data_hash(), worlds[1].data_hash());
+    // 範囲外の値は、今までどおりロードエラー。
+    let narrow = vars(b).replace(r#""default": 1"#, r#""default": 1, "max": 5"#);
+    let e = load_err(WEARINESS, &narrow, None);
+    assert!(e.contains("realm.morale"), "{e}");
+}
+
+#[test]
+fn initial_values_chained_through_stats_are_set_in_dependency_order() {
+    // a → 厭戦度 → 数値 b → 士気。b は、条件つきの修正値の条件と強さを通して厭戦度を読む。
+    let mods = r#"{ "stats": [ { "id": "a", "scope": "realm", "base": 30 }, { "id": "b", "scope": "realm", "base": 1 } ],
+      "modifiers": [ { "id": "tired", "when": "realm.weariness >= 20",
+                       "effects": [ { "target": "stat.b", "add": "realm.weariness" } ] } ] }"#;
+    let vars = |initial: &[&str]| {
+        let body = VARS.trim_end().strip_suffix('}').unwrap();
+        format!(r#"{body}, "initial": [ {} ] }}"#, initial.join(","))
+    };
+    let first = r#"{ "variable": "realm.weariness", "target": "AAA", "value": "realm.stat.a" }"#;
+    let second = r#"{ "variable": "realm.morale", "target": "AAA", "value": "realm.stat.b" }"#;
+    for order in [[first, second], [second, first]] {
+        let w = World::load_from_dir(dir(mods, &vars(&order), None)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(var(&w, "realm.weariness", realm(AAA)), fx("30"));
+        assert_eq!(var(&w, "realm.morale", realm(AAA)), fx("31"));
+        assert_eq!(stat(&w, "b", realm(AAA)), fx("31"), "ロードの後の値と一致する");
+    }
+    // 自分の変数を使う数値を読むと、順番が決まらない。
+    let e = load_err(mods, &vars(&[r#"{ "variable": "realm.weariness", "target": "AAA", "value": "realm.stat.b" }"#]), None);
+    assert!(e.contains("決める順番がありません") && e.contains("realm.weariness"), "{e}");
+}
+
 // ---- 8. 使わないシナリオ ----
 
 #[test]

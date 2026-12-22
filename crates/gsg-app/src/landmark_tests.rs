@@ -892,9 +892,9 @@ fn modifier_notes_use_the_data_name_and_remaining_days() {
     assert!(dev.contains("[capital_lost]"), "開発者向けには [ID] を添える: {dev}");
     let forever = WorldEvent::ModifierAdded { realm: ejp, modifier: "drill".into(), until_day: None };
     assert!(crate::event_note(w, &forever, UiMode::Player).unwrap().contains("発生"));
-    let expired = WorldEvent::ModifierRemoved { realm: ejp, modifier: "capital_lost".into(), expired: true };
+    let expired = WorldEvent::ModifierRemoved { realm: ejp, modifier: "capital_lost".into(), expired: true, lost: vec![] };
     assert!(crate::event_note(w, &expired, UiMode::Player).unwrap().contains("期限切れ"));
-    let removed = WorldEvent::ModifierRemoved { realm: ejp, modifier: "capital_lost".into(), expired: false };
+    let removed = WorldEvent::ModifierRemoved { realm: ejp, modifier: "capital_lost".into(), expired: false, lost: vec![] };
     assert!(crate::event_note(w, &removed, UiMode::Player).unwrap().contains("解除"));
 }
 

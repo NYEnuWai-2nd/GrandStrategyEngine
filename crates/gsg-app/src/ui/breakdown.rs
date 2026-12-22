@@ -320,15 +320,25 @@ fn tone_of(good: StatGood, add: Fixed, mult: Fixed) -> Tone {
     }
 }
 
-/// 修正値が持ち主 `realm` に不利な効果のほうが多いか (通知を赤にするかの判断。未知の id は `false`)。
-/// 外れた直後の修正値も判断できるように、強さの式の値がもう無ければ、いまの状態で評価する。
-pub fn is_detrimental(world: &World, realm: RealmId, id: &str) -> bool {
+/// 陣営 `realm` に付いている修正値の、いまの効果 (対象・加算・倍率。未知の id は空)。
+pub fn current_effects(world: &World, realm: RealmId, id: &str) -> Vec<(ModifierTarget, Fixed, Fixed)> {
     let Some(m) = world.modifiers().index(id) else {
-        return false;
+        return Vec::new();
     };
+    let effects = world.modifier_strengths(m, ScopeKey::Realm(realm));
+    effects
+        .into_iter()
+        .map(|(target, strength)| {
+            let (add, mult) = strength.unwrap_or_default();
+            (target, add, mult)
+        })
+        .collect()
+}
+
+/// 持ち主に不利な効果のほうが多いか (通知を赤にするかの判断)。
+pub fn is_detrimental(world: &World, effects: &[(ModifierTarget, Fixed, Fixed)]) -> bool {
     let (mut bad, mut good) = (0, 0);
-    for (target, strength) in world.modifier_strengths_or_now(m, ScopeKey::Realm(realm)) {
-        let (add, mult) = strength.unwrap_or_default();
+    for &(target, add, mult) in effects {
         match tone_of(good_direction(world, target.kind), add, mult) {
             Tone::Bad => bad += 1,
             Tone::Good => good += 1,

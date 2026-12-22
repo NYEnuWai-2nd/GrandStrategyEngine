@@ -739,10 +739,11 @@ fn check_realm_ai_profiles(world: &World) -> Result<(), LoadError> {
     Ok(())
 }
 
-fn load_variables(world: &mut World, dir: &Path) -> Result<(), LoadError> {
+/// 数値を読む初期値は、評価せずに返す ([`crate::script::install`])。
+fn load_variables(world: &mut World, dir: &Path) -> Result<Vec<crate::script::DeferredInitial>, LoadError> {
     let path = dir.join(crate::script::VARIABLES_FILE);
     let Some(file) = read_optional_json::<crate::script::VariablesFile>(&path)? else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     crate::script::install(world, file).map_err(|errors| LoadError::Script {
         file: path.display().to_string(),
@@ -817,7 +818,7 @@ pub fn load_from_dir_with_warnings(
         script.modifier_scopes = world.modifiers.modifiers.iter().map(|m| m.scope).collect();
         script.stat_ids = world.modifiers.stats.iter().map(|s| (s.scope, s.id.clone())).collect();
     }
-    load_variables(&mut world, dir)?;
+    let deferred = load_variables(&mut world, dir)?;
     // M7c-2: 数値と修正値の式の型付けと、循環の検査 (変数の後、events.json の前)。
     if world.modifiers.is_present() {
         crate::stats::link(&mut world).map_err(|errors| LoadError::Script {
@@ -825,6 +826,10 @@ pub fn load_from_dir_with_warnings(
             errors,
         })?;
     }
+    crate::script::install_deferred(&mut world, deferred).map_err(|errors| LoadError::Script {
+        file: dir.join(crate::script::VARIABLES_FILE).display().to_string(),
+        errors,
+    })?;
     // M5b Step 2: 講和の重みの厭戦の式 (変数の後)。
     crate::peace::compile_weariness(&mut world)?;
     load_scripted(&mut world, dir)?;

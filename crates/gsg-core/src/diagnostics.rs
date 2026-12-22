@@ -62,6 +62,20 @@ pub struct Diagnostics {
     /// `"<種類>:<出どころ>"` → 件数。
     counts: BTreeMap<String, u64>,
     dropped: u64,
+    /// M7c-2: 数値・修正値・変数の評価の失敗を最後に知らせた日 (出どころごと)。
+    reported: BTreeMap<String, u64>,
+}
+
+impl Diagnostics {
+    /// `source` の失敗を `day` に知らせるのが初めてか (初めてなら、知らせたことにする)。
+    pub(crate) fn first_today(&mut self, source: &str, day: u64) -> bool {
+        self.reported.insert(source.to_string(), day) != Some(day)
+    }
+
+    /// 別の時点のセーブを読んだとき: 知らせた日の記録を捨てる。
+    pub(crate) fn forget_reported(&mut self) {
+        self.reported.clear();
+    }
 }
 
 impl World {

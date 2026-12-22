@@ -1071,9 +1071,10 @@ impl GsgApp {
     /// M5a: 修正値の付与・解除 (首都陥落とその奪還など) の 1 行通知。自陣営と自陣営の交戦相手の分はトースト、
     /// ほかの陣営の分は履歴だけ (観戦中はすべてトースト)。赤 (エラー) にするのは自陣営に不利な知らせだけ。
     fn report_modifier_event(&mut self, e: &WorldEvent) {
-        let (realm, id, added) = match e {
-            WorldEvent::ModifierAdded { realm, modifier, .. } => (*realm, modifier.as_str(), true),
-            WorldEvent::ModifierRemoved { realm, modifier, .. } => (*realm, modifier.as_str(), false),
+        // 外れた修正値の効果は、もう World に無いのでイベントから取る。
+        let (realm, effects, added) = match e {
+            WorldEvent::ModifierAdded { realm, modifier, .. } => (*realm, breakdown::current_effects(&self.world, *realm, modifier), true),
+            WorldEvent::ModifierRemoved { realm, lost, .. } => (*realm, lost.clone(), false),
             _ => return,
         };
         if let Some(text) = event_note(&self.world, e, UiMode::Developer) {
@@ -1085,7 +1086,7 @@ impl GsgApp {
         let mine = self.is_player_side(realm);
         let notable = mine
             || self.player.is_some_and(|p| self.world.at_war(self.world.top_realm(p), self.world.top_realm(realm)));
-        let harmful = breakdown::is_detrimental(&self.world, realm, id);
+        let harmful = breakdown::is_detrimental(&self.world, &effects);
         self.push_notice(text, mine && added == harmful, !notable && self.player.is_some());
     }
 

@@ -59,7 +59,7 @@ use crate::types::{ProvinceId, RealmId, StateId, UnitId};
 use crate::world::World;
 
 pub(crate) use compile::{Compiler, Expr, StaticRef};
-pub(crate) use data::{check_range, install};
+pub(crate) use data::{check_range, install, install_deferred, DeferredInitial};
 pub use data::{FormulaDef, InitialDef, VarDef, VariablesFile, VARIABLES_FILE};
 pub(crate) use eval::{evaluate, evaluate_with_counts, RealmCounts};
 pub use eval::EvalError;
