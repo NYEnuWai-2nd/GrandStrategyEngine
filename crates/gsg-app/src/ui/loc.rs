@@ -457,10 +457,11 @@ mod tests {
         }
         // ソースの中の `"alliance.…"` 等の文字列リテラルを走査する (テスト部より前だけ)。
         let prefixes = [
-            "alliance.", "coalition.", "diplomacy.", "note.alliance.", "note.coalition.", "confirm.break_alliance.", "hud.dip.allied", "hud.prov.allied_note",
+            "alliance.", "coalition.", "diplomacy.", "note.alliance.", "note.coalition.", "confirm.break_alliance.", "hud.dip.allied", "hud.prov.allied_note", "nview.",
         ];
         let sources = [
             include_str!("diplomacy.rs"),
+            include_str!("nation_view.rs"),
             include_str!("hud.rs"),
             include_str!("errors.rs"),
             include_str!("../session.rs"),

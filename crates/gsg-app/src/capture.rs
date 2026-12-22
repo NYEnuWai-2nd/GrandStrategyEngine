@@ -11,6 +11,7 @@ use gsg_core::{ProvinceId, SimCommand};
 
 use crate::ui::breakdown::{BreakdownState, BreakdownTarget};
 use crate::ui::inspect::InspectPage;
+use crate::ui::nation_view::DipPage;
 use crate::GsgApp;
 
 /// 台本の 1 場面。
@@ -32,7 +33,7 @@ const fn shot(name: &'static str, setup: Option<usize>, size: (f32, f32)) -> Sho
 }
 
 /// UI Rev3 のレビュー用の場面。主要画面は 1920×1200、メインのプレイ画面は 1280×720 / 844×390 の変種も撮る。
-const SHOTS: [Shot; 62] = [
+const SHOTS: [Shot; 74] = [
     shot("01_nation_select", Some(0), DESKTOP),
     shot("01_nation_select_1280x720", None, LAPTOP),
     shot("01_nation_select_844x390", None, PHONE),
@@ -105,6 +106,19 @@ const SHOTS: [Shot; 62] = [
     // M7b: 外交マップ (外交ルールのないシナリオ。戦争・停戦・占領地だけ)。
     shot("34_diplomacy_map", Some(34), DESKTOP),
     shot("34_diplomacy_map_844x390", None, PHONE),
+    // 国家ビュー: 一覧、中立・交戦中・停戦中・自国の国のページ、外交マップ上の国のページ。
+    shot("35_nation_list_1280x720", Some(35), LAPTOP),
+    shot("35_nation_list_844x390", None, PHONE),
+    shot("36_nation_war_1280x720", Some(36), LAPTOP),
+    shot("36_nation_war_844x390", None, PHONE),
+    shot("37_nation_neutral_1280x720", Some(37), LAPTOP),
+    shot("37_nation_neutral_844x390", None, PHONE),
+    shot("38_nation_truce_1280x720", Some(38), LAPTOP),
+    shot("38_nation_truce_844x390", None, PHONE),
+    shot("39_nation_self_1280x720", Some(39), LAPTOP),
+    shot("39_nation_self_844x390", None, PHONE),
+    shot("40_nation_on_diplomacy_map_1280x720", Some(40), LAPTOP),
+    shot("40_nation_on_diplomacy_map_844x390", None, PHONE),
 ];
 
 /// 日本の試作シナリオ以外 (EJP・CJP が無い。例: 架空の大陸) で撮る場面。
@@ -133,7 +147,7 @@ const STAT_SHOTS: [Shot; 8] = [
 ];
 
 /// M6 Step 3: 日本 8 地方 (外交有効シナリオ) で撮る場面。
-const DIPLOMACY_SHOTS: [Shot; 21] = [
+const DIPLOMACY_SHOTS: [Shot; 37] = [
     shot("01_nation_select", Some(0), DESKTOP),
     shot("01_nation_select_844x390", None, PHONE),
     shot("02_diplomacy_panel", Some(100), DESKTOP),
@@ -156,6 +170,23 @@ const DIPLOMACY_SHOTS: [Shot; 21] = [
     shot("09_diplomacy_map_zoom2_844x390", Some(109), PHONE),
     shot("10_diplomacy_map_other_center", Some(108), DESKTOP),
     shot("10_diplomacy_map_other_center_844x390", None, PHONE),
+    // 国家ビュー: 中立 / 最も混んだ場合 (交戦中 + 包囲網に加盟中) / 同盟中 / 停戦中 / 自国 / 外交マップ上 / 包囲網に参加できる。
+    shot("11_nation_neutral_1280x720", Some(120), LAPTOP),
+    shot("11_nation_neutral_844x390", None, PHONE),
+    shot("12_nation_crowded_1280x720", Some(121), LAPTOP),
+    shot("12_nation_crowded_844x390", None, PHONE),
+    shot("13_nation_allied_1280x720", Some(122), LAPTOP),
+    shot("13_nation_allied_844x390", None, PHONE),
+    shot("14_nation_truce_1280x720", Some(123), LAPTOP),
+    shot("14_nation_truce_844x390", None, PHONE),
+    shot("15_nation_self_1280x720", Some(124), LAPTOP),
+    shot("15_nation_self_844x390", None, PHONE),
+    shot("16_nation_on_diplomacy_map_1280x720", Some(125), LAPTOP),
+    shot("16_nation_on_diplomacy_map_844x390", None, PHONE),
+    shot("17_nation_coalition_join_1280x720", Some(126), LAPTOP),
+    shot("17_nation_coalition_join_844x390", None, PHONE),
+    shot("18_nation_list_coalition_1280x720", Some(101), LAPTOP),
+    shot("18_nation_list_coalition_844x390", None, PHONE),
 ];
 
 const SETTLE_FRAMES: u32 = 8;
@@ -287,7 +318,10 @@ impl Capture {
             if (shot.name.starts_with("31_") || shot.name.starts_with("04_alliance_inspect"))
                 && !crate::ui::theme::is_compact(egui::vec2(shot.size.0, shot.size.1))
             {
-                app.diplomacy_open = true;
+                let tag = if shot.name.starts_with("31_") { "CJP" } else { "KYU" };
+                if let Some(r) = app.find_top_realm(tag) {
+                    app.diplomacy_nav.open(DipPage::Realm(r));
+                }
             }
             self.frames += 1;
             if self.frames > SETTLE_FRAMES {
@@ -321,7 +355,7 @@ impl Capture {
 fn skip_shot(shot: &Shot, app: &GsgApp) -> bool {
     let needs_events = shot.name.starts_with("10_");
     let needs_landmarks = ["15_", "16_", "17_", "18_", "32_"].iter().any(|p| shot.name.starts_with(p));
-    let needs_peace = ["19_", "20_", "21_", "22_", "31_", "33_"].iter().any(|p| shot.name.starts_with(p));
+    let needs_peace = ["19_", "20_", "21_", "22_", "31_", "33_", "36_", "38_", "39_", "40_"].iter().any(|p| shot.name.starts_with(p));
     (needs_events && !app.world.scripted().is_present())
         || (needs_landmarks && !has_landmarks(app))
         || (needs_peace && !(app.world.scenario().rules.truce_days.is_some() && app.find_top_realm("CJP").is_some()))
@@ -519,7 +553,7 @@ fn reset_diplomacy_match(app: &mut GsgApp, player_tag: &str) -> Result<(), Strin
     app.selected = ProvinceId(0);
     app.selection.clear();
     app.army_panel_open = false;
-    app.diplomacy_open = false;
+    app.diplomacy_nav.close();
     app.inspect.close();
     app.confirm = None;
     app.toast = None;
@@ -646,11 +680,11 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
             app.selected = ProvinceId(33);
             app.selection.clear();
             app.army_panel_open = false;
-            app.diplomacy_open = true;
+            app.diplomacy_nav.open(DipPage::List);
         }
         // 5. Rev2 コア戦闘シーン: 宣戦・進軍・戦闘中・左中(戦闘綱引き) + 左下(戦闘県) + 赤アラート + バブル
         4 => {
-            app.diplomacy_open = false;
+            app.diplomacy_nav.close();
             ensure_war(app)?;
             let unit = app.world.units_at(ProvinceId(13)).next().map(|u| u.id);
             if let Some(u) = unit {
@@ -708,7 +742,7 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
         }
         // 9. 命令失敗のトースト (他国ユニットへの命令。上中央に 6 秒)
         8 => {
-            app.diplomacy_open = false;
+            app.diplomacy_nav.close();
             app.selected = ProvinceId(0);
             app.selection.clear();
             app.army_panel_open = false;
@@ -831,7 +865,7 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
             let capital = landmark_scene(app)?;
             stage_relocation(app, capital)?;
         }
-        // 19. 戦争中の外交パネル: 占領地で講和 (N県) と白紙講和の見込み (〇/×) と理由。相手の部隊を解散させて追い込む。
+        // 19. 戦争中の相手の国家ビュー: 占領地で講和 (N県) と白紙講和の見込み (〇/×) と理由。相手の部隊を解散させて追い込む。
         19 => {
             peace_scene(app, 3)?;
             let cjp = app.find_top_realm("CJP").ok_or_else(|| "CJP がありません".to_string())?;
@@ -839,9 +873,9 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
             for unit in units {
                 app.apply_sim(SimCommand::DisbandUnit { unit }).map_err(|e| format!("DisbandUnit failed: {e}"))?;
             }
-            app.diplomacy_open = true;
+            app.diplomacy_nav.open(DipPage::Realm(req_realm(app, "CJP")?));
         }
-        // 20. AI (CJP) からの講和の提案カード (非モーダル。右の外交パネルは閉じたまま)。
+        // 20. AI (CJP) からの講和の提案カード (非モーダル。外交の窓は閉じたまま)。
         20 => {
             peace_scene(app, 2)?;
             let (ejp, cjp) = (
@@ -943,7 +977,7 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
             app.camera.zoom = 2.0;
             app.camera.center_on([0.5, 0.5]);
         }
-        // 31. 講和の受諾要因をカードに固定 (外交パネルの右に出る。要因ごとの値と合計・閾値)。
+        // 31. 講和の受諾要因をカードに固定 (外交の窓の右に出る。要因ごとの値と合計・閾値)。
         31 => {
             peace_scene(app, 3)?;
             let (ejp, cjp) = (
@@ -956,7 +990,7 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
             }
             app.toast = None;
             app.toast_pending = None;
-            app.diplomacy_open = true;
+            app.diplomacy_nav.open(DipPage::Realm(req_realm(app, "CJP")?));
             app.inspect.pin(crate::ui::inspect::InspectPage::Peace {
                 proposer: ejp,
                 target: cjp,
@@ -977,12 +1011,12 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
             app.inspect.push(InspectPage::Source { state: attack, modifier: c.modifier.clone(), source: c.source.clone() });
             app.inspect.push(InspectPage::Breakdown(BreakdownState::new(BreakdownTarget::of(ejp, gsg_core::ModifierKind::UnitDefense))));
         }
-        // 33. 確認ダイアログの背面の暗幕 (戦争中の外交パネルを開いたまま)。
+        // 33. 確認ダイアログの背面の暗幕 (戦争中の相手の国家ビューを開いたまま)。
         33 => {
             peace_scene(app, 3)?;
             app.toast = None;
             app.toast_pending = None;
-            app.diplomacy_open = true;
+            app.diplomacy_nav.open(DipPage::Realm(req_realm(app, "CJP")?));
             app.confirm = Some(crate::session::Confirm::Restart);
         }
         // M6 Step 3: 日本 8 地方 (外交有効) の撮影場面 (100〜105)。
@@ -993,7 +1027,7 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
                 .map_err(|e| format!("FormAlliance failed: {e}"))?;
             app.toast = None;
             app.toast_pending = None;
-            app.diplomacy_open = true;
+            app.diplomacy_nav.open(DipPage::List);
         }
         101 => {
             stage_kan_hegemony(app, "TOH")?;
@@ -1004,17 +1038,18 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
             }
             app.toast = None;
             app.toast_pending = None;
-            app.diplomacy_open = true;
+            app.diplomacy_nav.open(DipPage::List);
         }
         102 => {
             setup(101, app, dir)?;
             let (toh, kyu) = (req_realm(app, "TOH")?, req_realm(app, "KYU")?);
+            app.diplomacy_nav.open(DipPage::Realm(kyu));
             app.inspect.pin(crate::ui::inspect::InspectPage::Alliance { proposer: toh, target: kyu });
         }
         103 => {
             setup(101, app, dir)?;
             let (hok, toh) = (req_realm(app, "HOK")?, req_realm(app, "TOH")?);
-            app.diplomacy_open = false;
+            app.diplomacy_nav.close();
             app.inspect.close();
             app.apply_sim(SimCommand::ProposeAlliance { from: hok, to: toh })
                 .map_err(|e| format!("ProposeAlliance failed: {e}"))?;
@@ -1056,7 +1091,7 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
                 .map(|p| p.id)
                 .ok_or_else(|| "TOH の陸地プロヴィンスがありません".to_string())?;
             app.selected = prov;
-            app.diplomacy_open = false;
+            app.diplomacy_nav.close();
             app.toast = None;
             app.toast_pending = None;
         }
@@ -1137,6 +1172,32 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
                 app.inspect.push(InspectPage::Source { state, modifier: c.0, source: c.1 });
             }
         }
+        // 国家ビュー (プロトタイプ。EJP が CJP と戦争中)。35: 一覧、36: 交戦中、37: 中立、38: 停戦中、39: 自国、40: 外交マップ上。
+        35..=40 => {
+            peace_scene(app, 3)?;
+            let (ejp, cjp, wjp) = (req_realm(app, "EJP")?, req_realm(app, "CJP")?, req_realm(app, "WJP")?);
+            app.inspect.close();
+            app.confirm = None;
+            if step == 38 {
+                app.apply_sim(SimCommand::MakePeace { a: ejp, b: cjp, terms: gsg_core::PeaceTerms::White })
+                    .map_err(|e| format!("MakePeace failed: {e}"))?;
+            }
+            app.toast = None;
+            app.toast_pending = None;
+            app.set_map_mode(gsg_core::MapMode::Country);
+            if step == 40 {
+                app.camera.reset();
+                app.set_map_mode(crate::ui::diplomacy_map::MapView::Diplomacy);
+            }
+            app.diplomacy_nav.open(match step {
+                35 => DipPage::List,
+                37 => DipPage::Realm(wjp),
+                39 => DipPage::Realm(ejp),
+                _ => DipPage::Realm(cjp),
+            });
+        }
+        // 国家ビュー (日本 8 地方)。
+        120..=126 => nation_scene(app, step)?,
         // 架空の大陸などの開発者モード (内部 ID と隣接線)。
         10 => {
             app.ui_mode = crate::ui::UiMode::Developer;
@@ -1145,6 +1206,55 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
         }
         _ => {}
     }
+    Ok(())
+}
+
+/// 120: 中立 / 121: 交戦中 + 包囲網に加盟中 (最も混む) / 122: 同盟中 / 123: 停戦中 / 124: 自国 / 125: 外交マップ上 /
+/// 126: 包囲網に参加できる。自国は TOH。
+fn nation_scene(app: &mut GsgApp, step: usize) -> Result<(), String> {
+    if matches!(step, 121 | 124 | 125 | 126) {
+        stage_kan_hegemony(app, "TOH")?;
+    } else {
+        reset_diplomacy_match(app, "TOH")?;
+    }
+    app.set_map_mode(gsg_core::MapMode::Country);
+    app.diplomacy_legend = None;
+    let [hok, toh, kan, chg, shk, kyu, kin] = ["HOK", "TOH", "KAN", "CHG", "SHK", "KYU", "KIN"].map(|t| req_realm(app, t));
+    let (hok, toh, kan, chg, shk, kyu, kin) = (hok?, toh?, kan?, chg?, shk?, kyu?, kin?);
+    let commands = match step {
+        121 | 124 | 125 => vec![
+            SimCommand::DeclareWar { a: toh, b: kyu },
+            SimCommand::MakePeace { a: toh, b: kyu, terms: gsg_core::PeaceTerms::White },
+            SimCommand::FormAlliance { a: hok, b: toh },
+            SimCommand::JoinCoalition { realm: chg, target: kan },
+            SimCommand::JoinCoalition { realm: shk, target: kan },
+            SimCommand::JoinCoalition { realm: toh, target: kan },
+            SimCommand::DeclareWar { a: toh, b: kan },
+        ],
+        122 => vec![SimCommand::FormAlliance { a: toh, b: hok }],
+        123 => vec![
+            SimCommand::DeclareWar { a: toh, b: kyu },
+            SimCommand::MakePeace { a: toh, b: kyu, terms: gsg_core::PeaceTerms::White },
+        ],
+        126 => vec![SimCommand::JoinCoalition { realm: chg, target: kan }],
+        _ => Vec::new(),
+    };
+    for command in commands {
+        app.apply_sim(command.clone()).map_err(|e| format!("{command:?} failed: {e}"))?;
+    }
+    app.camera.reset();
+    app.toast = None;
+    app.toast_pending = None;
+    if step == 125 {
+        app.set_map_mode(crate::ui::diplomacy_map::MapView::Diplomacy);
+    }
+    app.diplomacy_nav.open(DipPage::Realm(match step {
+        120 => kin,
+        122 => hok,
+        123 => kyu,
+        124 => toh,
+        _ => kan,
+    }));
     Ok(())
 }
 
