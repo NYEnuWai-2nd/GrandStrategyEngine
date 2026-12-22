@@ -461,10 +461,12 @@ pub enum WorldEvent {
         until_day: Option<u64>,
     },
     /// M5a: 修正値が陣営から外れた (`expired` = 期限切れ。`false` は `remove_modifier`)。
+    /// `lost` は外れる直前の効果 (対象・加算・倍率。式で決まる強さは、そのとき保持していた値)。
     ModifierRemoved {
         realm: RealmId,
         modifier: String,
         expired: bool,
+        lost: Vec<(crate::modifiers::ModifierTarget, Fixed, Fixed)>,
     },
     /// M7c-2: ステートか県に修正値が付いた (`until_day` はこの日の日次処理で外れる。`None` = 無期限)。
     /// 条件つきの修正値 (`when`) の変化では出さない。

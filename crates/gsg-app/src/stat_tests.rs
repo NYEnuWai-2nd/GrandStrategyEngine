@@ -186,7 +186,7 @@ fn expiry_notices_of_expression_modifiers_are_coloured_by_what_was_lost() {
         fx.app.world = gsg_core::load_from_dir(&fx._dir).unwrap_or_else(|e| panic!("{e}"));
         let ejp = realm(&fx.app, "EJP");
         let m = fx.app.world.modifiers().index(name).unwrap();
-        assert_eq!(breakdown::is_detrimental(&fx.app.world, ejp, name), bad, "{name}: 付いている間");
+        assert_eq!(breakdown::is_detrimental(&fx.app.world, &breakdown::current_effects(&fx.app.world, ejp, name)), bad, "{name}: 付いている間");
 
         fx.app.notices.clear();
         let mut expired = false;
@@ -194,7 +194,7 @@ fn expiry_notices_of_expression_modifiers_are_coloured_by_what_was_lost() {
             let events = fx.app.world.step();
             let removed: Vec<_> = events
                 .into_iter()
-                .filter(|e| matches!(e, gsg_core::WorldEvent::ModifierRemoved { realm, modifier, expired: true } if *realm == ejp && modifier == name))
+                .filter(|e| matches!(e, gsg_core::WorldEvent::ModifierRemoved { realm, modifier, expired: true, .. } if *realm == ejp && modifier == name))
                 .collect();
             if !removed.is_empty() {
                 fx.app.report_tick_events(&removed);

@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use super::compile::{Compiler, StaticRef};
+use super::compile::{Compiler, Expr, StaticRef};
 use super::eval::evaluate;
 use super::{
     Access, Bindings, DailyChange, FieldSrc, Formula, InitialAssign, Script, ScopeKey, ScopeKind, TokenId, Value,
@@ -267,7 +267,10 @@ fn initial_target(world: &World, scope: ScopeKind, t: &Option<serde_json::Value>
 
 /// `variables.json` を検証して [`Script`] を作り、`world` に入れる (初期値も変数ストアに入れる)。
 /// 誤りがあれば、すべての誤りを返す (World は呼び出し側で捨てる)。
-pub(crate) fn install(world: &mut World, file: VariablesFile) -> Result<(), Vec<String>> {
+///
+/// 初期値のうち、数値 (`stat`) か条件つきの修正値 (`has_modifier`) を読むものは、まだ値が無いので評価せずに返す。
+/// 呼び出し側が、修正値の式を型付けした後に [`install_deferred`] へ渡す。
+pub(crate) fn install(world: &mut World, file: VariablesFile) -> Result<Vec<DeferredInitial>, Vec<String>> {
     let mut errors = Vec::new();
     let tag_table = world.tag_to_realm.clone();
     let tag = move |t: &str| tag_table.get(&t.to_ascii_uppercase()).copied();
@@ -437,6 +440,7 @@ pub(crate) fn install(world: &mut World, file: VariablesFile) -> Result<(), Vec<
     world.script = Arc::new(script);
     world.variables.clear();
     let mut initial = Vec::new();
+    let mut deferred = Vec::new();
     let mut seen = BTreeMap::new();
     for def in &file.initial {
         let script = Arc::clone(&world.script);
@@ -489,23 +493,15 @@ pub(crate) fn install(world: &mut World, file: VariablesFile) -> Result<(), Vec<
             ));
             continue;
         }
-        let value = match evaluate(world, &expr, bindings) {
-            Ok(v) => v,
-            Err(e) => {
-                errors.push(format!("initial `{}`: {e}", def.variable));
-                continue;
-            }
-        };
-        if let Err(e) = check_range(decl, value) {
-            errors.push(format!("initial: {e}"));
+        let d = DeferredInitial { var, key, expr, source: def.value.clone() };
+        if reads(world, &d.expr).0 {
+            deferred.push(d);
             continue;
         }
-        initial.push(InitialAssign {
-            var,
-            target: key,
-            value,
-            source: def.value.clone(),
-        });
+        match d.assign(world) {
+            Ok(a) => initial.push(a),
+            Err(e) => errors.push(e),
+        }
     }
     if !errors.is_empty() {
         return Err(errors);
@@ -513,6 +509,122 @@ pub(crate) fn install(world: &mut World, file: VariablesFile) -> Result<(), Vec<
     initial.sort_by_key(|a| (a.var, a.target));
     Arc::make_mut(&mut world.script).initial = initial;
     world.init_variables();
+    Ok(deferred)
+}
+
+/// 型付けまで済んだ初期値 1 件。
+pub(crate) struct DeferredInitial {
+    var: u32,
+    key: ScopeKey,
+    expr: Expr,
+    source: String,
+}
+
+impl DeferredInitial {
+    fn assign(self, world: &World) -> Result<InitialAssign, String> {
+        let decl = &world.script.vars[self.var as usize];
+        let value = evaluate(world, &self.expr, Bindings::for_key(self.key))
+            .map_err(|e| format!("initial `{}`: {e}", decl.name))?;
+        check_range(decl, value).map_err(|e| format!("initial: {e}"))?;
+        Ok(InitialAssign {
+            var: self.var,
+            target: self.key,
+            value,
+            source: self.source,
+        })
+    }
+}
+
+/// 式が読むもの: (数値か条件つきの修正値を読むか, 自分で読む変数, 数値と修正値の式を通して読む変数)。
+/// `formulas` の中も見る。修正値の式は、型付けの後 (`stats::link`) でなければ分からない。
+fn reads(world: &World, expr: &Expr) -> (bool, BTreeSet<u32>, BTreeSet<u32>) {
+    let mods = &world.modifiers;
+    let (mut direct, mut through) = (BTreeSet::new(), BTreeSet::new());
+    let mut evaluated = false;
+    let mut seen = BTreeSet::new();
+    let mut found = Vec::new();
+    expr.static_refs(&mut found);
+    let mut queue: Vec<(StaticRef, bool)> = found.into_iter().map(|r| (r, false)).collect();
+    while let Some((r, inside)) = queue.pop() {
+        if !seen.insert((r, inside)) {
+            continue;
+        }
+        let mut next = Vec::new();
+        let mut enters = inside;
+        match r {
+            StaticRef::Var(v) => {
+                if inside { &mut through } else { &mut direct }.insert(v);
+            }
+            StaticRef::Formula(i) => world.script.formulas[i as usize].expr.static_refs(&mut next),
+            StaticRef::Stat(s) => {
+                (evaluated, enters) = (true, true);
+                if let Some(e) = mods.stats.get(usize::from(s)).and_then(|s| s.base_expr.as_ref()) {
+                    e.static_refs(&mut next);
+                }
+                // 付け外しする修正値も、強さの式が変数を読む。
+                let users = mods.users(crate::modifiers::ModifierKind::Stat(crate::stats::StatId(s)));
+                for md in users.iter().filter_map(|&m| mods.get(m)) {
+                    md.expressions().for_each(|e| e.static_refs(&mut next));
+                }
+            }
+            StaticRef::Modifier(m) => {
+                if let Some(md) = mods.get(m).filter(|md| md.when.is_some()) {
+                    (evaluated, enters) = (true, true);
+                    md.expressions().for_each(|e| e.static_refs(&mut next));
+                }
+            }
+        }
+        queue.extend(next.into_iter().map(|r| (r, enters)));
+    }
+    (evaluated, direct, through)
+}
+
+/// 数値を読む初期値を入れる。ほかの初期値を入れた状態で数値を評価し、その値から決める。
+///
+/// 読む数値が、まだ決まっていない初期値の変数を使うなら、その変数を先に決める。書いた順番で結果は変わらない。
+/// 互いに読み合っていて順番が決まらなければエラー。
+pub(crate) fn install_deferred(world: &mut World, deferred: Vec<DeferredInitial>) -> Result<(), Vec<String>> {
+    let mut left: Vec<(DeferredInitial, BTreeSet<u32>)> = deferred
+        .into_iter()
+        .map(|d| {
+            let (_, mut direct, mut needs) = reads(world, &d.expr);
+            // 自分の変数を直に読むと、今までどおり既定値になる。
+            direct.remove(&d.var);
+            needs.append(&mut direct);
+            (d, needs)
+        })
+        .collect();
+    while !left.is_empty() {
+        let open: BTreeSet<u32> = left.iter().map(|(d, _)| d.var).collect();
+        let (ready, rest): (Vec<_>, Vec<_>) = left.into_iter().partition(|(_, needs)| needs.is_disjoint(&open));
+        if ready.is_empty() {
+            let names: Vec<_> = open.iter().map(|&v| format!("`{}`", world.script.vars[v as usize].name)).collect();
+            return Err(vec![format!(
+                "initial: 数値を通して互いの初期値を読んでいるので、決める順番がありません: {}",
+                names.join("・")
+            )]);
+        }
+        left = rest;
+        // この評価は途中のものなので、失敗は残さない (残る失敗は、ロードの最後の評価が知らせる)。
+        let diagnostics = world.diagnostics.clone();
+        world.evaluate_held(&mut Vec::new());
+        world.diagnostics = diagnostics;
+        let mut errors = Vec::new();
+        let mut assigned = Vec::new();
+        for (d, _) in ready {
+            match d.assign(world) {
+                Ok(a) => assigned.push(a),
+                Err(e) => errors.push(e),
+            }
+        }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        let initial = &mut Arc::make_mut(&mut world.script).initial;
+        initial.append(&mut assigned);
+        initial.sort_by_key(|a| (a.var, a.target));
+        world.init_variables();
+    }
     Ok(())
 }
 
@@ -529,7 +641,7 @@ fn find_cycle(script: &Script) -> Option<String> {
                 .filter_map(|r| match r {
                     StaticRef::Formula(i) => Some(i),
                     // 数値と修正値を通る循環は、それらの式を型付けした後に調べる (`modifiers::link`)。
-                    StaticRef::Stat(_) | StaticRef::Modifier(_) => None,
+                    StaticRef::Stat(_) | StaticRef::Modifier(_) | StaticRef::Var(_) => None,
                 })
                 .collect()
         })

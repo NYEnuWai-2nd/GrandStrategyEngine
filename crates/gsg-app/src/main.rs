@@ -385,7 +385,7 @@ fn event_note(world: &World, e: &gsg_core::WorldEvent, mode: UiMode) -> Option<S
             let days = until_day.map(|d| d.saturating_sub(world.clock().day_index()));
             modifier_note(world, if days.is_some() { "added" } else { "added_forever" }, &realm(r), modifier, days, mode)
         }
-        WorldEvent::ModifierRemoved { realm: r, ref modifier, expired } => {
+        WorldEvent::ModifierRemoved { realm: r, ref modifier, expired, .. } => {
             modifier_note(world, if expired { "expired" } else { "removed" }, &realm(r), modifier, None, mode)
         }
         // M7c-2: ステートと県の修正値 (開発者モードのログだけ)。

@@ -272,7 +272,7 @@ fn capital_fall_applies_a_timed_debuff_and_recapture_removes_it() {
     let mut removed = false;
     for _ in 0..3 * DAY {
         for e in w.step() {
-            if let WorldEvent::ModifierRemoved { realm, modifier, expired } = e {
+            if let WorldEvent::ModifierRemoved { realm, modifier, expired, .. } = e {
                 assert_eq!((realm, modifier.as_str(), expired), (BBB, "capital_lost", false));
                 removed = true;
             }

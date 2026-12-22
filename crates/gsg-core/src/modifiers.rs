@@ -280,6 +280,12 @@ pub struct Modifier {
 }
 
 impl Modifier {
+    /// 条件と強さの式 (型付けした後だけ)。
+    pub(crate) fn expressions(&self) -> impl Iterator<Item = &Expr> {
+        let when = self.when.iter().filter_map(|w| w.expr.as_ref());
+        when.chain(self.strengths.iter().filter_map(|s| s.expr.as_ref()))
+    }
+
     /// `target` への強さの合計。式で決まる強さは `held` (評価して保持した値) から読む。`target` への効果が
     /// 無いか、式で決まる効果しか無いのにまだ評価していなければ `None`。
     pub(crate) fn strength(&self, target: ModifierTarget, held: Option<&[Fixed]>) -> Option<(Fixed, Fixed)> {
@@ -1014,10 +1020,14 @@ impl World {
     }
 
     /// M7c-2: 宣言された数値 `stat` の、実体 `key` での内訳。`value` は [`World::stat_value`] と同じ。
+    /// 評価しない実体 (脱落した陣営など) では、値と同じく基礎値も 0 で、寄与は無い。
     pub fn stat_breakdown(&self, stat: StatId, key: ScopeKey) -> ModifierBreakdown {
         let kind = ModifierKind::Stat(stat);
         let target = ModifierTarget::new(kind);
         let mut out = BreakdownRows::default();
+        if !self.is_evaluated_entity(key) {
+            return self.finish_breakdown(target, Fixed::ZERO, out, Fixed::ZERO, (None, None));
+        }
         self.visit_stat(stat, key, &mut |c| self.push_row(&mut out, c));
         let value = self.stat_value(stat, key).unwrap_or(Fixed::ZERO);
         self.finish_breakdown(target, self.stat_base(stat, key), out, value, self.modifiers.bounds(kind))
@@ -1263,14 +1273,7 @@ impl World {
 
     /// 修正値 `m` を `realm` から外す (付いていなければ何もしない)。
     pub(crate) fn remove_modifier(&mut self, realm: RealmId, m: u16, events: &mut Vec<WorldEvent>) {
-        if self.active_modifiers.remove(&(realm, m)).is_some() {
-            let id = self.modifiers.get(m).map(|md| md.id.clone()).unwrap_or_default();
-            events.push(WorldEvent::ModifierRemoved {
-                realm,
-                modifier: id,
-                expired: false,
-            });
-        }
+        self.detach_modifier(realm, m, false, events);
     }
 
     /// 日次処理の最初: 期限を迎えた修正値を外す (`(陣営, 修正値)` 昇順。M7c-2: 続けて、ステートと県のものを
@@ -1294,14 +1297,28 @@ impl World {
             .map(|(&k, _)| k)
             .collect();
         for (realm, m) in expired {
-            self.active_modifiers.remove(&(realm, m));
-            let id = self.modifiers.get(m).map(|md| md.id.clone()).unwrap_or_default();
-            events.push(WorldEvent::ModifierRemoved {
-                realm,
-                modifier: id,
-                expired: true,
-            });
+            self.detach_modifier(realm, m, true, events);
         }
+    }
+
+    fn detach_modifier(&mut self, realm: RealmId, m: u16, expired: bool, events: &mut Vec<WorldEvent>) {
+        if self.active_modifiers.remove(&(realm, m)).is_none() {
+            return;
+        }
+        let lost = self
+            .modifier_strengths(m, ScopeKey::Realm(realm))
+            .into_iter()
+            .map(|(target, strength)| {
+                let (add, mult) = strength.unwrap_or_default();
+                (target, add, mult)
+            })
+            .collect();
+        events.push(WorldEvent::ModifierRemoved {
+            realm,
+            modifier: self.modifiers.get(m).map(|md| md.id.clone()).unwrap_or_default(),
+            expired,
+            lost,
+        });
     }
 
     /// `state_hash` に書く節 (`modifiers.json` があるときだけ呼ばれる)。

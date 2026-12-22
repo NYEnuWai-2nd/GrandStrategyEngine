@@ -77,7 +77,7 @@ pub(crate) enum Bound {
 }
 
 /// 式が読む、ほかの式から決まる値 ([`Expr::static_refs`])。
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum StaticRef {
     /// 式で定義する値 (`formulas`)。
     Formula(u32),
@@ -85,6 +85,8 @@ pub(crate) enum StaticRef {
     Stat(u16),
     /// M7c-2: 修正値が付いているか (`has_modifier`)。`when` を持つ修正値だけが、式から決まる。
     Modifier(u16),
+    /// カスタム変数。式からは決まらない (初期値を決める順序だけに使う)。
+    Var(u32),
 }
 
 /// 型付きの式。
@@ -139,7 +141,8 @@ impl Expr {
                         | Builtin::StateHasModifier(m)
                         | Builtin::ProvinceHasModifier(m),
                     ) => out.push(StaticRef::Modifier(*m)),
-                    FieldSrc::Builtin(_) | FieldSrc::Var(_) => {}
+                    FieldSrc::Var(i) => out.push(StaticRef::Var(*i)),
+                    FieldSrc::Builtin(_) => {}
                 }
                 if let Some(b) = base {
                     b.static_refs(out);

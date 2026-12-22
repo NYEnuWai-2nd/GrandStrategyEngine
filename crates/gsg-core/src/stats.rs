@@ -65,7 +65,7 @@ use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use crate::catalog::{is_valid_id, ResourceId};
 use crate::fixed::Fixed;
 use crate::modifiers::{
-    compose, ActiveModifier, ContributionRef, Modifier, ModifierKind, ModifierTarget, Modifiers, SourceRef,
+    compose, ActiveModifier, ContributionRef, ModifierKind, ModifierTarget, Modifiers, SourceRef,
 };
 use crate::script::{
     evaluate_with_counts, Bindings, Compiler, Expr, RealmCounts, ScopeKey, ScopeKind, StaticRef,
@@ -409,6 +409,8 @@ fn evaluation_order(world: &World, mods: &Modifiers) -> Result<Vec<EvalNode>, St
                     .when
                     .is_some()
                     .then(|| modifier_node(m)),
+                // 変数の値は、評価の前に決まっている。
+                StaticRef::Var(_) => None,
             })
             .collect()
     };
@@ -571,23 +573,7 @@ impl World {
         let Some(md) = self.modifiers.get(m) else {
             return Vec::new();
         };
-        Self::effect_strengths(md, self.held.strengths(m, key))
-    }
-
-    /// [`World::modifier_strengths`] と同じだが、保持していない強さはいまの状態で評価する。期限切れなどで外れた
-    /// 直後の修正値 (保持した値はもう無い) が、有利か不利かを知らせる通知用。
-    pub fn modifier_strengths_or_now(&self, m: u16, key: ScopeKey) -> Vec<(ModifierTarget, Option<(Fixed, Fixed)>)> {
-        let Some(md) = self.modifiers.get(m) else {
-            return Vec::new();
-        };
-        if self.held.strengths(m, key).is_some() || md.strengths.is_empty() {
-            return self.modifier_strengths(m, key);
-        }
-        let (now, _) = self.eval_strengths(&self.modifiers, m, key, &OnceCell::new());
-        Self::effect_strengths(md, Some(&now))
-    }
-
-    fn effect_strengths(md: &Modifier, held: Option<&[Fixed]>) -> Vec<(ModifierTarget, Option<(Fixed, Fixed)>)> {
+        let held = self.held.strengths(m, key);
         md.effects
             .iter()
             .map(|e| {
@@ -1015,8 +1001,13 @@ impl World {
             .collect()
     }
 
+    /// 失敗を知らせる (`source` 1 つにつき 1 日 1 件。同じ日の 2 件目からは捨てる)。
     fn report_failures(&mut self, failures: Vec<(ScopeKey, String, String)>, events: &mut Vec<WorldEvent>) {
+        let today = self.clock.day_index();
         for (key, source, reason) in failures {
+            if !self.diagnostics.first_today(&source, today) {
+                continue;
+            }
             let realm = match key {
                 ScopeKey::Global => RealmId(0),
                 ScopeKey::Realm(r) => r,

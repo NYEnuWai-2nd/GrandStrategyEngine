@@ -842,6 +842,7 @@ impl World {
                 actual,
             });
         }
+        staged.diagnostics.forget_reported();
         staged.lookup_dirty = true;
         *self = staged;
         Ok(())
