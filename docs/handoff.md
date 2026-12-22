@@ -100,7 +100,7 @@
   - GUI: 県パネルの「数値」の行 → 一覧 → 内訳 → 修正値の理由。`stats` の `display` を書いたシナリオだけに出る。`--capture-dir` は、そのシナリオでは数値の場面 8 枚を撮る。試験用のデータは `crates/gsg-app/testdata/stats_demo/`。
   - 負荷: 日本 8 地方のシード `1..256` は変更前との差 1% 未満。数値 5 種・修正値 4 種を使う合成データ（3,000 県・300 ステート・60 国）は 1 日あたり約 2.6 ms 増える。
   - **未確認**: 実際の GPU とスマホの実機での見え方、公開後の Web 版。
-- M7c-2 時点のテスト **1050 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7c-1 時点のテスト **1021 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7b 時点のテスト **999 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7a-2 時点のテスト **990 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7a 時点のテスト **981 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M6・Wave 2 の時点はテスト **967 件通過**（2 ignored）、clippy（native / wasm32）警告なし。`assets/prototype`・`assets/examples/fictional_continent`・`Cargo.lock` 無変更、`data_hash`（`assets/` `0x412409b7a4d549b9`・`fictional_continent` `0xb1a464a88c0645b6`）・`diplomacy: None` の状態ハッシュは同じ、セーブ形式は **v10**（v5〜v9 互換）。
+- M7c-2 時点のテスト **1051 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7c-1 時点のテスト **1021 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7b 時点のテスト **999 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7a-2 時点のテスト **990 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7a 時点のテスト **981 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M6・Wave 2 の時点はテスト **967 件通過**（2 ignored）、clippy（native / wasm32）警告なし。`assets/prototype`・`assets/examples/fictional_continent`・`Cargo.lock` 無変更、`data_hash`（`assets/` `0x412409b7a4d549b9`・`fictional_continent` `0xb1a464a88c0645b6`）・`diplomacy: None` の状態ハッシュは同じ、セーブ形式は **v11**（v5〜v10 も読める）。
 
 ## 決定済み（v0.2.0）
 

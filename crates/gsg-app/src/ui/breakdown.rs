@@ -321,12 +321,13 @@ fn tone_of(good: StatGood, add: Fixed, mult: Fixed) -> Tone {
 }
 
 /// 修正値が持ち主 `realm` に不利な効果のほうが多いか (通知を赤にするかの判断。未知の id は `false`)。
+/// 外れた直後の修正値も判断できるように、強さの式の値がもう無ければ、いまの状態で評価する。
 pub fn is_detrimental(world: &World, realm: RealmId, id: &str) -> bool {
     let Some(m) = world.modifiers().index(id) else {
         return false;
     };
     let (mut bad, mut good) = (0, 0);
-    for (target, strength) in world.modifier_strengths(m, ScopeKey::Realm(realm)) {
+    for (target, strength) in world.modifier_strengths_or_now(m, ScopeKey::Realm(realm)) {
         let (add, mult) = strength.unwrap_or_default();
         match tone_of(good_direction(world, target.kind), add, mult) {
             Tone::Bad => bad += 1,

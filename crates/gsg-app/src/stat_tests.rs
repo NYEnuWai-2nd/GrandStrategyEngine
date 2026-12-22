@@ -161,3 +161,50 @@ fn province_income_and_defense_include_the_place_modifiers() {
     let other = inspect::build(w, &peer.page, UiMode::Player);
     assert!(rows(&other.body).is_empty());
 }
+
+/// 式で強さが決まる陣営の修正値は、期限切れの日には保持した値がもう無い。それでも、不利な修正値が消えた知らせを
+/// 赤 (不利な知らせ) にせず、有利な修正値が消えた知らせは赤にする。
+#[test]
+fn expiry_notices_of_expression_modifiers_are_coloured_by_what_was_lost() {
+    for (name, strength, bad) in [("slump", "-0.1 - realm.land_count / 1000", true), ("boom", "0.1 + realm.land_count / 1000", false)] {
+        let mut fx = fixture(&format!("expiry_{name}"));
+        let dir = fx._dir.join("data");
+        let edit = |file: &str, f: &dyn Fn(&mut serde_json::Value)| {
+            let path = dir.join(file);
+            let mut v = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            f(&mut v);
+            std::fs::write(path, v.to_string()).unwrap();
+        };
+        edit("modifiers.json", &|v| {
+            v["modifiers"].as_array_mut().unwrap().push(serde_json::json!(
+                { "id": name, "effects": [ { "target": "unit_attack", "mult": strength } ] }
+            ));
+        });
+        edit("events.json", &|v| {
+            v["on_actions"]["on_startup"] = serde_json::json!([ { "effect": "add_modifier", "id": name, "days": 2 } ]);
+        });
+        fx.app.world = gsg_core::load_from_dir(&fx._dir).unwrap_or_else(|e| panic!("{e}"));
+        let ejp = realm(&fx.app, "EJP");
+        let m = fx.app.world.modifiers().index(name).unwrap();
+        assert_eq!(breakdown::is_detrimental(&fx.app.world, ejp, name), bad, "{name}: 付いている間");
+
+        fx.app.notices.clear();
+        let mut expired = false;
+        for _ in 0..3 * 24 {
+            let events = fx.app.world.step();
+            let removed: Vec<_> = events
+                .into_iter()
+                .filter(|e| matches!(e, gsg_core::WorldEvent::ModifierRemoved { realm, modifier, expired: true } if *realm == ejp && modifier == name))
+                .collect();
+            if !removed.is_empty() {
+                fx.app.report_tick_events(&removed);
+                expired = true;
+                break;
+            }
+        }
+        assert!(expired, "{name}: 期限切れになる");
+        assert_eq!(fx.app.world.modifier_strengths(m, ScopeKey::Realm(ejp))[0].1, None, "保持した値はもう無い");
+        assert_eq!(fx.app.notices.len(), 1);
+        assert_eq!(fx.app.notices[0].error, !bad, "{name}: 消えた知らせの色");
+    }
+}
