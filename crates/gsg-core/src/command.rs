@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::fixed::Fixed;
+use crate::projects::ProjectTarget;
 use crate::types::{CommandError, ProvinceId, ProvinceKind, RealmId, StateId, UnitId, WorldEvent};
 use crate::world::World;
 
@@ -136,6 +137,23 @@ pub enum SimCommand {
         realm: RealmId,
         pending: u32,
         option: u8,
+    },
+    /// M7d-1: 陣営 `realm` (最上位) がプロジェクト `project` (id) を `target` を対象に始める
+    /// (`{"kind":"start_project","realm":1,"project":"build_factory","target":{"state":3}}`。対象の無いものは
+    /// `target` を省略できる)。枠・対象・条件・費用を満たさなければエラー ([`crate::projects`])。
+    StartProject {
+        realm: RealmId,
+        project: String,
+        #[serde(default, skip_serializing_if = "ProjectTarget::is_none")]
+        target: ProjectTarget,
+    },
+    /// M7d-1: 進行中のプロジェクトを自分でやめる (`refund_permille` の分の費用を返し、`on_cancel` を実行する)。
+    /// `{"kind":"cancel_project","realm":1,"project":"build_factory","target":{"state":3}}`。
+    CancelProject {
+        realm: RealmId,
+        project: String,
+        #[serde(default, skip_serializing_if = "ProjectTarget::is_none")]
+        target: ProjectTarget,
     },
     /// M6 (開発者用): `a` と `b` の陣営に同盟を結ばせる (上限・停戦・待ち期間・受諾判定を飛ばす。
     /// [`crate::diplomacy`])。`{"kind":"form_alliance","a":1,"b":2}`。
@@ -299,6 +317,16 @@ impl World {
                 pending,
                 option,
             } => Self::wrap(self.cmd_choose_event_option(realm, pending, option)),
+            SimCommand::StartProject {
+                realm,
+                project,
+                target,
+            } => Self::wrap(self.cmd_start_project(realm, &project, target)),
+            SimCommand::CancelProject {
+                realm,
+                project,
+                target,
+            } => Self::wrap(self.cmd_cancel_project(realm, &project, target)),
             SimCommand::FormAlliance { a, b } => Self::wrap(self.cmd_form_alliance(a, b)),
             SimCommand::ProposeAlliance { from, to } => {
                 Self::wrap(self.cmd_propose_alliance(from, to))

@@ -570,6 +570,25 @@ pub enum WorldEvent {
         initiator: RealmId,
         defensive: bool,
     },
+    /// M7d-1: `realm` がプロジェクト (id) を始めた。
+    ProjectStarted {
+        realm: RealmId,
+        project: String,
+        target: crate::projects::ProjectTarget,
+    },
+    /// M7d-1: プロジェクトが完了した (直後に `on_complete` の効果のイベントが続く)。
+    ProjectCompleted {
+        realm: RealmId,
+        project: String,
+        target: crate::projects::ProjectTarget,
+    },
+    /// M7d-1: 進行中のプロジェクトが、完了せずに消えた (`on_cancel` を実行するときは、直後にその効果のイベントが続く)。
+    ProjectCancelled {
+        realm: RealmId,
+        project: String,
+        target: crate::projects::ProjectTarget,
+        reason: crate::projects::ProjectCancelReason,
+    },
 }
 
 /// 決着の理由 ([`WorldEvent::MatchEnded`] / [`MatchOutcome`])。
@@ -833,6 +852,15 @@ pub enum CommandError {
     /// M4b-2: 決定を今は実行できない (`reason` に理由)。
     #[error("決定 `{decision}` は実行できません: {reason} / decision unavailable")]
     DecisionUnavailable { decision: String, reason: String },
+    /// M7d-1: `projects.json` に無いプロジェクト。
+    #[error("プロジェクト `{0}` はありません / unknown project")]
+    UnknownProject(String),
+    /// M7d-1: プロジェクトを今は始められない (`reason` に理由)。
+    #[error("プロジェクト `{project}` は始められません: {reason} / project unavailable")]
+    ProjectUnavailable { project: String, reason: String },
+    /// M7d-1: その対象では進めていないプロジェクトをやめようとした。
+    #[error("プロジェクト `{0}` は、この対象では進めていません / project not in progress")]
+    ProjectNotActive(String),
     /// M4b-2: 保留中のイベントの ID が無い (解決済みを含む)。
     #[error("保留中のイベント {0} はありません / unknown pending event")]
     UnknownPendingEvent(u32),

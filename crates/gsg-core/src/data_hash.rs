@@ -444,6 +444,12 @@ pub(crate) fn compute(world: &World) -> u64 {
         h.u64(world.modifiers.canonical.len() as u64);
         h.write(&world.modifiers.canonical);
     }
+    // M7d-1: `projects.json` があるときだけ。
+    if world.projects.present {
+        h.string("projects");
+        h.u64(world.projects.canonical.len() as u64);
+        h.write(&world.projects.canonical);
+    }
     // M5a Step 4: 勝利点と首都のタグも、あるときだけ。
     if world.province_vp.iter().any(|&v| v != 0) {
         h.string("provinces.victory_points");
@@ -533,6 +539,10 @@ pub(crate) fn compute(world: &World) -> u64 {
 /// M7c-2 (版は 7 のまま): ステート・県の修正値か、日次に評価する式 (数値の基礎値・修正値の条件と強さ) が定義されて
 /// いるときだけ、見出し `stats` に続けて、ステートと県の修正値 (件数、`(修正値の番号, 実体)` 昇順)、修正値の番号ごとの
 /// 効いている実体と強さ、数値の番号ごとの基礎値を追記する。数値の合成結果は、他の対象から決まるので含めない。
+///
+/// M7d-1 (版は 7 のまま): `projects.json` があるときだけ、見出し `projects` に続けて、進行中のプロジェクト (件数、
+/// `(陣営, プロジェクトの番号, 対象)` 昇順に陣営・番号・対象・進みの raw `i64`・始めた日) と、完了した回数 (件数、
+/// `(陣営, プロジェクトの番号)` 昇順に陣営・番号・回数) を追記する。番号は id の昇順なので、定義の書き順では変わらない。
 pub const STATE_HASH_VERSION: u32 = 7;
 
 fn opt_id(h: &mut Fnv1a, id: Option<u16>) {
@@ -712,6 +722,14 @@ pub(crate) fn compute_state(world: &World) -> u64 {
         h.string("stats");
         let mut buf = Vec::new();
         world.stats_hash_bytes(&mut buf);
+        h.u64(buf.len() as u64);
+        h.write(&buf);
+    }
+    // M7d-1: 進行中のプロジェクトと完了した回数 (`projects.json` があるときだけ)。
+    if world.projects.present {
+        h.string("projects");
+        let mut buf = Vec::new();
+        world.projects_hash_bytes(&mut buf);
         h.u64(buf.len() as u64);
         h.write(&buf);
     }

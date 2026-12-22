@@ -678,6 +678,12 @@ impl Evaluator<'_> {
             Builtin::RealmCoalitionTarget => {
                 Value::Realm(w.coalition_of(realm(owner)?).unwrap_or(RealmId(0)))
             }
+            Builtin::RealmProjectDoneCount(k) => {
+                fx(i64::from(w.project_done_count(realm(owner)?, usize::from(k))))
+            }
+            Builtin::RealmProjectActiveCount(k) => {
+                fx(w.project_active_count(realm(owner)?, usize::from(k)) as i64)
+            }
             Builtin::RealmWarCount => {
                 let top = w.top_realm(realm(owner)?);
                 fx(w.wars().iter().filter(|(a, b)| *a == top || *b == top).count() as i64)

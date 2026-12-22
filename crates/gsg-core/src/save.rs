@@ -63,12 +63,18 @@
 //!   無いシナリオのセーブにあれば拒否する)
 //! v10 → v11 (M7c-2): place_modifiers (ステートと県に付いた修正値)・held_modifiers (日次に評価した条件と強さ)・
 //!   stat_bases (日次に評価した数値の基礎値) を追加 (どれも無ければ書かない。v10 は「どれも無し」として読む)
+//! v11 → v12 (M7d-1): active_projects (進行中のプロジェクト)・project_done (完了した回数) を追加
+//!   (どちらも無ければ書かない。v11 は「どちらも無し」として読む)
 //! ```
 //!
 //! `place_modifiers` の 1 件は `{ "place": { "state": 3 }, "id": "devastated", "until_day": 120, "source": "..." }`、
 //! `held_modifiers` の 1 件は `{ "id": "war_exhausted", "targets": [{ "target": 1, "strengths": ["-0.2"] }] }`
 //! (`target` は修正値のスコープの ID)、`stat_bases` の 1 件は `{ "id": "morale", "values": ["0", "1.5"] }`
 //! (ID 0 からの全件) ([`crate::stats`])。
+//!
+//! `active_projects` の 1 件は `{ "realm": 1, "project": "build_factory", "target": { "state": 3 }, "progress": "12.5",
+//! "start_day": 40 }` (対象の無いものは `target` を書かない)、`project_done` の 1 件は
+//! `{ "realm": 1, "project": "build_factory", "count": 2 }` ([`crate::projects`])。
 //!
 //! `alliances` の 1 件は `{ "a": 1, "b": 2 }`、`alliance_proposals` の 1 件は `{ "from": 2, "to": 1, "expires_day": 150 }`、
 //! `alliance_cooldowns` の 1 件は `{ "a": 1, "b": 3, "until_day": 300 }`、`coalitions` の 1 件は
@@ -103,6 +109,7 @@ use thiserror::Error;
 use crate::ai::AiOrder;
 use crate::data_hash::STATE_HASH_VERSION;
 use crate::fixed::Fixed;
+use crate::projects::{ProjectProgress, ProjectTarget};
 use crate::replay::{format_hash, hex_u64};
 use crate::rng::SimRng;
 use crate::types::{
@@ -120,7 +127,8 @@ use crate::world::World;
 /// v9: M5b Step 2 (`war_started` と `peace_proposals`)。
 /// v10: M6 (`alliances`・`alliance_proposals`・`alliance_cooldowns`・`coalitions`)。
 /// v11: M7c-2 (`place_modifiers`・`held_modifiers`・`stat_bases`)。
-pub const SAVE_FORMAT_VERSION: u32 = 11;
+/// v12: M7d-1 (`active_projects`・`project_done`)。
+pub const SAVE_FORMAT_VERSION: u32 = 12;
 /// 読める最も古いセーブ形式 (v5 は「動的な修正値なし」として読む)。
 pub const OLDEST_SUPPORTED_SAVE_FORMAT_VERSION: u32 = 5;
 
@@ -331,6 +339,33 @@ pub struct WorldSave {
     /// M7c-2 (v11): 日次に評価した数値の基礎値 (数値の番号の昇順。式で決まるものだけ)。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stat_bases: Vec<SavedStatBases>,
+    /// M7d-1 (v12): 進行中のプロジェクト (`(陣営, プロジェクトの番号, 対象)` 昇順。無ければ書かない)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_projects: Vec<SavedActiveProject>,
+    /// M7d-1 (v12): プロジェクトを完了した回数 (`(陣営, プロジェクトの番号)` 昇順。無ければ書かない)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_done: Vec<SavedProjectDone>,
+}
+
+/// セーブの進行中のプロジェクト 1 件 (止まっているかどうかは持たない)。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedActiveProject {
+    pub realm: RealmId,
+    pub project: String,
+    #[serde(default, skip_serializing_if = "ProjectTarget::is_none")]
+    pub target: ProjectTarget,
+    pub progress: Fixed,
+    pub start_day: u64,
+}
+
+/// セーブのプロジェクトを完了した回数 1 件。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedProjectDone {
+    pub realm: RealmId,
+    pub project: String,
+    pub count: u32,
 }
 
 /// セーブの、ステートと県の修正値 1 件。
@@ -795,6 +830,26 @@ impl World {
                     values: values.clone(),
                 })
                 .collect(),
+            active_projects: self
+                .active_projects
+                .iter()
+                .map(|(&(realm, k, target), a)| SavedActiveProject {
+                    realm,
+                    project: self.projects.projects()[usize::from(k)].id.clone(),
+                    target,
+                    progress: a.progress,
+                    start_day: a.start_day,
+                })
+                .collect(),
+            project_done: self
+                .project_done
+                .iter()
+                .map(|(&(realm, k), &count)| SavedProjectDone {
+                    realm,
+                    project: self.projects.projects()[usize::from(k)].id.clone(),
+                    count,
+                })
+                .collect(),
         }
     }
 
@@ -845,6 +900,72 @@ impl World {
         staged.diagnostics.forget_reported();
         staged.lookup_dirty = true;
         *self = staged;
+        Ok(())
+    }
+
+    /// M7d-1 (v12): 進行中のプロジェクトと完了した回数。v11 以前のセーブには無い (無しとして読む)。
+    ///
+    /// 対象は、種類が合い、実在することだけを検査する。所有を失っていても、次の日次処理で消えるまでは正当な状態。
+    fn restore_projects(&mut self, save: &WorldSave) -> Result<(), String> {
+        if save.save_format_version < 12 && !(save.active_projects.is_empty() && save.project_done.is_empty()) {
+            return invalid("v11 以前のセーブに active_projects / project_done があります");
+        }
+        let data = std::sync::Arc::clone(&self.projects);
+        let today = self.clock.day_index();
+        let mut active = std::collections::BTreeMap::new();
+        for (i, a) in save.active_projects.iter().enumerate() {
+            let at = format!("active_projects[{i}]");
+            let k = data
+                .index(&a.project)
+                .ok_or_else(|| format!("{at}: プロジェクト `{}` はありません", a.project))?;
+            self.check_realm(a.realm).map_err(|e| format!("{at}: {e}"))?;
+            let p = &data.projects()[k];
+            if p.target_type != a.target.target_type() {
+                return invalid(format!("{at}: 対象の種類が `{}` と合いません", a.project));
+            }
+            match a.target {
+                ProjectTarget::None => Ok(()),
+                ProjectTarget::State(s) => self.check_state(s),
+                ProjectTarget::Province(p) => self.check_province(p),
+                ProjectTarget::Realm(r) => self.check_realm(r),
+            }
+            .map_err(|e| format!("{at}: {e}"))?;
+            if a.target == ProjectTarget::Realm(a.realm) {
+                return invalid(format!("{at}: 自分の国が対象になっています"));
+            }
+            if a.progress < Fixed::ZERO || a.progress >= p.work || a.start_day > today {
+                return invalid(format!("{at} の進み {} か始めた日 {} が不正です", a.progress, a.start_day));
+            }
+            let key = (a.realm, k as u16, a.target);
+            if active.keys().next_back().is_some_and(|&prev| prev >= key) {
+                return invalid(format!("{at} が昇順でない (または重複している) です"));
+            }
+            active.insert(
+                key,
+                ProjectProgress {
+                    progress: a.progress,
+                    start_day: a.start_day,
+                },
+            );
+        }
+        let mut done = std::collections::BTreeMap::new();
+        for (i, d) in save.project_done.iter().enumerate() {
+            let at = format!("project_done[{i}]");
+            let k = data
+                .index(&d.project)
+                .ok_or_else(|| format!("{at}: プロジェクト `{}` はありません", d.project))?;
+            self.check_realm(d.realm).map_err(|e| format!("{at}: {e}"))?;
+            if d.count == 0 {
+                return invalid(format!("{at} の回数が 0 です"));
+            }
+            let key = (d.realm, k as u16);
+            if done.keys().next_back().is_some_and(|&prev| prev >= key) {
+                return invalid(format!("{at} が昇順でない (または重複している) です"));
+            }
+            done.insert(key, d.count);
+        }
+        self.active_projects = active;
+        self.project_done = done;
         Ok(())
     }
 
@@ -1367,6 +1488,7 @@ impl World {
         self.active_modifiers = active;
 
         self.restore_stats(save)?;
+        self.restore_projects(save)?;
 
         // M5a Step 4 (v7): 臨時首都。v6 のセーブには無い (無しとして読む)。支配・所有から計算し直した
         // 値と一致しなければ拒否する。

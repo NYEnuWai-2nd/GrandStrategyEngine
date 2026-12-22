@@ -22,6 +22,7 @@
 //! - [`catalog`][]: 部隊の種類・地形・資源の定義 (M4d。`unit_types.json` / `terrains.json` / `resources.json`)
 //! - [`modifiers`][]: 修正値レイヤー・州タグ・内訳 (M5a。`data/modifiers.json`)
 //! - [`stats`][]: 宣言する数値・式で決まる強さ・条件・ステートと県の修正値・変数の毎日の変化 (M7c-2)
+//! - [`projects`][]: 日数のかかる仕事 (M7d-1。`data/projects.json`)
 //! - [`diagnostics`][]: スクリプトの構造化診断 (M5a。I/O は CLI・MCP 側)
 //! - [`capitals`][]: 勝利点と臨時首都 (M5a Step 4)
 //! - [`cession`][]: 県ごとの所有の上書き・割譲講和・停戦 (M5b Step 1)
@@ -47,6 +48,7 @@ pub mod loader;
 pub mod modifiers;
 pub mod peace;
 pub mod pathfind;
+pub mod projects;
 pub mod replay;
 pub mod rng;
 pub mod save;
@@ -94,6 +96,10 @@ pub use modifiers::{
     ModifierKind, ModifierSource, ModifierTarget, Modifiers, MODIFIERS_FILE,
 };
 pub use pathfind::{PathResult, Pathfinder};
+pub use projects::{
+    ActiveProject, Project, ProjectCancelReason, ProjectGroup, ProjectTarget, ProjectTargetType, Projects,
+    PROJECTS_FILE,
+};
 pub use replay::{
     format_hash, parse_hash, ReplayEntry, ReplayError, ReplayLog, ReplayOutcome, ReplayRecorder,
     REPLAY_FORMAT_VERSION,

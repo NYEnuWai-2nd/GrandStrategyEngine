@@ -13,6 +13,7 @@
 //!   文字列 `diagnostics_jsonl` と件数 `diagnostic_counts` で返す (ファイルには書かない)。
 //! - `observe`: 複数シードの AI 対 AI の集計 (`gsg-cli observe`)。バランスの基準の合否も返す。
 //! - `list_decisions`: 決定 (政策)・イベントの定義と陣営ごとの可否一覧 (コンソールの `decisions` 相当)。
+//! - `list_projects`: M7d-1 のプロジェクトの定義と、陣営ごとの枠・始められる対象の一覧 (コンソールの `projects` 相当)。
 //!
 //! # 安全
 //! どの道具もアセットを読むだけで、ファイルを書かない。重い呼び出しを避けるため、`simulate` の
@@ -428,6 +429,85 @@ pub fn tool_definitions() -> Value {
                 "required": ["decisions", "events", "availability", "lines"]
             },
             "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "list_projects",
+            "description": "シナリオのプロジェクト (日数をかけて進み、終わった日に効果が出るもの) の定義と、開始時点での陣営ごとの枠・始められる対象の一覧を返す。",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "assets": assets, "realm": { "type": "string", "description": "国タグ (省略時は全陣営)" } },
+                "required": ["assets"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "groups": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "name": { "type": "string" },
+                                "slots": { "type": ["string", "number"] }
+                            },
+                            "required": ["id", "name", "slots"]
+                        }
+                    },
+                    "projects": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "name": { "type": "string" },
+                                "desc": { "type": "string" },
+                                "group": { "type": "string" },
+                                "target_type": { "type": "string", "enum": ["none", "state", "province", "realm"] },
+                                "work": { "type": ["string", "number"] },
+                                "speed": { "type": ["string", "number", "null"] },
+                                "cost": { "type": ["string", "number", "object", "null"] },
+                                "refund_permille": { "type": "integer" },
+                                "once": { "type": "boolean" },
+                                "visible": { "type": ["string", "null"] },
+                                "available": { "type": ["string", "null"] },
+                                "on_complete_count": { "type": "integer" },
+                                "on_cancel_count": { "type": "integer" }
+                            },
+                            "required": ["id", "name", "desc", "group", "target_type", "work", "speed", "cost", "refund_permille", "once", "visible", "available", "on_complete_count", "on_cancel_count"]
+                        }
+                    },
+                    "slots": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "realm": { "type": "string" },
+                                "group": { "type": "string" },
+                                "slots": { "type": ["integer", "null"] },
+                                "reason": { "type": ["string", "null"] }
+                            },
+                            "required": ["realm", "group", "slots", "reason"]
+                        }
+                    },
+                    "availability": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "realm": { "type": "string" },
+                                "project": { "type": "string" },
+                                "available": { "type": "boolean" },
+                                "targets": { "type": "array", "items": { "type": ["integer", "string"] } },
+                                "reason": { "type": ["string", "null"] }
+                            },
+                            "required": ["realm", "project", "available", "targets", "reason"]
+                        }
+                    },
+                    "lines": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["groups", "projects", "slots", "availability", "lines"]
+            },
+            "annotations": { "readOnlyHint": true }
         }
     ])
 }
@@ -463,6 +543,7 @@ fn call_tool_checked(params: &Value) -> Result<Value, ToolError> {
         "simulate" => simulate(args)?,
         "observe" => observe(args)?,
         "list_decisions" => list_decisions(args)?,
+        "list_projects" => list_projects(args)?,
         other => return Err(ToolError::InvalidParams(format!("不明な道具です: {other}"))),
     };
     Ok(json!({
@@ -828,46 +909,138 @@ fn parse_seeds(raw: &str) -> Result<(u64, u64), ToolError> {
     Ok((a, b))
 }
 
+/// 一覧の対象の陣営 (`tag` 省略時は、最上位の全陣営)。
+fn realm_filter<'a>(
+    world: &'a World,
+    tag: Option<&str>,
+) -> Result<(Option<gsg_core::RealmId>, Vec<&'a gsg_core::Realm>), ToolError> {
+    let Some(tag) = tag else {
+        let all = world.realms.iter().filter(|r| r.id.0 != 0 && r.parent.is_none()).collect();
+        return Ok((None, all));
+    };
+    let realm = world.realms.iter().find(|r| r.tag.eq_ignore_ascii_case(tag)).ok_or_else(|| {
+        ToolError::Execution(format!(
+            "国タグ {tag} が見つかりません (有効: {})",
+            top_realm_tags(world).join(", ")
+        ))
+    })?;
+    Ok((Some(realm.id), vec![realm]))
+}
+
+/// 任意のデータファイルを読む (無ければ `None`。先頭の BOM は飛ばす)。
+fn read_optional_json<T>(
+    path: &std::path::Path,
+    parse: fn(&str) -> serde_json::Result<T>,
+) -> Result<Option<T>, ToolError> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| ToolError::Execution(format!("{} を読めません: {e}", path.display())))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    parse(text)
+        .map(Some)
+        .map_err(|e| ToolError::Execution(format!("{} を読めません: {e}", path.display())))
+}
+
+fn list_projects(args: &Value) -> Result<Value, ToolError> {
+    use gsg_core::projects::{ProjectTarget, ProjectsFile, PROJECTS_FILE};
+
+    let dir = assets_arg(args)?;
+    let realm_tag = opt_str_arg(args, "realm")?;
+    let world = load_dir(&dir)?;
+    let (realm, target_realms) = realm_filter(&world, realm_tag)?;
+    let file: ProjectsFile = read_optional_json(&dir.join(PROJECTS_FILE), |t| serde_json::from_str(t))?.unwrap_or_default();
+    let data = world.projects();
+    let groups: Vec<Value> = file
+        .groups
+        .iter()
+        .zip(data.groups())
+        .map(|(def, g)| json!({ "id": g.id, "name": g.name, "slots": def.slots }))
+        .collect();
+    let projects: Vec<Value> = file
+        .projects
+        .iter()
+        .zip(data.definition_order())
+        .map(|(def, &k)| {
+            let p = &data.projects()[k];
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "desc": p.desc,
+                "group": def.group,
+                "target_type": p.target_type,
+                "work": p.work,
+                "speed": def.speed,
+                "cost": def.cost,
+                "refund_permille": p.refund_permille,
+                "once": p.once,
+                "visible": def.visible,
+                "available": def.available,
+                "on_complete_count": def.on_complete.len(),
+                "on_cancel_count": def.on_cancel.len(),
+            })
+        })
+        .collect();
+    let mut slots = Vec::new();
+    let mut availability = Vec::new();
+    for r in target_realms {
+        for (g, group) in data.groups().iter().enumerate() {
+            let n = world.project_slots(r.id, g);
+            slots.push(json!({
+                "realm": r.tag,
+                "group": group.id,
+                "slots": n.as_ref().ok(),
+                "reason": n.as_ref().err(),
+            }));
+        }
+        for &k in data.definition_order() {
+            let mut targets = Vec::new();
+            let mut available = false;
+            let mut reason = None;
+            for t in world.project_targets(r.id, k) {
+                match world.project_check(r.id, k, t) {
+                    Ok(()) => {
+                        available = true;
+                        match t {
+                            ProjectTarget::None => {}
+                            ProjectTarget::State(s) => targets.push(json!(s.0)),
+                            ProjectTarget::Province(p) => targets.push(json!(p.0)),
+                            ProjectTarget::Realm(x) => targets.push(json!(world.realm(x).map(|x| x.tag.as_str()))),
+                        }
+                    }
+                    Err(e) => {
+                        reason.get_or_insert(e);
+                    }
+                }
+            }
+            let reason = (!available)
+                .then(|| reason.unwrap_or_else(|| "対象にできるものがありません".to_string()));
+            availability.push(json!({
+                "realm": r.tag,
+                "project": data.projects()[k].id,
+                "available": available,
+                "targets": targets,
+                "reason": reason,
+            }));
+        }
+    }
+    Ok(json!({
+        "groups": groups,
+        "projects": projects,
+        "slots": slots,
+        "availability": availability,
+        "lines": world.project_lines(realm),
+    }))
+}
+
 fn list_decisions(args: &Value) -> Result<Value, ToolError> {
     let dir = assets_arg(args)?;
     let realm_tag = opt_str_arg(args, "realm")?;
     let world = load_dir(&dir)?;
-    let realm = match realm_tag {
-        None => None,
-        Some(tag) => Some(
-            world
-                .realms
-                .iter()
-                .find(|r| r.tag.eq_ignore_ascii_case(tag))
-                .map(|r| r.id)
-                .ok_or_else(|| {
-                    ToolError::Execution(format!(
-                        "国タグ {tag} が見つかりません (有効: {})",
-                        top_realm_tags(&world).join(", ")
-                    ))
-                })?,
-        ),
-    };
-    let target_realms: Vec<_> = match realm {
-        Some(r) => world.realms.iter().filter(|x| x.id == r).collect(),
-        None => world
-            .realms
-            .iter()
-            .filter(|r| r.id.0 != 0 && r.parent.is_none())
-            .collect(),
-    };
-    let events_path = dir.join(gsg_core::scripted::EVENTS_FILE);
-    let events_file: Option<gsg_core::scripted::EventsFile> = if events_path.exists() {
-        let text = std::fs::read_to_string(&events_path).map_err(|e| {
-            ToolError::Execution(format!("{} を読めません: {e}", events_path.display()))
-        })?;
-        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        Some(serde_json::from_str(text).map_err(|e| {
-            ToolError::Execution(format!("{} を読めません: {e}", events_path.display()))
-        })?)
-    } else {
-        None
-    };
+    let (realm, target_realms) = realm_filter(&world, realm_tag)?;
+    let events_file: Option<gsg_core::scripted::EventsFile> =
+        read_optional_json(&dir.join(gsg_core::scripted::EVENTS_FILE), |t| serde_json::from_str(t))?;
     let s = world.scripted();
     let decisions: Vec<Value> = events_file
         .as_ref()

@@ -613,6 +613,7 @@ fn autocomplete_first_token_offers_canonical_commands_only() {
         "ally",
         "annex",
         "battles",
+        "cancel_project",
         "choose",
         "coalition",
         "decide",
@@ -625,6 +626,7 @@ fn autocomplete_first_token_offers_canonical_commands_only() {
         "move",
         "path",
         "peace",
+        "projects",
         "propose",
         "propose_ally",
         "realms",
@@ -637,6 +639,7 @@ fn autocomplete_first_token_offers_canonical_commands_only() {
         "setstrength",
         "setvar",
         "spawn",
+        "start_project",
         "stop",
         "unally",
         "units",
@@ -654,7 +657,7 @@ fn autocomplete_first_token_offers_canonical_commands_only() {
     );
     assert_eq!(
         autocomplete_candidates(&world, "s"),
-        vec!["setcontroller", "setowner", "setparent", "setstrength", "setvar", "spawn", "stop"]
+        vec!["setcontroller", "setowner", "setparent", "setstrength", "setvar", "spawn", "start_project", "stop"]
     );
     assert_eq!(autocomplete_candidates(&world, "m"), vec!["move"]);
     assert!(autocomplete_candidates(&world, "zzz").is_empty());

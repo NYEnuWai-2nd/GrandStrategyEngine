@@ -261,6 +261,9 @@ pub struct RealmSummary {
     pub stockpile_empty_days: u64,
     /// 資源が上限に張り付いていた日数の合計 (上限が無ければ 0)。
     pub stockpile_capped_days: u64,
+    /// M7d-1: 完了したプロジェクトの数の合計 (`projects.json` のあるシナリオだけ。0 件でも出す)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projects_completed: Option<u64>,
 }
 
 /// 1 局の結果。
@@ -341,6 +344,9 @@ pub struct RealmGameReport {
     /// M4c-2: この陣営が実行した決定の数。
     #[serde(skip_serializing_if = "is_zero")]
     pub decisions_taken: u64,
+    /// M7d-1: この陣営が完了したプロジェクトの数 (`projects.json` のあるシナリオだけ。0 件でも出す)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projects_completed: Option<u64>,
 }
 
 /// 宣戦 1 件。
@@ -514,6 +520,7 @@ struct Tracker {
     empty_days: u64,
     capped_days: u64,
     decisions: u64,
+    projects: u64,
 }
 
 fn run_game(
@@ -552,6 +559,7 @@ fn run_game(
             empty_days: 0,
             capped_days: 0,
             decisions: 0,
+            projects: 0,
         })
         .collect();
     sample_provinces(&world, &mut trackers);
@@ -629,6 +637,11 @@ fn run_game(
                         t.decisions += 1;
                     }
                 }
+                WorldEvent::ProjectCompleted { realm, .. } => {
+                    if let Some(t) = trackers.iter_mut().find(|t| t.realm == *realm) {
+                        t.projects += 1;
+                    }
+                }
                 // 脱落はコアの判定 (World::is_realm_eliminated) が日次処理で 1 回だけ出すイベントで数える。
                 WorldEvent::RealmEliminated { realm } => {
                     if let Some(t) = trackers.iter_mut().find(|t| t.realm == *realm) {
@@ -695,6 +708,7 @@ fn run_game(
                 stockpile_empty_days: t.empty_days,
                 stockpile_capped_days: t.capped_days,
                 decisions_taken: t.decisions,
+                projects_completed: world.projects().is_present().then_some(t.projects),
             })
             .collect();
         list.sort_by(|a, b| a.tag.cmp(&b.tag));
@@ -842,6 +856,9 @@ fn summarize(games: &[GameReport], diplomacy_enabled: bool) -> Summary {
             }
             s.stockpile_empty_days += r.stockpile_empty_days;
             s.stockpile_capped_days += r.stockpile_capped_days;
+            if let Some(n) = r.projects_completed {
+                *s.projects_completed.get_or_insert(0) += n;
+            }
         }
     }
     let n = games.len() as u64;
@@ -973,6 +990,14 @@ pub fn format_human(r: &ObserveReport) -> String {
     }
     if !s.decisions_taken.is_empty() {
         let _ = writeln!(out, "決定: {}", join(&s.decisions_taken));
+    }
+    let projects: BTreeMap<String, u64> = s
+        .realms
+        .iter()
+        .filter_map(|(tag, x)| Some((tag.clone(), x.projects_completed?)))
+        .collect();
+    if !projects.is_empty() {
+        let _ = writeln!(out, "完了したプロジェクト: {}", join(&projects));
     }
     let _ = writeln!(out, "\n陣営       勝ち 生存 戦争 最大支配(平均/最大) 資源枯渇日 上限日");
     for (tag, x) in &s.realms {

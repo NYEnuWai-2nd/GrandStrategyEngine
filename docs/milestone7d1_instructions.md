@@ -167,7 +167,7 @@
 
 ### やめる
 
-`SimCommand::CancelProject { realm, project, target }` を足す。`refund_permille` の分の費用を返し（資源の上限で切る）、`on_cancel` を実行する。
+`SimCommand::CancelProject { realm, project, target }` を足す。`refund_permille` の分の費用を返し（資源の上限で切る）、`on_cancel` を実行する。進行中なら条件なしでやめられる（決着した後や、属国になった後の次の日次処理の前でも同じ）。
 
 ### 状態
 

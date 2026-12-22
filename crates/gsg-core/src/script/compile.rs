@@ -297,10 +297,10 @@ impl Compiler<'_> {
                 Some(ScopeKind::Realm),
             ),
             "root" => {
-                return Err("`root` はイベント・決定・on_actions の式でだけ使えます".into())
+                return Err("`root` はイベント・決定・プロジェクト・on_actions の式でだけ使えます".into())
             }
             "other" => {
-                return Err("`other` は on_war_declared と on_peace の効果の中でだけ使えます".into())
+                return Err("`other` は on_war_declared と on_peace の効果と、相手国が対象のプロジェクトの中でだけ使えます".into())
             }
             _ => match ScopeKind::from_name(head) {
                 Some(s) if s != ScopeKind::Global => {
