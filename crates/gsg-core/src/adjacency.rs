@@ -72,6 +72,7 @@ pub struct AdjacencyEdge {
 
 /// `adjacencies.json` の 1 エントリ。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdjacencyEntry {
     pub from: u16,
     pub to: u16,

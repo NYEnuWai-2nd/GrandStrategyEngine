@@ -485,7 +485,7 @@ pub const DEFAULT_RESOURCE_LABEL: &str = "物資";
 
 /// HUD・マップモードボタン・選択パネルの見出しに使う UI ラベル。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Labels {
     pub realm: String,
     pub state: String,
@@ -547,7 +547,7 @@ impl Scenario {
 
 /// `scenario.json` の生表現 (未検証)。ローダーが [`ScenarioFile::into_scenario`] で検証する。
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ScenarioFile {
     start: CalendarDate,
     tick_unit: TickUnit,
@@ -559,7 +559,7 @@ pub struct ScenarioFile {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct CalendarFile {
     month_days: Vec<u16>,
     month_names: Option<Vec<String>>,

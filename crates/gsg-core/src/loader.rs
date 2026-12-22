@@ -130,6 +130,7 @@ fn load_units(world: &mut World, dir: &Path) -> Result<(), LoadError> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RealmDef {
     tag: String,
     name: String,
@@ -150,6 +151,7 @@ struct RealmDef {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StateDef {
     id: u16,
     name: String,
@@ -158,6 +160,7 @@ struct StateDef {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProvincesFile {
     sea_rgb: [u8; 3],
     #[serde(default)]
@@ -168,6 +171,7 @@ struct ProvincesFile {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProvinceDef {
     id: u16,
     name: String,
@@ -1345,6 +1349,47 @@ mod tests {
             },
             LoadError::UnknownAdjacencyProvince { from: 0, to: 1 }
         ));
+    }
+
+    /// M7a: 必須ファイルと `scenario.json`・`adjacencies.json` の綴り間違いは、黙って既定値にせず
+    /// ファイル名とキー名の入ったロードエラーにする。
+    #[test]
+    fn misspelled_keys_are_rejected_with_file_and_key_name() {
+        let realms = |extra: &str| format!(r#"[{{"tag":"AAA","name":"A","color":[1,2,3]{extra}}}]"#);
+        let provinces = |root: &str, prov: &str| {
+            format!(
+                r#"{{"sea_rgb":[0,0,255]{root},"provinces":[
+                    {{"id":1,"name":"P1","rgb":[1,1,1],"state_id":1{prov}}}]}}"#
+            )
+        };
+        let state = r#"[{"id":1,"name":"S1","owner":"AAA","color":[10,10,10],"capital":1}]"#;
+        let cases: Vec<(&str, String, &str)> = vec![
+            (REALMS_FILE, realms(r#","stokpile":10"#), "stokpile"),
+            (LEGACY_COUNTRIES_FILE, realms(r#","ai_profle":"x""#), "ai_profle"),
+            (STATES_FILE, state.into(), "capital"),
+            (PROVINCES_FILE, provinces(r#","wrapx":true"#, ""), "wrapx"),
+            (PROVINCES_FILE, provinces("", r#","terain":"plains""#), "terain"),
+            (SCENARIO_FILE, r#"{"rule":{}}"#.into(), "rule"),
+            (SCENARIO_FILE, r#"{"labels":{"provnce":"郡"}}"#.into(), "provnce"),
+            (SCENARIO_FILE, r#"{"calendar":{"month_name":[]}}"#.into(), "month_name"),
+            (
+                ADJACENCIES_FILE,
+                r#"[{"from":1,"to":3,"kind":"strait","cost_multipler":2}]"#.into(),
+                "cost_multipler",
+            ),
+        ];
+        for (file, json, key) in cases {
+            let dir = Fixture::default().write();
+            if file == LEGACY_COUNTRIES_FILE {
+                std::fs::remove_file(dir.join(REALMS_FILE)).unwrap();
+            }
+            std::fs::write(dir.join(file), json).unwrap();
+            let err = load_from_dir(&dir).unwrap_err();
+            assert!(matches!(err, LoadError::Json { .. }), "{file} {key}: {err}");
+            let msg = err.to_string();
+            let name = file.rsplit('/').next().unwrap();
+            assert!(msg.contains(name) && msg.contains(&format!("`{key}`")), "{file} {key}: {msg}");
+        }
     }
 
     #[test]

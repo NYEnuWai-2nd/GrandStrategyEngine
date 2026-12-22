@@ -6,11 +6,13 @@
 >
 > - **Required files**: `data/realms.json` (legacy fallback: `data/countries.json` with warning), `data/states.json`, `data/provinces.json`, `map/provinces.png` (**must be RGB8 PNG**; RGBA or palette fails with `UnsupportedImageFormat`).
 > - **Optional files**: `data/scenario.json`, `data/units.json`, `data/adjacencies.json`, `data/unit_types.json`, `data/terrains.json`, `data/resources.json`, `data/modifiers.json`, `data/variables.json`, `data/events.json`, `data/sfx.json`, `loc/ja.json`, `loc/en.json`.
-> - **Key rules**: Most JSON structs reject unknown fields (`deny_unknown_fields`); `Fixed` values accept JSON numbers or strings down to `1/1000` (4th decimal digit errors); state and province IDs are independently sequential `1..=N` (`0` is reserved for sea/`NONE`).
+> - **Key rules**: Every `data/*.json` file except `data/sfx.json` rejects misspelled or unknown keys (`deny_unknown_fields`), including the required files, so annotation keys such as `_comment` are not allowed. Exceptions: extra keys inside `start` of `scenario.json` are ignored, `loc/*.json` may contain any key, and `data/sfx.json` skips unknown entries and logs them to the console; `Fixed` values accept JSON numbers or strings down to `1/1000` (4th decimal digit errors); state and province IDs are independently sequential `1..=N` (`0` is reserved for sea/`NONE`).
 
 まず押さえておく注意点:
 
-- 大半の JSON 構造体は **`#[serde(deny_unknown_fields)]`** です。キー名のタイプミスは即ロードエラーになります。
+- `data/` の JSON は、必須ファイル（`realms.json`・`states.json`・`provinces.json`）も含めて **`#[serde(deny_unknown_fields)]`** です。キー名のタイプミスは、ファイル名とキー名の付いたロードエラーになります。
+  - `_comment` のような**注釈用のキーは書けません**。メモは README など別のファイルに書いてください。
+  - 例外は 3 つです。`scenario.json` の `start` の中の余分なキーは無視します（4 項目はすべて必須なので、綴り間違いはエラーになります）。`loc/*.json` は未知のキーを許します。`data/sfx.json` は未知の項目を無視してコンソールに出します。
 - 固定小数点（`Fixed`）は JSON の**数値**または**文字列**で指定でき、精度は**ミリ単位（1/1000）**です（`0.0001` など小数第 4 位以下はエラー）。
 
 ---
