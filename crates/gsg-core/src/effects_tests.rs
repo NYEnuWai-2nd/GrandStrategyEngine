@@ -335,6 +335,92 @@ fn with_none_realm_fails_only_that_effect() {
     assert_eq!(w.stockpile(AAA), f(51));
 }
 
+// ---- 入れ子の束縛と `this` ----
+
+/// `this` は束縛のうち最も具体的なもの (province → state → realm) で、入れ子の内側で `realm` や `state` を
+/// 束縛し直しても、県が束縛されている間は県のまま。明示名 (`realm`・`province`・`state`) は直近の束縛を指す。
+#[test]
+fn this_keeps_the_most_specific_binding_in_nested_scopes() {
+    // `this` の中身を数で残す: 期待どおりなら `ok`、違えば 0 にする。
+    let mark = |variable: &str, want: &str, ok: &str| {
+        format!(
+            r#"{{ "effect": "set_variable", "variable": "{variable}", "value": "if({want}, {ok}, 0)" }}"#
+        )
+    };
+
+    // 県 → 陣営: `this` は外側の県、`realm` は内側の陣営。`limit` と集計の中でも同じ。
+    let province_then_realms = format!(
+        r#"{{ "effect": "every", "over": "provinces", "limit": "province.owner == realm and province.victory_points == 5",
+             "effects": [ {{ "effect": "every", "over": "realms", "limit": "realm != root and this == province",
+               "effects": [ {},
+                 {{ "effect": "set_variable", "variable": "realm.last_peace_with", "value": "root" }} ] }} ] }}"#,
+        mark(
+            "province.population",
+            "this == province and realm != root and count(realms, this == province) == 4",
+            "province.population + 1"
+        )
+    );
+    let mut w = load(&decision("nest", &province_then_realms));
+    let ev = decide(&mut w, BBB, "nest").unwrap();
+    assert!(failures(&ev).is_empty(), "{ev:?}");
+    assert_eq!(population(&w, 4), f(103), "BBB 以外の 3 陣営について 1 回ずつ");
+    for (realm, peer) in [(AAA, BBB), (BBB, RealmId(0)), (CCC, BBB), (DDD, BBB)] {
+        assert_eq!(last_peace(&w, realm), Value::Realm(peer), "`realm` は内側の陣営");
+    }
+
+    // 県 → `with realm` / `with state`: `this` は県のまま。
+    let province_then_with = format!(
+        r#"{{ "effect": "best", "over": "provinces", "limit": "province.owner == realm", "score": "province.victory_points",
+             "effects": [
+               {{ "effect": "with", "realm": "@CCC", "effects": [ {} ] }},
+               {{ "effect": "with", "state": "province.state", "effects": [ {} ] }} ] }}"#,
+        mark("province.population", "this == province and realm == @CCC", "7"),
+        mark("state.factories", "this == province and state == province.state", "3"),
+    );
+    let mut w = load(&decision("with", &province_then_with));
+    let ev = decide(&mut w, BBB, "with").unwrap();
+    assert!(failures(&ev).is_empty(), "{ev:?}");
+    assert_eq!((population(&w, 4), factories(&w, 2)), (f(7), f(3)));
+
+    // 陣営 → ステート → 県: 具体的なものを束縛するたびに `this` が移る。
+    let realm_state_province = format!(
+        r#"{{ "effect": "with", "realm": "@BBB", "effects": [
+               {{ "effect": "if", "limit": "this == realm and this != root", "then": [ {} ] }},
+               {{ "effect": "every", "over": "states", "limit": "this == state and state.owner == realm", "effects": [ {},
+                 {{ "effect": "every", "over": "provinces", "limit": "this == province and province.state == state and province.is_land",
+                   "effects": [ {} ] }} ] }} ] }}"#,
+        mark("global.counter", "this == @BBB", "1"),
+        mark("state.factories", "this == state", "2"),
+        mark("province.population", "this == province", "5"),
+    );
+    let mut w = load(&decision("down", &realm_state_province));
+    let ev = decide(&mut w, AAA, "down").unwrap();
+    assert!(failures(&ev).is_empty(), "{ev:?}");
+    assert_eq!((counter(&w), factories(&w, 2)), (f(1), f(2)));
+    assert_eq!([4, 5, 6, 7].map(|p| population(&w, p)), [f(5), f(5), f(5), f(100)]);
+}
+
+/// 入れ子の内側の `this` の型はロード時に決まる。内側の陣営の値を `this` で読もうとするとロードエラーになり、
+/// 明示名で書けば読める。
+#[test]
+fn realm_fields_through_this_inside_a_province_scope_are_load_errors() {
+    let nested = |value: &str| {
+        decision(
+            "nest",
+            &format!(
+                r#"{{ "effect": "every", "over": "provinces", "limit": "province.victory_points == 1",
+                     "effects": [ {{ "effect": "with", "realm": "@BBB", "effects": [
+                       {{ "effect": "set_variable", "variable": "global.counter", "value": "{value}" }} ] }} ] }}"#
+            ),
+        )
+    };
+    let err = load_err(&nested("this.land_count"));
+    assert!(err.contains("land_count"), "{err}");
+    let mut w = load(&nested("realm.land_count * 10 + this.victory_points"));
+    decide(&mut w, AAA, "nest").unwrap();
+    assert_eq!(counter(&w), f(31), "BBB の陸 3 県 × 10 + P1 の勝利点 1");
+}
+
 // ---- 静的検証 ----
 
 #[test]

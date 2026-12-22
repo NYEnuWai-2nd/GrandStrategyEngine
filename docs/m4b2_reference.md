@@ -2,7 +2,7 @@
 
 M4b-2 では宣言的な Trigger / Effect でイベント（出来事）とディシジョン（決定、GUI では「政策」）を書けるようにし、AI の選択重み `ai_weight` と条件つきの AI の判断 `ai_conditions` を足しました。どれも任意のファイル `data/events.json` に書きます。このファイルが無いシナリオでは何も起きず、`data_hash`・`state_hash`・セーブの形は M4d までと同じです。
 
-式はすべて M4b-1 の式（`docs/m4b1_reference.md`）です。評価するときは対象の陣営が `realm`（と `this`）に束縛されます。ロード時に型を検査し、誤りは `gsg-cli validate` で報告されます。
+式はすべて M4b-1 の式（`docs/m4b1_reference.md`）です。評価するときは対象の陣営が `realm`（と `this`）に束縛されます。県やステートも束縛されている場所での `this` は、「[入れ子にしたときの `this`](#入れ子にしたときの-this)」を見てください。ロード時に型を検査し、誤りは `gsg-cli validate` で報告されます。
 
 ## ファイルの形
 
@@ -82,6 +82,24 @@ M4b-2 では宣言的な Trigger / Effect でイベント（出来事）とデ�
 | `root` | realm | 効果の列を始めた陣営（決定を実行した陣営、イベントを受けた陣営、`on_actions` の陣営）。`with`・`every`・`best`・集計で `realm` が変わっても変わらない。`events.json` のすべての式で使える |
 | `other` | realm | 戦争・講和の相手。`on_war_declared` と `on_peace` の効果の中だけ |
 | `state.victory_points` | fixed | ステートに属する県の勝利点の合計 |
+
+#### 入れ子にしたときの `this`
+
+`this` は、そのとき束縛されているもののうち**最も具体的なもの**を指します。優先順は 県（`province`）→ ステート（`state`）→ 陣営（`realm`）です。直前に束縛し直したものを指すとは限りません。
+
+| 効果の場所 | `this` | `realm` |
+| --- | --- | --- |
+| `every provinces` の中 | その県 | 外側の陣営 |
+| `every provinces` の中の `every realms`・`with realm` | **外側の県のまま** | 内側の陣営 |
+| `every provinces` の中の `with state` | **外側の県のまま**（`state` は束縛し直したステート） | 外側の陣営 |
+| `every states` の中の `every provinces` | 内側の県 | 外側の陣営 |
+| `every realms`・`with realm` の中（県もステートも束縛されていない） | 内側の陣営 | 内側の陣営 |
+| 州を束縛する `on_actions`（`on_province_controller_changed`・`on_province_owner_changed`）の中の `every realms`・`with realm` | **その州のまま** | 内側の陣営 |
+
+- **入れ子の中では、`this` ではなく `realm`・`province`・`state` を名前で書いてください。** 名前は、いつも直近に束縛したものを指します。効果の列を始めた陣営は `root` です。
+- `limit`・`score` の式と集計（`count(realms, ...)` など）の中でも同じです。集計の要素は `realm` などの名前に束縛され、`this` は変わりません。
+- 型はロード時に決まるので、県が束縛されている場所で `this.land_count` のように陣営の値を読むと、ロードエラーになります。
+- `scripted_effects` の中でも `realm` を使ってください。`realm` と `root` だけで型付けするので `this` は陣営として扱われますが、県やステートを束縛した場所から `call` すると、実行時の `this` は県やステートになり、`this` を使う効果が失敗したり、比較が偽になったりします。
 
 例 1: 自国の陸の県の人口を毎月 1 ずつ増やす（`province.population` は `variables.json` で宣言する）。
 

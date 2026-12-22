@@ -33,6 +33,8 @@
 //! `realm` / `province` / `state` / `unit` (束縛された実体)、`this` (起点の実体)、`acc` (`reduce` の途中)、
 //! (M7c-1) `root` (効果の列を始めた陣営。集計で `realm` が変わっても変わらない) と `other` (戦争・講和の相手)。
 //! `root` と `other` は [`Bindings`] にあるときだけ型付けで使える。
+//! `this` は束縛のうち最も具体的なもの (unit → province → state → realm) で、`with`・`every`・`best` の内側で
+//! `realm` を束縛し直しても、県が束縛されていれば県のまま。集計の中でも変わらない。
 
 mod compile;
 mod data;
