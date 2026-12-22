@@ -308,6 +308,8 @@ pub(crate) enum Builtin {
     ProvinceIsTemporaryCapital,
     /// M5a Step 4: `realm.has_temporary_capital` (その陣営に臨時首都があるか)。
     RealmHasTemporaryCapital,
+    /// 今の首都の州 (無ければ `ProvinceId(0)`)。
+    RealmCapital,
     /// M6: `realm.ally_count` (陣営の同盟の数。最上位でない Realm と無所属は 0)。
     RealmAllyCount,
     /// M6: `realm.coalition_target` (陣営 (最上位) が加わっている包囲網の標的。無ければ `RealmId(0)`)。
@@ -350,6 +352,7 @@ pub(crate) const BUILTINS: &[(ScopeKind, &str, ValueType, Builtin)] = &[
     (ScopeKind::Province, "victory_points", ValueType::Fixed, Builtin::ProvinceVictoryPoints),
     (ScopeKind::Province, "is_temporary_capital", ValueType::Bool, Builtin::ProvinceIsTemporaryCapital),
     (ScopeKind::Realm, "has_temporary_capital", ValueType::Bool, Builtin::RealmHasTemporaryCapital),
+    (ScopeKind::Realm, "capital", ValueType::Province, Builtin::RealmCapital),
     (ScopeKind::Realm, "ally_count", ValueType::Fixed, Builtin::RealmAllyCount),
     (ScopeKind::Realm, "coalition_target", ValueType::Realm, Builtin::RealmCoalitionTarget),
 ];

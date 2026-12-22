@@ -564,6 +564,9 @@ impl Evaluator<'_> {
             Builtin::RealmHasTemporaryCapital => {
                 Value::Bool(w.temporary_capital(realm(owner)?).is_some())
             }
+            Builtin::RealmCapital => {
+                Value::Province(w.capital(realm(owner)?).unwrap_or(ProvinceId(0)))
+            }
             Builtin::RealmFreeLandCount => {
                 let r = realm(owner)?;
                 let busy: std::collections::BTreeSet<_> = w.battles().iter().map(|b| b.province).collect();

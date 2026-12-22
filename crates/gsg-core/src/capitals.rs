@@ -12,6 +12,11 @@
 //! あっても変わらない (占領されても本来の首都のまま)。M5b の割譲講和は本来の首都を割譲しない
 //! ([`crate::cession`])。
 //!
+//! # 今の首都 ([`World::capital`]、式の `realm.capital`)
+//! その国の今の首都の州。遷都の仕組みは無いので、今は本来の首都と同じ。首都タグは州に固定されていて、国が
+//! 滅んで所有者が変わっても残るため、「自国の首都か」は `province.tag.capital` ではなく
+//! `realm.capital == province` で判定する。
+//!
 //! # 臨時首都 ([`World::temporary_capital`])
 //! 陣営が本来の首都を**直接支配していない**間だけある。候補は、その陣営が所有 ([`World::province_owner`])
 //! かつ直接支配している陸地で、`victory_points` の最大 (同点は州 ID の小さい方)。候補が無ければ無い。
@@ -95,6 +100,14 @@ impl World {
     /// `realm` の本来の首都 (ロード時に所有していた首都タグの州。占領されても変わらない)。
     pub fn original_capital(&self, realm: RealmId) -> Option<ProvinceId> {
         self.original_capitals.get(usize::from(realm.0)).copied().flatten()
+    }
+
+    /// `realm` の今の首都 (式の `realm.capital`)。首都の無い国・無所属・`capital_tag` の無いシナリオでは `None`。
+    ///
+    /// 遷都の仕組みが無い間は本来の首都と同じ。占領されていても臨時首都があっても変わらず、臨時首都は返さない。
+    /// 遷都を入れるときはここだけを変え、式とシナリオのデータは書き換えずに済むようにする。
+    pub fn capital(&self, realm: RealmId) -> Option<ProvinceId> {
+        self.original_capital(realm)
     }
 
     /// 州 `province` を本来の首都とする陣営 (無ければ `None`)。
