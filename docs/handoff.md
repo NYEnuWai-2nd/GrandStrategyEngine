@@ -87,6 +87,11 @@
   - `SimCommand` を呼ぶ効果 10 種: `set_state_owner`・`set_province_controller`・`annex`・`set_parent`・`propose_peace`・`form_alliance`・`propose_alliance`・`break_alliance`・`join_coalition`・`leave_coalition`。
   - 講和の成立: `MakePeace` の成功で `WorldEvent::PeaceConcluded { a, b, terms }` をイベント列の最後に出し、`on_peace` を `a` → `b` で走らせる。`SetParent`・`Annex`・降伏の自動終了では出ない。`gsg-cli run` のイベント集計に `PeaceConcluded` が加わる。
   - 「仕事の完了」と「遷都」のフックは、発火する場所ができる M7d・M7e で足す。
+- **PR #3 のレビュー対応（2026-12-22）。** 動作は変えず、文書とテストだけを足した。
+  - `docs/m6_reference.md` を、外交系の効果 8 種類と `on_peace`（相手は `other`）に合わせた。
+  - 入れ子の効果の中の `this` は、今までどおり最も具体的な束縛（県 → ステート → 陣営）を指す。`docs/m4b2_reference.md` に規則と書き方（内側では `realm`・`province`・`state` を名前で書く）を足し、テストで固定した。
+  - **既知の不具合（未修正）**: `scripted_effects` の中で `this` を使い、県やステートを束縛した場所から `call` すると、`this` が型付けのとき（陣営）と違うものになり、その効果が失敗する。`realm` と書けば起きない。同梱シナリオでは使っていない。
+  - テスト **1028 件通過**（2 ignored）、clippy（native / wasm32）警告なし。
 - M7c-1 時点のテスト **1021 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7b 時点のテスト **999 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7a-2 時点のテスト **990 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7a 時点のテスト **981 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M6・Wave 2 の時点はテスト **967 件通過**（2 ignored）、clippy（native / wasm32）警告なし。`assets/prototype`・`assets/examples/fictional_continent`・`Cargo.lock` 無変更、`data_hash`（`assets/` `0x412409b7a4d549b9`・`fictional_continent` `0xb1a464a88c0645b6`）・`diplomacy: None` の状態ハッシュは同じ、セーブ形式は **v10**（v5〜v9 互換）。
 
 ## 決定済み（v0.2.0）
