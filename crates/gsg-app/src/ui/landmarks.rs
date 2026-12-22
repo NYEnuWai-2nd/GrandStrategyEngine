@@ -128,10 +128,11 @@ pub fn panel_landmarks(world: &World, province: ProvinceId) -> Vec<LandmarkEntry
     out
 }
 
-/// 県パネルに足される行数 (要所の行 + 勝利点の行)。パネルの高さの見積もり用。
-pub fn panel_extra_rows(world: &World, province: ProvinceId) -> usize {
+/// 県パネルに足される行数 (要所の行 + 勝利点の行 + 数値の行)。パネルの高さの見積もり用。
+pub fn panel_extra_rows(world: &World, province: ProvinceId, mode: super::UiMode) -> usize {
     let land = world.province(province).is_some_and(|p| p.kind == ProvinceKind::Land);
     usize::from(land && !panel_landmarks(world, province).is_empty()) + usize::from(land && has_victory_points(world))
+        + usize::from(land && !super::breakdown::province_stats(world, province, mode).is_empty())
 }
 
 /// 要所の行をタップしたときに開く内訳の対象: 県のタグに結びついた修正値の最初の効果の数値を、支配者 `holder` について。
@@ -145,9 +146,9 @@ pub fn landmark_target(world: &World, province: ProvinceId, holder: RealmId) -> 
         .flatten()
         .chain(temporary)
         .filter_map(|&m| mods.get(m))
-        .flat_map(|m| m.effects.iter())
-        .map(|e| BreakdownTarget::new(holder, e.target.kind, e.target.resource))
-        .next()
+        .flat_map(|m| m.effects.iter().map(|e| (m.scope, e.target)))
+        // M7c-2: 県の修正値はその県の値、宣言された数値はそのスコープの実体の値を開く。
+        .find_map(|(scope, target)| BreakdownTarget::for_province(world, holder, province, scope, target))
 }
 
 /// 画面上の 1 つの県のマーカー群 (1 周期コピー)。

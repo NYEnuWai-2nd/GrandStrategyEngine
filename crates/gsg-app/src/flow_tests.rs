@@ -2657,6 +2657,9 @@ fn ceded_provinces_paint_in_the_new_owner_colour_and_stripe_in_the_region_mode()
 #[path = "landmark_tests.rs"]
 mod landmark_tests;
 
+#[path = "stat_tests.rs"]
+mod stat_tests;
+
 // ---------------------------------------------------------------------------
 // M5c Step 2: 初回操作ガイド (3 枚のカード)
 // ---------------------------------------------------------------------------

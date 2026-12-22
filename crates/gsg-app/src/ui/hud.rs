@@ -1484,6 +1484,8 @@ pub struct AttackPreview {
     /// M5a: 攻め側の陣営 (選択中の部隊の持ち主) と、守り側の陣営 (その県にいる敵の持ち主)。内訳カードの対象。
     pub attacker: RealmId,
     pub defender: Option<RealmId>,
+    /// M7c-2: 攻める先の県 (守り側の防御の内訳に、その県の修正値を含める)。
+    pub province: ProvinceId,
 }
 
 /// 攻撃見通しの表示 (見立て・色・防御補正の %)。
@@ -2025,7 +2027,7 @@ fn army_panel(ctx: &egui::Context, c: &InspectorCtx<'_>, view: &ArmyView, provin
     } else {
         // 県パネルの最大高 (要所の行が付くときはその 1 行ぶん)。
         let reserve = if province_below {
-            PROVINCE_RESERVE_H + theme::SPACE_XS + landmarks::panel_extra_rows(world, c.selected) as f32 * theme::INFO_ROW_H
+            PROVINCE_RESERVE_H + theme::SPACE_XS + landmarks::panel_extra_rows(world, c.selected, c.mode) as f32 * theme::INFO_ROW_H
         } else {
             0.0
         };
@@ -2303,7 +2305,7 @@ fn outlook_row(ui: &mut egui::Ui, world: &World, pv: AttackPreview, actions: &mu
             painter.galley(widgets::snap_pos(pos), g, theme::TEXT_SECONDARY);
         }
         if interactive {
-            let page = InspectPage::Breakdown(super::breakdown::outlook_state(world, pv.attacker, pv.defender));
+            let page = InspectPage::Breakdown(super::breakdown::outlook_state(world, pv.attacker, pv.defender, pv.province));
             push_inspector_inspect(actions, &t, page);
         }
     });
@@ -2379,7 +2381,7 @@ fn paint_combat_strip(
         }
         let t_atk = widgets::touch(ui, z_atk, "cstrip_atk", atk_tip, atk_kind);
         if let (Some(r), true) = (atk_realm, atk_kind == TouchKind::Inspect) {
-            let state = BreakdownState::new(BreakdownTarget::of(r, gsg_core::ModifierKind::UnitAttack)).with_peer(def_realm);
+            let state = BreakdownState::new(BreakdownTarget::of(r, gsg_core::ModifierKind::UnitAttack)).with_peer(def_realm).at_site(battle.province, def_realm);
             push_inspector_inspect(actions, &t_atk, InspectPage::Breakdown(state));
         }
         widgets::touch(
@@ -2403,7 +2405,7 @@ fn paint_combat_strip(
         }
         let t_def = widgets::touch(ui, z_def, "cstrip_def", def_tip, def_kind);
         if let (Some(r), true) = (def_realm, def_kind == TouchKind::Inspect) {
-            let state = BreakdownState::new(BreakdownTarget::of(r, gsg_core::ModifierKind::UnitDefense)).with_peer(atk_realm);
+            let state = BreakdownState::new(BreakdownTarget::of(r, gsg_core::ModifierKind::UnitDefense)).with_peer(atk_realm).at_site(battle.province, def_realm);
             push_inspector_inspect(actions, &t_def, InspectPage::Breakdown(state));
         }
     });
@@ -2718,13 +2720,25 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                         let income_state = world
                             .modifiers()
                             .affects(gsg_core::ModifierKind::ResourceIncome)
-                            .then(|| BreakdownState::new(BreakdownTarget::income(holder, ResourceId::MAIN)));
+                            .then(|| {
+                                // M7c-2: 県の産出に効く修正値があるシナリオでは、この県の産出の内訳 (支配国の収入へは
+                                // カードの中から進む)。
+                                BreakdownState::new(if world.modifiers().has_place_income() {
+                                    BreakdownTarget::province_income(holder, p.id, ResourceId::MAIN)
+                                } else {
+                                    BreakdownTarget::income(holder, ResourceId::MAIN)
+                                })
+                            });
                         let mut income_tip = HoiTooltip::new(loc::tf("hud.prov.income_title", "この{pl}の日次収入", &[("pl", &loc::label_province(world))]))
                             .icon(Picto::Supply, theme::POSITIVE)
                             .summary(income.clone(), theme::POSITIVE)
                             .line(loc::tf("hud.prov.income_line", "この{pl} 1 つが生み出す 1 日あたりの資源収入です", &[("pl", &loc::label_province(world))]));
                         let kind = if income_state.is_some() {
-                            income_tip = income_tip.hint(loc::t("hud.prov.income_hint", "タップで支配国の収入の内訳を開く"));
+                            income_tip = income_tip.hint(if world.modifiers().has_place_income() {
+                                loc::t("hud.prov.income_hint_local", "タップで産出の内訳を開く")
+                            } else {
+                                loc::t("hud.prov.income_hint", "タップで支配国の収入の内訳を開く")
+                            });
                             TouchKind::Inspect
                         } else {
                             TouchKind::Reference
@@ -2735,7 +2749,24 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                         }
                     }
                 }
-                if let Some(t) = world.province_terrain(p.id).filter(|_| !(c.compact && (!tags.is_empty() || show_vp))) {
+                // 2b. M7c-2: シナリオが宣言した数値。1 つならその値、2 つ以上なら件数。タップで一覧。
+                let stats = super::breakdown::province_stats(world, p.id, c.mode);
+                if !stats.is_empty() {
+                    let value = match stats[..] {
+                        [(id, key)] => super::breakdown::stat_value_text(world, id, world.stat_value(id, key).unwrap_or(Fixed::ZERO)),
+                        _ => loc::tf("hud.prov.stats_count", "{n} 項目", &[("n", &stats.len().to_string())]),
+                    };
+                    let label = match stats[..] {
+                        [(id, _)] => world.modifiers().stat(id).map(super::breakdown::stat_name).unwrap_or_default(),
+                        _ => super::breakdown::stats_label(),
+                    };
+                    let tip = HoiTooltip::new(super::breakdown::stats_label())
+                        .line(loc::tf("hud.prov.stats_line", "この{pl}と、属する{state}・支配国の数値です", &[("pl", &loc::label_province(world)), ("state", &loc::label_state(world))]))
+                        .hint(loc::t("hud.prov.stats_hint", "タップで一覧と内訳を開く"));
+                    let t = info_row_touch(ui, "prov_stats", &label, &value, theme::TEXT_PRIMARY, TouchKind::Inspect, true, tip);
+                    push_inspector_inspect(&mut actions, &t, InspectPage::Stats { province: p.id });
+                }
+                if let Some(t) = world.province_terrain(p.id).filter(|_| !(c.compact && (!tags.is_empty() || show_vp || !stats.is_empty()))) {
                     if let Some(tex) = gfx.terrain(&t.id) {
                         let h = if c.compact { 68.0 } else { 88.0 };
                         let row = widgets::full_width_rect(ui, h + 4.0);

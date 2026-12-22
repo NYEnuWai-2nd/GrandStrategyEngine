@@ -6,8 +6,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
+use gsg_core::script::ScopeKey;
 use gsg_core::{ProvinceId, SimCommand};
 
+use crate::ui::breakdown::{BreakdownState, BreakdownTarget};
+use crate::ui::inspect::InspectPage;
 use crate::GsgApp;
 
 /// 台本の 1 場面。
@@ -114,6 +117,19 @@ const GENERIC_SHOTS: [Shot; 7] = [
     // M7b: 外交マップ (先頭の 3 陣営の戦争と停戦)。
     shot("11_diplomacy_map", Some(110), DESKTOP),
     shot("11_diplomacy_map_844x390", None, PHONE),
+];
+
+/// M7c-2: 画面に出す数値 (`stats` の `display`) を宣言したシナリオで撮る場面。同梱のシナリオには無いので、
+/// 試験用のデータで内訳カードを確かめるときに使う。
+const STAT_SHOTS: [Shot; 8] = [
+    shot("01_stats_province_panel", Some(200), DESKTOP),
+    shot("01_stats_province_panel_844x390", None, PHONE),
+    shot("02_stats_list", Some(201), DESKTOP),
+    shot("02_stats_list_844x390", Some(201), PHONE),
+    shot("03_stat_breakdown", Some(202), DESKTOP),
+    shot("03_stat_breakdown_844x390", Some(202), PHONE),
+    shot("04_stat_modifier_reason", Some(203), DESKTOP),
+    shot("04_stat_modifier_reason_844x390", Some(203), PHONE),
 ];
 
 /// M6 Step 3: 日本 8 地方 (外交有効シナリオ) で撮る場面。
@@ -232,7 +248,9 @@ impl Capture {
         }
         ctx.request_repaint();
         let shots: &'static [Shot] = self.shots.get_or_insert_with(|| {
-            if app.find_top_realm("EJP").is_some() && app.find_top_realm("CJP").is_some() {
+            if app.world.modifiers().stats.iter().any(|s| s.display.is_some()) {
+                &STAT_SHOTS
+            } else if app.find_top_realm("EJP").is_some() && app.find_top_realm("CJP").is_some() {
                 &SHOTS
             } else if app.world.diplomacy_rules().is_some() && app.find_top_realm("KAN").is_some() {
                 &DIPLOMACY_SHOTS
@@ -339,6 +357,69 @@ fn landmark_scene(app: &mut GsgApp) -> Result<ProvinceId, String> {
         app.camera.zoom = app.camera.zoom.max(2.0);
     }
     Ok(capital)
+}
+
+/// 数値 `state` を条件つきで下げている修正値 (最初の 1 つ)。
+fn stat_contribution(app: &GsgApp, state: BreakdownState) -> Option<(String, gsg_core::ModifierSource)> {
+    let gsg_core::ModifierKind::Stat(stat) = state.target.kind else {
+        return None;
+    };
+    let key = state.target.place.unwrap_or(ScopeKey::Realm(state.target.realm));
+    let b = app.world.stat_breakdown(stat, key);
+    b.contributions
+        .into_iter()
+        .find(|c| c.source == gsg_core::ModifierSource::Condition && c.mult < gsg_core::Fixed::ZERO)
+        .map(|c| (c.modifier, c.source))
+}
+
+/// 先頭の陣営で始めて隣の陣営と開戦し、首都 (無ければ先頭の県) の数値のどれかを条件つきの修正値が下げるまで
+/// 日を進める。選んだ県と、その数値の内訳を返す。
+fn stat_scene(app: &mut GsgApp) -> Result<(ProvinceId, BreakdownState), String> {
+    const MAX_DAYS: u64 = 120;
+    let tops = app.top_realms();
+    let [a, b] = tops.first_chunk::<2>().copied().ok_or_else(|| "陣営が 2 つありません".to_string())?;
+    app.restart();
+    app.guide.seen = true;
+    app.begin_match(Some(a));
+    app.camera.reset();
+    app.inspect.close();
+    let province = own_capital(app)
+        .or_else(|| app.world.provinces.iter().find(|p| p.id.0 != 0 && p.controller == Some(a)).map(|p| p.id))
+        .ok_or_else(|| "プレイヤーの県がありません".to_string())?;
+    app.apply_sim(SimCommand::DeclareWar { a, b }).map_err(|e| format!("DeclareWar failed: {e}"))?;
+    // 首都を奪われないように、相手の部隊を解散させておく。
+    let units: Vec<_> = app.world.units().iter().filter(|u| u.owner == b).map(|u| u.id).collect();
+    for unit in units {
+        app.apply_sim(SimCommand::DisbandUnit { unit }).map_err(|e| format!("DisbandUnit failed: {e}"))?;
+    }
+    app.selected = province;
+    app.selection.clear();
+    app.army_panel_open = false;
+    if let Some(uv) = crate::ui::anchors::anchor_uv(&app.world, province) {
+        app.camera.center_on(uv);
+        app.camera.zoom = app.camera.zoom.max(2.0);
+    }
+    let start = app.world.clock().day_index();
+    while app.world.clock().day_index() < start + MAX_DAYS {
+        let events = app.world.step();
+        if !events.iter().any(|e| matches!(e, gsg_core::WorldEvent::DayChanged { .. })) {
+            continue;
+        }
+        // 効いている修正値が最も多い数値を選ぶ (同数なら一覧で先のもの)。
+        let found = crate::ui::breakdown::province_stats(&app.world, province, app.ui_mode)
+            .into_iter()
+            .map(|(stat, key)| {
+                let n = app.world.stat_breakdown(stat, key).contributions.len();
+                (n, BreakdownState::new(BreakdownTarget::stat(&app.world, stat, key)))
+            })
+            .filter(|&(_, state)| stat_contribution(app, state).is_some())
+            .rev()
+            .max_by_key(|&(n, _)| n);
+        if let Some((_, state)) = found {
+            return Ok((province, state));
+        }
+    }
+    Err(format!("{MAX_DAYS} 日進めても、数値を下げる条件つきの修正値が効きませんでした"))
 }
 
 /// 首都を敵 (CJP) に奪わせ、データ駆動の `on_actions` が出す通知 (トースト) までを起こす。
@@ -889,8 +970,6 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
             let ejp = app.player.ok_or_else(|| "プレイヤー陣営が未設定です".to_string())?;
             app.toast = None;
             app.toast_pending = None;
-            use crate::ui::breakdown::{BreakdownState, BreakdownTarget};
-            use crate::ui::inspect::InspectPage;
             let attack = BreakdownState::new(BreakdownTarget::of(ejp, gsg_core::ModifierKind::UnitAttack));
             let b = app.world.modifier_breakdown(ejp, attack.target.target());
             let c = b.contributions.first().ok_or_else(|| "首都陥落の修正値が付いていません".to_string())?;
@@ -1040,6 +1119,23 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
             app.begin_match(Some(a));
             app.camera.reset();
             stage_plain_diplomacy(app, [&tags[0], &tags[1], &tags[2]])?;
+        }
+        // M7c-2: 数値の一覧・内訳・修正値の理由。戦争が続いて条件つきの修正値が効き始めたところ。
+        200 => {
+            stat_scene(app)?;
+        }
+        201 => {
+            let (province, _) = stat_scene(app)?;
+            app.inspect.pin(InspectPage::Stats { province });
+        }
+        202 | 203 => {
+            let (province, state) = stat_scene(app)?;
+            app.inspect.pin(InspectPage::Stats { province });
+            app.inspect.push(InspectPage::Breakdown(state));
+            if step == 203 {
+                let c = stat_contribution(app, state).ok_or_else(|| "寄与がありません".to_string())?;
+                app.inspect.push(InspectPage::Source { state, modifier: c.0, source: c.1 });
+            }
         }
         // 架空の大陸などの開発者モード (内部 ID と隣接線)。
         10 => {
