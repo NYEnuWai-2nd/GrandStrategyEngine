@@ -107,6 +107,10 @@
   - 脱落した陣営の数値の内訳は、基礎値も寄与も出さず 0 にした。
 - M7c-2 のレビュー後の修正までのテスト **1056 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7c-1 時点のテスト **1021 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7b 時点のテスト **999 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7a-2 時点のテスト **990 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7a 時点のテスト **981 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M6・Wave 2 の時点はテスト **967 件通過**（2 ignored）、clippy（native / wasm32）警告なし。`assets/prototype`・`assets/examples/fictional_continent`・`Cargo.lock` 無変更、`data_hash`（`assets/` `0x412409b7a4d549b9`・`fictional_continent` `0xb1a464a88c0645b6`）・`diplomacy: None` の状態ハッシュは同じ、セーブ形式は **v11**（v5〜v10 も読める）。
 
+- **国家ビュー（`docs/nation_view_instructions.md`）の Step 1〜4 を実装（2026-12-22、ローカルのコミットまで）。** `gsg-app` と文書だけの変更で、`gsg-core`・`assets/`・`Cargo.lock` は変えていない。外交の窓は「一覧」と「国」の 2 ページ（`ui/nation_view.rs`、履歴は `DipNav`）になり、操作は国のページに集めた。テストは全 1065 件通過（2 ignored）、clippy（native / wasm32）警告なし。画面 1 行ルールは「国を押すと、その国の外交関係と、その国に対してできることが出る」。
+  - 指示書にない点の扱い（確認が必要なら直す）: 外交マップで自国の部隊を押すと選択だけして窓は残る。ふつうの地図の範囲選択でも窓を閉じる。窓の間の「部隊」などの上端ボタンは今までどおりで、パネルは閉じるまで出ない。滅んだ国のページを出している間は、外交マップの中心もその国のままにする。
+  - 公開後の確認: Web 版とスマホの実機で、国家ビューの押しやすさとスクロールを確かめる。
+
 ## 決定済み（v0.2.0）
 
 - 勝利条件はプロトタイプで支配率 88%（元 92%）。
