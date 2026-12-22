@@ -1299,8 +1299,13 @@ impl GsgApp {
             }
             if matches!(e, WorldEvent::ModifierAdded { .. } | WorldEvent::ModifierRemoved { .. }) {
                 self.report_modifier_event(e);
-            } else if matches!(e, WorldEvent::PlaceModifierAdded { .. } | WorldEvent::PlaceModifierRemoved { .. }) {
-                // M7c-2: ステートと県の修正値は一度に多数付きうるので、開発者モードのログだけに出す (県のパネルから見える)。
+            } else if matches!(
+                e,
+                WorldEvent::PlaceModifierAdded { .. }
+                    | WorldEvent::PlaceModifierRemoved { .. }
+                    | WorldEvent::BuildingChanged { .. }
+            ) {
+                // M7c-2: ステートと県の修正値 (M7d-2 の施設も) は一度に多数付きうるので、開発者モードのログだけに出す (県のパネルから見える)。
                 if let Some(text) = event_note(&self.world, e, UiMode::Developer) {
                     self.console.push(LogKind::Info, text);
                 }

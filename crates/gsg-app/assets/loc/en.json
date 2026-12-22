@@ -485,6 +485,8 @@
   "modifier.target.stat": "Statistic",
   "modifier.source.condition": "While its conditions are met",
   "modifier.source.condition_short": "Condition",
+  "modifier.source.building": "Building (level {level})",
+  "modifier.rule.building": "The effect of a building here. It applies to whoever controls the place.",
   "modifier.source.places": "Local modifiers",
   "modifier.source.places_count": "Changes to {pl} output ({n} places)",
   "modifier.rule.condition": "A modifier that applies only while its conditions are met. Its conditions and strength are reviewed every day.",

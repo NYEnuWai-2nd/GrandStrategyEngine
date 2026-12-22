@@ -450,6 +450,12 @@ pub(crate) fn compute(world: &World) -> u64 {
         h.u64(world.projects.canonical.len() as u64);
         h.write(&world.projects.canonical);
     }
+    // M7d-2: `buildings.json` があるときだけ。
+    if world.buildings.present {
+        h.string("buildings");
+        h.u64(world.buildings.canonical.len() as u64);
+        h.write(&world.buildings.canonical);
+    }
     // M5a Step 4: 勝利点と首都のタグも、あるときだけ。
     if world.province_vp.iter().any(|&v| v != 0) {
         h.string("provinces.victory_points");
@@ -730,6 +736,14 @@ pub(crate) fn compute_state(world: &World) -> u64 {
         h.string("projects");
         let mut buf = Vec::new();
         world.projects_hash_bytes(&mut buf);
+        h.u64(buf.len() as u64);
+        h.write(&buf);
+    }
+    // M7d-2: 施設のレベル (`buildings.json` があるときだけ)。
+    if world.buildings.present {
+        h.string("buildings");
+        let mut buf = Vec::new();
+        world.buildings_hash_bytes(&mut buf);
         h.u64(buf.len() as u64);
         h.write(&buf);
     }

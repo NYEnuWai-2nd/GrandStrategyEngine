@@ -48,6 +48,10 @@
 //! `stats` でシナリオが数値を宣言し、`target` に `stat.<id>` と書く。式の値は日次処理の最初に 1 回だけ評価して
 //! 保持する。詳しくは [`crate::stats`]。
 //!
+//! # 施設の効果 (M7d-2)
+//! 施設 ([`crate::buildings`]) の効果は、修正値の列の末尾に足した「場所の修正値」として同じ計算に入る。
+//! 付け外しの代わりに施設のレベルが 1 以上の場所で効き、強さは「1 レベルあたりの強さ × レベル」。
+//!
 //! # 動的な修正値
 //! 陣営の修正値は `(陣営, 修正値)` → `(出典, 期限の日)` を ID 昇順の `BTreeMap` に持つ
 //! (`state_hash` と `WorldSave` の対象)。効果 `add_modifier { id, days? }` で付ける (同じ修正値が既にあれば
@@ -267,6 +271,7 @@ pub struct Condition {
 /// 修正値 1 つ (検証済み)。
 #[derive(Clone, Debug)]
 pub struct Modifier {
+    /// 修正値の id。M7d-2 の施設の効果では `building.<施設の id>` (修正値の id には `.` を使えないので重ならない)。
     pub id: String,
     /// 表示名のキー。
     pub name: String,
@@ -277,6 +282,8 @@ pub struct Modifier {
     pub effects: Vec<ModifierEffect>,
     /// M7c-2: 式で決まる強さ (効果の順)。
     pub strengths: Vec<StrengthExpr>,
+    /// M7d-2: 施設の効果なら、その施設の番号。強さはどれも 1 レベルあたり。
+    pub(crate) building: Option<u16>,
 }
 
 impl Modifier {
@@ -288,12 +295,19 @@ impl Modifier {
 
     /// `target` への強さの合計。式で決まる強さは `held` (評価して保持した値) から読む。`target` への効果が
     /// 無いか、式で決まる効果しか無いのにまだ評価していなければ `None`。
-    pub(crate) fn strength(&self, target: ModifierTarget, held: Option<&[Fixed]>) -> Option<(Fixed, Fixed)> {
+    ///
+    /// `level` は施設のレベル (M7d-2。施設でなければ 1)。定数の強さに掛ける (`held` には掛けた後の値が入っている)。
+    pub(crate) fn strength(
+        &self,
+        target: ModifierTarget,
+        held: Option<&[Fixed]>,
+        level: u32,
+    ) -> Option<(Fixed, Fixed)> {
         let (mut add, mut mult, mut any) = (Fixed::ZERO, Fixed::ZERO, false);
         for e in self.effects.iter().filter(|e| e.target == target) {
             let Some(i) = e.strength else {
-                add += e.add;
-                mult += e.mult;
+                add += e.add.mul_int(i64::from(level));
+                mult += e.mult.mul_int(i64::from(level));
                 any = true;
                 continue;
             };
@@ -326,8 +340,11 @@ pub struct Modifiers {
     pub(crate) present: bool,
     /// `data_hash` に書く正規の並び (ファイルの内容を JSON にしたもの)。
     pub(crate) canonical: Vec<u8>,
-    /// 修正値 (id 昇順。添字が修正値の番号)。
+    /// 修正値 (添字が修正値の番号)。先頭の `named` 個は `modifiers.json` の修正値 (id 昇順)、その後ろは
+    /// M7d-2 の施設の効果 (施設の番号の順)。
     pub modifiers: Vec<Modifier>,
+    /// `modifiers.json` で定義した修正値の数。
+    pub(crate) named: usize,
     /// 州タグ → 修正値の番号 (書かれた順。予約名 `@temporary_capital` は含めない)。
     pub province_tags: BTreeMap<String, Vec<u16>>,
     /// M5a Step 4: 臨時首都に寄与する修正値の番号 (`province_tags` の `@temporary_capital`。昇順)。
@@ -358,6 +375,7 @@ impl Default for Modifiers {
             present: false,
             canonical: Vec::new(),
             modifiers: Vec::new(),
+            named: 0,
             province_tags: BTreeMap::new(),
             temporary_capital: Vec::new(),
             static_sources: Vec::new(),
@@ -379,16 +397,59 @@ impl Modifiers {
         self.present
     }
 
-    /// id から修正値の番号を引く (id 昇順なので二分探索)。
+    /// `modifiers.json` で定義した修正値 (id 昇順。M7d-2 の施設の効果は含まない)。
+    pub fn named(&self) -> &[Modifier] {
+        &self.modifiers[..self.named]
+    }
+
+    /// id から修正値の番号を引く (id 昇順なので二分探索。M7d-2 の施設の効果は引けない)。
     pub fn index(&self, id: &str) -> Option<u16> {
-        self.modifiers
+        self.named()
             .binary_search_by(|m| m.id.as_str().cmp(id))
             .ok()
             .map(|i| i as u16)
     }
 
+    /// id から番号を引く (M7d-2 の施設の効果 `building.<施設の id>` も引ける)。
+    pub fn find(&self, id: &str) -> Option<u16> {
+        let buildings = &self.modifiers[self.named..];
+        self.index(id)
+            .or_else(|| buildings.iter().position(|m| m.id == id).map(|i| self.building_index(i as u16)))
+    }
+
     pub fn get(&self, index: u16) -> Option<&Modifier> {
         self.modifiers.get(usize::from(index))
+    }
+
+    /// M7d-2: 施設の効果の番号 (施設の番号から)。
+    pub(crate) fn building_index(&self, building: u16) -> u16 {
+        self.named as u16 + building
+    }
+
+    /// 末尾の修正値の効果を、対象数値ごとの索引に加える。
+    fn index_last(&mut self) {
+        let Some(m) = self.modifiers.last() else { return };
+        let i = self.modifiers.len() as u16 - 1;
+        for e in &m.effects {
+            let list = match e.target.kind {
+                ModifierKind::Stat(s) => &mut self.by_stat[usize::from(s.0)],
+                k => &mut self.by_kind[k.builtin_index().unwrap_or_default()],
+            };
+            if list.last() != Some(&i) {
+                list.push(i);
+            }
+            if m.scope != ScopeKind::Realm {
+                self.place_income |= e.target.kind == ModifierKind::ResourceIncome;
+                self.place_defense |= e.target.kind == ModifierKind::UnitDefense;
+            }
+        }
+    }
+
+    /// M7d-2: 施設 1 種の効果を、修正値として末尾に足す (施設の番号の順に呼ぶ)。
+    pub(crate) fn push_building(&mut self, m: Modifier) {
+        self.modifiers.push(m);
+        self.static_sources.push(Vec::new());
+        self.index_last();
     }
 
     /// 対象数値の種類の下限・上限。
@@ -449,6 +510,102 @@ pub fn compose(base: Fixed, add: Fixed, mult: Fixed, min: Option<Fixed>, max: Op
     v
 }
 
+/// 数値の id から番号を引く (`stats` は id 昇順)。
+fn stat_index(stats: &[Stat], id: &str) -> Option<StatId> {
+    stats.binary_search_by(|s| s.id.as_str().cmp(id)).ok().map(|i| StatId(i as u16))
+}
+
+/// 効果の列を検証する (修正値と、M7d-2 の施設で共通)。誤りは `errors` に積む。
+pub(crate) fn compile_effects(
+    world: &World,
+    stats: &[Stat],
+    at: &str,
+    scope: ScopeKind,
+    defs: &[ModifierEffectDef],
+    errors: &mut Vec<String>,
+) -> (Vec<ModifierEffect>, Vec<StrengthExpr>) {
+    let mut effects = Vec::new();
+    let mut strengths = Vec::new();
+    for (i, e) in defs.iter().enumerate() {
+        let at = format!("{at}.effects[{i}]");
+        let kind = match e.target.strip_prefix(STAT_TARGET_PREFIX) {
+            Some(id) => match stat_index(stats, id) {
+                Some(s) => ModifierKind::Stat(s),
+                None => {
+                    errors.push(format!("{at}: 数値 `{id}` は stats にありません"));
+                    continue;
+                }
+            },
+            None => match ModifierKind::from_name(&e.target) {
+                Some(k) => k,
+                None => {
+                    errors.push(format!(
+                        "{at}: 未知の対象数値 `{}` です (unit_attack・unit_defense・unit_speed・resource_income・recruit_cost・reinforce_rate・stat.<id>)",
+                        e.target
+                    ));
+                    continue;
+                }
+            },
+        };
+        let reachable = match kind {
+            ModifierKind::Stat(s) => crate::stats::reaches(scope, stats[usize::from(s.0)].scope),
+            ModifierKind::ResourceIncome => true,
+            ModifierKind::UnitDefense => scope != ScopeKind::State,
+            _ => scope == ScopeKind::Realm,
+        };
+        if !reachable {
+            errors.push(format!(
+                "{at}: `{}` には {} スコープの修正値は効きません (広いほうから狭いほうにだけ効きます。ステートと県に付けられる組み込みの数値は resource_income と、県の unit_defense だけです)",
+                e.target,
+                scope.name()
+            ));
+            continue;
+        }
+        let resource = match (&e.resource, kind.takes_resource()) {
+            (None, _) => ResourceId::MAIN,
+            (Some(r), true) => match world.catalog.resource_by_id(r) {
+                Some(id) => id,
+                None => {
+                    errors.push(format!("{at}: 資源 `{r}` は resources.json にありません"));
+                    continue;
+                }
+            },
+            (Some(_), false) => {
+                errors.push(format!(
+                    "{at}: resource を書けるのは resource_income と recruit_cost だけです"
+                ));
+                continue;
+            }
+        };
+        let (def, is_mult) = match (&e.add, &e.mult) {
+            (Some(a), None) => (a, false),
+            (None, Some(m)) => (m, true),
+            _ => {
+                errors.push(format!("{at}: add か mult のどちらか 1 つを書いてください"));
+                continue;
+            }
+        };
+        let (value, strength) = match def {
+            StrengthDef::Value(v) => (*v, None),
+            StrengthDef::Expr(source) => {
+                strengths.push(StrengthExpr {
+                    source: source.clone(),
+                    mult: is_mult,
+                    expr: None,
+                });
+                (Fixed::ZERO, Some(strengths.len() as u16 - 1))
+            }
+        };
+        effects.push(ModifierEffect {
+            target: ModifierTarget::with_resource(kind, resource),
+            add: if is_mult { Fixed::ZERO } else { value },
+            mult: if is_mult { value } else { Fixed::ZERO },
+            strength,
+        });
+    }
+    (effects, strengths)
+}
+
 /// `modifiers.json` を検証して [`Modifiers`] にする (州のタグとカタログを読んだ後に呼ぶ)。
 /// 誤りはまとめて返す。
 pub(crate) fn compile(world: &World, file: &ModifiersFile) -> Result<Modifiers, Vec<String>> {
@@ -457,12 +614,6 @@ pub(crate) fn compile(world: &World, file: &ModifiersFile) -> Result<Modifiers, 
         return Err(vec![format!("修正値は {MAX_MODIFIERS} 個までです")]);
     }
     let stats = crate::stats::compile(&file.stats, &mut errors);
-    let stat_index = |id: &str| {
-        stats
-            .binary_search_by(|s: &Stat| s.id.as_str().cmp(id))
-            .ok()
-            .map(|i| StatId(i as u16))
-    };
     let mut seen = std::collections::BTreeSet::new();
     let mut modifiers = Vec::new();
     for def in &file.modifiers {
@@ -483,85 +634,7 @@ pub(crate) fn compile(world: &World, file: &ModifiersFile) -> Result<Modifiers, 
         if !matches!(def.scope, ScopeKind::Realm | ScopeKind::State | ScopeKind::Province) {
             errors.push(format!("{at}: scope は realm・state・province のどれかです"));
         }
-        let mut effects = Vec::new();
-        let mut strengths = Vec::new();
-        for (i, e) in def.effects.iter().enumerate() {
-            let at = format!("{at}.effects[{i}]");
-            let kind = match e.target.strip_prefix(STAT_TARGET_PREFIX) {
-                Some(id) => match stat_index(id) {
-                    Some(s) => ModifierKind::Stat(s),
-                    None => {
-                        errors.push(format!("{at}: 数値 `{id}` は stats にありません"));
-                        continue;
-                    }
-                },
-                None => match ModifierKind::from_name(&e.target) {
-                    Some(k) => k,
-                    None => {
-                        errors.push(format!(
-                            "{at}: 未知の対象数値 `{}` です (unit_attack・unit_defense・unit_speed・resource_income・recruit_cost・reinforce_rate・stat.<id>)",
-                            e.target
-                        ));
-                        continue;
-                    }
-                },
-            };
-            let reachable = match kind {
-                ModifierKind::Stat(s) => crate::stats::reaches(def.scope, stats[usize::from(s.0)].scope),
-                ModifierKind::ResourceIncome => true,
-                ModifierKind::UnitDefense => def.scope != ScopeKind::State,
-                _ => def.scope == ScopeKind::Realm,
-            };
-            if !reachable {
-                errors.push(format!(
-                    "{at}: `{}` には {} スコープの修正値は効きません (広いほうから狭いほうにだけ効きます。ステートと県に付けられる組み込みの数値は resource_income と、県の unit_defense だけです)",
-                    e.target,
-                    def.scope.name()
-                ));
-                continue;
-            }
-            let resource = match (&e.resource, kind.takes_resource()) {
-                (None, _) => ResourceId::MAIN,
-                (Some(r), true) => match world.catalog.resource_by_id(r) {
-                    Some(id) => id,
-                    None => {
-                        errors.push(format!("{at}: 資源 `{r}` は resources.json にありません"));
-                        continue;
-                    }
-                },
-                (Some(_), false) => {
-                    errors.push(format!(
-                        "{at}: resource を書けるのは resource_income と recruit_cost だけです"
-                    ));
-                    continue;
-                }
-            };
-            let (def, is_mult) = match (&e.add, &e.mult) {
-                (Some(a), None) => (a, false),
-                (None, Some(m)) => (m, true),
-                _ => {
-                    errors.push(format!("{at}: add か mult のどちらか 1 つを書いてください"));
-                    continue;
-                }
-            };
-            let (value, strength) = match def {
-                StrengthDef::Value(v) => (*v, None),
-                StrengthDef::Expr(source) => {
-                    strengths.push(StrengthExpr {
-                        source: source.clone(),
-                        mult: is_mult,
-                        expr: None,
-                    });
-                    (Fixed::ZERO, Some(strengths.len() as u16 - 1))
-                }
-            };
-            effects.push(ModifierEffect {
-                target: ModifierTarget::with_resource(kind, resource),
-                add: if is_mult { Fixed::ZERO } else { value },
-                mult: if is_mult { value } else { Fixed::ZERO },
-                strength,
-            });
-        }
+        let (effects, strengths) = compile_effects(world, &stats, &at, def.scope, &def.effects, &mut errors);
         modifiers.push(Modifier {
             id: def.id.clone(),
             name: def
@@ -572,6 +645,7 @@ pub(crate) fn compile(world: &World, file: &ModifiersFile) -> Result<Modifiers, 
             when: def.when.clone().map(|source| Condition { source, expr: None }),
             effects,
             strengths,
+            building: None,
         });
     }
     modifiers.sort_by(|a, b| a.id.cmp(&b.id));
@@ -668,40 +742,24 @@ pub(crate) fn compile(world: &World, file: &ModifiersFile) -> Result<Modifiers, 
             }
         }
     }
-    let mut by_kind: [Vec<u16>; 6] = Default::default();
-    let mut by_stat = vec![Vec::new(); stats.len()];
-    let (mut place_income, mut place_defense) = (false, false);
-    for (i, m) in modifiers.iter().enumerate() {
-        for e in &m.effects {
-            let list = match e.target.kind {
-                ModifierKind::Stat(s) => &mut by_stat[usize::from(s.0)],
-                k => &mut by_kind[k.builtin_index().unwrap_or_default()],
-            };
-            if list.last() != Some(&(i as u16)) {
-                list.push(i as u16);
-            }
-            if m.scope != ScopeKind::Realm {
-                place_income |= e.target.kind == ModifierKind::ResourceIncome;
-                place_defense |= e.target.kind == ModifierKind::UnitDefense;
-            }
-        }
-    }
-    Ok(Modifiers {
+    let mut out = Modifiers {
         present: true,
         canonical: serde_json::to_vec(file).unwrap_or_default(),
-        modifiers,
+        modifiers: Vec::with_capacity(modifiers.len()),
+        named: modifiers.len(),
         province_tags,
         temporary_capital,
         static_sources,
         bounds,
-        by_kind,
+        by_stat: vec![Vec::new(); stats.len()],
         stats,
-        by_stat,
-        place_income,
-        place_defense,
-        order: Vec::new(),
-        linked: false,
-    })
+        ..Modifiers::default()
+    };
+    for m in modifiers {
+        out.modifiers.push(m);
+        out.index_last();
+    }
+    Ok(out)
 }
 
 // ---- 動的な状態と内訳 ----
@@ -744,6 +802,8 @@ pub enum ModifierSource {
     Condition,
     /// M7c-2: 県・ステートの修正値による、県の産出の増減の合計 (陣営の `resource_income` の内訳だけ)。
     Places { provinces: u32 },
+    /// M7d-2: 施設 (`level` は今のレベル。強さは全レベルの合計)。
+    Building { level: u32 },
 }
 
 /// 内訳の 1 行 (修正値 1 つの 1 つの出典)。
@@ -784,6 +844,7 @@ pub(crate) enum SourceRef<'a> {
     TemporaryCapital(ProvinceId),
     Province(ProvinceId, &'a str),
     Condition,
+    Building(u32),
 }
 
 /// 寄与 1 つ ([`World::visit_contributions`])。
@@ -868,7 +929,7 @@ impl World {
             if md.when.is_some() && held.is_none() {
                 continue; // 条件を満たしていない。
             }
-            let Some((add, mult)) = md.strength(target, held) else {
+            let Some((add, mult)) = md.strength(target, held, 1) else {
                 continue;
             };
             let mut f = |source| {
@@ -1056,6 +1117,7 @@ impl World {
                 None,
             ),
             SourceRef::Condition => (ModifierSource::Condition, None),
+            SourceRef::Building(level) => (ModifierSource::Building { level }, None),
         };
         out.rows.push(ModifierContribution {
             scope: c.scope,
@@ -1107,7 +1169,8 @@ impl World {
             .into_iter()
             .flat_map(|k| mods.users(k).iter().copied())
             .any(|m| {
-                !mods.static_sources[usize::from(m)].is_empty()
+                mods.modifiers[usize::from(m)].building.is_some_and(|b| self.has_building_anywhere(b))
+                    || !mods.static_sources[usize::from(m)].is_empty()
                     || self.held.in_effect_anywhere(m)
                     || self.place_modifiers.keys().any(|&(a, _)| a == m)
                     || self.active_modifiers.keys().any(|&(_, a)| a == m)

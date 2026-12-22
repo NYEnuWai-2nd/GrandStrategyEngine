@@ -164,7 +164,7 @@ cargo run --release -p gsg-cli -- run --assets assets/prototype --ticks 2400 --a
 - `validate`: `--json`。
 - `observe`: `--seeds <a>..<b>`（必須）、`--days <n>`（1 局の最大日数）、`--json`（同じシード群なら出力が一致）、`--timing`（実行時間と ms/year）。各局は全陣営を AI 担当にして決着した日で止め、`run --seed <s> --ai-all --ticks <end_tick>` と同じ `end_state_hash` になります。
   M4c-2 で `--years <n>`（100 年オブザーバーは `--years 100`）、`--jobs <n>`（並列。結果は変わらない）、`--timeline <日>`（陣営ごとの陸地の推移）、`--max-win-share <‰>`・`--max-undecided <‰>`・`--max-errors <n>`（バランスの基準。外れたら終了コード 4）を足しました。イベントと決定の回数、効果の失敗も数えます。
-- `gsg-mcp`（M4c-2）: AI エージェント向けの stdio MCP サーバー（`validate_assets` / `simulate` / `observe` / `list_decisions` / `list_projects`）です。詳細は [crates/gsg-mcp/README.md](crates/gsg-mcp/README.md) と [docs/agent_skills/gsg-balance/SKILL.md](docs/agent_skills/gsg-balance/SKILL.md) を参照してください。
+- `gsg-mcp`（M4c-2）: AI エージェント向けの stdio MCP サーバー（`validate_assets` / `simulate` / `observe` / `list_decisions` / `list_projects` / `list_buildings`）です。詳細は [crates/gsg-mcp/README.md](crates/gsg-mcp/README.md) と [docs/agent_skills/gsg-balance/SKILL.md](docs/agent_skills/gsg-balance/SKILL.md) を参照してください。
 
 `--cmd` には状態を変えるコマンドだけを指定できます。`hash` / `units` / `path` などの問い合わせは GUI のコンソールで使います。CLI で一覧を見たい場合は `run --dump-units` / `--dump-battles` を、式の値は `run --eval` を使ってください。変数・式・AI 方針（`data/variables.json`・`ai_profiles`）の書き方は [docs/m4b1_reference.md](docs/m4b1_reference.md)、部隊の種類・地形・複数資源・文言の表の書き方は [docs/m4d_reference.md](docs/m4d_reference.md)、イベントと決定（政策）の書き方は [docs/m4b2_reference.md](docs/m4b2_reference.md) にあります。データだけで作った第 2 シナリオ（架空の大陸）は `--assets assets/examples/fictional_continent` で起動できます。
 

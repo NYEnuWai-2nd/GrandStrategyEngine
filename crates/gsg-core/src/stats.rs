@@ -65,7 +65,7 @@ use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use crate::catalog::{is_valid_id, ResourceId};
 use crate::fixed::Fixed;
 use crate::modifiers::{
-    compose, ActiveModifier, ContributionRef, ModifierKind, ModifierTarget, Modifiers, SourceRef,
+    compose, ActiveModifier, ContributionRef, Modifier, ModifierKind, ModifierTarget, Modifiers, SourceRef,
 };
 use crate::script::{
     evaluate_with_counts, Bindings, Compiler, Expr, RealmCounts, ScopeKey, ScopeKind, StaticRef,
@@ -332,7 +332,8 @@ pub(crate) fn compile(defs: &[StatDef], errors: &mut Vec<String>) -> Vec<Stat> {
     out
 }
 
-/// 数値と修正値の式を型付けし、循環を調べて評価の順序を決める (変数を読んだ後に呼ぶ)。誤りはまとめて返す。
+/// 数値と修正値 (M7d-2 の施設の効果も含む) の式を型付けし、循環を調べて評価の順序を決める (変数を読んだ後に呼ぶ)。
+/// 誤りはまとめて返す。
 pub(crate) fn link(world: &mut World) -> Result<(), Vec<String>> {
     let mut mods = Modifiers::clone(&world.modifiers);
     let mut errors = Vec::new();
@@ -359,12 +360,16 @@ pub(crate) fn link(world: &mut World) -> Result<(), Vec<String>> {
             }
         }
         for m in &mut mods.modifiers {
+            let label = match m.building {
+                Some(b) => format!("building `{}`", world.buildings.buildings()[usize::from(b)].id),
+                None => format!("modifier `{}`", m.id),
+            };
             if let Some(w) = &mut m.when {
-                w.expr = compile(format!("modifier `{}`.when", m.id), &w.source, m.scope, ValueType::Bool);
+                w.expr = compile(format!("{label}.when"), &w.source, m.scope, ValueType::Bool);
             }
             for s in &mut m.strengths {
                 let key = if s.mult { "mult" } else { "add" };
-                s.expr = compile(format!("modifier `{}`.{key}", m.id), &s.source, m.scope, ValueType::Fixed);
+                s.expr = compile(format!("{label}.{key}"), &s.source, m.scope, ValueType::Fixed);
             }
         }
     }
@@ -409,6 +414,8 @@ fn evaluation_order(world: &World, mods: &Modifiers) -> Result<Vec<EvalNode>, St
                     .when
                     .is_some()
                     .then(|| modifier_node(m)),
+                // M7d-2: 施設のレベルは式からは決まらないが、レベルを通した循環も誤りとして扱う (決定)。
+                StaticRef::Building(b) => Some(modifier_node(mods.building_index(b))),
                 // 変数の値は、評価の前に決まっている。
                 StaticRef::Var(_) => None,
             })
@@ -433,7 +440,7 @@ fn evaluation_order(world: &World, mods: &Modifiers) -> Result<Vec<EvalNode>, St
             let s = &mods.stats[i - nf];
             format!("{}.stat.{}", s.scope.name(), s.id)
         } else {
-            format!("modifier {}", mods.modifiers[i - nf - ns].id)
+            source_label(world, &mods.modifiers[i - nf - ns])
         }
     };
     // 深さ優先の帰りがけ順 (0 = 未訪問、1 = 途中、2 = 済み)。深い参照でもスタックを使い切らないように、
@@ -478,6 +485,14 @@ fn evaluation_order(world: &World, mods: &Modifiers) -> Result<Vec<EvalNode>, St
         }
     }
     Ok(order)
+}
+
+/// 修正値の呼び名 (循環と失敗の出どころ)。
+fn source_label(world: &World, m: &Modifier) -> String {
+    match m.building {
+        Some(b) => format!("building {}", world.buildings.buildings()[usize::from(b)].id),
+        None => format!("modifier {}", m.id),
+    }
 }
 
 impl World {
@@ -568,17 +583,18 @@ impl World {
     }
 
     /// 修正値 `m` の効果ごとの、実体 `key` での強さ `(add, mult)` (書いた順。式で決まる強さは、最後に評価した値。
-    /// 評価していなければ `None`)。画面の表示用。
+    /// 評価していなければ `None`)。画面の表示用。施設の効果 (M7d-2) では、今のレベルでの合計。
     pub fn modifier_strengths(&self, m: u16, key: ScopeKey) -> Vec<(ModifierTarget, Option<(Fixed, Fixed)>)> {
         let Some(md) = self.modifiers.get(m) else {
             return Vec::new();
         };
         let held = self.held.strengths(m, key);
+        let level = md.building.map_or(1, |b| i64::from(self.level_at(key, b)));
         md.effects
             .iter()
             .map(|e| {
                 let value = match e.strength.map(usize::from) {
-                    None => Some((e.add, e.mult)),
+                    None => Some((e.add.mul_int(level), e.mult.mul_int(level))),
                     Some(i) => held.and_then(|h| h.get(i)).map(|&v| {
                         if md.strengths[i].mult {
                             (Fixed::ZERO, v)
@@ -653,7 +669,11 @@ impl World {
             if md.when.is_some() && held.is_none() {
                 continue;
             }
-            let Some((add, mult)) = md.strength(target, held) else {
+            let level = md.building.map_or(1, |b| self.level_at(key, b));
+            if level == 0 {
+                continue; // 施設が建っていない (M7d-2)。
+            }
+            let Some((add, mult)) = md.strength(target, held, level) else {
                 continue;
             };
             let mut f = |source| {
@@ -667,6 +687,10 @@ impl World {
             };
             if md.when.is_some() {
                 f(SourceRef::Condition);
+                continue;
+            }
+            if md.building.is_some() {
+                f(SourceRef::Building(level));
                 continue;
             }
             if let Some(a) = self.place_modifiers.get(&(m, key)) {
@@ -891,7 +915,7 @@ impl World {
                         held.insert(key, values);
                     }
                     self.held.modifiers[usize::from(m)] = held;
-                    format!("modifier {}", md.id)
+                    source_label(self, md)
                 }
             };
             if let Some((key, e)) = failure {
@@ -915,7 +939,8 @@ impl World {
         }
     }
 
-    /// 強さの式を評価する。失敗した式は 0 とみなし、最初の失敗の理由も返す。
+    /// 強さの式を評価する。失敗した式は 0 とみなし、最初の失敗の理由も返す。施設の効果 (M7d-2) では、今のレベルを
+    /// 掛けた値にする (その日の後でレベルが変わっても、次の日の評価まで変えない)。
     fn eval_strengths(
         &self,
         mods: &Modifiers,
@@ -924,15 +949,18 @@ impl World {
         counts: &OnceCell<RealmCounts>,
     ) -> (Box<[Fixed]>, Option<String>) {
         let mut failure = None;
-        let values = mods.modifiers[usize::from(m)]
+        let md = &mods.modifiers[usize::from(m)];
+        let level = md.building.map_or(1, |b| i64::from(self.level_at(key, b)));
+        let values = md
             .strengths
             .iter()
             .map(|s| {
                 let Some(expr) = &s.expr else { return Fixed::ZERO };
-                self.eval_held_fixed(expr, key, counts).unwrap_or_else(|e| {
+                let v = self.eval_held_fixed(expr, key, counts).unwrap_or_else(|e| {
                     failure.get_or_insert(e);
                     Fixed::ZERO
-                })
+                });
+                v.mul_int(level)
             })
             .collect();
         (values, failure)
@@ -954,6 +982,9 @@ impl World {
     /// `when` を持たない修正値 `m` が付いている実体 (評価する実体だけ。昇順・重複なし)。
     fn modifier_holders(&self, mods: &Modifiers, m: u16) -> Vec<ScopeKey> {
         let md = &mods.modifiers[usize::from(m)];
+        if let Some(b) = md.building {
+            return self.building_holders(b).collect();
+        }
         let tagged = mods.static_sources[usize::from(m)].iter();
         let mut keys: Vec<ScopeKey> = match md.scope {
             ScopeKind::Realm => {

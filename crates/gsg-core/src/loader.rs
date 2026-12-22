@@ -8,6 +8,7 @@
 //! - `data/unit_types.json` / `data/terrains.json` / `data/resources.json` (任意。M4d の部隊の種類・地形・資源。[`crate::catalog`])
 //! - `data/modifiers.json` (任意。M5a の修正値と州タグの対応。[`crate::modifiers`])。`provinces.json` の任意 `tags` も M5a
 //! - `data/projects.json` (任意。M7d-1 の日数のかかる仕事。[`crate::projects`])
+//! - `data/buildings.json` (任意。M7d-2 の施設。[`crate::buildings`])
 //! - `map/provinces.png` (8bit RGB PNG。無ければ旧名 `map/japan_provinces.png`)
 
 use std::collections::BTreeMap;
@@ -819,6 +820,15 @@ pub fn load_from_dir_with_warnings(
     load_units(&mut world, dir)?;
     // M5a: 修正値 (州タグの後、events.json の前)。
     load_modifiers(&mut world, dir)?;
+    // M7d-2: 施設と開始時のレベル (効果を修正値の列に足すので、modifiers.json の後)。
+    let buildings_path = dir.join(crate::buildings::BUILDINGS_FILE);
+    let buildings_error = |errors| LoadError::Script {
+        file: buildings_path.display().to_string(),
+        errors,
+    };
+    if let Some(file) = read_optional_json::<crate::buildings::BuildingsFile>(&buildings_path)? {
+        crate::buildings::install(&mut world, &file).map_err(buildings_error)?;
+    }
     // M7d-1: プロジェクトは、id だけを先に式へ渡し、型付けは events.json の後にする。
     let projects = read_optional_json::<crate::projects::ProjectsFile>(&dir.join(crate::projects::PROJECTS_FILE))?;
     // M4d: 式から `realm.resource.<id>` を引けるように、資源の id を写しておく (install より前)。
@@ -827,18 +837,28 @@ pub fn load_from_dir_with_warnings(
         let script = std::sync::Arc::make_mut(&mut world.script);
         script.resource_ids = world.catalog.resources.iter().skip(1).map(|r| r.id.clone()).collect();
         script.tag_ids = world.tag_names.clone();
-        script.modifier_ids = world.modifiers.modifiers.iter().map(|m| m.id.clone()).collect();
-        script.modifier_scopes = world.modifiers.modifiers.iter().map(|m| m.scope).collect();
+        script.modifier_ids = world.modifiers.named().iter().map(|m| m.id.clone()).collect();
+        script.modifier_scopes = world.modifiers.named().iter().map(|m| m.scope).collect();
         script.stat_ids = world.modifiers.stats.iter().map(|s| (s.scope, s.id.clone())).collect();
+        script.building_ids = world.buildings.buildings().iter().map(|b| (b.scope, b.id.clone())).collect();
         script.project_ids = projects.as_ref().map(crate::projects::sorted_ids).unwrap_or_default();
     }
     let deferred = load_variables(&mut world, dir)?;
     // M7c-2: 数値と修正値の式の型付けと、循環の検査 (変数の後、events.json の前)。
-    if world.modifiers.is_present() {
-        crate::stats::link(&mut world).map_err(|errors| LoadError::Script {
-            file: dir.join(crate::modifiers::MODIFIERS_FILE).display().to_string(),
-            errors,
+    // M7d-2: 施設の効果の式も同じ検査に入れる。
+    if world.modifiers.is_present() || world.buildings.present {
+        crate::stats::link(&mut world).map_err(|errors| {
+            // どのファイルの式かは、誤りの文の頭 (`modifier`・`stat`・`building`) で分かる。
+            let modifiers = world.modifiers.is_present() && errors.iter().any(|e| !e.starts_with("building `"));
+            let file = if modifiers { crate::modifiers::MODIFIERS_FILE } else { crate::buildings::BUILDINGS_FILE };
+            LoadError::Script {
+                file: dir.join(file).display().to_string(),
+                errors,
+            }
         })?;
+    }
+    if world.buildings.present {
+        crate::buildings::link(&mut world).map_err(buildings_error)?;
     }
     crate::script::install_deferred(&mut world, deferred).map_err(|errors| LoadError::Script {
         file: dir.join(crate::script::VARIABLES_FILE).display().to_string(),
@@ -877,6 +897,10 @@ pub fn load_from_dir_with_warnings(
     world.asset_data_hash = Some(world.data_hash());
     // M7c-2: 数値と条件の最初の評価 (失敗は診断に残る)。`on_startup` が変数を変えうるので、その後にも評価する。
     world.evaluate_held(&mut Vec::new());
+    // M7d-2: 施設の開始時のレベルが、枠と最大レベルに収まっているか (枠の式は変数と数値を読む)。
+    if world.buildings.present {
+        crate::buildings::check_initial(&world).map_err(buildings_error)?;
+    }
     // M5a: `on_startup` (アセットの data_hash を控えた後。失敗は診断に残る)。
     world.run_startup_on_actions();
     if world.scripted.has_on_action(crate::scripted::OnAction::Startup) {

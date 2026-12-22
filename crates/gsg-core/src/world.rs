@@ -177,6 +177,11 @@ pub struct World {
     pub(crate) active_projects: BTreeMap<crate::projects::ProjectKey, crate::projects::ProjectProgress>,
     /// M7d-1: プロジェクトを完了した回数 (動的状態。`(陣営, プロジェクトの番号)` 昇順。0 回は持たない)。
     pub(crate) project_done: BTreeMap<(RealmId, u16), u32>,
+    /// M7d-2: 施設の定義 (`data/buildings.json`。静的データ)。ファイルがあるときだけ `data_hash` の対象。
+    pub(crate) buildings: Arc<crate::buildings::Buildings>,
+    /// M7d-2: 施設のレベル (動的状態。`(施設の番号, 実体)` 昇順。0 は持たない)。`buildings.json` があるときだけ
+    /// `state_hash` に書き、`WorldSave` (v13) の対象。
+    pub(crate) building_levels: BTreeMap<(u16, ScopeKey), u32>,
     /// M5a Step 4: 州の勝利点 (`provinces.json` の `victory_points`。`index == ProvinceId.0`、既定 0)。
     /// 1 つでも 0 でなければ `data_hash` の対象。
     pub(crate) province_vp: Vec<u32>,
@@ -297,6 +302,8 @@ impl World {
             projects: Arc::new(crate::projects::Projects::default()),
             active_projects: BTreeMap::new(),
             project_done: BTreeMap::new(),
+            buildings: Arc::new(crate::buildings::Buildings::default()),
+            building_levels: BTreeMap::new(),
             province_vp: vec![0],
             capital_tag: None,
             original_capitals: vec![None],

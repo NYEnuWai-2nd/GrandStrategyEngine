@@ -310,6 +310,10 @@ impl Console {
                 self.push(LogKind::Info, world.project_lines(realm).join("\n"));
                 SubmitOutcome::default()
             }
+            Ok(ConsoleInput::Query(Query::Buildings(place))) => {
+                self.push(LogKind::Info, world.building_lines(place).join("\n"));
+                SubmitOutcome::default()
+            }
             Ok(ConsoleInput::Query(Query::Eval { realm, expr })) => {
                 let bindings = realm.map(gsg_core::script::Bindings::realm).unwrap_or_default();
                 match world.eval_expr(&expr, bindings) {

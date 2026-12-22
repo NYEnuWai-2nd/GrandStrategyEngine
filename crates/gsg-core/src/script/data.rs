@@ -36,6 +36,9 @@ use crate::world::World;
 
 pub const VARIABLES_FILE: &str = "data/variables.json";
 
+/// M7d-2: `buildings.json` があるときだけ予約する名前空間の先頭 (`state.building.<id>` など)。
+const BUILDING_ROOT: &str = "building";
+
 /// 予約語 (名前の一部に使えない)。
 const KEYWORDS: &[&str] = &[
     "and", "or", "not", "true", "false", "none", "this", "acc", "global", "realm", "province",
@@ -305,11 +308,22 @@ pub(crate) fn install(world: &mut World, file: VariablesFile) -> Result<Vec<Defe
         stat_ids: world.script.stat_ids.clone(),
         // M7d-1: プロジェクトの id も同じ。
         project_ids: world.script.project_ids.clone(),
+        // M7d-2: 施設のスコープと id も同じ。
+        building_ids: world.script.building_ids.clone(),
         ..Script::default()
     };
     if script.limits.max_steps == 0 {
         errors.push("max_steps は 1 以上です".to_string());
     }
+
+    let buildings_present = world.buildings.present;
+    let split_name = move |name: &str, allow_unit: bool| {
+        let (scope, field) = split_name(name, allow_unit)?;
+        if buildings_present && field.split('.').next() == Some(BUILDING_ROOT) {
+            return Err(format!("`{name}`: `{BUILDING_ROOT}.*` は施設のレベルのために予約されています"));
+        }
+        Ok((scope, field))
+    };
 
     // ---- variables ----
     let mut names: BTreeSet<(ScopeKind, String)> = BTreeSet::new();
@@ -557,6 +571,8 @@ fn reads(world: &World, expr: &Expr) -> (bool, BTreeSet<u32>, BTreeSet<u32>) {
             StaticRef::Var(v) => {
                 if inside { &mut through } else { &mut direct }.insert(v);
             }
+            // M7d-2: 施設の開始時のレベルは、初期値より先に決まっている。
+            StaticRef::Building(_) => {}
             StaticRef::Formula(i) => world.script.formulas[i as usize].expr.static_refs(&mut next),
             StaticRef::Stat(s) => {
                 (evaluated, enters) = (true, true);
@@ -643,7 +659,7 @@ fn find_cycle(script: &Script) -> Option<String> {
                 .filter_map(|r| match r {
                     StaticRef::Formula(i) => Some(i),
                     // 数値と修正値を通る循環は、それらの式を型付けした後に調べる (`modifiers::link`)。
-                    StaticRef::Stat(_) | StaticRef::Modifier(_) | StaticRef::Var(_) => None,
+                    StaticRef::Stat(_) | StaticRef::Modifier(_) | StaticRef::Building(_) | StaticRef::Var(_) => None,
                 })
                 .collect()
         })

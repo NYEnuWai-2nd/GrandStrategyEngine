@@ -375,6 +375,11 @@ pub enum EffectDef {
     RemoveModifier {
         id: String,
     },
+    /// M7d-2: 束縛中の県かステートで、施設のレベルを `by` だけ増減する (0・`max_level`・枠で止まる)。
+    ChangeBuilding {
+        id: String,
+        by: crate::stats::StrengthDef,
+    },
     /// M7c-1: `realm`・`province`・`state` のうち書いたものを式の値に束縛し直して `effects` を実行する。
     With {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -517,6 +522,10 @@ pub(crate) enum Effect {
     },
     RemoveModifier {
         modifier: u16,
+    },
+    ChangeBuilding {
+        building: u16,
+        by: crate::projects::Amount,
     },
     With {
         realm: Option<Expr>,
@@ -1007,6 +1016,11 @@ impl<'a> Ctx<'a> {
                 let modifier = self.modifier(at, id)?;
                 Some(Effect::RemoveModifier { modifier })
             }
+            EffectDef::ChangeBuilding { id, by } => {
+                let building = self.building(at, id)?;
+                let by = crate::projects::amount(self, &format!("{at}.by"), by)?;
+                Some(Effect::ChangeBuilding { building, by })
+            }
             EffectDef::With {
                 realm,
                 province,
@@ -1149,6 +1163,25 @@ impl<'a> Ctx<'a> {
     fn pair(&mut self, at: &str, kind: PairCommand, target: &str) -> Option<Effect> {
         let target = self.expr(&format!("{at}.target"), target, ValueType::Realm)?;
         Some(Effect::Command(CommandEffect::Pair { kind, target }))
+    }
+
+    /// M7d-2: 増減する施設の番号 (置く場所が束縛されていなければエラー)。
+    fn building(&mut self, at: &str, id: &str) -> Option<u16> {
+        let data = &self.world.buildings;
+        let Some(b) = data.index(id) else {
+            self.errors.push(format!("{at}: 施設 `{id}` は buildings.json にありません"));
+            return None;
+        };
+        let scope = data.buildings()[b].scope;
+        let bound = if scope == ScopeKind::State { self.scope.state } else { self.scope.province };
+        if !bound {
+            self.errors.push(format!(
+                "{at}: 施設 `{id}` は {0} に置くものですが、ここでは {0} が束縛されていません (every・best・with の中で書いてください)",
+                scope.name()
+            ));
+            return None;
+        }
+        Some(b as u16)
     }
 
     /// 付け外しする修正値の番号 (`when` を持つものと、付ける先が束縛されていないものはエラー)。
@@ -1986,6 +2019,15 @@ impl World {
                     None => self.remove_modifier(realm, *modifier, events),
                 }
                 Ok(())
+            }
+            Effect::ChangeBuilding { building, by } => {
+                let by = self.eval_amount(by, scope, &OnceCell::new())?;
+                let unbound = |what: &str| format!("{what} が束縛されていません");
+                let place = match self.buildings.buildings()[usize::from(*building)].scope {
+                    ScopeKind::State => ModifierPlace::State(scope.state.ok_or_else(|| unbound("state"))?),
+                    _ => ModifierPlace::Province(scope.province.ok_or_else(|| unbound("province"))?),
+                };
+                self.change_building(place, *building, by, events)
             }
             Effect::With {
                 realm: r,

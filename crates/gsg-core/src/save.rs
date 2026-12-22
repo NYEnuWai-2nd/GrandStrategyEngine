@@ -65,6 +65,7 @@
 //!   stat_bases (日次に評価した数値の基礎値) を追加 (どれも無ければ書かない。v10 は「どれも無し」として読む)
 //! v11 → v12 (M7d-1): active_projects (進行中のプロジェクト)・project_done (完了した回数) を追加
 //!   (どちらも無ければ書かない。v11 は「どちらも無し」として読む)
+//! v12 → v13 (M7d-2): buildings (施設のレベル) を追加 (無ければ書かない。v12 は「無し」として読む)
 //! ```
 //!
 //! `place_modifiers` の 1 件は `{ "place": { "state": 3 }, "id": "devastated", "until_day": 120, "source": "..." }`、
@@ -75,6 +76,9 @@
 //! `active_projects` の 1 件は `{ "realm": 1, "project": "build_factory", "target": { "state": 3 }, "progress": "12.5",
 //! "start_day": 40 }` (対象の無いものは `target` を書かない)、`project_done` の 1 件は
 //! `{ "realm": 1, "project": "build_factory", "count": 2 }` ([`crate::projects`])。
+//!
+//! `buildings` の 1 件は `{ "place": { "state": 3 }, "building": "mill", "level": 2 }`。施設の効果の強さが式なら、
+//! `held_modifiers` に id `building.<施設の id>` で入る (値はレベルを掛けた後。[`crate::buildings`])。
 //!
 //! `alliances` の 1 件は `{ "a": 1, "b": 2 }`、`alliance_proposals` の 1 件は `{ "from": 2, "to": 1, "expires_day": 150 }`、
 //! `alliance_cooldowns` の 1 件は `{ "a": 1, "b": 3, "until_day": 300 }`、`coalitions` の 1 件は
@@ -128,7 +132,8 @@ use crate::world::World;
 /// v10: M6 (`alliances`・`alliance_proposals`・`alliance_cooldowns`・`coalitions`)。
 /// v11: M7c-2 (`place_modifiers`・`held_modifiers`・`stat_bases`)。
 /// v12: M7d-1 (`active_projects`・`project_done`)。
-pub const SAVE_FORMAT_VERSION: u32 = 12;
+/// v13: M7d-2 (`buildings`)。
+pub const SAVE_FORMAT_VERSION: u32 = 13;
 /// 読める最も古いセーブ形式 (v5 は「動的な修正値なし」として読む)。
 pub const OLDEST_SUPPORTED_SAVE_FORMAT_VERSION: u32 = 5;
 
@@ -345,6 +350,19 @@ pub struct WorldSave {
     /// M7d-1 (v12): プロジェクトを完了した回数 (`(陣営, プロジェクトの番号)` 昇順。無ければ書かない)。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_done: Vec<SavedProjectDone>,
+    /// M7d-2 (v13): 施設のレベル (`(施設の番号, 実体)` 昇順。無ければ書かない)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buildings: Vec<SavedBuilding>,
+}
+
+/// セーブの施設 1 件。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedBuilding {
+    pub place: ModifierPlace,
+    pub building: String,
+    /// レベル (1 以上)。
+    pub level: u32,
 }
 
 /// セーブの進行中のプロジェクト 1 件 (止まっているかどうかは持たない)。
@@ -850,6 +868,17 @@ impl World {
                     count,
                 })
                 .collect(),
+            buildings: self
+                .building_levels
+                .iter()
+                .filter_map(|(&(b, key), &level)| {
+                    Some(SavedBuilding {
+                        place: ModifierPlace::from_key(key)?,
+                        building: self.buildings.buildings()[usize::from(b)].id.clone(),
+                        level,
+                    })
+                })
+                .collect(),
         }
     }
 
@@ -969,6 +998,34 @@ impl World {
         Ok(())
     }
 
+    /// M7d-2 (v13): 施設のレベル。v12 以前のセーブには無い (無しとして読む)。
+    ///
+    /// 最大レベルと枠は確かめない (後から枠が減ることがあるので、超えていても正当な状態)。
+    fn restore_buildings(&mut self, save: &WorldSave) -> Result<(), String> {
+        if save.save_format_version < 13 && !save.buildings.is_empty() {
+            return invalid("v12 以前のセーブに buildings があります");
+        }
+        let data = std::sync::Arc::clone(&self.buildings);
+        let mut levels = std::collections::BTreeMap::new();
+        for (i, s) in save.buildings.iter().enumerate() {
+            let at = format!("buildings[{i}]");
+            let b = data
+                .index(&s.building)
+                .ok_or_else(|| format!("{at}: 施設 `{}` はありません", s.building))?;
+            let key = s.place.key();
+            if data.buildings()[b].scope != key.kind() || !self.is_evaluated_entity(key) || s.level == 0 {
+                return invalid(format!("{at}: 施設 `{}` の場所かレベル {} が不正です", s.building, s.level));
+            }
+            let key = (b as u16, key);
+            if levels.keys().next_back().is_some_and(|&prev| prev >= key) {
+                return invalid(format!("{at} が昇順でない (または重複している) です"));
+            }
+            levels.insert(key, s.level);
+        }
+        self.building_levels = levels;
+        Ok(())
+    }
+
     /// M7c-2 (v11): ステートと県の修正値と、日次に評価した値。v10 以前のセーブには無い (無しとして読む)。
     fn restore_stats(&mut self, save: &WorldSave) -> Result<(), String> {
         if save.save_format_version < 11
@@ -1008,7 +1065,7 @@ impl World {
         for (i, h) in save.held_modifiers.iter().enumerate() {
             let at = format!("held_modifiers[{i}]");
             let m = mods
-                .index(&h.id)
+                .find(&h.id)
                 .filter(|&m| mods.modifiers[usize::from(m)].is_evaluated())
                 .ok_or_else(|| format!("{at}: `{}` は日次に評価する修正値ではありません", h.id))?;
             if prev.is_some_and(|p| p >= m) || h.targets.is_empty() {
@@ -1489,6 +1546,7 @@ impl World {
 
         self.restore_stats(save)?;
         self.restore_projects(save)?;
+        self.restore_buildings(save)?;
 
         // M5a Step 4 (v7): 臨時首都。v6 のセーブには無い (無しとして読む)。支配・所有から計算し直した
         // 値と一致しなければ拒否する。

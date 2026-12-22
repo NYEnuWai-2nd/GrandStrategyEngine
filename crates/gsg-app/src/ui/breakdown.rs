@@ -352,7 +352,7 @@ pub fn is_detrimental(world: &World, effects: &[(ModifierTarget, Fixed, Fixed)])
 pub fn modifier_name(world: &World, id: &str) -> String {
     let key = world
         .modifiers()
-        .index(id)
+        .find(id)
         .and_then(|i| world.modifiers().get(i))
         .map_or_else(|| format!("modifier.{id}"), |m| m.name.clone());
     loc::t(&key, id)
@@ -381,6 +381,10 @@ fn source_text(world: &World, source: &ModifierSource, mode: UiMode) -> String {
         }
         ModifierSource::Active { .. } => loc::t("modifier.source.active", "出来事・決定の効果"),
         ModifierSource::Condition => loc::t("modifier.source.condition", "条件を満たしている間"),
+        // M7d-2: 施設の効果。
+        ModifierSource::Building { level } => {
+            loc::tf("modifier.source.building", "施設（レベル {level}）", &[("level", &level.to_string())])
+        }
         ModifierSource::Places { provinces } => loc::tf(
             "modifier.source.places_count",
             "{pl}の産出への補正（{n} か所）",
@@ -762,6 +766,9 @@ fn source_rule(world: &World, source: &ModifierSource, mode: UiMode) -> String {
             loc::t("modifier.rule.condition", "条件を満たしている間だけ効く修正値です。条件と強さは毎日見直します。")
         }
         ModifierSource::Places { .. } => String::new(),
+        ModifierSource::Building { .. } => {
+            loc::t("modifier.rule.building", "ここにある施設の効果です。施設のある場所を支配している側に効きます。")
+        }
         ModifierSource::ProvinceTag { province, tag } => loc::tf(
             "modifier.rule.province_tag",
             "{province}の「{tag}」を支配している間、その陣営に効きます。",
@@ -802,7 +809,7 @@ pub fn source_view(world: &World, state: BreakdownState, modifier: &str, source:
             emphasis: false,
         });
     }
-    let index = world.modifiers().index(modifier);
+    let index = world.modifiers().find(modifier);
     let def = index.and_then(|i| world.modifiers().get(i));
     // M7c-2: 理由の文 (シナリオの文言の表 `modifier.<id>.desc`)。
     let desc = def.map(|m| loc::t(&format!("{}.desc", m.name), "")).unwrap_or_default();

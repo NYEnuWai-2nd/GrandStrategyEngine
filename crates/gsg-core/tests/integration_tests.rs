@@ -613,6 +613,7 @@ fn autocomplete_first_token_offers_canonical_commands_only() {
         "ally",
         "annex",
         "battles",
+        "buildings",
         "cancel_project",
         "choose",
         "coalition",
