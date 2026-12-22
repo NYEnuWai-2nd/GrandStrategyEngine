@@ -5709,3 +5709,35 @@ fn english_diplomacy_screens_notes_errors_and_cards_have_no_japanese_and_fit_844
         assert!(!s.contains("国 ") || !s.chars().any(|c| c.is_ascii_digit() && s.contains(&format!("国 {c}"))), "内部 ID: `{s}`");
     }
 }
+
+// ---------------------------------------------------------------------------
+// M7a-2: シナリオのデータを変える前のセーブ
+// ---------------------------------------------------------------------------
+
+/// v1.0 のデータで作ったセーブは案内を出して断り、対局中の状態は変えない (変換はしない)。
+#[test]
+fn a_save_from_the_previous_scenario_version_is_refused_and_keeps_the_match() {
+    for (scenario, v1_0) in [("prototype", 0x38ffe3b9e1382d13u64), ("japan_regions", 0x1972eceb8378d5cf)] {
+        let mut app = proto_app(&format!("old_scenario_save_{scenario}"));
+        let _cleanup = TestTempDir(app.saves_dir.clone());
+        app.world = gsg_core::load_from_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets").join(scenario)).unwrap();
+        let first = app.top_realms()[0];
+        app.begin_match(Some(first));
+        app.world.step_n(24 * 5).unwrap();
+        std::fs::create_dir_all(&app.saves_dir).unwrap();
+        let path = app.saves_dir.join("old.json");
+        crate::saves::write_save(&app.world, &path).unwrap();
+        let (now, old) = (gsg_core::format_hash(app.world.data_hash()), gsg_core::format_hash(v1_0));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(&now), "{scenario}: セーブに data_hash がある");
+        std::fs::write(&path, text.replace(&now, &old)).unwrap();
+
+        app.world.step_n(24).unwrap();
+        let before = app.world.state_hash();
+        app.load_file(&path);
+        let (text, error, _) = app.toast_pending.clone().expect("案内が出る");
+        assert!(error && text.contains("このセーブは別のシナリオデータで作られたため読み込めません"), "{text}");
+        assert_eq!(app.world.state_hash(), before, "{scenario}: 対局中の状態は変わらない");
+        assert_eq!((app.phase == Phase::Playing, app.player), (true, Some(first)), "{scenario}");
+    }
+}

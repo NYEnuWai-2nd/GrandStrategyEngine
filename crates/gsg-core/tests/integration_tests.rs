@@ -1950,8 +1950,8 @@ fn prototype_hokkaido_is_split_into_three_provinces() {
 fn bundled_scenarios_pin_display_and_data_hash_together() {
     use gsg_core::ScenarioCategory::Light;
     let table = [
-        ("prototype", "シンプル", "1.0", Light, "0x38ffe3b9e1382d13"),
-        ("japan_regions", "日本 8 地方", "1.0", Light, "0x1972eceb8378d5cf"),
+        ("prototype", "シンプル", "1.1", Light, "0x3586c1c8eed151c5"),
+        ("japan_regions", "日本 8 地方", "1.1", Light, "0x84496a68bf4c1941"),
         ("examples/fictional_continent", "架空の大陸", "0.9", Light, "0xb1a464a88c0645b6"),
     ];
     for (dir, name, version, category, hash) in table {
@@ -2019,4 +2019,128 @@ fn display_changes_keep_hashes_saves_and_replays() {
         loaded.apply_save(&gsg_core::WorldSave::from_json(&save).unwrap()).unwrap();
         assert_eq!(loaded.state_hash(), old.state_hash());
     }
+}
+
+// ---------------------------------------------------------------------------
+// M7a-2: 首都陥落のデバフ (`capital_lost`) は、自国の本来の首都だけで付け外しする
+// ---------------------------------------------------------------------------
+
+/// 同梱データで「A が B を滅ぼして B の本来の首都を取り込み、A と C が戦争中」の状況を作ったもの。
+struct CapitalCase {
+    scenario: &'static str,
+    w: World,
+    a: RealmId,
+    c: RealmId,
+    /// A の本来の首都。
+    own: ProvinceId,
+    /// A が取り込んだ B の本来の首都。
+    taken: ProvinceId,
+}
+
+impl CapitalCase {
+    fn all() -> [CapitalCase; 2] {
+        [
+            Self::new("prototype", ["EJP", "CJP", "WJP"]),
+            Self::new("japan_regions", ["KYU", "SHK", "CHG"]),
+        ]
+    }
+
+    fn new(scenario: &'static str, tags: [&str; 3]) -> Self {
+        let mut w = World::load_from_dir(assets_dir().join(scenario)).unwrap();
+        let [a, b, c] = tags.map(|t| cid(&w, t));
+        let (own, taken) = (w.original_capital(a).unwrap(), w.original_capital(b).unwrap());
+        // 県を取り返したり戦闘を始めたりしないよう、部隊はすべて解散する。
+        for unit in w.units().iter().map(|u| u.id).collect::<Vec<_>>() {
+            w.apply_command(SimCommand::DisbandUnit { unit }).unwrap();
+        }
+        // B だけを AI にする (AI は陸地をすべて失うと日次処理で降伏する)。所有は書き換えない。
+        w.apply_command(SimCommand::SetRealmAi { realm: b, enabled: true }).unwrap();
+        w.apply_command(SimCommand::DeclareWar { a, b }).unwrap();
+        let lands: Vec<ProvinceId> = w
+            .provinces
+            .iter()
+            .filter(|p| p.kind == ProvinceKind::Land && p.controller == Some(b))
+            .map(|p| p.id)
+            .collect();
+        for p in lands {
+            w.apply_command(SimCommand::SetController { province: p, realm: a }).unwrap();
+        }
+        w.step_n(24).unwrap();
+        assert!(w.eliminated_realms().contains(&b), "{scenario}: B が降伏した");
+        assert_eq!(w.province_owner(taken), a, "{scenario}: B の本来の首都は A の所有になった");
+        assert!(!w.has_active_modifier(a, "capital_lost"), "{scenario}");
+        w.apply_command(SimCommand::DeclareWar { a: c, b: a }).unwrap();
+        CapitalCase { scenario, w, a, c, own, taken }
+    }
+
+    fn seize(&mut self, province: ProvinceId, by: RealmId) {
+        self.w.apply_command(SimCommand::SetController { province, realm: by }).unwrap();
+        assert_eq!(self.w.province(province).unwrap().controller, Some(by), "{}", self.scenario);
+    }
+
+    /// A に付いている `capital_lost` が外れる日 (付いていなければ `None`)。
+    fn until_day(&self) -> Option<u64> {
+        self.w
+            .realm_active_modifiers(self.a)
+            .into_iter()
+            .find(|(m, _)| m.id == "capital_lost")
+            .map(|(_, active)| active.until_day.expect("90 日の期限がある"))
+    }
+}
+
+/// 両方のシナリオの結果を並べる (片方だけの失敗も分かるようにする)。
+fn capital_results<T>(mut run: impl FnMut(&mut CapitalCase) -> T) -> Vec<(&'static str, T)> {
+    CapitalCase::all().iter_mut().map(|case| (case.scenario, run(case))).collect()
+}
+
+/// 不具合 1: 取り込んだ他国の首都を奪われても、自国の `capital_lost` は付かない。
+#[test]
+fn losing_an_absorbed_capital_does_not_add_capital_lost() {
+    let got = capital_results(|case| {
+        case.seize(case.taken, case.c);
+        case.until_day().is_some()
+    });
+    assert_eq!(got, [("prototype", false), ("japan_regions", false)], "(シナリオ, デバフが付いたか)");
+}
+
+/// 不具合 2: 自国の首都を失っている間に、取り込んだ他国の首都を取り返しても、`capital_lost` は外れない。
+#[test]
+fn retaking_an_absorbed_capital_keeps_capital_lost() {
+    let got = capital_results(|case| {
+        case.seize(case.own, case.c);
+        assert!(case.until_day().is_some(), "{}: 自国の首都を失った", case.scenario);
+        case.seize(case.taken, case.c);
+        case.seize(case.taken, case.a);
+        case.until_day().is_some()
+    });
+    assert_eq!(got, [("prototype", true), ("japan_regions", true)], "(シナリオ, デバフが残っているか)");
+}
+
+/// 不具合 3: 自国の首都を失っている間に、取り込んだ他国の首都も奪われても、`capital_lost` の期限は延びない。
+#[test]
+fn losing_an_absorbed_capital_does_not_extend_capital_lost() {
+    let got = capital_results(|case| {
+        case.seize(case.own, case.c);
+        let before = case.until_day().expect("自国の首都を失った");
+        case.w.step_n(24 * 10).unwrap();
+        assert_eq!(case.until_day(), Some(before), "{}: 日が進んでも期限は同じ", case.scenario);
+        case.seize(case.taken, case.c);
+        case.until_day().map(|until| until - before)
+    });
+    assert_eq!(got, [("prototype", Some(0)), ("japan_regions", Some(0))], "(シナリオ, 延びた日数)");
+}
+
+/// 正しい動作: 自国の本来の首都を奪われると 90 日の期限で付き、取り返すとすぐに外れる。
+#[test]
+fn losing_and_retaking_the_own_capital_toggles_capital_lost() {
+    let got = capital_results(|case| {
+        case.w.step_n(24 * 3).unwrap();
+        let today = case.w.clock().day_index();
+        case.seize(case.own, case.c);
+        let days = case.until_day().map(|until| until - today);
+        case.seize(case.own, case.a);
+        (days, case.until_day())
+    });
+    let want = (Some(90), None);
+    assert_eq!(got, [("prototype", want), ("japan_regions", want)], "(シナリオ, (期限までの日数, 奪還後))");
 }

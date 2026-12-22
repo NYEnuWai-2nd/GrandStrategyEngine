@@ -89,10 +89,10 @@
   "on_actions": {
     "on_province_controller_changed": [
       { "effect": "if",
-        "limit": "province.tag.capital && province.owner == realm && province.controller != realm",
+        "limit": "realm.capital == province && province.owner == realm && province.controller != realm",
         "then": [ { "effect": "add_modifier", "id": "capital_lost", "days": 90 } ] },
       { "effect": "if",
-        "limit": "province.tag.capital && province.owner == realm && province.controller == realm",
+        "limit": "realm.capital == province && province.owner == realm && province.controller == realm",
         "then": [ { "effect": "remove_modifier", "id": "capital_lost" } ] }
     ]
   },

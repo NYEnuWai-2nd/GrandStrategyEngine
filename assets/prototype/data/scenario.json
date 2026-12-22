@@ -1,5 +1,5 @@
 {
-  "display": { "name": "シンプル", "version": "1.0", "category": "light" },
+  "display": { "name": "シンプル", "version": "1.1", "category": "light" },
   "start": { "year": 1936, "month": 1, "day": 1, "hour": 0 },
   "tick_unit": "hour",
   "calendar": { "month_days": [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31], "month_names": null },

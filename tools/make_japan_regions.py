@@ -137,7 +137,7 @@ SEA_ROUTES = [
 # シナリオの規則のうち、プロトタイプから変えるもの。
 # 表示名・バージョン・区分 (`scenario.json` の `display`)。ルールやバランスを変えたら version を上げる
 # (上げ方は docs/scenario_quickstart.md)。英語名は loc/en.json に書く。
-DISPLAY = {"name": "日本 8 地方", "version": "1.0", "category": "light"}
+DISPLAY = {"name": "日本 8 地方", "version": "1.1", "category": "light"}
 EN_SCENARIO = {"scenario.name": "Japan 8 Regions", "scenario.short_name": "8 Regions"}
 
 RULE_OVERRIDES = {
