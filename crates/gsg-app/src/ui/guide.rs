@@ -61,8 +61,8 @@ pub fn card_text(page: usize) -> GuideCard {
         _ => (
             loc::t("guide.3.title", "講和と領土の確定"),
             loc::t("guide.3.rule", "占領地で講和すると、占領中の県が自国領になります（首都は割譲不可）。"),
-            loc::t("guide.3.op_pointer", "左上の「外交」をクリック → 講和を提案"),
-            loc::t("guide.3.op_touch", "左上の「外交」をタップ → 講和を提案"),
+            loc::t("guide.3.op_pointer", "左上の「外交」→ 相手の国をクリック → 講和を提案"),
+            loc::t("guide.3.op_touch", "左上の「外交」→ 相手の国をタップ → 講和を提案"),
             loc::t("guide.3.note", "受諾見込み〇/×を事前確認可。講和後は停戦。"),
         ),
     };

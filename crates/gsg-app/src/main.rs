@@ -45,6 +45,7 @@ use ui::console::{Console, LogKind, PathOverlayCmd, SubmitOutcome};
 use ui::diplomacy_map::{MapView, Scene};
 use ui::hud::{self, LeftFocus, Notice, OverlayView};
 use ui::loc::{Lang, LangPref};
+use ui::nation_view::{DipNav, DipPage};
 use ui::selection::{BoxGesture, GestureOutcome, UnitSelection};
 use ui::theme;
 use ui::units::UnitMarker;
@@ -623,8 +624,8 @@ struct GsgApp {
     log_open: bool,
     /// 左中の部隊パネルを手動で開いているか。
     army_panel_open: bool,
-    /// 外交ポップアップを開いているか。
-    diplomacy_open: bool,
+    /// 外交の窓の見てきたページ (空なら閉じている)。表示だけの状態。
+    diplomacy_nav: DipNav,
     /// M4b-2: 政策 (決定) ポップアップを開いているか。
     decisions_open: bool,
     /// M4b-2: 対局のリプレイの記録 (外部から入ったコマンドだけを載せる)。
@@ -838,7 +839,7 @@ impl GsgApp {
             notices: VecDeque::new(),
             log_open: false,
             army_panel_open: false,
-            diplomacy_open: false,
+            diplomacy_nav: DipNav::default(),
             decisions_open: false,
             replay: None,
             replay_data_hash: 0,
@@ -1313,8 +1314,8 @@ impl GsgApp {
                 self.close_guide();
             } else if self.menu_open {
                 self.menu_open = false;
-            } else if self.diplomacy_open {
-                self.diplomacy_open = false;
+            } else if self.diplomacy_nav.is_open() {
+                self.diplomacy_nav.close();
             } else if self.decisions_open {
                 self.decisions_open = false;
             } else if self.log_open {
@@ -1522,6 +1523,9 @@ impl GsgApp {
             // 範囲選択が確定したら、枠の中のマーカーのユニットを選ぶ。
             if let GestureOutcome::Box(selected_rect) = gesture {
                 self.apply_box_selection(&ctx, selected_rect, &markers);
+                if !self.selection.is_empty() {
+                    self.diplomacy_nav.close();
+                }
             }
 
             // 左クリック: 戦闘バッジ上ならその戦場を選択、マーカー上ならユニット選択 (プロヴィンス選択は変えない)。
@@ -1547,22 +1551,43 @@ impl GsgApp {
                             self.world.pick_province_uv(uv[0], uv[1])
                         };
                         self.finish_move_pick(to);
-                    } else if let Some(b) = ui::battles::hit_battle_badge(&battle_markers, pos) {
-                        self.selected = b.province;
-                        self.pick_diplomacy_center(b.province);
-                        self.selection.clear();
-                    } else if let Some(m) = ui::units::hit_marker(&markers, pos) {
-                        let units = m.units.clone();
-                        self.pick_diplomacy_center(m.province);
-                        let additive = ctx.input(|i| i.modifiers.shift || i.modifiers.ctrl);
-                        self.click_unit_marker(&units, additive);
+                    } else if self.map_mode == MapView::Diplomacy {
+                        // 外交マップ: 国を押すと国家ビュー。県は選ばない。
+                        if let Some(b) = ui::battles::hit_battle_badge(&battle_markers, pos) {
+                            self.open_country_at(&ctx, b.province);
+                        } else if let Some(m) = ui::units::hit_marker(&markers, pos) {
+                            let (province, units) = (m.province, m.units.clone());
+                            if self.has_own_unit(&units) {
+                                // 自国の部隊は今と同じく選択。窓は閉じて、部隊パネル (移動先を選ぶなど) を見せる。
+                                self.diplomacy_nav.close();
+                                self.pick_diplomacy_center(province);
+                                let additive = ctx.input(|i| i.modifiers.shift || i.modifiers.ctrl);
+                                self.click_unit_marker(&units, additive);
+                            } else {
+                                self.open_country_at(&ctx, province);
+                            }
+                        } else {
+                            let uv = self.camera.screen_to_uv(pos, rect, map_size);
+                            let province = self.world.pick_province_uv(uv[0], uv[1]);
+                            self.open_country_at(&ctx, province);
+                        }
                     } else {
-                        let uv = self.camera.screen_to_uv(pos, rect, map_size);
-                        self.selected = self.world.pick_province_uv(uv[0], uv[1]);
-                        self.pick_diplomacy_center(self.selected);
-                        self.selection.clear();
-                        // 同じ県を押し直しても、圧縮レイアウトでは県パネルを前に出す。
-                        self.left_focus = ui::hud::LeftFocus::Province;
+                        // ふつうの地図で県か部隊を押すと、外交の窓を閉じてそのパネルを出す。
+                        self.diplomacy_nav.close();
+                        if let Some(b) = ui::battles::hit_battle_badge(&battle_markers, pos) {
+                            self.selected = b.province;
+                            self.selection.clear();
+                        } else if let Some(m) = ui::units::hit_marker(&markers, pos) {
+                            let units = m.units.clone();
+                            let additive = ctx.input(|i| i.modifiers.shift || i.modifiers.ctrl);
+                            self.click_unit_marker(&units, additive);
+                        } else {
+                            let uv = self.camera.screen_to_uv(pos, rect, map_size);
+                            self.selected = self.world.pick_province_uv(uv[0], uv[1]);
+                            self.selection.clear();
+                            // 同じ県を押し直しても、圧縮レイアウトでは県パネルを前に出す。
+                            self.left_focus = ui::hud::LeftFocus::Province;
+                        }
                     }
                 }
             }
@@ -1625,6 +1650,31 @@ impl GsgApp {
 }
 
 impl GsgApp {
+    /// 自国の部隊が 1 つでも含まれるか (観戦中は自国がない)。
+    fn has_own_unit(&self, units: &[UnitId]) -> bool {
+        self.player.is_some_and(|p| {
+            units.iter().any(|&u| self.world.unit(u).is_some_and(|u| self.world.same_top_realm(p, u.owner)))
+        })
+    }
+
+    /// 外交マップで県を押した: 所有国の国家ビューを開き、中心もその国にする。海と無所属の土地では窓を閉じる。
+    fn open_country_at(&mut self, ctx: &egui::Context, province: ProvinceId) {
+        self.selection.clear();
+        let owner = self
+            .world
+            .province(province)
+            .filter(|p| p.kind == ProvinceKind::Land)
+            .map_or(RealmId(0), |p| self.world.top_realm(self.world.province_owner(p.id)));
+        if owner.0 == 0 {
+            self.selected = ProvinceId(0);
+            self.diplomacy_nav.close();
+            return;
+        }
+        self.diplomacy_pick = Some(owner);
+        self.open_diplomacy(ctx, DipPage::Realm(owner));
+        self.refresh_diplomacy_scene();
+    }
+
     /// 外交マップで県をタップしたら、その県の所有国を中心にする (海と無所属では変えない)。
     fn pick_diplomacy_center(&mut self, province: ProvinceId) {
         if self.map_mode != MapView::Diplomacy || !self.world.province(province).is_some_and(|p| p.kind == ProvinceKind::Land) {
@@ -2065,7 +2115,7 @@ pub(crate) mod tests {
             notices: VecDeque::new(),
             log_open: false,
             army_panel_open: false,
-            diplomacy_open: false,
+            diplomacy_nav: DipNav::default(),
             decisions_open: false,
             replay: None,
             replay_data_hash: 0,

@@ -148,6 +148,8 @@ pub struct Scene {
     /// 関係が同じでも、次の [`Scene::refresh`] で作り直すか。
     stale: bool,
     center: Option<RealmId>,
+    /// 選んだ国が領土を失っていても中心にし続けるか (国家ビューのページと中心を合わせるため)。
+    keep_landless: bool,
     /// 最上位 Realm の ID (添字) ごとの関係。
     relations: Vec<Relation>,
     /// 最上位 Realm の ID (添字) ごとの、線の端の位置 (UV)。領土がなければ `None`。
@@ -163,6 +165,14 @@ impl Scene {
     /// ほかのモードからの切り替えで呼ぶ。
     pub fn invalidate(&mut self) {
         self.stale = true;
+    }
+
+    /// 国のページが出ている間は、領土のない国を選んでいても自国に戻さない。
+    pub fn set_keep_landless(&mut self, keep: bool) {
+        if self.keep_landless != keep {
+            self.keep_landless = keep;
+            self.stale = true;
+        }
     }
 
     /// 関係か領土が変わっていれば作り直す。`pick` は地図で選んだ国、`home` は選んでいないときの中心。
@@ -184,8 +194,8 @@ impl Scene {
         self.generation += 1;
         self.stale = false;
         self.anchors = realm_anchors(world);
-        // 選んだ国が滅んで領土を失ったら、自国に戻す。
-        self.center = pick.filter(|&r| self.anchor(r).is_some()).or(home);
+        // 選んだ国が滅んで領土を失ったら、自国に戻す (国のページが出ている間は除く)。
+        self.center = pick.filter(|&r| self.keep_landless || self.anchor(r).is_some()).or(home);
         self.relations = (0..world.realms.len().max(1)).map(|i| relation(world, self.center, RealmId(i as u16))).collect();
         let link = |kind: LinkKind, &(a, b): &(RealmId, RealmId)| Link {
             a,
