@@ -14,7 +14,7 @@ use crate::replay::{ReplayLog, ReplayRecorder};
 use crate::save::WorldSave;
 use crate::script::{Bindings, ScopeKey, Value};
 use crate::test_support::{assert_save_load_trajectory_eq, TempDir};
-use crate::types::{CommandError, LoadError, ParseError, ProvinceId, RealmId, StateId, WorldEvent};
+use crate::types::{CommandError, LoadError, MatchEndReason, MatchOutcome, ParseError, ProvinceId, RealmId, StateId, WorldEvent};
 use crate::units::tests::{apply, write_strip, AAA, BBB, CCC, DDD};
 use crate::world::World;
 
@@ -432,6 +432,20 @@ fn starting_checks_targets_costs_duplicates_and_conditions() {
 }
 
 #[test]
+fn a_state_without_land_is_never_a_target() {
+    let d = dir(Some(FACTORY), None);
+    let path = d.join("data/provinces.json");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut provinces: serde_json::Value = serde_json::from_str(&text).unwrap();
+    provinces["provinces"][7]["kind"] = "impassable".into(); // P8 (S4 のただ 1 つの県)
+    std::fs::write(&path, provinces.to_string()).unwrap();
+    let mut w = World::load_from_dir(d).unwrap_or_else(|e| panic!("{e}"));
+    let k = w.projects().index("build_factory").unwrap();
+    assert_eq!(w.project_targets(AAA, k), [state(1)]);
+    refused(&mut w, AAA, "build_factory", state(4));
+}
+
+#[test]
 fn cancelling_refunds_and_runs_on_cancel() {
     let mut w = load(FACTORY);
     assert!(matches!(
@@ -477,6 +491,31 @@ fn once_and_prerequisites_follow_the_completion_count() {
     start(&mut w, AAA, "steel", NONE).unwrap();
     days(&mut w, 2);
     start(&mut w, AAA, "steel", NONE).unwrap();
+}
+
+#[test]
+fn once_blocks_a_second_target_while_the_first_is_running() {
+    let mut w = load(&projects(r#"{ "id": "fort", "group": "g", "target_type": "province", "work": 9, "once": true }"#));
+    start(&mut w, AAA, "fort", province(1)).unwrap();
+    assert_eq!(refused(&mut w, AAA, "fort", province(2)), "別の対象で進めています (1 回だけ)");
+    cancel(&mut w, AAA, "fort", province(1)).unwrap();
+    start(&mut w, AAA, "fort", province(2)).unwrap();
+}
+
+#[test]
+fn after_the_match_is_decided_nothing_advances_or_starts_but_cancelling_still_works() {
+    let mut w = load(FACTORY);
+    start(&mut w, AAA, "build_factory", state(1)).unwrap();
+    days(&mut w, 1);
+    let before = progress(&w, AAA);
+    w.match_outcome = Some(MatchOutcome { winner: Some(AAA), reason: MatchEndReason::LandControl, tick: 24 });
+    ai(&mut w, BBB);
+    let events = days(&mut w, 3);
+    assert!(outcomes(&events).is_empty() && started(&events).is_empty(), "{events:?}");
+    assert_eq!(progress(&w, AAA), before);
+    assert_eq!(refused(&mut w, AAA, "metal", NONE), "決着がついています");
+    let events = cancel(&mut w, AAA, "build_factory", state(1)).unwrap();
+    assert_eq!(outcomes(&events).len(), 1);
 }
 
 #[test]
