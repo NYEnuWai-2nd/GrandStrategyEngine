@@ -122,6 +122,8 @@ pub struct WindowCtx<'a> {
     pub mode: UiMode,
     pub compact: bool,
     pub page: DipPage,
+    /// 外交マップを出しているか (中心は常にこの国なので「地図で見る」を出さない)。
+    pub on_diplomacy_map: bool,
     pub can_back: bool,
 }
 
@@ -526,11 +528,14 @@ fn status_row(ui: &mut egui::Ui, c: &WindowCtx<'_>, snap: &gsg_core::DiplomacySn
     }
 }
 
-/// 「外交関係」の見出しと「地図で見る」。
-fn relations_head(ui: &mut egui::Ui, atlas: &PictogramAtlas, r: RealmId, nav: &mut Option<NavAction>) {
+/// 「外交関係」の見出しと「地図で見る」(外交マップの間は出さない)。
+fn relations_head(ui: &mut egui::Ui, on_diplomacy_map: bool, atlas: &PictogramAtlas, r: RealmId, nav: &mut Option<NavAction>) {
     let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::INFO_ROW_H));
     ui.painter().rect_filled(row, CornerRadius::ZERO, theme::SURFACE_SUNK);
     widgets::paint_text_left(ui.painter(), row, row.left() + theme::SPACE_SM, &loc::t("nview.relations", "外交関係"), &theme::body(), theme::TEXT_PRIMARY);
+    if on_diplomacy_map {
+        return;
+    }
     let label = loc::t("nview.show_map", "地図で見る");
     let w = widgets::ceil4(widgets::text_width(ui.painter(), &label, &theme::body()) + 3.0 * theme::SPACE_SM + widgets::GLYPH_PX);
     let button = Rect::from_min_max(Pos2::new(row.right() - w, row.top()), row.max);
@@ -551,6 +556,7 @@ fn relations_body(ui: &mut egui::Ui, c: &WindowCtx<'_>, rows: &[RelationRow], na
         painter.galley(widgets::snap_pos(Pos2::new(row.left() + theme::SPACE_SM, row.center().y - g.size().y * 0.5)), g, theme::TEXT_SECONDARY);
         return;
     }
+    ui.add_space(theme::SPACE_XS);
     let label_w = rows
         .iter()
         .map(|row| widgets::text_width(ui.painter(), &row.label, &theme::small()))
@@ -613,7 +619,7 @@ fn realm_page(
     let snap = gsg_core::DiplomacySnapshot::new(world);
     nation_header(ui, c, r, nav);
     status_row(ui, c, &snap, r);
-    relations_head(ui, atlas, r, nav);
+    relations_head(ui, c.on_diplomacy_map, atlas, r, nav);
     let ops = operations(world, &snap, c.player, r, c.mode);
     // 操作は下端に固定し、残りを関係の一覧にする。
     let list_h = (body_h - 2.0 * theme::INFO_ROW_H - ops_height(&ops)).max(theme::MIN_TOUCH);

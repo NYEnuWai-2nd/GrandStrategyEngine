@@ -1523,7 +1523,7 @@ impl GsgApp {
             // 範囲選択が確定したら、枠の中のマーカーのユニットを選ぶ。
             if let GestureOutcome::Box(selected_rect) = gesture {
                 self.apply_box_selection(&ctx, selected_rect, &markers);
-                if self.map_mode != MapView::Diplomacy && !self.selection.is_empty() {
+                if !self.selection.is_empty() {
                     self.diplomacy_nav.close();
                 }
             }
@@ -1558,10 +1558,9 @@ impl GsgApp {
                         } else if let Some(m) = ui::units::hit_marker(&markers, pos) {
                             let (province, units) = (m.province, m.units.clone());
                             if self.has_own_unit(&units) {
-                                // 自国の部隊は今と同じく選択。国のページが出ている間は中心を変えない。
-                                if self.diplomacy_nav.realm().is_none() {
-                                    self.pick_diplomacy_center(province);
-                                }
+                                // 自国の部隊は今と同じく選択。窓は閉じて、部隊パネル (移動先を選ぶなど) を見せる。
+                                self.diplomacy_nav.close();
+                                self.pick_diplomacy_center(province);
                                 let additive = ctx.input(|i| i.modifiers.shift || i.modifiers.ctrl);
                                 self.click_unit_marker(&units, additive);
                             } else {

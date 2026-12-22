@@ -1420,7 +1420,12 @@ impl GsgApp {
                 HudAction::ToggleArmyPanel => {
                     let has_army = self.army_panel_open || !self.selection.is_empty();
                     let compact = theme::is_compact(ctx.content_rect().size());
-                    if compact && has_army && self.left_focus != LeftFocus::Army {
+                    if self.diplomacy_nav.is_open() {
+                        // 外交の窓に隠れている部隊パネルは、窓を閉じて前へ出す。
+                        self.diplomacy_nav.close();
+                        self.army_panel_open = true;
+                        self.left_focus = LeftFocus::Army;
+                    } else if compact && has_army && self.left_focus != LeftFocus::Army {
                         // 圧縮レイアウトで県パネルの裏に隠れている軍パネルは、閉じずに前へ出す。
                         self.army_panel_open = true;
                         self.left_focus = LeftFocus::Army;
@@ -1434,9 +1439,11 @@ impl GsgApp {
                     }
                 }
                 HudAction::ToggleDiplomacy => {
-                    if self.diplomacy_nav.is_open() {
+                    let hidden = theme::is_compact(ctx.content_rect().size()) && self.inspect.is_open();
+                    if self.diplomacy_nav.is_open() && !hidden {
                         self.diplomacy_nav.close();
                     } else {
+                        // 圧縮レイアウトで内訳カードの裏に隠れているときも、一覧を開き直す。
                         self.open_diplomacy(ctx, DipPage::List);
                     }
                 }
@@ -1453,8 +1460,15 @@ impl GsgApp {
                         self.close_other_popups(ctx, Popup::Log);
                     }
                 }
-                HudAction::FocusBattle => self.focus_active_battle(),
-                HudAction::FocusCapital => self.focus_player_territory(),
+                HudAction::FocusBattle => {
+                    // 選んだ県のパネルを見せるため、外交の窓を閉じる。
+                    self.diplomacy_nav.close();
+                    self.focus_active_battle();
+                }
+                HudAction::FocusCapital => {
+                    self.diplomacy_nav.close();
+                    self.focus_player_territory();
+                }
                 HudAction::Inspect(page) => self.toggle_inspect(ctx, page),
                 HudAction::Hover(page) => self.hover_inspect(page),
             }
@@ -2034,6 +2048,7 @@ impl GsgApp {
                     mode: self.ui_mode,
                     compact,
                     page,
+                    on_diplomacy_map: self.map_mode == MapView::Diplomacy,
                     can_back: self.diplomacy_nav.can_back(),
                 },
             );
@@ -2121,7 +2136,7 @@ impl GsgApp {
                     breakdown: self.inspect.root_breakdown(),
                 },
             );
-    let opened = actions.iter().any(|a| matches!(a, InspectorAction::OpenNation(_)));
+            let opened = actions.iter().any(|a| matches!(a, InspectorAction::OpenNation(_)));
             self.apply_inspector_actions(actions);
             if opened {
                 self.close_other_popups(ctx, Popup::Diplomacy);

@@ -6370,16 +6370,21 @@ fn diplomacy_map_page_and_center_stay_together_for_every_kind_of_click() {
     assert_eq!(together(&app, "他国の部隊"), owner(&app, province));
     assert!(app.selection.is_empty() && app.selected == selected);
 
-    // 自国の部隊は今と同じく選択。国のページと中心は変えない。
-    let before = together(&app, "準備");
-    let (pos, _) = marker_of(&app, ejp).expect("地図の上の EJP の部隊");
+    assert!(!all_text(&settle(&ctx, &mut app, WIDE, &mut t)).contains("地図で見る"), "外交マップの間は出さない");
+
+    // 自国の部隊は今と同じく選択し、窓を閉じて部隊パネルを出す (中心はその場所の国)。
+    let (pos, province) = marker_of(&app, ejp).expect("地図の上の EJP の部隊");
     tap(&ctx, &mut app, WIDE, pos, &mut t);
     assert!(!app.selection.is_empty(), "自国の部隊は選択");
-    assert_eq!(together(&app, "自国の部隊"), before);
-    assert!(!area_visible(&ctx, hud::army_panel_id()), "窓の間は部隊パネルを出さない");
+    settle(&ctx, &mut app, WIDE, &mut t);
+    assert_eq!(page_of(&app), None, "窓を閉じる");
+    assert_eq!(app.diplomacy_scene.center(), Some(owner(&app, province)));
+    assert!(area_visible(&ctx, hud::army_panel_id()), "部隊パネルで移動を命令できる");
 
     // 一覧・関係の国名・‹ で移っても中心が付いてくる。一覧では直前のまま。
     app.selection.clear();
+    app.diplomacy_nav.open(DipPage::Realm(cjp));
+    settle(&ctx, &mut app, WIDE, &mut t);
     app.diplomacy_nav.open(DipPage::List);
     settle(&ctx, &mut app, WIDE, &mut t);
     assert_eq!(app.diplomacy_scene.center(), Some(cjp), "一覧では中心は直前のまま");
@@ -6486,6 +6491,17 @@ fn side_panels_hide_while_the_window_is_open_and_a_map_press_brings_them_back() 
     settle(&ctx, &mut app, WIDE, &mut t);
     assert_eq!(panels(&ctx), (true, true), "閉じると戻る");
 
+    // 上端の「部隊」と国旗は、窓を閉じて結果を見せる (選択は消さない)。
+    open_diplomacy(&ctx, &mut app, WIDE, &mut t);
+    app.apply_hud_actions(&ctx, vec![hud::HudAction::ToggleArmyPanel]);
+    settle(&ctx, &mut app, WIDE, &mut t);
+    assert_eq!((page_of(&app), app.selection.ids()), (None, &[own][..]));
+    assert_eq!(panels(&ctx), (true, true), "部隊パネルが前に出る");
+    app.army_panel_open = false;
+    open_diplomacy(&ctx, &mut app, WIDE, &mut t);
+    app.apply_hud_actions(&ctx, vec![hud::HudAction::FocusCapital]);
+    assert_eq!(page_of(&app), None);
+
     // ふつうの地図で県を押すと、窓を閉じてそのパネルを出す。
     open_diplomacy(&ctx, &mut app, WIDE, &mut t);
     let province = app
@@ -6515,6 +6531,14 @@ fn compact_breakdown_hides_the_nation_view_and_returns_to_it() {
     assert!(app.inspect.is_open());
     assert!(!layer_visible(&ctx, egui::Order::Foreground, hud::diplomacy_popup_id()), "カードの間は窓を隠す");
     assert_eq!(page_of(&app), Some(DipPage::Realm(cjp)), "隠すだけ");
+
+    // カードの裏に隠れている間の「外交」は、見えない窓を閉じるのではなく一覧を出す。
+    let nav = app.diplomacy_nav.clone();
+    let card = app.inspect.clone();
+    app.apply_hud_actions(&ctx, vec![hud::HudAction::ToggleDiplomacy]);
+    assert_eq!((page_of(&app), app.inspect.is_open()), (Some(DipPage::List), false));
+    (app.diplomacy_nav, app.inspect) = (nav, card);
+    settle(&ctx, &mut app, PHONE, &mut t);
     t += 0.05;
     text_rects(&ctx, &mut app, PHONE, vec![key_event(egui::Key::Escape)], t);
     settle(&ctx, &mut app, PHONE, &mut t);
