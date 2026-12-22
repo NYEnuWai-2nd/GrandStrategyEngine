@@ -547,7 +547,7 @@ impl Evaluator<'_> {
             Builtin::RealmLandCount => {
                 let r = realm(owner)?;
                 match self.realm_counts() {
-                    Some(c) => fx(i64::from(c.land[usize::from(r.0)])),
+                    Some(c) => fx(i64::from(c.land.get(usize::from(r.0)).copied().unwrap_or(0))),
                     None => fx(w
                         .provinces
                         .iter()
@@ -596,14 +596,14 @@ impl Evaluator<'_> {
             Builtin::RealmStrength => {
                 let r = realm(owner)?;
                 Value::Fixed(match self.realm_counts() {
-                    Some(c) => c.strength[usize::from(r.0)],
+                    Some(c) => c.strength.get(usize::from(r.0)).copied().unwrap_or(Fixed::ZERO),
                     None => w.units().iter().filter(|u| u.owner == r).map(|u| u.strength).sum(),
                 })
             }
             Builtin::RealmUnitCount => {
                 let r = realm(owner)?;
                 match self.realm_counts() {
-                    Some(c) => fx(i64::from(c.units[usize::from(r.0)])),
+                    Some(c) => fx(i64::from(c.units.get(usize::from(r.0)).copied().unwrap_or(0))),
                     None => fx(w.units().iter().filter(|u| u.owner == r).count() as i64),
                 }
             }

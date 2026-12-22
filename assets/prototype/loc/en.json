@@ -1,5 +1,6 @@
 {
-  "scenario.name": "Simple",
+  "scenario.name": "Simple Mode",
+  "scenario.short_name": "Simple",
   "label.realm": "Nation",
   "label.state": "Region",
   "label.province": "Pref.",

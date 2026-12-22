@@ -6,7 +6,7 @@
 >
 > - **Required files**: `data/realms.json` (legacy fallback: `data/countries.json` with warning), `data/states.json`, `data/provinces.json`, `map/provinces.png` (**must be RGB8 PNG**; RGBA or palette fails with `UnsupportedImageFormat`).
 > - **Optional files**: `data/scenario.json`, `data/units.json`, `data/adjacencies.json`, `data/unit_types.json`, `data/terrains.json`, `data/resources.json`, `data/modifiers.json`, `data/variables.json`, `data/events.json`, `data/sfx.json`, `loc/ja.json`, `loc/en.json`.
-> - **Display name**: optional `display` in `data/scenario.json` (`name`, `version` as `<integer>.<integer>`, `category` = `light` | `full`; all three required when present). Put the English name in `loc/en.json` as `scenario.name`. It is not part of `data_hash`.
+> - **Display name**: optional `display` in `data/scenario.json` (only `name` is required; optional `version` as `X.Y` or `X.Y.Z`, optional `category` = `light` | `full`). Put the English name in `loc/en.json` as `scenario.name`. It is not part of `data_hash`.
 > - **Key rules**: Every `data/*.json` file except `data/sfx.json` rejects misspelled or unknown keys (`deny_unknown_fields`), including the required files, so annotation keys such as `_comment` are not allowed. Exceptions: extra keys inside `start` of `scenario.json` are ignored, `loc/*.json` may contain any key, and `data/sfx.json` skips unknown entries and logs them to the console; `Fixed` values accept JSON numbers or strings down to `1/1000` (4th decimal digit errors); state and province IDs are independently sequential `1..=N` (`0` is reserved for sea/`NONE`).
 
 まず押さえておく注意点:
@@ -55,9 +55,10 @@
   - `provinces` 各要素の必須: `id`、`name`、`rgb`（`[r, g, b]`）。
   - 各要素の任意: `kind`（`land` 既定 / `sea` / `lake` / `impassable`）、`state_id`（`land` 必須、`sea` / `lake` 不可、`impassable` 任意）、`controller`（`land` のみ、省略時は state の `owner`）、`terrain`、`production`、`tags`（最大 16 個、各 `[a-z][a-z0-9_]{0,31}`）、`victory_points`（`0..=10000`）。
   - **画像制約**: `map/provinces.png` の全画素色は `sea_rgb` か登録済みプロヴィンスの `rgb` のみ。`sea_rgb` との衝突や重複 RGB はエラー。
-- **`data/scenario.json`** の `display`（任意。書くなら 3 項目とも必須）:
-  - `{ "name": "日本 8 地方", "version": "1.0", "category": "light" }`。陣営選択・メニュー・結果共有カードに出ます。省略するとフォルダ名だけを表示します。
-  - `name`: 前後の空白を除いて 1〜40 文字（制御文字は不可）。`version`: `<整数>.<整数>`（`1.0`、`0.9`、`1.12`。`v1.0`・`1`・`01.0` は不可）。`category`: `light`（手軽）か `full`（本格）。
+- **`data/scenario.json`** の `display`（任意。書くなら `name` だけが必須）:
+  - `{ "name": "日本 8 地方", "version": "1.0", "category": "light" }`。陣営選択・メニュー・結果共有カードに出ます。`display` ごと省略するとフォルダ名だけを表示します。
+  - `version` と `category` は任意で、書いたものだけを表示します。両方なら「手軽 v1.0」、`version` だけなら「v1.0」、`category` だけなら「手軽」、どちらも無ければ名前だけです。
+  - `name`: 前後の空白を除いて 1〜40 文字（制御文字は不可）。`version`: 0 以上の整数 2〜3 個のドット区切り（`1.0`、`0.9`、`1.12`、`1.0.0`。`v1.0`・`1`・`01.0`・`1.0.0.0` と、空白を含むものは不可）。`category`: `light`（手軽）か `full`（本格）。
   - 英語名は `loc/en.json` に `scenario.name` として書きます。幅の狭いボタン用の短い名前は `scenario.short_name`（任意）です。
   - **バージョンの上げ方**: エンジンの版とは別に、シナリオごとに付けます。ルールやバランスを変えたら小数点以下を上げ（`1.0` → `1.1`）、遊び方が大きく変わったら整数を上げます（`1.4` → `2.0`）。調整中のシナリオは `0.x` にします。
   - `display` は `data_hash` に含めません。名前やバージョンだけを変えても、既存のセーブとリプレイは読めます。

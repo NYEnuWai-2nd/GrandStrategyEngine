@@ -270,7 +270,7 @@ fn standings_table(
 pub enum WebScenario {
     /// `assets/japan_regions` (8 陣営・57 県。Web の既定)。
     JapanRegions,
-    /// `assets/prototype` (既存の 4 陣営)。
+    /// `assets/prototype` (既存の 4 陣営。「シンプルモード」)。
     Simple,
     /// `assets/examples/fictional_continent`。
     Fictional,
@@ -1903,7 +1903,7 @@ mod tests {
         let en = run_menu(Lang::En, LangPref::En, Some(WebScenario::Simple));
         for want in [
             "Menu", "Language", "Auto", "日本語", "English", "UI Scale", "Display", "Sound", "Quick Save", "How to Play",
-            "Restart from Beginning", "Scenario", "Japan 8 Regions v", "Simple v", "Fictional Continent v",
+            "Restart from Beginning", "Scenario", "Japan 8 Regions v", "Simple Mode v", "Fictional Continent v",
             "(Casual)", "Selected", "Switch",
             "Fullscreen (landscape)", "F5 reloads the browser, so save from here",
         ] {
@@ -2068,8 +2068,8 @@ mod tests {
         let mut named = World::empty([0, 0, 0]);
         named.scenario.display = Some(gsg_core::ScenarioDisplay {
             name: "とても長い架空の大陸シナリオ名称テストのとても長い名前がまだまだ続く場合".into(),
-            version: "12.34".into(),
-            category: gsg_core::ScenarioCategory::Full,
+            version: Some("12.34".into()),
+            category: Some(gsg_core::ScenarioCategory::Full),
         });
         let title = ScenarioTitle::current(&named, None);
         let victory = outcome::victory_condition(&world);
