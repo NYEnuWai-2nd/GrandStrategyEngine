@@ -171,7 +171,7 @@ M1〜M3c で描画・政治／地理分離・完全決定論基盤・ヘッド�
 | **M4c-2: AI エージェント連携** | 実装済（`observe --years/--jobs/--timeline/--max-*`、`crates/gsg-mcp`、`docs/agent_skills/gsg-balance`） | 長期自動検証（100 年オブザーバー：`gsg-cli observe` の拡張）、`crates/gsg-mcp`（MCP サーバー＋エージェント用スキル） |
 | **M5: 首都と要衝・割譲講和・国名ラベル・初回ガイド・UI Rev4・効果音（v0.2.0）** | 完了 | 修正値レイヤー（`data/modifiers.json`）・州タグ・`on_actions`・構造化診断ログ・勝利点と臨時首都、県ごとの所有と割譲講和・停戦・講和提案と受諾見込み、国家モードの国名ラベル・結果共有カードの国名・初回操作ガイド（3 枚）、UI Rev4（3 段階紙面トーン・統一インスペクトカード・新ブランド）、合成＆WAV/OGG 効果音 |
 | **M6: 外交（防衛同盟と包囲網）・日本 8 地方シナリオ・英語対応・Wave 1 性能最適化** | 完了 | `rules.diplomacy` を持つシナリオ限定の防衛同盟・包囲網・非再帰自動参戦（セーブ v10）、日本 8 地方シナリオ（57 県・8 陣営・外洋航路 6 本）、英語 UI／シナリオ `loc/en.json`・自動言語判定、AI 降伏、Wave 1 最適化（`DiplomacySnapshot` 共有・`country_labels` ビット等価高速化＆再生中 4 Hz 間引き） |
-| **M7: 汎用部品と HoI4 風の見本シナリオ「日本・本格」（仮称）** | 次に着手（M7a から） | M7a 土台の修正 → M7a-2 首都陥落のデバフの修正 → M7b 外交マップ → M7c 県・ステート・相手国への効果 → M7d 日数のかかる仕事と施設 → M7e 見本シナリオ。範囲と依存関係は下の「M7 の段階と依存関係」 |
+| **M7: 汎用部品と HoI4 風の見本シナリオ「日本・本格」（仮称）** | M7a・M7a-2 完了。次は M7b | M7a 土台の修正 → M7a-2 首都陥落のデバフの修正 → M7b 外交マップ → M7c 県・ステート・相手国への効果 → M7d 日数のかかる仕事と施設 → M7e 見本シナリオ。範囲と依存関係は下の「M7 の段階と依存関係」 |
 | **戦国シナリオ** | M7 の後 | 番号と範囲は未定。以前は M7 の候補だった |
 | **Backlog: 拡張機能群（必要時昇格）** | 待機 | プロトタイプ開発で必要になった項目から順次昇格：データ駆動マップモード（Direct Realm/Vassal 等）、Mod Overlay（VFS）、海路・海軍・海峡封鎖、高度階層 AI、内蔵ツリー描画、コンテナ型変数（`List` / `Map`）、宣言的カスタム Mod UI、Mod 2 層化＆ Wasm サンドボックス、ホットリロードのリプレイ／セーブ境界管理（B9）、軍の編成（B10） |
 
@@ -181,8 +181,8 @@ M1〜M3c で描画・政治／地理分離・完全決定論基盤・ヘッド�
 
 | 段階 | 範囲 | 依存 | 完了の目安 |
 | :--- | :--- | :--- | :--- |
-| **M7a: 土台の修正** | イベント判定の集計、必須データの未知キーの拒否、方針の文書の修正、シナリオの表示名・バージョン・区分。指示書は [`milestone7a_instructions.md`](milestone7a_instructions.md) | なし | 既存 4 アセットの `data_hash` と対局結果が不変 |
-| **M7a-2: 首都陥落のデバフの修正** | 首都陥落のデバフを、自国の本来の首都の陥落と奪還だけで付け外しする。今は、取り込んだ他国の首都を奪われても付き、取り返しても外れる。指示書は [`milestone7a2_instructions.md`](milestone7a2_instructions.md) | M7a（表示バージョンの欄を使う） | 日本 8 地方とシンプルを v1.1 にする。2 つの `data_hash` と対局結果は変わるので、バランスを確かめ直す |
+| **M7a: 土台の修正**（完了） | イベント判定の集計、必須データの未知キーの拒否、方針の文書の修正、シナリオの表示名・バージョン・区分。指示書は [`milestone7a_instructions.md`](milestone7a_instructions.md) | なし | 既存 4 アセットの `data_hash` と対局結果が不変 |
+| **M7a-2: 首都陥落のデバフの修正**（完了） | 首都陥落のデバフを、自国の本来の首都の陥落と奪還だけで付け外しする。以前は、取り込んだ他国の首都を奪われても付き、取り返しても外れた。指示書は [`milestone7a2_instructions.md`](milestone7a2_instructions.md) | M7a（表示バージョンの欄を使う） | 日本 8 地方とシンプルを v1.1 にする。2 つの `data_hash` と対局結果は変わるので、バランスを確かめ直す |
 | **M7b: 外交マップ** | 自国がどこと戦っているか、どことどこが争っているか、どことどこが同盟しているかを地図で見せるマップモード。`gsg-app` だけの変更 | なし（M7a と並行してよい） | `state_hash` 不変。844×390 とタッチ操作で読める |
 | **M7c: 県・ステート・相手国への効果** | イベント・決定の効果から、県とステートの変数への書き込み、相手国への効果、既存の `SimCommand` の呼び出しをできるようにする | M7a のイベント判定の集計（イベントを増やしても重くならないようにする） | 県の変数の増減、相手国への資源の受け渡しなどをデータだけで書ける |
 | **M7d: 日数のかかる仕事と施設** | 対象・必要量・1 日の進み・同時に進められる数・完了時と中止時の効果を持つ汎用の仕事。建設・研究・国家方針・戦争の正当化を同じ仕組みで表す。施設（下の設計メモ）もここで入れる | M7c（完了時の効果が県やステートに働く必要がある） | 仕事と施設の定義がないシナリオで計算・RAM・ハッシュが不変 |
@@ -264,6 +264,7 @@ v0.1 と M4a Step 1〜6 の順序と分担は `docs/roadmap_proposal.md` の 2 �
 ### 勝利点と臨時首都（M5a Step 4、`gsg_core::capitals`）
 - **勝利点**: `provinces.json` の州に任意の `victory_points`（0..=10000、既定 0）。静的データで、0 でない値が 1 つでもあるときだけ `data_hash` に入る。式からは `province.victory_points`。
 - **本来の首都**: `scenario.json` の `rules.capital_tag`（任意）が首都を表す州タグの名前。ロード時に各陣営が所有するそのタグの州のうち ID 最小のものが本来の首都で、占領・併合でも変わらない（`World::original_capital` / `original_capital_of`）。`capital_tag` を書かないシナリオでは仕組み全体が動かない。
+- **今の首都（式の `realm.capital`、M7a-2）**: その国の今の首都の県を返す（型は `province`）。遷都の仕組みがない間は本来の首都と同じで、占領中も臨時首都がある間も変わらず、臨時首都は返さない。首都のない国・無所属・`capital_tag` のないシナリオでは「なし」（`ProvinceId(0)`）で、どの県とも等しくならない。首都の州タグは国が滅んでも県に残るので、「自国の首都か」は `province.tag.capital` ではなく `realm.capital == province` で判定する。値を決めるのは `World::capital` の 1 か所で、遷都を入れるときはここだけを変える。
 - **臨時首都**: 本来の首都を直接支配していない陣営だけが持つ。候補は所有かつ直接支配する陸地で、VP 最大（同点は州 ID 最小）。支配・所有が変わりうるイベント（`ProvinceControllerChanged` / `ProvinceOwnerChanged`（M5b）/ `StateOwnerChanged` / `RealmAnnexed`）の後に全陣営を計算し直し、変わった陣営ごとに `WorldEvent::TemporaryCapitalChanged { realm, from, to }` を出す。計算し直すのは `dispatch_on_actions` の入口と各世代の後なので、イベントは支配の変化の後・その `on_actions` の前に並ぶ（`World::temporary_capital` / `temporary_capital_of` / `temporary_capitals`）。式からは `province.is_temporary_capital` と `realm.has_temporary_capital`。
 - **修正値**: `modifiers.json` の `province_tags` の予約名 `@temporary_capital` に修正値を書くと、臨時首都を持つ陣営に 1 回寄与する（内訳の出典は `ModifierSource::TemporaryCapital { province }`）。`capital_tag` が無いと誤り。`@` で始まる他の名前は予約。
 - **状態とセーブ**: 臨時首都は `capital_tag` があるときだけ `state_hash` に入る（版は 7 のまま、見出しつきの節）。`SAVE_FORMAT_VERSION` は 7 で `temporary_capitals`（読み込み時に支配・所有から計算し直した値と一致しなければ拒否）と下の `ai_war_jitter` を保存する。v6 セーブは臨時首都・揺らぎなしで読める。
@@ -360,7 +361,7 @@ v0.1 と M4a Step 1〜6 の順序と分担は `docs/roadmap_proposal.md` の 2 �
 - 獲得した県は元の国の本来の首都のままなので、その国が滅ぶまで誰にも割譲できない（`World::is_uncedable`）。
 - 首都の収入や AI の優先度は、固定の州タグ `capital` に結びついている。遷都しても新しい首都には移らず、獲得した国が首都 2 つ分の収入を得る。
 
-改修の範囲は次のとおり。首都陥落のデバフの条件は、M7a-2 で足す式 `realm.capital` を使う。
+改修の範囲は次のとおり。首都陥落のデバフの条件は、M7a-2 で足した式 `realm.capital` を使う。
 
 1. **設定**: 遷都を有効にする任意の設定を `rules` に足す。書いたときだけ `data_hash` に入れる。書かないシナリオは今の規則のままにする。
 2. **状態**: `original_capitals` は静的なまま残し、遷都した国だけを `moved_capitals`（国 ID → 県 ID の `BTreeMap`）に持つ。今の首都は「`moved_capitals` → `original_capitals`」の順に引く 1 つの関数で返す。

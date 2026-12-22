@@ -30,6 +30,8 @@ gsg-cli observe --assets assets/prototype --seeds 1..256 --max-errors 0
   `province_tags` で `capital` / `metropolis` タグを同名の修正値に対応づける。
 - `data/events.json` の `on_actions.on_province_controller_changed`: 首都タグの州の所有者が支配を失ったら
   `capital_lost` を 90 日付け、取り返したら外す（指示書の例のとおり、データだけ）。
+  （追記: M7a-2 で条件を `realm.capital == province` に変え、自国の本来の首都だけで付け外しするようにした。理由と計測は
+  [`balance_m5b.md`](balance_m5b.md) の追記。）
 - `loc/ja.json`（新規）: `modifier.capital` 首都、`modifier.metropolis` 大都市、`modifier.capital_lost` 首都陥落。
 - `scenario.json` の `ai_profiles.default.province_tags`: AI の要所の重み（下の表）。
 
