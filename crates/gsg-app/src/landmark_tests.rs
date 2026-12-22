@@ -1089,7 +1089,7 @@ fn the_pinned_card_sits_beside_the_open_popups_on_desktop_and_closes_them_in_the
     let size = egui::vec2(1000.0, 600.0);
     assert!(!theme::is_compact(size));
     frame_sized(&ctx, &mut fx.app, size, vec![], t);
-    fx.app.diplomacy_open = true;
+    fx.app.diplomacy_nav.open(crate::ui::nation_view::DipPage::List);
     fx.app.inspect.pin(InspectPage::Breakdown(BreakdownState::new(BreakdownTarget::income(ejp, ResourceId::MAIN))));
     for _ in 0..3 {
         t += 0.05;
@@ -1099,5 +1099,5 @@ fn the_pinned_card_sits_beside_the_open_popups_on_desktop_and_closes_them_in_the
     let card = card_rect(&ctx);
     assert!(card.left() >= dip.right(), "カード {card:?} は外交の窓 {dip:?} の右");
     assert!(card.right() <= size.x + 0.5, "画面内: {card:?}");
-    assert!(fx.app.diplomacy_open && fx.app.inspect.is_open(), "広い画面では並べて出す");
+    assert!(fx.app.diplomacy_nav.is_open() && fx.app.inspect.is_open(), "広い画面では並べて出す");
 }

@@ -51,6 +51,8 @@ pub enum HudAction {
     ToggleMenu,
     ToggleArmyPanel,
     ToggleDiplomacy,
+    /// 上端の「交戦」: 相手が 1 国ならその国、2 国以上なら一覧を開く (開いていれば切り替える)。
+    OpenEnemies,
     /// M4b-2: 政策と出来事のポップアップ。
     ToggleDecisions,
     ToggleLog,
@@ -492,20 +494,20 @@ pub fn top_left_cluster(ctx: &egui::Context, state: &TopBarState) -> Vec<HudActi
                     let tip = HoiTooltip::new(loc::t("hud.tip.enemies_title", "交戦中の陣営"))
                         .icon(Picto::Swords, theme::DANGER)
                         .summary(p.enemies.join(&list_sep()), theme::DANGER)
-                        .line(loc::t("hud.tip.enemies_line", "現在戦争状態にある陣営です（外交パネルから講和できます）"))
-                        .hint(loc::t("hud.tip.open_diplomacy", "タップで外交・勢力一覧を開く"));
+                        .line(loc::t("hud.tip.enemies_line", "現在戦争状態にある陣営です（「外交 → 相手の国」から講和できます）"))
+                        .hint(loc::t("hud.tip.open_diplomacy", "タップで相手の国を開く（2 国以上は一覧）"));
                     let mut cell = StatusCell::new(TouchKind::Action, tip).glyph(Glyph::Picto(Picto::Swords), theme::DANGER);
                     cell.danger = true;
                     cell = cell.seg(Seg::new(enemy_chip_text(&p.enemies), theme::body(), theme::DANGER));
                     if status_cell(ui, &atlas, "tl_enemy", cell) {
-                        actions.push(HudAction::ToggleDiplomacy);
+                        actions.push(HudAction::OpenEnemies);
                     }
                 }
                 let mut dip = StatusCell::new(
                     TouchKind::Action,
                     HoiTooltip::new(loc::t("hud.tip.dip_title", "外交・勢力一覧"))
                         .icon(Picto::Globe, theme::TEXT_PRIMARY)
-                        .line(loc::t("hud.tip.dip_line", "全陣営の支配率・交戦状況の確認、講和と宣戦布告を行います"))
+                        .line(loc::t("hud.tip.dip_line", "国を選んで、外交関係の確認と講和・宣戦布告を行います"))
                         .hint(loc::t("hud.tip.toggle_list", "タップで一覧を開閉")),
                 )
                 .glyph(Glyph::Picto(Picto::Globe), theme::TEXT_PRIMARY)
@@ -1302,143 +1304,6 @@ fn paint_notice_row(painter: &egui::Painter, row: Rect, n: &Notice) {
     painter.galley(widgets::snap_pos(Pos2::new(text_x, y)), galley, color);
 }
 
-/// `[外交]` で開く外交・勢力一覧ポップアップ (`open == true` のときのみ表示)。
-pub fn diplomacy_popup(
-    ctx: &egui::Context,
-    world: &World,
-    player: Option<RealmId>,
-    mode: UiMode,
-    open: bool,
-    compact: bool,
-) -> (bool, Vec<InspectorAction>) {
-    let mut close = false;
-    let mut actions = Vec::new();
-    if !open {
-        return (close, actions);
-    }
-    let atlas = icons::atlas(ctx);
-    let gfx = gfx::current(ctx);
-    let screen = ctx.content_rect();
-    let safe = theme::safe_insets(ctx);
-    let left = if compact { theme::TL_ROW_LEFT_COMPACT } else { theme::TL_ROW_LEFT };
-    let width = widgets::ceil4((screen.width() - safe.left - safe.right - theme::MODAL_SCREEN_PAD).min(76.0 * theme::U));
-    let max_h = (screen.height() - safe.top - safe.bottom - theme::TOP_BAR_H - theme::WIN_HEAD_H - theme::SPACE_LG).max(theme::NATION_ROW_H * 2.0);
-    egui::Area::new(diplomacy_popup_id())
-        .fade_in(false)
-        .movable(false)
-        .order(egui::Order::Foreground)
-        .anchor(egui::Align2::LEFT_TOP, egui::vec2(left, theme::LEFT_TOP) + safe.offset_for(egui::Align2::LEFT_TOP))
-        .show(ctx, |ui| {
-            widgets::bw_panel_frame().show(ui, |ui| {
-                ui.set_width(width - 2.0 * theme::PANEL_BORDER_WIDTH);
-                // Area は前フレームの大きさを引き継ぐので、窓を広げ直したときも高さを制限しない。
-                ui.set_max_height(screen.height());
-                ui.spacing_mut().item_spacing = Vec2::ZERO;
-                if widgets::window_header(ui, &atlas, Some(Picto::Globe), &loc::t("hud.tip.dip_title", "外交・勢力一覧"), None, "dip_close", &loc::t("hud.close_esc", "閉じる (Esc)")) {
-                    close = true;
-                }
-                egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(0.0, theme::SPACE_XS);
-                    egui::Frame::NONE.inner_margin(egui::Margin::same(theme::SPACE_XS as i8)).show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(0.0, theme::SPACE_XS);
-                        let dip_snap = gsg_core::DiplomacySnapshot::new(world);
-                        // M6: 外交のシナリオだけ、最上部に包囲網のセクション (大国がいなければ何も描かない)。
-                        super::diplomacy::paint_coalition_section(ui, world, &dip_snap, player, mode, &mut actions);
-                        for r in world.realms.iter().filter(|r| r.id.0 != 0 && r.parent.is_none()) {
-                            // 陣営の行は枠なし + 下端の極薄線 (箱を積まない)。
-                            let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::NATION_ROW_H));
-                            widgets::paint_row_divider(ui.painter(), row);
-                            let flag_r = Rect::from_center_size(Pos2::new(row.left() + 20.0, row.center().y), Vec2::new(24.0, 16.0));
-                            widgets::paint_realm_flag_tex(ui.painter(), flag_r, realm_color(world, r.id), r.id.0, gfx.flag(&r.tag));
-                            let name = realm_display(world, r.id, mode);
-                            let ratio = super::format_percent1(dip_snap.side_land_ratio(r.id));
-                            // 陣営名は支配率の手前までに収める (長い名前・英語でも右端のタグと重ねない)。
-                            {
-                                let painter = ui.painter();
-                                let ratio_w = widgets::text_width(painter, &ratio, &theme::mono_small());
-                                let x = flag_r.right() + theme::SPACE_SM;
-                                let max_w = (row.right() - theme::SPACE_XS - 24.0 * theme::U - theme::SPACE_SM - ratio_w - theme::SPACE_SM - x).max(20.0);
-                                let g = widgets::layout_truncated(painter, &name, &theme::body(), theme::TEXT_PRIMARY, max_w);
-                                painter.galley(widgets::snap_pos(Pos2::new(x, row.center().y - g.size().y * 0.5)), g, theme::TEXT_PRIMARY);
-                            }
-                            // 右端の状態タグ / ボタン。状態タグ (押せない) は高さ `BADGE_H`、ボタンは行いっぱいの高さで区別する。
-                            let badge_w = 24.0 * theme::U;
-                            let right = row.right() - theme::SPACE_XS;
-                            let button_r = Rect::from_min_max(
-                                Pos2::new(right - badge_w, row.top() + 4.0),
-                                Pos2::new(right, row.bottom() - 4.0),
-                            );
-                            let tag_r = Rect::from_center_size(button_r.center(), Vec2::new(badge_w, theme::BADGE_H));
-                            widgets::paint_text_right(ui.painter(), row, button_r.left() - theme::SPACE_SM, &ratio, &theme::mono_small(), theme::TEXT_SECONDARY);
-                            match player {
-                                Some(p) if world.same_top_realm(p, r.id) => {
-                                    widgets::paint_status_tag(ui.painter(), tag_r, &loc::t("hud.dip.you", "自陣営"), theme::TEXT_SECONDARY, Some(theme::SURFACE_SUNK));
-                                    let tip = HoiTooltip::new(&name)
-                                        .icon(Picto::Crown, theme::TEXT_PRIMARY)
-                                        .summary(loc::tf("hud.dip.ratio", "支配率 {ratio}", &[("ratio", &ratio)]), theme::TEXT_PRIMARY)
-                                        .line(loc::t("hud.dip.you_line", "現在あなたが操作している陣営です"));
-                                    widgets::touch(ui, button_r, ("dip_self", r.id.0), tip, TouchKind::Reference);
-                                }
-                                Some(p) if world.at_war(p, r.id) => {
-                                    widgets::paint_status_dot_tag(ui.painter(), tag_r, &loc::t("hud.dip.at_war", "交戦中"), theme::DANGER);
-                                    let tip = HoiTooltip::new(loc::tf("hud.dip.at_war_title", "{name}（交戦中）", &[("name", &name)]))
-                                        .icon(Picto::Swords, theme::DANGER)
-                                        .summary(loc::tf("hud.dip.ratio", "支配率 {ratio}", &[("ratio", &ratio)]), theme::DANGER)
-                                        .line(loc::t("hud.dip.at_war_line", "現在この陣営と戦争状態です（部隊を進軍させて占領できます）"))
-                                        .note(loc::t("hud.dip.at_war_note", "下の「白紙講和」「占領地で講和」で戦争を終えられます"));
-                                    widgets::touch(ui, button_r, ("dip_war_badge", r.id.0), tip, TouchKind::Reference);
-                                }
-                                Some(p) if world.is_allied(p, r.id) => {
-                                    widgets::paint_status_dot_tag(ui.painter(), tag_r, &loc::t("hud.dip.allied", "同盟中"), theme::ACCENT);
-                                    widgets::touch(ui, button_r, ("dip_allied", r.id.0), super::diplomacy::allied_tip(&name), TouchKind::Reference);
-                                }
-                                Some(p) if super::peace::truce_days_left(world, p, r.id).is_some() => {
-                                    let days = super::peace::truce_days_left(world, p, r.id).unwrap_or(0);
-                                    widgets::paint_status_tag(ui.painter(), tag_r, &loc::tf("hud.dip.truce_tag", "停戦 あと{days}日", &[("days", &days.to_string())]), theme::TEXT_SECONDARY, Some(theme::SURFACE_SUNK));
-                                    let tip = HoiTooltip::new(loc::tf("hud.dip.truce_title", "{name}と停戦中", &[("name", &name)]))
-                                        .icon(Picto::Swords, theme::TEXT_SECONDARY)
-                                        .summary(loc::tf("hud.dip.days_left", "あと {days} 日", &[("days", &days.to_string())]), theme::TEXT_PRIMARY)
-                                        .line(loc::t("hud.dip.truce_line", "講和したあとしばらくは、同じ相手へ宣戦布告できません"));
-                                    widgets::touch(ui, button_r, ("dip_truce", r.id.0), tip, TouchKind::Reference);
-                                }
-                                Some(p) => {
-                                    let mut tip = HoiTooltip::new(loc::tf("hud.dip.declare_title", "{name}へ宣戦布告", &[("name", &name)]))
-                                        .icon(Picto::Swords, theme::DANGER)
-                                        .summary(loc::tf("hud.dip.their_ratio", "相手の支配率 {ratio}", &[("ratio", &ratio)]), theme::DANGER)
-                                        .line(loc::t("hud.dip.declare_line", "戦争状態に入り、この陣営の領土へ進軍できるようになります"))
-                                        .note(loc::tf("hud.dip.declare_note", "戦争は講和で終えられます{suffix}", &[("suffix", &crate::ui::peace::truce_suffix(world))]))
-                                        .hint(loc::t("hud.dip.confirm_hint", "タップで確認ダイアログを開きます"));
-                                    // M6: 同盟・包囲網で自動参戦する陣営がいれば 1 行だけ添える (詳しくは確認ダイアログ)。
-                                    if !world.preview_war_callers_with(&dip_snap, p, r.id).is_empty() {
-                                        tip = tip.note(loc::t("diplomacy.war.tip_note", "宣戦すると、同盟・包囲網の陣営が自動で参戦します（確認ダイアログに表示）"));
-                                    }
-                                    let t = widgets::touch(ui, button_r, ("dip_war", r.id.0), tip, TouchKind::Action);
-                                    let look = widgets::cell_look(false, true, t.hovered);
-                                    widgets::paint_cell(ui.painter(), button_r, look);
-                                    widgets::paint_text_center(ui.painter(), button_r, &loc::t("hud.dip.declare_war", "宣戦布告"), &theme::small(), theme::DANGER);
-                                    if t.fired {
-                                        actions.push(InspectorAction::DeclareWar(r.id));
-                                    }
-                                }
-                                None => {}
-                            }
-                            // M6: 同盟・包囲網の事実を 1 行 (外交のシナリオだけ)。
-                            super::diplomacy::paint_realm_ties_line(ui, world, player, r.id, mode);
-                            // M5b: 戦争中の相手には講和の 2 択 (見込みと理由は常に見える)。
-                            if let Some(p) = player.filter(|&p| world.at_war(p, r.id)) {
-                                super::peace::paint_option_rows(ui, world, p, r.id, mode, &mut actions);
-                            }
-                            // M6: 戦争中でない相手には同盟の操作 (提案・応答・破棄)。
-                            super::diplomacy::paint_alliance_row(ui, world, &dip_snap, player, r.id, mode, &mut actions);
-                        }
-                    });
-                });
-            });
-        });
-    (close, actions)
-}
-
-
 // ---------------------------------------------------------------------------
 // ホバーツールチップ
 // ---------------------------------------------------------------------------
@@ -1858,13 +1723,15 @@ pub enum InspectorAction {
     /// `unit_type` が `None` なら既定の種類 (M4d)。
     Recruit { owner: RealmId, province: ProvinceId, unit_type: Option<UnitTypeId> },
     DeclareWar(RealmId),
+    /// 国家ビューを開く (県パネルの国名の行)。
+    OpenNation(RealmId),
     /// M5b: 戦争中の相手へ講和を提案する (白紙 / 占領地の割譲)。相手が AI なら答えはその場で返る。
     ProposePeace { target: RealmId, terms: gsg_core::PeaceTerms },
     /// M5b: 相手 (`from`) からの講和の提案に答える (提案カードの受諾 / 拒否)。
     RespondPeace { from: RealmId, accept: bool },
     /// M6: 相手へ同盟を提案する (相手が AI ならその場で答えが返る)。
     ProposeAlliance(RealmId),
-    /// M6: 相手 (`from`) からの同盟の提案に答える (提案カード・外交パネルの受諾 / 拒否)。
+    /// M6: 相手 (`from`) からの同盟の提案に答える (提案カード・国家ビューの受諾 / 拒否)。
     RespondAlliance { from: RealmId, accept: bool },
     /// M6: 同盟を破棄する (確認ダイアログを開く)。
     BreakAlliance(RealmId),
@@ -2645,9 +2512,24 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                         own_name.push_str(&loc::t("hud.prov.occupied_suffix", "（占領）"));
                         own_tip = own_tip.note(loc::tf("hud.prov.original_owner", "本来の領有国: {realm}", &[("realm", &realm_display(world, owner, c.mode))]));
                     }
-                    widgets::touch(ui, own_r, "prov_owner", own_tip, TouchKind::Reference);
+                    let nation = (holder.0 != 0).then(|| world.top_realm(holder));
+                    let kind = if nation.is_some() {
+                        own_tip = own_tip.hint(loc::t("nview.open_hint", "タップで国の情報を開く"));
+                        TouchKind::Action
+                    } else {
+                        TouchKind::Reference
+                    };
+                    let row_touch = widgets::touch(ui, own_r, "prov_owner", own_tip, kind);
+                    if let Some(r) = nation.filter(|_| row_touch.fired) {
+                        actions.push(InspectorAction::OpenNation(r));
+                    }
                     let painter = ui.painter();
+                    if nation.is_some() && (row_touch.hovered || row_touch.pressed) {
+                        widgets::paint_row_hover(painter, own_r);
+                    }
                     widgets::paint_row_divider(painter, own_r);
+                    // 押せる行は右端に `›`。状態のバッジはその左へ寄せる。
+                    let badge_right = paint_row_chevron(painter, own_r, nation.is_some(), row_touch.hovered);
                     let flag_r = Rect::from_center_size(Pos2::new(own_r.left() + theme::SPACE_SM + 12.0, own_r.center().y), Vec2::new(24.0, 16.0));
                     let holder_flag = world.realm(holder).and_then(|r| gfx.flag(&r.tag));
                     widgets::paint_realm_flag_tex(painter, flag_r, realm_color(world, holder), holder.0, holder_flag);
@@ -2659,7 +2541,7 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                         &own_name,
                         &theme::body(),
                         theme::TEXT_PRIMARY,
-                        (own_r.right() - badge_w - theme::SPACE_SM - (flag_r.right() + theme::SPACE_SM)).max(20.0),
+                        (badge_right - badge_w - (flag_r.right() + theme::SPACE_SM)).max(20.0),
                     );
                     painter.galley(
                         widgets::snap_pos(Pos2::new(flag_r.right() + theme::SPACE_SM, own_r.center().y - name_g.size().y * 0.5)),
@@ -2668,7 +2550,7 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                     );
                     if let ProvinceAction::AtWar { with } = &p_act {
                         let badge_r = Rect::from_center_size(
-                            Pos2::new(own_r.right() - theme::SPACE_SM - 40.0, own_r.center().y),
+                            Pos2::new(badge_right - 40.0, own_r.center().y),
                             Vec2::new(80.0, theme::BADGE_H),
                         );
                         let tip = HoiTooltip::new(loc::t("hud.dip.at_war", "交戦中"))
@@ -2681,7 +2563,7 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                     }
                     if let ProvinceAction::Allied { with } = &p_act {
                         let badge_r = Rect::from_center_size(
-                            Pos2::new(own_r.right() - theme::SPACE_SM - 40.0, own_r.center().y),
+                            Pos2::new(badge_right - 40.0, own_r.center().y),
                             Vec2::new(80.0, theme::BADGE_H),
                         );
                         widgets::touch(ui, badge_r, "prov_allied", super::diplomacy::allied_tip(&realm_display(world, *with, c.mode)), TouchKind::Reference);
@@ -2899,7 +2781,7 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                         let tip = HoiTooltip::new(loc::tf("hud.prov.declare_title", "{name}に宣戦布告", &[("name", &target_name)]))
                             .icon(Picto::Swords, theme::DANGER)
                             .line(loc::t("hud.prov.declare_line", "戦争状態に入り、この陣営の領土へ進軍できます"))
-                            .note(loc::t("hud.prov.declare_note", "戦争は外交パネルの講和で終えられます"))
+                            .note(loc::t("hud.prov.declare_note", "戦争は「外交 → 相手の国」の講和で終えられます"))
                             .hint(loc::t("hud.dip.confirm_hint", "タップで確認ダイアログを開きます"));
                         if widgets::label_button(
                             ui,

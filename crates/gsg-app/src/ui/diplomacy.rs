@@ -4,7 +4,7 @@
 //! - 同盟: 「同盟国が宣戦されたら、自動で参戦します（停戦中でも守りに入ります）」
 //! - 包囲網: 「陸地の 30% 以上を持つ大国には包囲網を作れます。仲間が戦えば一斉に参戦します」
 //!
-//! - **外交パネル** ([`paint_coalition_section`] / [`paint_realm_ties_line`] / [`paint_alliance_row`]): 講和の行と同じ
+//! - **国家ビューと一覧** ([`paint_coalition_section`] / [`paint_coalition_op`] / [`paint_alliance_op`]): 講和の行と同じ
 //!   ボタンの作法 (白地・黒枠・右端 `›`、2 行目に受諾の見込み) で、同盟の提案・破棄・包囲網の参加 / 離脱を 1 タップで出す。
 //!   見込みも理由もコアの [`gsg_core::alliance_acceptance`] の結果をそのまま訳したもの (ホバー・長押し不要で常に見える)。
 //! - **提案カード** ([`proposal_card`]): AI からの同盟の提案を 1 タップで受諾 / 拒否する非モーダルのカード
@@ -13,8 +13,6 @@
 //!
 //! すべて `World::diplomacy_rules()` が `Some` のシナリオだけで描く (無ければ既存の画面のまま)。
 //! 表示だけの状態で `World` にもセーブにも入らない。
-
-use std::collections::BTreeSet;
 
 use eframe::egui::{self, Pos2, Rect, Vec2};
 use gsg_core::{
@@ -194,38 +192,33 @@ fn text_tip(title: &str, text: &str) -> HoiTooltip {
 }
 
 // ---------------------------------------------------------------------------
-// 包囲網セクション
+// 包囲網セクション (一覧の上端) と、国家ビューの包囲網の操作
 // ---------------------------------------------------------------------------
 
-/// 外交パネルの最上部の包囲網のセクション。標的 (しきい値以上の大国と、すでに包囲網がある陣営) ごとに
-/// 「標的と支配率」「加盟国」「自陣営の操作 (参加・離脱・参加できない理由)」の 2〜3 行。標的が無ければ何も描かない。
-pub fn paint_coalition_section(
-    ui: &mut egui::Ui,
-    world: &World,
-    snap: &gsg_core::DiplomacySnapshot,
-    player: Option<RealmId>,
-    mode: UiMode,
-    actions: &mut Vec<InspectorAction>,
-) {
-    let Some(rules) = world.diplomacy_rules() else {
-        return;
-    };
+/// `t` が包囲網の標的か (しきい値以上の大国と、すでに包囲網がある陣営)。
+fn is_coalition_target(world: &World, snap: &gsg_core::DiplomacySnapshot, t: RealmId) -> bool {
+    world.diplomacy_rules().is_some_and(|rules| {
+        !snap.is_realm_eliminated(t) && (snap.side_land_ratio(t) >= rules.coalition_threshold || world.coalitions().contains_key(&t))
+    })
+}
+
+/// 一覧の最上部の包囲網の見出しと標的の行 (押すと標的の国家ビュー)。標的が無ければ何も描かない。
+/// 参加と離脱は標的の国家ビューで行う ([`coalition_op`])。
+pub fn paint_coalition_section(ui: &mut egui::Ui, world: &World, snap: &gsg_core::DiplomacySnapshot, mode: UiMode) -> Option<RealmId> {
+    let rules = world.diplomacy_rules()?;
     let threshold = rules.coalition_threshold;
-    let mut targets: BTreeSet<RealmId> = world
+    let targets: Vec<RealmId> = world
         .realms
         .iter()
-        .filter(|r| r.id.0 != 0 && r.parent.is_none() && !snap.is_realm_eliminated(r.id) && snap.side_land_ratio(r.id) >= threshold)
+        .filter(|r| r.id.0 != 0 && r.parent.is_none() && is_coalition_target(world, snap, r.id))
         .map(|r| r.id)
         .collect();
-    targets.extend(world.coalitions().keys().copied());
-    targets.retain(|&t| !snap.is_realm_eliminated(t));
     if targets.is_empty() {
-        return;
+        return None;
     }
     let atlas = icons::atlas(ui.ctx());
     let gfx = gfx::current(ui.ctx());
     let rule = coalition_one_line_rule(world);
-    let sep = loc::t("diplomacy.list_sep", "・");
 
     // 見出し帯 (SURFACE_SUNK。左端に縦バーは付けない)。
     let head = widgets::snap_rect(widgets::full_width_rect(ui, theme::STRIP_H));
@@ -248,55 +241,82 @@ pub fn paint_coalition_section(
         widgets::paint_row_divider(painter, head);
     }
 
-    let me = player.filter(|&p| !snap.is_realm_eliminated(p));
+    let mut picked = None;
     for &t in &targets {
         let name = realm_display(world, t, mode);
         let ratio = format_percent1(snap.side_land_ratio(t));
-        // 1 行目: 旗 + 標的 + 支配率。
-        let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::STRIP_H));
-        {
-            let painter = ui.painter();
-            let flag_r = Rect::from_center_size(Pos2::new(row.left() + 20.0, row.center().y), Vec2::new(24.0, 16.0));
-            let tag = world.realm(t).map(|r| r.tag.clone()).unwrap_or_default();
-            widgets::paint_realm_flag_tex(painter, flag_r, realm_color(world, t), t.0, gfx.flag(&tag));
-            let ratio_w = widgets::text_width(painter, &ratio, &theme::mono_small());
-            widgets::paint_text_right(painter, row, row.right() - theme::SPACE_SM, &ratio, &theme::mono_small(), theme::DANGER);
-            let x = flag_r.right() + theme::SPACE_SM;
-            let g = widgets::layout_truncated(painter, &name, &theme::body(), theme::TEXT_PRIMARY, (row.right() - theme::SPACE_MD - ratio_w - x).max(1.0));
-            painter.galley(widgets::snap_pos(Pos2::new(x, row.center().y - g.size().y * 0.5)), g, theme::TEXT_PRIMARY);
-        }
-        // 2 行目: 加盟国。
-        let members: Vec<RealmId> = world.coalitions().get(&t).map(|m| m.iter().copied().collect()).unwrap_or_default();
-        let names: Vec<String> = members.iter().map(|&m| realm_display(world, m, mode)).collect();
-        let list = if names.is_empty() {
-            loc::t("coalition.members_none", "加盟: なし")
-        } else {
-            loc::tf("coalition.members", "加盟: {list}（{n}）", &[("list", &names.join(&sep)), ("n", &names.len().to_string())])
-        };
+        let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::MIN_TOUCH));
         let tip = HoiTooltip::new(loc::tf("coalition.members_title", "{name}への包囲網", &[("name", &name)]))
             .icon(Picto::Shield, theme::TEXT_PRIMARY)
-            .line(if names.is_empty() { loc::t("coalition.members_none", "加盟: なし") } else { names.join(&sep) })
-            .note(rule.clone());
-        note_row(ui, ("coal_members", t.0), 5.0 * theme::U, None, theme::SPACE_SM + 28.0, &list, theme::small(), theme::TEXT_SECONDARY, tip);
+            .line(rule.clone())
+            .hint(loc::t("nview.open_hint", "タップで国の情報を開く"));
+        let touch = widgets::touch(ui, row, ("coal_target", t.0), tip, TouchKind::Action);
+        let painter = ui.painter();
+        if touch.hovered || touch.pressed {
+            widgets::paint_row_hover(painter, row);
+        }
+        widgets::paint_row_divider(painter, row);
+        let flag_r = Rect::from_center_size(Pos2::new(row.left() + 20.0, row.center().y), Vec2::new(24.0, 16.0));
+        let tag = world.realm(t).map(|r| r.tag.clone()).unwrap_or_default();
+        widgets::paint_realm_flag_tex(painter, flag_r, realm_color(world, t), t.0, gfx.flag(&tag));
+        let edge = row.right() - theme::SPACE_SM;
+        widgets::paint_chevron_right(painter, row, edge, theme::TEXT_SECONDARY);
+        let ratio_right = edge - widgets::CHEVRON_SLOT;
+        let ratio_w = widgets::text_width(painter, &ratio, &theme::mono_small());
+        widgets::paint_text_right(painter, row, ratio_right, &ratio, &theme::mono_small(), theme::DANGER);
+        let x = flag_r.right() + theme::SPACE_SM;
+        let g = widgets::layout_truncated(painter, &name, &theme::body(), theme::TEXT_PRIMARY, (ratio_right - ratio_w - theme::SPACE_SM - x).max(1.0));
+        painter.galley(widgets::snap_pos(Pos2::new(x, row.center().y - g.size().y * 0.5)), g, theme::TEXT_PRIMARY);
+        if touch.fired {
+            picked = Some(t);
+        }
+    }
+    // セクション末尾の区切り。
+    let end = widgets::snap_rect(widgets::full_width_rect(ui, theme::SPACE_XS));
+    widgets::paint_row_divider(ui.painter(), end);
+    picked
+}
 
-        // 3 行目: 自陣営の操作 (観戦中・脱落後は描かない)。
-        let Some(p) = me else {
-            continue;
-        };
-        if world.same_top_realm(p, t) {
-            let text = loc::t("coalition.against_you", "自陣営への包囲網（加盟国に宣戦すると全員参戦）");
-            note_row(
-                ui,
-                ("coal_self", t.0),
-                5.0 * theme::U,
-                None,
-                theme::SPACE_SM + 28.0,
-                &text,
-                theme::small(),
-                theme::DANGER,
-                text_tip(&loc::t("coalition.against_you_title", "自陣営への包囲網"), &text),
-            );
-        } else if world.in_coalition(p, t) {
+/// 国家ビューで包囲網の標的にできること。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoalitionOp {
+    Join,
+    Leave,
+    /// 参加できない理由の 1 行。
+    Blocked(String),
+}
+
+/// 自国 `p` が標的 `t` の包囲網にできること (`t` が標的でなければ `None`)。
+pub fn coalition_op(world: &World, snap: &gsg_core::DiplomacySnapshot, p: RealmId, t: RealmId, mode: UiMode) -> Option<CoalitionOp> {
+    let threshold = world.diplomacy_rules()?.coalition_threshold;
+    if !is_coalition_target(world, snap, t) || snap.is_realm_eliminated(p) || world.same_top_realm(p, t) {
+        return None;
+    }
+    if world.in_coalition(p, t) {
+        return Some(CoalitionOp::Leave);
+    }
+    let (rr, rt) = (snap.side_land_ratio(p), snap.side_land_ratio(t));
+    let blocked: Option<String> = if rt < threshold || rr >= threshold || rr >= rt {
+        Some(coalition_ineligible_reason_for(world, t, rr, rt))
+    } else if world.at_war(p, t) {
+        Some(loc::t("coalition.blocked.at_war", "参加不可: 標的と交戦中"))
+    } else if world.is_allied(p, t) {
+        Some(loc::t("coalition.blocked.allied", "参加不可: 標的と同盟中"))
+    } else if let Some(days) = peace::truce_days_left(world, p, t) {
+        Some(loc::tf("coalition.blocked.truce", "参加不可: 停戦中（あと {days} 日）", &[("days", &days.to_string())]))
+    } else {
+        world.coalition_of(p).map(|other| {
+            loc::tf("coalition.blocked.other", "参加不可: 別の包囲網に参加中（対{other}）", &[("other", &realm_display(world, other, mode))])
+        })
+    };
+    Some(blocked.map_or(CoalitionOp::Join, CoalitionOp::Blocked))
+}
+
+/// [`coalition_op`] の 1 行を描く。
+pub fn paint_coalition_op(ui: &mut egui::Ui, world: &World, t: RealmId, mode: UiMode, op: &CoalitionOp, actions: &mut Vec<InspectorAction>) {
+    let name = realm_display(world, t, mode);
+    match op {
+        CoalitionOp::Leave => {
             let tip = HoiTooltip::new(loc::tf("coalition.leave_title", "{name}への包囲網から離脱", &[("name", &name)]))
                 .icon(Picto::Shield, theme::TEXT_PRIMARY)
                 .line(loc::t("coalition.leave_line", "加盟をやめます"))
@@ -305,141 +325,118 @@ pub fn paint_coalition_section(
             if action_row(ui, ("coal_leave", t.0), &loc::t("coalition.leave", "包囲網から離脱"), theme::TEXT_PRIMARY, tip) {
                 actions.push(InspectorAction::LeaveCoalition(t));
             }
-        } else {
-            let (rr, rt) = (snap.side_land_ratio(p), snap.side_land_ratio(t));
-            let blocked: Option<String> = if rt < threshold || rr >= threshold || rr >= rt {
-                Some(coalition_ineligible_reason_for(world, t, rr, rt))
-            } else if world.at_war(p, t) {
-                Some(loc::t("coalition.blocked.at_war", "参加不可: 標的と交戦中"))
-            } else if world.is_allied(p, t) {
-                Some(loc::t("coalition.blocked.allied", "参加不可: 標的と同盟中"))
-            } else if let Some(days) = peace::truce_days_left(world, p, t) {
-                Some(loc::tf("coalition.blocked.truce", "参加不可: 停戦中（あと {days} 日）", &[("days", &days.to_string())]))
-            } else {
-                world.coalition_of(p).map(|other| {
-                    loc::tf("coalition.blocked.other", "参加不可: 別の包囲網に参加中（対{other}）", &[("other", &realm_display(world, other, mode))])
-                })
-            };
-            if let Some(reason) = blocked {
-                note_row(
-                    ui,
-                    ("coal_blocked", t.0),
-                    theme::STRIP_H,
-                    Some(theme::SURFACE_SUNK),
-                    theme::SPACE_SM,
-                    &reason,
-                    theme::small(),
-                    theme::TEXT_SECONDARY,
-                    text_tip(&loc::t("coalition.cant_join", "包囲網に参加できません"), &reason),
-                );
-            } else {
-                let tip = HoiTooltip::new(loc::tf("coalition.join_title", "{name}への包囲網に参加", &[("name", &name)]))
-                    .icon(Picto::Shield, theme::TEXT_PRIMARY)
-                    .line(rule.clone())
-                    .hint(loc::t("coalition.tap_hint", "タップで実行します"));
-                if action_row(ui, ("coal_join", t.0), &loc::t("coalition.join", "包囲網に参加"), theme::TEXT_PRIMARY, tip) {
-                    actions.push(InspectorAction::JoinCoalition(t));
-                }
+        }
+        CoalitionOp::Blocked(reason) => {
+            note_row(
+                ui,
+                ("coal_blocked", t.0),
+                theme::MIN_TOUCH,
+                Some(theme::SURFACE_SUNK),
+                theme::SPACE_SM,
+                reason,
+                theme::small(),
+                theme::TEXT_SECONDARY,
+                text_tip(&loc::t("coalition.cant_join", "包囲網に参加できません"), reason),
+            );
+        }
+        CoalitionOp::Join => {
+            let tip = HoiTooltip::new(loc::tf("coalition.join_title", "{name}への包囲網に参加", &[("name", &name)]))
+                .icon(Picto::Shield, theme::TEXT_PRIMARY)
+                .line(coalition_one_line_rule(world))
+                .hint(loc::t("coalition.tap_hint", "タップで実行します"));
+            if action_row(ui, ("coal_join", t.0), &loc::t("coalition.join", "包囲網に参加"), theme::TEXT_PRIMARY, tip) {
+                actions.push(InspectorAction::JoinCoalition(t));
             }
         }
     }
-    // セクション末尾の区切り。
-    let end = widgets::snap_rect(widgets::full_width_rect(ui, theme::SPACE_XS));
-    widgets::paint_row_divider(ui.painter(), end);
 }
 
 // ---------------------------------------------------------------------------
-// 陣営行の外交補足
+// 同盟の操作
 // ---------------------------------------------------------------------------
 
-/// 陣営の行の直下の 1 行 (同盟と包囲網の事実)。自陣営は `同盟: 0/1`、他陣営 (と観戦中の全陣営) は
-/// 同盟国 (自陣営でないもの) と加わっている包囲網。何も無ければ描かない。
-pub fn paint_realm_ties_line(ui: &mut egui::Ui, world: &World, player: Option<RealmId>, r: RealmId, mode: UiMode) {
-    let Some(rules) = world.diplomacy_rules() else {
-        return;
-    };
-    let coal = world.coalition_of(r);
-    let coal_name = coal.map(|t| realm_display(world, t, mode));
-    let text = if player.is_some_and(|p| world.same_top_realm(p, r)) {
-        let (cur, max) = (world.ally_count(r).to_string(), rules.max_allies.to_string());
-        match &coal_name {
-            Some(ct) => loc::tf("diplomacy.ties.self_coalition", "同盟: {cur}/{max} ／ 包囲網: 対{target}", &[("cur", &cur), ("max", &max), ("target", ct)]),
-            None => loc::tf("diplomacy.ties.self", "同盟: {cur}/{max}", &[("cur", &cur), ("max", &max)]),
+/// 国家ビューで相手の国との同盟にできること。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AllianceOp {
+    /// 同盟中: 破棄。
+    Break,
+    /// 相手からの提案が答えを待っている。
+    Answer { days: u64 },
+    /// 自分が出した提案が答えを待っている。
+    Waiting { days: u64 },
+    /// 提案できない理由の 1 行。
+    Blocked(String),
+    Propose,
+}
+
+impl AllianceOp {
+    pub fn height(&self) -> f32 {
+        match self {
+            AllianceOp::Break | AllianceOp::Waiting { .. } | AllianceOp::Blocked(_) => theme::MIN_TOUCH,
+            AllianceOp::Answer { .. } | AllianceOp::Propose => theme::DIV_ROW_H,
         }
+    }
+}
+
+/// 自国 `p` が戦争中でない国 `r` との同盟にできること。停戦中と外交の無いシナリオは `None`。
+pub fn alliance_op(world: &World, snap: &gsg_core::DiplomacySnapshot, p: RealmId, r: RealmId) -> Option<AllianceOp> {
+    let rules = world.diplomacy_rules()?;
+    if world.same_top_realm(p, r) || world.at_war(p, r) || snap.is_realm_eliminated(p) || snap.is_realm_eliminated(r) {
+        return None;
+    }
+    if world.is_allied(p, r) {
+        return Some(AllianceOp::Break);
+    }
+    if let Some(prop) = world.alliance_proposal_between(p, r) {
+        let days = prop.expires_day.saturating_sub(world.clock().day_index());
+        return Some(if prop.to == world.top_realm(p) { AllianceOp::Answer { days } } else { AllianceOp::Waiting { days } });
+    }
+    if peace::truce_days_left(world, p, r).is_some() {
+        return None;
+    }
+    let (cur, max) = (world.ally_count(p), usize::from(rules.max_allies));
+    let blocked = if cur >= max {
+        Some(loc::tf("alliance.blocked.own_limit", "同盟不可: 自国は同盟の上限（{cur}/{max}）", &[("cur", &cur.to_string()), ("max", &max.to_string())]))
+    } else if let Some(days) = cooldown_days_left(world, p, r) {
+        Some(loc::tf("alliance.blocked.cooldown", "同盟不可: 提案待ち（あと {days} 日）", &[("days", &days.to_string())]))
+    } else if world.ally_count(r) >= max {
+        Some(loc::t("alliance.blocked.their_limit", "同盟不可: 相手は同盟の上限"))
+    } else if world.in_coalition(p, r) || world.in_coalition(r, p) {
+        Some(loc::t("alliance.blocked.coalition", "同盟不可: 包囲網で対立中"))
     } else {
-        let allies: Vec<String> = world
-            .allies_of(r)
-            .into_iter()
-            .filter(|&a| !player.is_some_and(|p| world.same_top_realm(p, a)))
-            .map(|a| realm_display(world, a, mode))
-            .collect();
-        let allies_part = (!allies.is_empty())
-            .then(|| loc::tf("diplomacy.ties.allies", "同盟: {list}", &[("list", &allies.join(&loc::t("diplomacy.list_sep", "・")))]));
-        let coal_part = coal_name.as_ref().map(|ct| loc::tf("diplomacy.ties.coalition", "包囲網: 対{target}", &[("target", ct)]));
-        match (allies_part, coal_part) {
-            (None, None) => return,
-            (Some(a), None) => a,
-            (None, Some(c)) => c,
-            (Some(a), Some(c)) => loc::tf("diplomacy.ties.both", "{allies} ／ {coalition}", &[("allies", &a), ("coalition", &c)]),
-        }
+        None
     };
-    let name = realm_display(world, r, mode);
-    note_row(
-        ui,
-        ("dip_ties", r.0),
-        5.0 * theme::U,
-        None,
-        10.0 * theme::U,
-        &text,
-        theme::small(),
-        theme::TEXT_SECONDARY,
-        text_tip(&name, &text),
-    );
+    Some(blocked.map_or(AllianceOp::Propose, AllianceOp::Blocked))
 }
 
-// ---------------------------------------------------------------------------
-// 同盟の操作行
-// ---------------------------------------------------------------------------
-
-/// 外交パネルの陣営 `r` の行の直下の同盟の操作 (破棄・応答・提案中・提案の 1 行)。
-/// 出せないときの理由は、押せない行を並べず (連打の元になるので) 主行のタグや自陣営の `同盟: 1/1` に任せる。
-pub fn paint_alliance_row(
+/// [`alliance_op`] を描く。
+#[allow(clippy::too_many_arguments)]
+pub fn paint_alliance_op(
     ui: &mut egui::Ui,
     world: &World,
     snap: &gsg_core::DiplomacySnapshot,
-    player: Option<RealmId>,
+    p: RealmId,
     r: RealmId,
     mode: UiMode,
+    op: &AllianceOp,
     actions: &mut Vec<InspectorAction>,
 ) {
     let Some(rules) = world.diplomacy_rules() else {
         return;
     };
-    let Some(p) = player else {
-        return;
-    };
-    if world.same_top_realm(p, r) || world.at_war(p, r) || snap.is_realm_eliminated(p) || snap.is_realm_eliminated(r) {
-        return;
-    }
     let name = realm_display(world, r, mode);
-    let today = world.clock().day_index();
-    let me = world.top_realm(p);
-
-    // 1. 同盟中: 破棄 (確認ダイアログへ)。
-    if world.is_allied(p, r) {
-        let tip = HoiTooltip::new(loc::tf("alliance.break_title", "{name}との同盟を破棄", &[("name", &name)]))
-            .icon(Picto::Shield, theme::DANGER)
-            .line(loc::tf("alliance.break_line", "破棄すると {days} 日間は停戦になり、お互いの領内にいる部隊は追放されます", &[("days", &rules.break_truce_days.to_string())]))
-            .hint(loc::t("hud.dip.confirm_hint", "タップで確認ダイアログを開きます"));
-        if action_row(ui, ("alliance_break", r.0), &loc::t("alliance.break", "同盟を破棄"), theme::DANGER, tip) {
-            actions.push(InspectorAction::BreakAlliance(r));
+    match op {
+        AllianceOp::Break => {
+            let tip = HoiTooltip::new(loc::tf("alliance.break_title", "{name}との同盟を破棄", &[("name", &name)]))
+                .icon(Picto::Shield, theme::DANGER)
+                .line(loc::tf("alliance.break_line", "破棄すると {days} 日間は停戦になり、お互いの領内にいる部隊は追放されます", &[("days", &rules.break_truce_days.to_string())]))
+                .hint(loc::t("hud.dip.confirm_hint", "タップで確認ダイアログを開きます"));
+            if action_row(ui, ("alliance_break", r.0), &loc::t("alliance.break", "同盟を破棄"), theme::DANGER, tip) {
+                actions.push(InspectorAction::BreakAlliance(r));
+            }
         }
-        return;
-    }
-    // 2. 相手 (人間) からの提案が答えを待っている / 3. 自分が出した提案が答えを待っている。
-    if let Some(prop) = world.alliance_proposal_between(p, r) {
-        let days = prop.expires_day.saturating_sub(today).to_string();
-        if prop.to == me {
+        AllianceOp::Answer { days } => {
+            let days = days.to_string();
             let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::DIV_ROW_H));
             widgets::paint_row_divider(ui.painter(), row);
             let btn_w = 14.0 * theme::U;
@@ -468,92 +465,79 @@ pub fn paint_alliance_row(
             if widgets::label_button(ui, ("alliance_no", r.0), &atlas, no, None, &loc::t("alliance.card.refuse", "拒否"), false, false, no_tip) {
                 actions.push(InspectorAction::RespondAlliance { from: r, accept: false });
             }
-        } else {
-            let text = loc::tf("alliance.pending_them", "同盟を提案中（あと {days} 日）", &[("days", &days)]);
-            note_row(ui, ("alliance_wait", r.0), theme::STRIP_H, Some(theme::SURFACE_SUNK), theme::SPACE_SM, &text, theme::small(), theme::TEXT_SECONDARY, text_tip(&name, &text));
         }
-        return;
-    }
-    // 4. 停戦中: 主行の停戦タグに集約。5. 自分の同盟が上限: 自陣営の行の `同盟: 1/1` に集約。
-    if peace::truce_days_left(world, p, r).is_some() || world.ally_count(p) >= usize::from(rules.max_allies) {
-        return;
-    }
-    // 6. 相手側のハード制限 (理由を 1 行で見せる)。
-    let limit = if let Some(days) = cooldown_days_left(world, p, r) {
-        Some(loc::tf("alliance.blocked.cooldown", "同盟不可: 提案待ち（あと {days} 日）", &[("days", &days.to_string())]))
-    } else if world.ally_count(r) >= usize::from(rules.max_allies) {
-        Some(loc::t("alliance.blocked.their_limit", "同盟不可: 相手は同盟の上限"))
-    } else if world.in_coalition(p, r) || world.in_coalition(r, p) {
-        Some(loc::t("alliance.blocked.coalition", "同盟不可: 包囲網で対立中"))
-    } else {
-        None
-    };
-    if let Some(text) = limit {
-        note_row(ui, ("alliance_limit", r.0), theme::STRIP_H, Some(theme::SURFACE_SUNK), theme::SPACE_SM, &text, theme::small(), theme::TEXT_SECONDARY, text_tip(&name, &text));
-        return;
-    }
-    // 7. 提案できる: 講和の行と同じ作りの 2 行 (1 行目: 操作、2 行目: 受諾の見込み)。
-    let is_ai = world.is_ai(world.top_realm(r));
-    let verdict = is_ai.then(|| gsg_core::alliance_acceptance_with(world, snap, p, r));
-    let inspectable = verdict.as_ref().is_some_and(is_inspectable_verdict);
-    let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::DIV_ROW_H));
-    let strip = Rect::from_min_max(Pos2::new(row.right() - INSPECT_STRIP_W, row.top()), row.max);
-    let body = if inspectable { Rect::from_min_max(row.min, Pos2::new(strip.left(), row.bottom())) } else { row };
-    let page = InspectPage::Alliance { proposer: p, target: r };
-    let mut tip = HoiTooltip::new(loc::tf("alliance.propose_title", "{name}に同盟を提案", &[("name", &name)]))
-        .icon(Picto::Shield, theme::TEXT_PRIMARY)
-        .line(alliance_one_line_rule());
-    if rules.reject_cooldown_days > 0 {
-        tip = tip.note(loc::tf("alliance.propose_cooldown", "断られると {days} 日は同じ相手に提案できません", &[("days", &rules.reject_cooldown_days.to_string())]));
-    }
-    if let Some(v) = &verdict {
-        let mark = if v.accept { MARK_OK } else { MARK_NG };
-        tip = tip.colored(format!("{mark} {}", outlook_sentence(v.accept, &reason_text(v.reason))), if v.accept { theme::POSITIVE } else { theme::DANGER });
-    }
-    let tip = tip.hint(loc::t("alliance.propose_hint", "タップで提案します"));
-    let t = widgets::touch(ui, body, ("alliance_propose", r.0), tip, TouchKind::Action);
-    let look = widgets::cell_look(false, false, t.hovered);
-    widgets::paint_cell(ui.painter(), row, look);
-    let mut strip_hot = false;
-    if inspectable {
-        let st = widgets::touch(ui, strip, ("alliance_insp", r.0), HoiTooltip::new(loc::t("alliance.inspect_tip", "同盟の受諾の見込みの内訳")), TouchKind::Inspect);
-        strip_hot = st.hovered || st.pressed;
-        if st.fired {
-            actions.push(InspectorAction::Inspect(page.clone()));
+        AllianceOp::Waiting { days } => {
+            let text = loc::tf("alliance.pending_them", "同盟を提案中（あと {days} 日）", &[("days", &days.to_string())]);
+            note_row(ui, ("alliance_wait", r.0), theme::MIN_TOUCH, Some(theme::SURFACE_SUNK), theme::SPACE_SM, &text, theme::small(), theme::TEXT_SECONDARY, text_tip(&name, &text));
         }
-        if strip_hot && !st.pressed {
-            actions.push(InspectorAction::Hover(page));
+        AllianceOp::Blocked(text) => {
+            note_row(ui, ("alliance_limit", r.0), theme::MIN_TOUCH, Some(theme::SURFACE_SUNK), theme::SPACE_SM, text, theme::small(), theme::TEXT_SECONDARY, text_tip(&name, text));
         }
-    }
-    let painter = ui.painter();
-    let edge = body.right() - theme::SPACE_SM;
-    widgets::paint_chevron_right(painter, row, edge, theme::TEXT_PRIMARY);
-    let right = edge - widgets::CHEVRON_SLOT;
-    if inspectable {
-        let fill = if strip_hot { theme::SURFACE_BG } else { theme::SURFACE_SUNK };
-        let inner = Rect::from_min_max(Pos2::new(strip.left() + 1.0, strip.top() + 1.5), Pos2::new(strip.right() - 1.5, strip.bottom() - 1.5));
-        painter.rect_filled(inner, egui::CornerRadius::ZERO, fill);
-        let x = widgets::snap(strip.left()) + 0.5;
-        painter.line_segment([Pos2::new(x, strip.top() + 1.5), Pos2::new(x, strip.bottom() - 1.5)], theme::HAIRLINE_STROKE);
-        widgets::paint_text_center(painter, inner, &loc::t("peace.inspect_btn", "内訳"), &theme::small(), theme::TEXT_PRIMARY);
-    }
-    let x0 = row.left() + theme::SPACE_SM;
-    let title = widgets::layout_truncated(painter, &loc::t("alliance.propose", "同盟を提案"), &theme::body(), look.fg, (right - x0).max(1.0));
-    painter.galley(widgets::snap_pos(Pos2::new(x0, row.top() + 4.0)), title, look.fg);
-    let line2 = Rect::from_min_size(Pos2::new(row.left(), row.top() + 24.0), Vec2::new(row.width(), 16.0));
-    let mut x = x0;
-    let sentence = match &verdict {
-        Some(v) => {
-            let (mark, color) = if v.accept { (MARK_OK, theme::POSITIVE) } else { (MARK_NG, theme::DANGER) };
-            x += widgets::paint_text_left(painter, line2, x, mark, &theme::small(), color) + theme::SPACE_XS;
-            outlook_sentence(v.accept, &reason_text(v.reason))
+        AllianceOp::Propose => {
+            // 提案できる: 講和の行と同じ作りの 2 行 (1 行目: 操作、2 行目: 受諾の見込み)。
+            let is_ai = world.is_ai(world.top_realm(r));
+            let verdict = is_ai.then(|| gsg_core::alliance_acceptance_with(world, snap, p, r));
+            let inspectable = verdict.as_ref().is_some_and(is_inspectable_verdict);
+            let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::DIV_ROW_H));
+            let strip = Rect::from_min_max(Pos2::new(row.right() - INSPECT_STRIP_W, row.top()), row.max);
+            let body = if inspectable { Rect::from_min_max(row.min, Pos2::new(strip.left(), row.bottom())) } else { row };
+            let page = InspectPage::Alliance { proposer: p, target: r };
+            let mut tip = HoiTooltip::new(loc::tf("alliance.propose_title", "{name}に同盟を提案", &[("name", &name)]))
+                .icon(Picto::Shield, theme::TEXT_PRIMARY)
+                .line(alliance_one_line_rule());
+            if rules.reject_cooldown_days > 0 {
+                tip = tip.note(loc::tf("alliance.propose_cooldown", "断られると {days} 日は同じ相手に提案できません", &[("days", &rules.reject_cooldown_days.to_string())]));
+            }
+            if let Some(v) = &verdict {
+                let mark = if v.accept { MARK_OK } else { MARK_NG };
+                tip = tip.colored(format!("{mark} {}", outlook_sentence(v.accept, &reason_text(v.reason))), if v.accept { theme::POSITIVE } else { theme::DANGER });
+            }
+            let tip = tip.hint(loc::t("alliance.propose_hint", "タップで提案します"));
+            let t = widgets::touch(ui, body, ("alliance_propose", r.0), tip, TouchKind::Action);
+            let look = widgets::cell_look(false, false, t.hovered);
+            widgets::paint_cell(ui.painter(), row, look);
+            let mut strip_hot = false;
+            if inspectable {
+                let st = widgets::touch(ui, strip, ("alliance_insp", r.0), HoiTooltip::new(loc::t("alliance.inspect_tip", "同盟の受諾の見込みの内訳")), TouchKind::Inspect);
+                strip_hot = st.hovered || st.pressed;
+                if st.fired {
+                    actions.push(InspectorAction::Inspect(page.clone()));
+                }
+                if strip_hot && !st.pressed {
+                    actions.push(InspectorAction::Hover(page));
+                }
+            }
+            let painter = ui.painter();
+            let edge = body.right() - theme::SPACE_SM;
+            widgets::paint_chevron_right(painter, row, edge, theme::TEXT_PRIMARY);
+            let right = edge - widgets::CHEVRON_SLOT;
+            if inspectable {
+                let fill = if strip_hot { theme::SURFACE_BG } else { theme::SURFACE_SUNK };
+                let inner = Rect::from_min_max(Pos2::new(strip.left() + 1.0, strip.top() + 1.5), Pos2::new(strip.right() - 1.5, strip.bottom() - 1.5));
+                painter.rect_filled(inner, egui::CornerRadius::ZERO, fill);
+                let x = widgets::snap(strip.left()) + 0.5;
+                painter.line_segment([Pos2::new(x, strip.top() + 1.5), Pos2::new(x, strip.bottom() - 1.5)], theme::HAIRLINE_STROKE);
+                widgets::paint_text_center(painter, inner, &loc::t("peace.inspect_btn", "内訳"), &theme::small(), theme::TEXT_PRIMARY);
+            }
+            let x0 = row.left() + theme::SPACE_SM;
+            let title = widgets::layout_truncated(painter, &loc::t("alliance.propose", "同盟を提案"), &theme::body(), look.fg, (right - x0).max(1.0));
+            painter.galley(widgets::snap_pos(Pos2::new(x0, row.top() + 4.0)), title, look.fg);
+            let line2 = Rect::from_min_size(Pos2::new(row.left(), row.top() + 24.0), Vec2::new(row.width(), 16.0));
+            let mut x = x0;
+            let sentence = match &verdict {
+                Some(v) => {
+                    let (mark, color) = if v.accept { (MARK_OK, theme::POSITIVE) } else { (MARK_NG, theme::DANGER) };
+                    x += widgets::paint_text_left(painter, line2, x, mark, &theme::small(), color) + theme::SPACE_XS;
+                    outlook_sentence(v.accept, &reason_text(v.reason))
+                }
+                None => loc::t("alliance.they_answer", "相手が答えます"),
+            };
+            let galley = widgets::layout_truncated(painter, &sentence, &theme::small(), theme::TEXT_SECONDARY, (right - x).max(1.0));
+            painter.galley(widgets::snap_pos(Pos2::new(x, line2.center().y - galley.size().y * 0.5)), galley, theme::TEXT_SECONDARY);
+            if t.fired {
+                actions.push(InspectorAction::ProposeAlliance(r));
+            }
         }
-        None => loc::t("alliance.they_answer", "相手が答えます"),
-    };
-    let galley = widgets::layout_truncated(painter, &sentence, &theme::small(), theme::TEXT_SECONDARY, (right - x).max(1.0));
-    painter.galley(widgets::snap_pos(Pos2::new(x, line2.center().y - galley.size().y * 0.5)), galley, theme::TEXT_SECONDARY);
-    if t.fired {
-        actions.push(InspectorAction::ProposeAlliance(r));
     }
 }
 
@@ -792,7 +776,7 @@ pub fn proposal_card(ctx: &egui::Context, world: &World, player: RealmId, mode: 
 pub fn declare_war_confirm_body(world: &World, player: Option<RealmId>, target: RealmId, mode: UiMode) -> String {
     let base = loc::tf(
         "confirm.war.body",
-        "{realm}に宣戦布告します。戦争は外交パネルの講和で終えられます{suffix}。よろしいですか？",
+        "{realm}に宣戦布告します。戦争は「外交 → 相手の国」の講和で終えられます{suffix}。よろしいですか？",
         &[("realm", &realm_display(world, target, mode)), ("suffix", &peace::truce_suffix(world))],
     );
     let Some(player) = player else {
@@ -832,7 +816,7 @@ pub fn declare_war_confirm_body(world: &World, player: Option<RealmId>, target: 
     let extra = lines.join("\n");
     loc::tf(
         "confirm.war.body_with_callers",
-        "{realm}に宣戦布告します。戦争は外交パネルの講和で終えられます{suffix}。\n\n{callers}\n\nよろしいですか？",
+        "{realm}に宣戦布告します。戦争は「外交 → 相手の国」の講和で終えられます{suffix}。\n\n{callers}\n\nよろしいですか？",
         &[
             ("realm", &realm_display(world, target, mode)),
             ("suffix", &peace::truce_suffix(world)),
