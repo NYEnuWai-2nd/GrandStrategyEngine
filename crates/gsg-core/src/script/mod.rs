@@ -35,6 +35,11 @@
 //! `root` と `other` は [`Bindings`] にあるときだけ型付けで使える。
 //! `this` は束縛のうち最も具体的なもの (unit → province → state → realm) で、`with`・`every`・`best` の内側で
 //! `realm` を束縛し直しても、県が束縛されていれば県のまま。集計の中でも変わらない。
+//!
+//! # 数値と毎日の変化 (M7c-2)
+//! `<スコープ>.stat.<id>` は `modifiers.json` の `stats` で宣言した数値で、修正値を合成した後の値を読む
+//! ([`crate::modifiers`])。変数に `daily` (fixed の式) を書くと、日次処理の最初に今の値へ足し、`min`・`max` で
+//! 止める。すべての変化を先に評価してから書き込むので、変数の順番で結果は変わらない。
 
 mod compile;
 mod data;
@@ -53,7 +58,7 @@ use crate::fixed::Fixed;
 use crate::types::{ProvinceId, RealmId, StateId, UnitId};
 use crate::world::World;
 
-pub(crate) use compile::{Compiler, Expr};
+pub(crate) use compile::{Compiler, Expr, StaticRef};
 pub(crate) use data::{check_range, install};
 pub use data::{FormulaDef, InitialDef, VarDef, VariablesFile, VARIABLES_FILE};
 pub(crate) use eval::{evaluate, evaluate_with_counts, RealmCounts};
@@ -215,6 +220,16 @@ pub enum ScopeKey {
 }
 
 impl ScopeKey {
+    /// `scope` の ID `id` の実体 (`Global`・`Unit` は `None`)。
+    pub(crate) fn of(scope: ScopeKind, id: u16) -> Option<Self> {
+        match scope {
+            ScopeKind::Realm => Some(ScopeKey::Realm(RealmId(id))),
+            ScopeKind::State => Some(ScopeKey::State(StateId(id))),
+            ScopeKind::Province => Some(ScopeKey::Province(ProvinceId(id))),
+            ScopeKind::Global | ScopeKind::Unit => None,
+        }
+    }
+
     pub fn kind(self) -> ScopeKind {
         match self {
             ScopeKey::Global => ScopeKind::Global,
@@ -323,6 +338,12 @@ pub(crate) enum Builtin {
     RealmCoalitionTarget,
     /// M7c-1: `state.victory_points` (ステートに属する県の勝利点の合計)。
     StateVictoryPoints,
+    /// M7c-2: `state.controller` (ステートの支配国。[`World::state_controller`])。
+    StateController,
+    /// M7c-2: `state.has_modifier.<id>` (ステートの修正値の番号)。
+    StateHasModifier(u16),
+    /// M7c-2: `province.has_modifier.<id>` (県の修正値の番号)。
+    ProvinceHasModifier(u16),
 }
 
 /// 組み込みのフィールドの表 (スコープ・名前・型・中身)。ここが組み込み状態の唯一の登録先。
@@ -365,11 +386,12 @@ pub(crate) const BUILTINS: &[(ScopeKind, &str, ValueType, Builtin)] = &[
     (ScopeKind::Realm, "ally_count", ValueType::Fixed, Builtin::RealmAllyCount),
     (ScopeKind::Realm, "coalition_target", ValueType::Realm, Builtin::RealmCoalitionTarget),
     (ScopeKind::State, "victory_points", ValueType::Fixed, Builtin::StateVictoryPoints),
+    (ScopeKind::State, "controller", ValueType::Realm, Builtin::StateController),
 ];
 
 /// 予約済みの名前空間の先頭 (カスタム変数・式の名前に使えない)。
 pub(crate) const RESERVED_ROOTS: &[&str] =
-    &["resource", "unit_type", "terrain", "tag", "has_modifier"];
+    &["resource", "unit_type", "terrain", "tag", "has_modifier", "stat"];
 
 /// フィールドの中身の出どころ。
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -379,6 +401,8 @@ pub(crate) enum FieldSrc {
     Var(u32),
     /// 式で定義する値 (`Script::formulas` の添字)。
     Formula(u32),
+    /// M7c-2: シナリオが宣言した数値 (`Modifiers::stats` の添字。修正値を合成した後の値)。
+    Stat(u16),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -413,6 +437,16 @@ pub struct Formula {
     /// 元の式 (`data_hash` と表示用)。
     pub source: String,
     pub(crate) expr: Expr,
+}
+
+/// M7c-2: 変数の毎日の自動変化 (`variables[].daily`)。日次処理の最初に、今の値に足す。
+#[derive(Clone, Debug)]
+pub(crate) struct DailyChange {
+    /// `Script::vars` の添字 (`fixed` 型)。
+    pub var: u32,
+    /// 元の式 (`data_hash` 用)。
+    pub source: String,
+    pub expr: Expr,
 }
 
 /// 初期値の割り当て (検証済み)。ロード時に `World` の変数ストアへ入れる。
@@ -460,6 +494,12 @@ pub struct Script {
     pub(crate) tag_ids: Vec<String>,
     /// M5a: 修正値の id (`Modifiers::modifiers` の順の写し。`realm.has_modifier.<id>` を引く)。
     pub(crate) modifier_ids: Vec<String>,
+    /// M7c-2: 修正値のスコープ (`modifier_ids` と同じ順)。
+    pub(crate) modifier_scopes: Vec<ScopeKind>,
+    /// M7c-2: 宣言された数値のスコープと id (`Modifiers::stats` の順の写し。`<スコープ>.stat.<id>` を引く)。
+    pub(crate) stat_ids: Vec<(ScopeKind, String)>,
+    /// M7c-2: 変数の毎日の自動変化 (変数の宣言順)。
+    pub(crate) daily: Vec<DailyChange>,
 }
 
 impl Script {
@@ -520,12 +560,32 @@ impl Script {
                 }
             }
         }
-        if scope == ScopeKind::Realm {
-            if let Some(id) = name.strip_prefix("has_modifier.") {
-                if let Some(k) = self.modifier_ids.iter().position(|m| m == id) {
-                    return Some(flag(Builtin::RealmHasModifier(k as u16)));
-                }
+        if let Some(id) = name.strip_prefix("has_modifier.") {
+            let found = self
+                .modifier_ids
+                .iter()
+                .zip(&self.modifier_scopes)
+                .position(|(m, &s)| m == id && s == scope);
+            if let Some(k) = found {
+                let k = k as u16;
+                return match scope {
+                    ScopeKind::Realm => Some(flag(Builtin::RealmHasModifier(k))),
+                    ScopeKind::State => Some(flag(Builtin::StateHasModifier(k))),
+                    ScopeKind::Province => Some(flag(Builtin::ProvinceHasModifier(k))),
+                    ScopeKind::Global | ScopeKind::Unit => None,
+                };
             }
+        }
+        if let Some(id) = name.strip_prefix("stat.") {
+            if let Some(k) = self.stat_ids.iter().position(|(s, m)| *s == scope && m == id) {
+                return Some(FieldInfo {
+                    ty: ValueType::Fixed,
+                    src: FieldSrc::Stat(k as u16),
+                    access: Access::Readonly,
+                });
+            }
+        }
+        if scope == ScopeKind::Realm {
             if let Some(id) = name.strip_prefix("resource.") {
                 if let Some(k) = self.resource_ids.iter().position(|r| r == id) {
                     return Some(FieldInfo {
@@ -550,7 +610,7 @@ impl Script {
                 src: FieldSrc::Formula(i),
                 access: Access::Readonly,
             }),
-            FieldSrc::Builtin(_) => None,
+            FieldSrc::Builtin(_) | FieldSrc::Stat(_) => None,
         }
     }
 
@@ -594,6 +654,15 @@ impl Script {
             a.value.encode(&mut out);
         }
         out.extend_from_slice(&self.limits.max_steps.to_le_bytes());
+        // M7c-2: 毎日の自動変化は、書いたときだけ (書かないシナリオの `data_hash` を変えない)。
+        if !self.daily.is_empty() {
+            str(&mut out, "daily");
+            out.extend_from_slice(&(self.daily.len() as u64).to_le_bytes());
+            for d in &self.daily {
+                out.extend_from_slice(&d.var.to_le_bytes());
+                str(&mut out, &d.source);
+            }
+        }
         out
     }
 }
@@ -681,6 +750,15 @@ impl World {
     /// 既定値と違う値を持つカスタム変数 (動的状態。`(変数, 持ち主)` 昇順)。
     pub fn variables(&self) -> &BTreeMap<(u32, ScopeKey), Value> {
         &self.variables
+    }
+
+    /// M7c-2: カスタム変数の値を入れる (検証は呼び出し側。既定値と同じ値は持たない)。
+    pub(crate) fn store_variable(&mut self, var: u32, key: ScopeKey, value: Value) {
+        if value == self.script.vars[var as usize].default {
+            self.variables.remove(&(var, key));
+        } else {
+            self.variables.insert((var, key), value);
+        }
     }
 
     /// 値を人の読める形にする (Realm はタグ、Token は名前)。

@@ -202,9 +202,15 @@ impl World {
         if self.combat_uniform() {
             return terrain;
         }
+        // M7c-2: 守る部隊がまだいない県 (隣から駆けつける兵力を見込む) では、県の修正値だけを見る。
+        let defense = if defenders.is_empty() {
+            self.place_defense_factor(province)
+        } else {
+            self.mean_multiplier(defenders, true)
+        };
         crate::catalog::effective_bonus(
             terrain,
-            self.mean_multiplier(defenders, true),
+            defense,
             self.mean_multiplier(attackers, false),
         )
         .unwrap_or(Fixed::MAX)

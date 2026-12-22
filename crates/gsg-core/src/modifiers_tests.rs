@@ -174,7 +174,7 @@ fn province_tags_contribute_to_the_controlling_realm_with_a_breakdown() {
         .iter()
         .map(|c| match &c.source {
             ModifierSource::ProvinceTag { province, .. } => province.0,
-            ModifierSource::Active { .. } | ModifierSource::TemporaryCapital { .. } => 0,
+            _ => 0,
         })
         .collect();
     assert_eq!(provinces, [1, 4], "同じ修正値なら州 ID 昇順");

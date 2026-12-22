@@ -1,7 +1,7 @@
 # Milestone 7c-2 実装指示：数値と修正値
 
 前提資料: [`docs/architecture.md`](architecture.md)（「ゲームの方針とエンジンの方針の分離」「M7 の段階と依存関係」）、[`docs/milestone7c1_instructions.md`](milestone7c1_instructions.md)（効果と対象の選び方）、[`docs/m4b1_reference.md`](m4b1_reference.md)（式）、[`AGENTS.md`](../AGENTS.md)。
-`feature/m7c1-effects`（`b9bc13a`）のコードに照らした指示です。行番号は書かないので、名前で探してください。着手前に影響調査で「現状」の記述を確かめ、違っていれば実装する前に報告してください。
+`feature/m7c1-effects`（`10511de`）のコードに照らした指示です。行番号は書かないので、名前で探してください。着手前に影響調査で「現状」の記述を確かめ、違っていれば実装する前に報告してください。
 
 **画面に見える変化**: 同梱のシナリオではない。シナリオが数値を宣言すると、県パネルに「数値」の行が出て、数値ごとの内訳カードを開ける。
 

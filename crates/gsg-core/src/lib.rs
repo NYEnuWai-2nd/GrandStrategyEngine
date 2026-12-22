@@ -21,6 +21,7 @@
 //! - [`loc`]: 文言の表 `loc/ja.json` (M4d。表示専用でハッシュに入らない)
 //! - [`catalog`][]: 部隊の種類・地形・資源の定義 (M4d。`unit_types.json` / `terrains.json` / `resources.json`)
 //! - [`modifiers`][]: 修正値レイヤー・州タグ・内訳 (M5a。`data/modifiers.json`)
+//! - [`stats`][]: 宣言する数値・式で決まる強さ・条件・ステートと県の修正値・変数の毎日の変化 (M7c-2)
 //! - [`diagnostics`][]: スクリプトの構造化診断 (M5a。I/O は CLI・MCP 側)
 //! - [`capitals`][]: 勝利点と臨時首都 (M5a Step 4)
 //! - [`cession`][]: 県ごとの所有の上書き・割譲講和・停戦 (M5b Step 1)
@@ -52,6 +53,7 @@ pub mod save;
 pub mod scenario;
 pub mod script;
 pub mod scripted;
+pub mod stats;
 pub mod types;
 mod units;
 pub mod vfs;
@@ -114,8 +116,9 @@ pub use scripted::{
     AiChoiceCandidate, AiChoiceTrace, Decision, EventsFile, OnAction, OnActionsDef, PendingEvent,
     Scripted, ScriptedEvent, EVENTS_FILE,
 };
+pub use stats::{Stat, StatDisplay, StatGood, StatId, StatSide, StatUnit};
 pub use types::{
-    format_rgb_hex, Battle, BattleId, BattleSide, CommandError, LoadError, MapMode, MatchEndReason,
+    format_rgb_hex, Battle, BattleId, BattleSide, CommandError, LoadError, MapMode, MatchEndReason, ModifierPlace,
     MatchOutcome, MoveBlockReason, MoveCancelReason, Movement,
     ParseError, Province, ProvinceId, ProvinceKind, Realm, RealmId, State, StateId, Unit, UnitId,
     WorldEvent,
