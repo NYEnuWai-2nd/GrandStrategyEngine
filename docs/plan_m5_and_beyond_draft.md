@@ -2,6 +2,8 @@
 
 作成: 2026-12-15 / 状態: **下書き**。決まった項目から `docs/architecture.md`（計画の正本）へ移す。
 
+> **2026-12-22 追記**: 0 節の「手軽さを守る」は日本シナリオの基準とし、エンジンには掛けない。M7 は戦国ではなく HoI4 風の見本シナリオを先に作る。どちらも `docs/architecture.md` を正とする。
+
 参考: Neon「M5 方針案」(`m5_proposal_for_opus.md`、2026-12-14)、`docs/architecture.md` の開発ロードマップと Backlog、`docs/balance_m4a_step6.md`。
 
 ---
