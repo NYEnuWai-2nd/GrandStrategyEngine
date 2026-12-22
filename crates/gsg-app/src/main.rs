@@ -1002,6 +1002,8 @@ impl GsgApp {
                 // 外交マップは、開くたびに自国を中心にして始める。
                 if self.map_mode != mode {
                     self.diplomacy_pick = None;
+                    // ほかのモードを出していた間の領土の変化は、外交マップの内容に入っていない。
+                    self.diplomacy_scene.invalidate();
                 }
                 self.map_mode = mode;
                 Ok(format!("マップモードを {} に変更しました", mode.as_str()))
@@ -1070,6 +1072,7 @@ impl GsgApp {
                     self.console.push(LogKind::Info, format!("警告: {warning}"));
                 }
                 self.reload_loc_table(false);
+                self.diplomacy_scene.invalidate();
                 self.mute_bell_for_restored_event();
                 self.gfx_generation = self.gfx_generation.wrapping_add(1);
                 self.validate_ids();
