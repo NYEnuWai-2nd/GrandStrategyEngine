@@ -50,7 +50,7 @@ M4b-2 では宣言的な Trigger / Effect でイベント（出来事）とデ�
 | 種類 | 引数 | 内容 |
 | --- | --- | --- |
 | `add_resource` | `resource`（省略で既定の資源）, `amount`（式） | 資源を増減する。0 未満と上限を超えた分は切る |
-| `set_variable` | `variable`, `value`（式） | `readwrite` のカスタム変数（realm か global スコープ）を書き換える |
+| `set_variable` | `variable`, `value`（式） | `readwrite` のカスタム変数を書き換える。realm と global スコープはどこでも、province と state スコープは県・ステートが束縛されている場所（`every`・`best`・`with` の中、県を束縛する `on_actions`）で書ける（M7c-1） |
 | `reinforce_units` | `amount`（式） | 戦闘中でない部隊の兵力を戻す（種類の上限まで） |
 | `spawn_units` | `unit_type`（省略で既定）, `count`（1〜64） | 陣営が所有して支配している戦闘のない陸のうち ID の最も小さいところに部隊を置く |
 | `declare_war` / `make_peace` | `target`（realm の式、例 `@KYU`）。`make_peace` は任意の `terms`（`white` 既定 / `cede_occupied`。M5b） | 宣戦・講和。検証はコマンドと同じ（停戦中の宣戦は失敗） |
@@ -59,6 +59,70 @@ M4b-2 では宣言的な Trigger / Effect でイベント（出来事）とデ�
 | `call` | `name` | `scripted_effects` の名前を呼ぶ。循環はロード時にエラー |
 
 効果の 1 つが失敗したとき（式の評価の失敗・範囲外・コマンドの拒否）は、その効果だけを飛ばして `ScriptEffectFailed` を出し、残りは続けます。`gsg-cli observe` は失敗の数を `script_errors` に数えます。
+
+### 対象を変える効果（M7c-1）
+
+効果は、束縛されている陣営 `realm` に働きます。次の 3 つで、効果を掛ける陣営・県・ステートを変えられます。
+
+| 種類 | 引数 | 内容 |
+| --- | --- | --- |
+| `with` | `realm`・`province`・`state`（それぞれの型の式。1 つ以上）, `effects` | 書いたものを式の値に束縛し直して `effects` を実行する。値が `none` か存在しない実体なら失敗 |
+| `every` | `over`（`realms`・`provinces`・`states`）, `limit`（bool の式。省略で真）, `effects` | 条件を満たす要素すべてについて、要素を束縛して実行する（ID 昇順） |
+| `best` | `over`, `limit`, `score`（fixed の式）, `effects` | 条件を満たす要素のうち `score` が最大の 1 つ（同点は ID が最小）に実行する。無ければ何もしない |
+
+- 要素の集合は式の集計と同じです（`realms` は脱落した国を含み、`provinces` は海を含みます）。`limit` で絞ります。
+- 対象は、`limit` と `score` をすべての要素で評価してから決めます。効果の実行中に条件が変わっても、対象は増減しません。
+- 1 回の実行（決定 1 回、イベントの選択肢 1 回、`on_actions` の陣営 1 つ）で、調べた要素と実行した効果の合計が 200,000 を超えると、そこで打ち切って失敗を 1 回だけ出します。
+- `scripted_effects` は `realm` と `root` だけを束縛して型付けします。県やステートを使う効果は、呼び出す側に書きます。
+
+式では、次の名前も使えます。
+
+| 名前 | 型 | 中身 |
+| --- | --- | --- |
+| `root` | realm | 効果の列を始めた陣営（決定を実行した陣営、イベントを受けた陣営、`on_actions` の陣営）。`with`・`every`・`best`・集計で `realm` が変わっても変わらない。`events.json` のすべての式で使える |
+| `other` | realm | 戦争・講和の相手。`on_war_declared` と `on_peace` の効果の中だけ |
+| `state.victory_points` | fixed | ステートに属する県の勝利点の合計 |
+
+例 1: 自国の陸の県の人口を毎月 1 ずつ増やす（`province.population` は `variables.json` で宣言する）。
+
+```json
+{ "on_actions": { "on_monthly": [
+  { "effect": "every", "over": "provinces", "limit": "province.owner == realm and province.is_land",
+    "effects": [ { "effect": "set_variable", "variable": "province.population",
+                   "value": "province.population + 1" } ] } ] } }
+```
+
+例 2: 資源を 10 払って、資源が最も少ない他国に渡す。
+
+```json
+{ "effect": "add_resource", "amount": "-10" },
+{ "effect": "best", "over": "realms", "limit": "realm != root and not realm.eliminated",
+  "score": "-realm.resource.main",
+  "effects": [ { "effect": "add_resource", "amount": "10" } ] }
+```
+
+例 3: 自国のステートのうち VP が最大のものに工場を 1 つ足す（`state.factories` は `variables.json` で宣言する）。
+
+```json
+{ "effect": "best", "over": "states", "limit": "state.owner == realm", "score": "state.victory_points",
+  "effects": [ { "effect": "set_variable", "variable": "state.factories",
+                 "value": "state.factories + 1" } ] }
+```
+
+### コマンドを呼ぶ効果（M7c-1）
+
+それぞれ同じ名前の `SimCommand` と同じ検証をし、拒否されたらその効果だけが失敗します。省略できる欄は束縛から取ります。
+
+| 種類 | 引数 | `SimCommand` |
+| --- | --- | --- |
+| `set_state_owner` | `state`（省略で束縛中のステート）, `owner`（省略で `realm`） | `set_owner` |
+| `set_province_controller` | `province`（省略で束縛中の県）, `controller`（省略で `realm`） | `set_controller` |
+| `annex` | `target`（`realm` が併合する） | `annex` |
+| `set_parent` | `parent`（`none` で独立） | `set_parent` |
+| `propose_peace` | `target`, `terms`（省略で `white`） | `propose_peace` |
+| `form_alliance` | `target`（受諾判定を飛ばす） | `form_alliance` |
+| `propose_alliance` / `break_alliance` | `target` | 同じ名前 |
+| `join_coalition` / `leave_coalition` | `target`（包囲網の標的） | 同じ名前 |
 
 ### 条件つきの AI の判断 (`ai_conditions`)
 
