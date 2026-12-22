@@ -565,13 +565,39 @@ impl World {
         }
     }
 
+    /// 修正値 `m` の効果ごとの、実体 `key` での強さ `(add, mult)` (書いた順。式で決まる強さは、最後に評価した値。
+    /// 評価していなければ `None`)。画面の表示用。
+    pub fn modifier_strengths(&self, m: u16, key: ScopeKey) -> Vec<(ModifierTarget, Option<(Fixed, Fixed)>)> {
+        let Some(md) = self.modifiers.get(m) else {
+            return Vec::new();
+        };
+        let held = self.held.strengths(m, key);
+        md.effects
+            .iter()
+            .map(|e| {
+                let value = match e.strength.map(usize::from) {
+                    None => Some((e.add, e.mult)),
+                    Some(i) => held.and_then(|h| h.get(i)).map(|&v| {
+                        if md.strengths[i].mult {
+                            (Fixed::ZERO, v)
+                        } else {
+                            (v, Fixed::ZERO)
+                        }
+                    }),
+                };
+                (e.target, value)
+            })
+            .collect()
+    }
+
     /// ステートと県に付いている修正値 (`(修正値の番号, 実体)` 昇順)。
     pub fn place_modifiers(&self) -> &BTreeMap<(u16, ScopeKey), ActiveModifier> {
         &self.place_modifiers
     }
 
-    /// 数値の、陣営の修正値を取る国 (`side`)。
-    fn stat_realm(&self, side: StatSide, key: ScopeKey) -> RealmId {
+    /// 数値 `stat` の、陣営の修正値を取る国 (`side`)。
+    pub fn stat_realm(&self, stat: StatId, key: ScopeKey) -> RealmId {
+        let side = self.modifiers.stat(stat).map_or(StatSide::Owner, |s| s.side);
         match (key, side) {
             (ScopeKey::Global, _) => RealmId(0),
             (ScopeKey::Realm(r), _) => r,
@@ -594,7 +620,7 @@ impl World {
             return;
         }
         let target = ModifierTarget::new(kind);
-        self.visit_contributions(self.stat_realm(s.side, key), target, f);
+        self.visit_contributions(self.stat_realm(stat, key), target, f);
         if let ScopeKey::Province(p) = key {
             if let Some(st) = self.province(p).and_then(|p| p.state_id).filter(|s| s.0 != 0) {
                 self.visit_place(ScopeKey::State(st), target, f);

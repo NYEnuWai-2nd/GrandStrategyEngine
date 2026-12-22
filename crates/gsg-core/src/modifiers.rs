@@ -419,6 +419,11 @@ impl Modifiers {
             .map(|i| StatId(i as u16))
     }
 
+    /// M7c-2: 県の産出に効くステート・県の修正値が定義されているか。
+    pub fn has_place_income(&self) -> bool {
+        self.place_income
+    }
+
     /// M7c-2: ステート・県の修正値か、日次に評価する式があるか (動的状態に足すものがあるか)。
     pub(crate) fn has_place_state(&self) -> bool {
         !self.order.is_empty() || self.modifiers.iter().any(|m| m.scope != ScopeKind::Realm)
