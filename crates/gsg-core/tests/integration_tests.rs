@@ -1950,7 +1950,7 @@ fn prototype_hokkaido_is_split_into_three_provinces() {
 fn bundled_scenarios_pin_display_and_data_hash_together() {
     use gsg_core::ScenarioCategory::Light;
     let table = [
-        ("prototype", "シンプル", "1.1", Light, "0x3586c1c8eed151c5"),
+        ("prototype", "シンプルモード", "1.1", Light, "0x3586c1c8eed151c5"),
         ("japan_regions", "日本 8 地方", "1.1", Light, "0x84496a68bf4c1941"),
         ("examples/fictional_continent", "架空の大陸", "0.9", Light, "0xb1a464a88c0645b6"),
     ];

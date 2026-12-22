@@ -3405,7 +3405,7 @@ fn launcher_names_the_scenario_and_reads_the_victory_condition_from_the_rules() 
     let size = egui::vec2(1280.0, 720.0);
     let text = all_text(&settle(&ctx, &mut app, size, &mut t));
     let version = &app.world.scenario().display.as_ref().expect("display").version;
-    assert!(text.contains("シンプル") && text.contains(&format!("手軽 v{version}")), "シナリオ名・区分・バージョン:\n{text}");
+    assert!(text.contains("シンプルモード") && text.contains(&format!("手軽 v{version}")), "シナリオ名・区分・バージョン:\n{text}");
     let rules = app.world.scenario().rules.clone();
     assert_eq!((rules.victory_land_ratio, rules.max_days), (Some(gsg_core::Fixed::from_milli(880)), Some(900)), "試作シナリオのルール");
     assert!(text.contains("勝利条件"), "{text}");

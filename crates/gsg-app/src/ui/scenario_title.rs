@@ -185,7 +185,7 @@ pub(crate) mod tests {
             menu(Lang::Ja),
             [
                 row(0, "日本 8 地方", "（手軽）", "日本 8 地方"),
-                row(1, "シンプル", "（手軽）", "シンプル"),
+                row(1, "シンプルモード", "（手軽）", "シンプル"),
                 row(2, "架空の大陸", "（手軽）", "架空の大陸"),
             ]
         );
@@ -193,7 +193,7 @@ pub(crate) mod tests {
             menu(Lang::En),
             [
                 row(0, "Japan 8 Regions", " (Casual)", "8 Regions"),
-                row(1, "Simple", " (Casual)", "Simple"),
+                row(1, "Simple Mode", " (Casual)", "Simple"),
                 row(2, "Fictional Continent", " (Casual)", "Fictional"),
             ]
         );
@@ -252,6 +252,9 @@ pub(crate) mod tests {
                 .collect();
             assert_eq!(listed, [ja[i].name.as_str(), en[i].name.as_str()], "nav_{token} (日本語、英語の順)");
         }
-        assert!(!html.contains("シンプルモード") && !html.contains("Simple Mode"));
+        // 説明文 (meta・OGP・日英の文言) も正式名で書く。
+        assert_eq!(html.matches("シンプルモード（日本 4 陣営）").count(), 3);
+        assert_eq!(html.matches("Simple Mode (Japan in 4 realms)").count(), 1);
+        assert!(!html.contains("シンプル（") && !html.contains("Simple ("), "短い名前は狭いボタンだけで使う");
     }
 }

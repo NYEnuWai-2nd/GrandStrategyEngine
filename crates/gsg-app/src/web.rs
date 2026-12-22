@@ -7,7 +7,7 @@
 //!    以後のセーブ・リプレイの書き込みを localStorage へ写す。
 //! 3. URL の `#` 以降でシナリオと起動モードを選び、`eframe::WebRunner` でキャンバスに描く。
 //!    - `#fictional` を含む: 架空の大陸 (`assets/examples/fictional_continent`)。
-//!    - `#simple` (旧 `#prototype`) を含む: シンプル (`assets/prototype`、既存の 4 陣営)。
+//!    - `#simple` (旧 `#prototype`) を含む: シンプルモード (`assets/prototype`、既存の 4 陣営)。
 //!    - それ以外 (`#regions` やハッシュなし): 日本 8 地方 (`assets/japan_regions`)。
 //!    - `#dev` を含む: 開発者モード。`#webgl` を含む: WebGPU を使わず WebGL2 で描く。
 //!    - コンマ区切りの語が `en` / `ja` (完全一致): 表示言語を指定する (保存した設定・ブラウザの言語より優先)。

@@ -101,7 +101,7 @@ pub struct ShareSummary {
     pub headline: String,
     pub accent: [u8; 3],
     pub subtitle: String,
-    /// シナリオの名前とバージョン (`シンプル v1.0`)。
+    /// シナリオの名前とバージョン (`日本 8 地方 v1.0`)。
     pub scenario_name: String,
     pub winner_name: Option<String>,
     pub player_name: Option<String>,
