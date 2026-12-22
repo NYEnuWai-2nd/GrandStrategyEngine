@@ -70,6 +70,10 @@ pub(crate) enum Bound {
     This,
     /// `reduce` の途中の結果。
     Acc,
+    /// M7c-1: 効果の列を始めた陣営。
+    Root,
+    /// M7c-1: 戦争・講和の相手。
+    Other,
 }
 
 /// 型付きの式。
@@ -153,6 +157,10 @@ struct Ctx {
     this: Option<ValueType>,
     /// `reduce` の中なら `acc` の型。
     acc: Option<ValueType>,
+    /// M7c-1: `root` を使えるか。
+    root: bool,
+    /// M7c-1: `other` を使えるか。
+    other: bool,
 }
 
 impl Ctx {
@@ -174,6 +182,8 @@ impl Compiler<'_> {
             bound: [false; 5],
             this: None,
             acc: None,
+            root: false,
+            other: false,
         };
         if scope != ScopeKind::Global {
             ctx.bound[scope as usize] = true;
@@ -189,6 +199,8 @@ impl Compiler<'_> {
             bound: [false; 5],
             this: None,
             acc: None,
+            root: b.root.is_some(),
+            other: b.other.is_some(),
         };
         // `this` は最も具体的な束縛 (unit → province → state → realm)。
         for (set, scope) in [
@@ -255,6 +267,20 @@ impl Compiler<'_> {
                 Some(t) => (Some(Expr::Bound(Bound::Acc, t)), t.scope()),
                 None => return Err("`acc` は reduce の第 3 引数の中でだけ使えます".into()),
             },
+            "root" if ctx.root => (
+                Some(Expr::Bound(Bound::Root, ValueType::Realm)),
+                Some(ScopeKind::Realm),
+            ),
+            "other" if ctx.other => (
+                Some(Expr::Bound(Bound::Other, ValueType::Realm)),
+                Some(ScopeKind::Realm),
+            ),
+            "root" => {
+                return Err("`root` はイベント・決定・on_actions の式でだけ使えます".into())
+            }
+            "other" => {
+                return Err("`other` は on_war_declared と on_peace の効果の中でだけ使えます".into())
+            }
             _ => match ScopeKind::from_name(head) {
                 Some(s) if s != ScopeKind::Global => {
                     if !ctx.is_bound(s) {

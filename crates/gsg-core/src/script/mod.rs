@@ -28,6 +28,11 @@
 //! 集計は `sum(集合, 値)` / `count(集合, 条件)` / `any(集合, 条件)` / `all(集合, 条件)` /
 //! `reduce(集合, 初期値, 値)` (値の中で `acc` が途中の結果)。集合は `realms` / `provinces` /
 //! `states` / `units` で、各要素はそれぞれ `realm` / `province` / `state` / `unit` に束縛される。
+//!
+//! # 束縛名
+//! `realm` / `province` / `state` / `unit` (束縛された実体)、`this` (起点の実体)、`acc` (`reduce` の途中)、
+//! (M7c-1) `root` (効果の列を始めた陣営。集計で `realm` が変わっても変わらない) と `other` (戦争・講和の相手)。
+//! `root` と `other` は [`Bindings`] にあるときだけ型付けで使える。
 
 mod compile;
 mod data;
@@ -314,6 +319,8 @@ pub(crate) enum Builtin {
     RealmAllyCount,
     /// M6: `realm.coalition_target` (陣営 (最上位) が加わっている包囲網の標的。無ければ `RealmId(0)`)。
     RealmCoalitionTarget,
+    /// M7c-1: `state.victory_points` (ステートに属する県の勝利点の合計)。
+    StateVictoryPoints,
 }
 
 /// 組み込みのフィールドの表 (スコープ・名前・型・中身)。ここが組み込み状態の唯一の登録先。
@@ -355,6 +362,7 @@ pub(crate) const BUILTINS: &[(ScopeKind, &str, ValueType, Builtin)] = &[
     (ScopeKind::Realm, "capital", ValueType::Province, Builtin::RealmCapital),
     (ScopeKind::Realm, "ally_count", ValueType::Fixed, Builtin::RealmAllyCount),
     (ScopeKind::Realm, "coalition_target", ValueType::Realm, Builtin::RealmCoalitionTarget),
+    (ScopeKind::State, "victory_points", ValueType::Fixed, Builtin::StateVictoryPoints),
 ];
 
 /// 予約済みの名前空間の先頭 (カスタム変数・式の名前に使えない)。
@@ -604,12 +612,18 @@ pub struct Bindings {
     pub province: Option<ProvinceId>,
     pub state: Option<StateId>,
     pub unit: Option<UnitId>,
+    /// M7c-1: 効果の列を始めた陣営 (`root`)。`with` や集計で `realm` が変わっても変わらない。
+    pub root: Option<RealmId>,
+    /// M7c-1: 戦争・講和の相手 (`other`。`on_war_declared` と `on_peace` だけ)。
+    pub other: Option<RealmId>,
 }
 
 impl Bindings {
+    /// `realm` を束縛する (`root` も同じ陣営にする)。
     pub fn realm(r: RealmId) -> Self {
         Self {
             realm: Some(r),
+            root: Some(r),
             ..Self::default()
         }
     }

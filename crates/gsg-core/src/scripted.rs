@@ -19,7 +19,9 @@
 //!
 //! # 効果 (`effects` の 1 要素。`"effect"` で種類を選ぶ)
 //! - `add_resource` {`resource` (省略時は既定の資源), `amount`}: 資源を増減する (0 未満と上限を超えた分は切る)。
-//! - `set_variable` {`variable`, `value`}: `readwrite` のカスタム変数 (realm か global スコープ) を書き換える。
+//! - `set_variable` {`variable`, `value`}: `readwrite` のカスタム変数を書き換える。realm と global はどこでも、
+//!   (M7c-1) province と state は県・ステートが束縛されている場所 (`every`・`best`・`with` の中と、州を束縛する
+//!   `on_actions`) だけ (ロード時に検査)。realm スコープの書く先は束縛し直した後の `realm`。
 //! - `reinforce_units` {`amount`}: 陣営の戦闘中でない部隊の兵力を `amount` ずつ戻す (種類の上限まで)。
 //! - `spawn_units` {`unit_type`, `count`}: 陣営が持つ (所有して支配している) 戦闘のない陸のプロヴィンスの
 //!   うち ID の最も小さいところに部隊を置く。無ければ支配しているだけのところ、それも無ければ失敗。
@@ -29,6 +31,28 @@
 //! - `add_modifier` {`id`, `days` (省略時は無期限)} / `remove_modifier` {`id`} (M5a): 陣営に
 //!   `modifiers.json` の修正値を付ける・外す ([`crate::modifiers`])。付け直すと期限を更新する。
 //! - `if` {`limit`, `then`, `else`}・`call` {`name`}。
+//!
+//! ## 対象を変える効果 (M7c-1)
+//! - `with` {`realm`?, `province`?, `state`?, `effects`}: 書いたもの (1 つ以上) を式の値に束縛し直して実行する。
+//!   値が none か存在しない実体なら失敗。
+//! - `every` {`over`, `limit`?, `effects`}: `over` (`realms` / `provinces` / `states`。式の集計と同じ集合) の要素の
+//!   うち `limit` を満たすものすべてに、要素を束縛して ID 昇順に実行する。
+//! - `best` {`over`, `limit`?, `score`, `effects`}: `score` が最大の 1 つ (同点は ID が最小) に実行する。無ければ何もしない。
+//!
+//! 対象は `limit`・`score` をすべての要素で評価してから決める (実行中の変化で増減しない)。評価の失敗は全体の失敗。
+//! 1 回の実行 (決定 1 回・イベントの選択肢 1 回・`on_actions` の陣営 1 つ) で、調べた要素と実行した効果の合計が
+//! [`MAX_EFFECT_OPS`] を超えたら打ち切り、失敗を 1 回だけ出す。
+//!
+//! ## コマンドを呼ぶ効果 (M7c-1)
+//! 同名の [`SimCommand`](crate::SimCommand) を作って `apply_command_without_on_actions` で適用する (`on_actions` は
+//! 呼び出し元がまとめて走らせる)。`set_state_owner` {`state`?, `owner`?} / `set_province_controller`
+//! {`province`?, `controller`?} (省略は束縛中の実体と `realm`)・`annex` {`target`}・`set_parent` {`parent`}
+//! (none で独立)・`propose_peace` {`target`, `terms`?}・`form_alliance` / `propose_alliance` / `break_alliance` /
+//! `join_coalition` / `leave_coalition` {`target`}。
+//!
+//! ## 束縛名 (M7c-1)
+//! `root` は効果の列を始めた陣営 (`realm` が変わっても変わらない。`events.json` のすべての式で使える)。
+//! `other` は戦争・講和の相手 (`on_war_declared` と `on_peace` の中だけ)。
 //!
 //! 効果の 1 つが失敗しても (式の評価の失敗・範囲外・コマンドの検証で拒否)、それだけを飛ばして
 //! [`WorldEvent::ScriptEffectFailed`] を出し、残りの効果は続ける (決定論的)。失敗と `on_actions` の
@@ -44,6 +68,8 @@
 //! - `on_realm_eliminated`: 脱落した陣営。
 //! - `on_province_owner_changed` (M5b): 県ごとの所有の変化 (割譲講和など、`ProvinceOwnerChanged`) で、
 //!   旧所有者 → 新所有者の順。`province` と `this` に州を束縛する。旧・新は `province.owner == realm` で見分ける。
+//! - `on_peace` (M7c-1): 講和の成立 ([`WorldEvent::PeaceConcluded`]。`MakePeace` の成功だけで、自動終了では出ない)
+//!   で `a` → `b` の順。相手を `other` に束縛する。`on_war_declared` も相手を `other` に束縛する。
 //!
 //! 発火は tick の処理の後・日次処理の後・コマンドの適用の後に、出たイベントの順に幅優先で行う
 //! (AI のコマンドは日次処理の後にまとめて)。効果が出したイベントによる連鎖は
@@ -131,6 +157,9 @@ pub struct OnActionsDef {
     /// M5b: 県ごとの所有が変わった (`ProvinceOwnerChanged`)。旧所有者 → 新所有者、州を束縛。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub on_province_owner_changed: Vec<EffectDef>,
+    /// M7c-1: 講和が成立した (`PeaceConcluded`)。`a` → `b` の順に、相手を `other` に束縛。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_peace: Vec<EffectDef>,
 }
 
 impl OnActionsDef {
@@ -146,6 +175,7 @@ impl OnActionsDef {
             OnAction::ProvinceControllerChanged => &self.on_province_controller_changed,
             OnAction::RealmEliminated => &self.on_realm_eliminated,
             OnAction::ProvinceOwnerChanged => &self.on_province_owner_changed,
+            OnAction::Peace => &self.on_peace,
         }
     }
 }
@@ -160,16 +190,19 @@ pub enum OnAction {
     RealmEliminated,
     /// M5b
     ProvinceOwnerChanged,
+    /// M7c-1
+    Peace,
 }
 
 impl OnAction {
-    pub const ALL: [OnAction; 6] = [
+    pub const ALL: [OnAction; 7] = [
         OnAction::Startup,
         OnAction::Monthly,
         OnAction::WarDeclared,
         OnAction::ProvinceControllerChanged,
         OnAction::RealmEliminated,
         OnAction::ProvinceOwnerChanged,
+        OnAction::Peace,
     ];
 
     /// JSON での名前 (`on_startup` など)。
@@ -181,6 +214,7 @@ impl OnAction {
             OnAction::ProvinceControllerChanged => "on_province_controller_changed",
             OnAction::RealmEliminated => "on_realm_eliminated",
             OnAction::ProvinceOwnerChanged => "on_province_owner_changed",
+            OnAction::Peace => "on_peace",
         }
     }
 
@@ -190,6 +224,11 @@ impl OnAction {
             self,
             OnAction::ProvinceControllerChanged | OnAction::ProvinceOwnerChanged
         )
+    }
+
+    /// M7c-1: 相手 (`other`) も束縛するか。
+    pub const fn binds_other(self) -> bool {
+        matches!(self, OnAction::WarDeclared | OnAction::Peace)
     }
 }
 
@@ -334,6 +373,101 @@ pub enum EffectDef {
     RemoveModifier {
         id: String,
     },
+    /// M7c-1: `realm`・`province`・`state` のうち書いたものを式の値に束縛し直して `effects` を実行する。
+    With {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        realm: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        province: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<String>,
+        #[serde(default)]
+        effects: Vec<EffectDef>,
+    },
+    /// M7c-1: `over` の要素のうち `limit` を満たすものすべてに `effects` を実行する (ID 昇順)。
+    Every {
+        over: Over,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<String>,
+        #[serde(default)]
+        effects: Vec<EffectDef>,
+    },
+    /// M7c-1: `limit` を満たす要素のうち `score` が最大のもの 1 つ (同点は ID が最小) に `effects` を実行する。
+    Best {
+        over: Over,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<String>,
+        score: String,
+        #[serde(default)]
+        effects: Vec<EffectDef>,
+    },
+    /// M7c-1: `SimCommand::SetOwner` (省略時は束縛中のステートと `realm`)。
+    SetStateOwner {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
+    },
+    /// M7c-1: `SimCommand::SetController` (省略時は束縛中の県と `realm`)。
+    SetProvinceController {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        province: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller: Option<String>,
+    },
+    /// M7c-1: `SimCommand::Annex` (`realm` が `target` を併合する)。
+    Annex {
+        target: String,
+    },
+    /// M7c-1: `SimCommand::SetParent` (`realm` の宗主を `parent` にする。`none` で独立)。
+    SetParent {
+        parent: String,
+    },
+    /// M7c-1: `SimCommand::ProposePeace` (`realm` から `target` へ)。
+    ProposePeace {
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terms: Option<crate::cession::PeaceTerms>,
+    },
+    /// M7c-1: `SimCommand::FormAlliance` (受諾判定を飛ばして同盟を結ぶ)。
+    FormAlliance {
+        target: String,
+    },
+    /// M7c-1: `SimCommand::ProposeAlliance`。
+    ProposeAlliance {
+        target: String,
+    },
+    /// M7c-1: `SimCommand::BreakAlliance`。
+    BreakAlliance {
+        target: String,
+    },
+    /// M7c-1: `SimCommand::JoinCoalition` (`target` への包囲網に加わる)。
+    JoinCoalition {
+        target: String,
+    },
+    /// M7c-1: `SimCommand::LeaveCoalition`。
+    LeaveCoalition {
+        target: String,
+    },
+}
+
+/// M7c-1: `every`・`best` で回す集合 (式の集計と同じ要素)。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Over {
+    Realms,
+    Provinces,
+    States,
+}
+
+impl Over {
+    fn scope(self) -> ScopeKind {
+        match self {
+            Over::Realms => ScopeKind::Realm,
+            Over::Provinces => ScopeKind::Province,
+            Over::States => ScopeKind::State,
+        }
+    }
 }
 
 // ---- 検証済みの形 ----
@@ -346,7 +480,8 @@ pub(crate) enum Effect {
     },
     SetVariable {
         var: u32,
-        global: bool,
+        /// 書く先のスコープ (束縛中の実体。`Global` は持ち主なし)。
+        scope: ScopeKind,
         value: Expr,
     },
     ReinforceUnits {
@@ -381,6 +516,94 @@ pub(crate) enum Effect {
     RemoveModifier {
         modifier: u16,
     },
+    With {
+        realm: Option<Expr>,
+        province: Option<Expr>,
+        state: Option<Expr>,
+        effects: Vec<Effect>,
+    },
+    Every {
+        over: Over,
+        limit: Option<Expr>,
+        effects: Vec<Effect>,
+    },
+    Best {
+        over: Over,
+        limit: Option<Expr>,
+        score: Expr,
+        effects: Vec<Effect>,
+    },
+    Command(CommandEffect),
+}
+
+/// M7c-1: `SimCommand` を作る効果 (式は実行時に評価する。`None` は束縛から取る)。
+#[derive(Clone, Debug)]
+pub(crate) enum CommandEffect {
+    SetStateOwner {
+        state: Option<Expr>,
+        owner: Option<Expr>,
+    },
+    SetProvinceController {
+        province: Option<Expr>,
+        controller: Option<Expr>,
+    },
+    Annex {
+        target: Expr,
+    },
+    SetParent {
+        parent: Expr,
+    },
+    ProposePeace {
+        target: Expr,
+        terms: crate::cession::PeaceTerms,
+    },
+    /// `realm` と相手 1 つを取るもの。
+    Pair {
+        kind: PairCommand,
+        target: Expr,
+    },
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PairCommand {
+    FormAlliance,
+    ProposeAlliance,
+    BreakAlliance,
+    JoinCoalition,
+    LeaveCoalition,
+}
+
+/// M7c-1: 1 回の実行 (決定 1 回・イベントの選択肢 1 回・`on_actions` の陣営 1 つ) で扱う、調べた要素と
+/// 実行した効果の合計の上限。
+pub const MAX_EFFECT_OPS: u32 = 200_000;
+
+/// M7c-1: 1 回の実行の残り ([`MAX_EFFECT_OPS`])。
+struct EffectBudget {
+    left: u32,
+    /// 使い切って失敗を出した (以後の効果は黙って飛ばす)。
+    exhausted: bool,
+}
+
+impl EffectBudget {
+    fn new() -> Self {
+        Self {
+            left: MAX_EFFECT_OPS,
+            exhausted: false,
+        }
+    }
+
+    fn spend(&mut self, n: usize) -> Result<(), String> {
+        let n = u32::try_from(n).unwrap_or(u32::MAX);
+        if self.exhausted || n > self.left {
+            self.left = 0;
+            self.exhausted = true;
+            return Err(format!(
+                "1 回の実行で扱える対象と効果の数 ({MAX_EFFECT_OPS}) を超えたので打ち切りました"
+            ));
+        }
+        self.left -= n;
+        Ok(())
+    }
 }
 
 /// AI の選択重み (既定の式と、AI 方針ごとの上書き)。
@@ -446,7 +669,7 @@ pub struct Scripted {
     pub events: Vec<ScriptedEvent>,
     pub(crate) ai_conditions: BTreeMap<String, AiConditions>,
     /// M5a: `on_actions` (添字は [`OnAction`] の順)。
-    pub(crate) on_actions: [Vec<Effect>; 6],
+    pub(crate) on_actions: [Vec<Effect>; 7],
 }
 
 impl Scripted {
@@ -465,6 +688,7 @@ impl Scripted {
             || self.has_on_action(OnAction::ProvinceControllerChanged)
             || self.has_on_action(OnAction::RealmEliminated)
             || self.has_on_action(OnAction::ProvinceOwnerChanged)
+            || self.has_on_action(OnAction::Peace)
     }
 
     pub fn decision_index(&self, id: &str) -> Option<usize> {
@@ -511,10 +735,41 @@ pub struct AiChoiceCandidate {
 
 // ---- ロード ----
 
+/// M7c-1: 型付けの時点で束縛されている実体 (`realm` と `root` は常に束縛)。
+#[derive(Copy, Clone, Debug, Default)]
+struct CompileScope {
+    province: bool,
+    state: bool,
+    other: bool,
+}
+
+impl CompileScope {
+    fn bindings(self) -> Bindings {
+        Bindings {
+            realm: Some(RealmId(0)),
+            root: Some(RealmId(0)),
+            province: self.province.then_some(crate::types::ProvinceId(0)),
+            state: self.state.then_some(crate::types::StateId(0)),
+            other: self.other.then_some(RealmId(0)),
+            ..Bindings::default()
+        }
+    }
+
+    fn with(self, kind: ScopeKind) -> Self {
+        let mut s = self;
+        match kind {
+            ScopeKind::Province => s.province = true,
+            ScopeKind::State => s.state = true,
+            _ => {}
+        }
+        s
+    }
+}
+
 struct Ctx<'a> {
     world: &'a World,
-    /// M5a: 州も束縛して式を型付けするか (`on_province_controller_changed`)。
-    province: bool,
+    /// 今の型付けで束縛されている実体 (M5a: 州を束縛する on_actions、M7c-1: `with`・`every`・`best`)。
+    scope: CompileScope,
     profiles: BTreeSet<String>,
     effect_names: BTreeMap<String, u16>,
     event_ids: BTreeMap<String, u16>,
@@ -529,18 +784,7 @@ impl Ctx<'_> {
             script: &world.script,
             tag: &tag,
         };
-        let compiled = if self.province {
-            c.compile_with(
-                src,
-                Bindings {
-                    realm: Some(RealmId(0)),
-                    province: Some(crate::types::ProvinceId(0)),
-                    ..Bindings::default()
-                },
-            )
-        } else {
-            c.compile_for_scope(src, ScopeKind::Realm)
-        };
+        let compiled = c.compile_with(src, self.scope.bindings());
         match compiled {
             Ok(e) if e.ty() == want => Some(e),
             Ok(e) => {
@@ -635,20 +879,23 @@ impl Ctx<'_> {
                     ));
                     return None;
                 }
-                let global = match decl.scope {
-                    ScopeKind::Global => true,
-                    ScopeKind::Realm => false,
-                    s => {
-                        self.errors.push(format!(
-                            "{at}: `{variable}` は {} スコープです (効果で書けるのは realm と global だけ)",
-                            s.name()
-                        ));
-                        return None;
-                    }
+                let scope = decl.scope;
+                let bound = match scope {
+                    ScopeKind::Global | ScopeKind::Realm => true,
+                    ScopeKind::Province => self.scope.province,
+                    ScopeKind::State => self.scope.state,
+                    ScopeKind::Unit => false,
                 };
+                if !bound {
+                    self.errors.push(format!(
+                        "{at}: `{variable}` は {0} スコープですが、ここでは {0} が束縛されていません (every・best・with の中で書いてください)",
+                        scope.name()
+                    ));
+                    return None;
+                }
                 let ty = decl.ty;
                 let value = self.expr(&format!("{at}.value"), value, ty)?;
-                Some(Effect::SetVariable { var, global, value })
+                Some(Effect::SetVariable { var, scope, value })
             }
             EffectDef::ReinforceUnits { amount } => {
                 let amount = self.expr(&format!("{at}.amount"), amount, ValueType::Fixed)?;
@@ -739,7 +986,148 @@ impl Ctx<'_> {
                 let modifier = self.modifier(at, id)?;
                 Some(Effect::RemoveModifier { modifier })
             }
+            EffectDef::With {
+                realm,
+                province,
+                state,
+                effects,
+            } => {
+                if realm.is_none() && province.is_none() && state.is_none() {
+                    self.errors.push(format!(
+                        "{at}: with には realm・province・state のどれか 1 つ以上が要ります"
+                    ));
+                    return None;
+                }
+                let r = self.opt_expr(at, "realm", realm, ValueType::Realm);
+                let p = self.opt_expr(at, "province", province, ValueType::Province);
+                let st = self.opt_expr(at, "state", state, ValueType::State);
+                let outer = self.scope;
+                if province.is_some() {
+                    self.scope = self.scope.with(ScopeKind::Province);
+                }
+                if state.is_some() {
+                    self.scope = self.scope.with(ScopeKind::State);
+                }
+                let body = self.effects(&format!("{at}.effects"), effects, depth + 1);
+                self.scope = outer;
+                Some(Effect::With {
+                    realm: r?,
+                    province: p?,
+                    state: st?,
+                    effects: body,
+                })
+            }
+            EffectDef::Every {
+                over,
+                limit,
+                effects,
+            } => {
+                let outer = self.scope;
+                self.scope = self.scope.with(over.scope());
+                let limit = limit
+                    .as_ref()
+                    .map(|src| self.expr(&format!("{at}.limit"), src, ValueType::Bool).ok_or(()));
+                let body = self.effects(&format!("{at}.effects"), effects, depth + 1);
+                self.scope = outer;
+                Some(Effect::Every {
+                    over: *over,
+                    limit: limit.transpose().ok()?,
+                    effects: body,
+                })
+            }
+            EffectDef::Best {
+                over,
+                limit,
+                score,
+                effects,
+            } => {
+                let outer = self.scope;
+                self.scope = self.scope.with(over.scope());
+                let limit = limit
+                    .as_ref()
+                    .map(|src| self.expr(&format!("{at}.limit"), src, ValueType::Bool).ok_or(()));
+                let score = self.expr(&format!("{at}.score"), score, ValueType::Fixed);
+                let body = self.effects(&format!("{at}.effects"), effects, depth + 1);
+                self.scope = outer;
+                Some(Effect::Best {
+                    over: *over,
+                    limit: limit.transpose().ok()?,
+                    score: score?,
+                    effects: body,
+                })
+            }
+            EffectDef::SetStateOwner { state, owner } => {
+                if state.is_none() && !self.scope.state {
+                    self.errors.push(format!(
+                        "{at}: state を省略できるのはステートが束縛されている場所 (every・best・with の中) だけです"
+                    ));
+                    return None;
+                }
+                let state = self.opt_expr(at, "state", state, ValueType::State)?;
+                let owner = self.opt_expr(at, "owner", owner, ValueType::Realm)?;
+                Some(Effect::Command(CommandEffect::SetStateOwner { state, owner }))
+            }
+            EffectDef::SetProvinceController {
+                province,
+                controller,
+            } => {
+                if province.is_none() && !self.scope.province {
+                    self.errors.push(format!(
+                        "{at}: province を省略できるのは県が束縛されている場所 (every・best・with の中) だけです"
+                    ));
+                    return None;
+                }
+                let province = self.opt_expr(at, "province", province, ValueType::Province)?;
+                let controller = self.opt_expr(at, "controller", controller, ValueType::Realm)?;
+                Some(Effect::Command(CommandEffect::SetProvinceController {
+                    province,
+                    controller,
+                }))
+            }
+            EffectDef::Annex { target } => {
+                let target = self.expr(&format!("{at}.target"), target, ValueType::Realm)?;
+                Some(Effect::Command(CommandEffect::Annex { target }))
+            }
+            EffectDef::SetParent { parent } => {
+                let parent = self.expr(&format!("{at}.parent"), parent, ValueType::Realm)?;
+                Some(Effect::Command(CommandEffect::SetParent { parent }))
+            }
+            EffectDef::ProposePeace { target, terms } => {
+                let target = self.expr(&format!("{at}.target"), target, ValueType::Realm)?;
+                Some(Effect::Command(CommandEffect::ProposePeace {
+                    target,
+                    terms: terms.unwrap_or_default(),
+                }))
+            }
+            EffectDef::FormAlliance { target } => self.pair(at, PairCommand::FormAlliance, target),
+            EffectDef::ProposeAlliance { target } => {
+                self.pair(at, PairCommand::ProposeAlliance, target)
+            }
+            EffectDef::BreakAlliance { target } => self.pair(at, PairCommand::BreakAlliance, target),
+            EffectDef::JoinCoalition { target } => self.pair(at, PairCommand::JoinCoalition, target),
+            EffectDef::LeaveCoalition { target } => {
+                self.pair(at, PairCommand::LeaveCoalition, target)
+            }
         }
+    }
+
+    /// 省略できる式の欄 (`Some(None)` は省略、`None` は型付けの失敗)。
+    fn opt_expr(
+        &mut self,
+        at: &str,
+        name: &str,
+        src: &Option<String>,
+        ty: ValueType,
+    ) -> Option<Option<Expr>> {
+        match src {
+            None => Some(None),
+            Some(src) => self.expr(&format!("{at}.{name}"), src, ty).map(Some),
+        }
+    }
+
+    fn pair(&mut self, at: &str, kind: PairCommand, target: &str) -> Option<Effect> {
+        let target = self.expr(&format!("{at}.target"), target, ValueType::Realm)?;
+        Some(Effect::Command(CommandEffect::Pair { kind, target }))
     }
 
     fn modifier(&mut self, at: &str, id: &str) -> Option<u16> {
@@ -841,7 +1229,7 @@ pub(crate) fn compile(world: &World, file: &EventsFile) -> Result<Scripted, Vec<
     profiles.insert("default".to_string());
     let mut ctx = Ctx {
         world,
-        province: false,
+        scope: CompileScope::default(),
         profiles,
         effect_names: file
             .scripted_effects
@@ -880,6 +1268,9 @@ pub(crate) fn compile(world: &World, file: &EventsFile) -> Result<Scripted, Vec<
                         calls(then, out);
                         calls(otherwise, out);
                     }
+                    Effect::With { effects, .. }
+                    | Effect::Every { effects, .. }
+                    | Effect::Best { effects, .. } => calls(effects, out),
                     _ => {}
                 }
             }
@@ -1002,15 +1393,19 @@ pub(crate) fn compile(world: &World, file: &EventsFile) -> Result<Scripted, Vec<
             },
         );
     }
-    let mut on_actions: [Vec<Effect>; 6] = Default::default();
+    let mut on_actions: [Vec<Effect>; 7] = Default::default();
     for action in OnAction::ALL {
-        ctx.province = action.binds_province();
+        ctx.scope = CompileScope {
+            province: action.binds_province(),
+            state: false,
+            other: action.binds_other(),
+        };
         on_actions[action as usize] = ctx.effects(
             &format!("on_actions.{}", action.name()),
             file.on_actions.get(action),
             0,
         );
-        ctx.province = false;
+        ctx.scope = CompileScope::default();
     }
     if !ctx.errors.is_empty() {
         return Err(ctx.errors);
@@ -1332,6 +1727,7 @@ impl World {
         });
     }
 
+    /// 決定・イベントの選択肢の効果の列を `realm` (と `root`) で実行する (1 回の実行)。
     fn run_effects(
         &mut self,
         realm: RealmId,
@@ -1340,21 +1736,30 @@ impl World {
         depth: u32,
         events: &mut Vec<WorldEvent>,
     ) {
-        self.run_effects_in(Bindings::realm(realm), effects, source, depth, events);
+        let mut budget = EffectBudget::new();
+        self.run_effects_in(Bindings::realm(realm), effects, source, depth, &mut budget, events);
     }
 
-    /// 効果の列を `scope` (`realm` は必ず束縛。`on_province_controller_changed` は `province` も) で実行する。
+    /// 効果の列を `scope` (`realm` と `root` は必ず束縛。`on_province_controller_changed` は `province` も、
+    /// M7c-1 の `with`・`every`・`best` の中は束縛し直した実体も) で実行する。
     fn run_effects_in(
         &mut self,
         scope: Bindings,
         effects: &[Effect],
         source: &str,
         depth: u32,
+        budget: &mut EffectBudget,
         events: &mut Vec<WorldEvent>,
     ) {
-        let realm = scope.realm.unwrap_or(RealmId(0));
+        let realm = scope.root.or(scope.realm).unwrap_or(RealmId(0));
         for e in effects {
-            if let Err(reason) = self.run_effect(scope, e, source, depth, events) {
+            if budget.exhausted {
+                return;
+            }
+            let result = budget
+                .spend(1)
+                .and_then(|()| self.run_effect(scope, e, source, depth, budget, events));
+            if let Err(reason) = result {
                 self.effect_failed(realm, source.to_string(), reason, events);
             }
         }
@@ -1366,6 +1771,7 @@ impl World {
         effect: &Effect,
         source: &str,
         depth: u32,
+        budget: &mut EffectBudget,
         events: &mut Vec<WorldEvent>,
     ) -> Result<(), String> {
         let realm = scope.realm.unwrap_or(RealmId(0));
@@ -1380,14 +1786,17 @@ impl World {
                 self.add_stockpile_of(realm, *resource, next - have);
                 Ok(())
             }
-            Effect::SetVariable { var, global, value } => {
+            Effect::SetVariable { var, scope: kind, value } => {
                 let v = crate::script::evaluate(self, value, scope).map_err(|e| e.to_string())?;
                 let decl = &self.script.variables()[*var as usize];
                 crate::script::check_range(decl, v)?;
-                let key = if *global {
-                    ScopeKey::Global
-                } else {
-                    ScopeKey::Realm(realm)
+                let unbound = || format!("{} が束縛されていません", kind.name());
+                let key = match kind {
+                    ScopeKind::Global => ScopeKey::Global,
+                    ScopeKind::Realm => ScopeKey::Realm(realm),
+                    ScopeKind::Province => ScopeKey::Province(scope.province.ok_or_else(unbound)?),
+                    ScopeKind::State => ScopeKey::State(scope.state.ok_or_else(unbound)?),
+                    ScopeKind::Unit => return Err(unbound()),
                 };
                 if v == decl.default {
                     self.variables.remove(&(*var, key));
@@ -1476,7 +1885,7 @@ impl World {
                 if depth >= MAX_EFFECT_DEPTH {
                     return Err("効果の入れ子が深すぎます".into());
                 }
-                self.run_effects_in(scope, branch, source, depth + 1, events);
+                self.run_effects_in(scope, branch, source, depth + 1, budget, events);
                 Ok(())
             }
             Effect::Call { effect } => {
@@ -1486,7 +1895,7 @@ impl World {
                 let data = Arc::clone(&self.scripted);
                 let (name, body) = &data.effects[usize::from(*effect)];
                 let source = format!("{source} > {name}");
-                self.run_effects_in(scope, body, &source, depth + 1, events);
+                self.run_effects_in(scope, body, &source, depth + 1, budget, events);
                 Ok(())
             }
             Effect::AddModifier { modifier, days } => {
@@ -1496,7 +1905,222 @@ impl World {
                 self.remove_modifier(realm, *modifier, events);
                 Ok(())
             }
+            Effect::With {
+                realm: r,
+                province,
+                state,
+                effects,
+            } => {
+                if depth >= MAX_EFFECT_DEPTH {
+                    return Err("効果の入れ子が深すぎます".into());
+                }
+                let mut inner = scope;
+                if let Some(e) = r {
+                    let r = self.eval_realm(scope, e)?;
+                    if self.realm(r).is_none() {
+                        return Err(format!("陣営 {} はありません", r.0));
+                    }
+                    inner.realm = Some(r);
+                }
+                if let Some(e) = province {
+                    match crate::script::evaluate(self, e, scope) {
+                        Ok(Value::Province(p)) if p.0 != 0 && self.province(p).is_some() => {
+                            inner.province = Some(p);
+                        }
+                        Ok(v) => return Err(format!("県 {} はありません", self.format_value(v))),
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+                if let Some(e) = state {
+                    match crate::script::evaluate(self, e, scope) {
+                        Ok(Value::State(s)) if s.0 != 0 && self.state(s).is_some() => {
+                            inner.state = Some(s);
+                        }
+                        Ok(v) => return Err(format!("ステート {} はありません", self.format_value(v))),
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+                self.run_effects_in(inner, effects, source, depth + 1, budget, events);
+                Ok(())
+            }
+            Effect::Every {
+                over,
+                limit,
+                effects,
+            } => {
+                if depth >= MAX_EFFECT_DEPTH {
+                    return Err("効果の入れ子が深すぎます".into());
+                }
+                let targets = self.select_targets(scope, *over, limit.as_ref(), None, budget)?;
+                for t in targets {
+                    if budget.exhausted {
+                        break;
+                    }
+                    self.run_effects_in(t, effects, source, depth + 1, budget, events);
+                }
+                Ok(())
+            }
+            Effect::Best {
+                over,
+                limit,
+                score,
+                effects,
+            } => {
+                if depth >= MAX_EFFECT_DEPTH {
+                    return Err("効果の入れ子が深すぎます".into());
+                }
+                let targets = self.select_targets(scope, *over, limit.as_ref(), Some(score), budget)?;
+                if let Some(&t) = targets.first() {
+                    self.run_effects_in(t, effects, source, depth + 1, budget, events);
+                }
+                Ok(())
+            }
+            Effect::Command(c) => {
+                let cmd = self.build_command(scope, c)?;
+                let res = self
+                    .apply_command_without_on_actions(cmd)
+                    .map_err(|e| e.to_string())?;
+                events.extend(res.events);
+                Ok(())
+            }
         }
+    }
+
+    /// M7c-1: `every`・`best` の対象を先に決める。`score` が無ければ `limit` を満たす要素すべて (ID 昇順)、
+    /// あれば `score` が最大の 1 つ (同点は ID が最小) を、要素を束縛した `Bindings` で返す。
+    /// 要素 1 つの評価を 1 として `budget` に数える。評価に失敗したら全体を失敗にする。
+    fn select_targets(
+        &self,
+        scope: Bindings,
+        over: Over,
+        limit: Option<&Expr>,
+        score: Option<&Expr>,
+        budget: &mut EffectBudget,
+    ) -> Result<Vec<Bindings>, String> {
+        let elems: Vec<Bindings> = match over {
+            Over::Realms => self
+                .realms
+                .iter()
+                .skip(1)
+                .map(|r| Bindings {
+                    realm: Some(r.id),
+                    ..scope
+                })
+                .collect(),
+            Over::Provinces => self
+                .provinces
+                .iter()
+                .skip(1)
+                .map(|p| Bindings {
+                    province: Some(p.id),
+                    ..scope
+                })
+                .collect(),
+            Over::States => self
+                .states
+                .iter()
+                .skip(1)
+                .map(|s| Bindings {
+                    state: Some(s.id),
+                    ..scope
+                })
+                .collect(),
+        };
+        budget.spend(elems.len())?;
+        let mut out = Vec::new();
+        let mut best: Option<Fixed> = None;
+        for b in elems {
+            if let Some(l) = limit {
+                if !self.eval_bool_in(b, l)? {
+                    continue;
+                }
+            }
+            match score {
+                None => out.push(b),
+                Some(e) => {
+                    let v = self.eval_fixed_in(b, e)?;
+                    // 要素は ID 昇順に並んでいるので、厳密に大きいときだけ入れ替えれば同点は ID が最小。
+                    if best.is_none_or(|x| v > x) {
+                        best = Some(v);
+                        out.clear();
+                        out.push(b);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// M7c-1: 効果から `SimCommand` を作る (省略した欄は束縛から取る)。
+    fn build_command(&self, scope: Bindings, c: &CommandEffect) -> Result<crate::SimCommand, String> {
+        use crate::SimCommand as C;
+        let realm = scope.realm.ok_or("realm が束縛されていません")?;
+        let realm_or = |e: &Option<Expr>| -> Result<RealmId, String> {
+            match e {
+                None => Ok(realm),
+                Some(e) => self.eval_realm(scope, e),
+            }
+        };
+        Ok(match c {
+            CommandEffect::SetStateOwner { state, owner } => {
+                let state = match state {
+                    None => scope.state.ok_or("state が束縛されていません")?,
+                    Some(e) => match crate::script::evaluate(self, e, scope) {
+                        Ok(Value::State(s)) => s,
+                        Ok(v) => return Err(format!("state 以外の値 {}", self.format_value(v))),
+                        Err(e) => return Err(e.to_string()),
+                    },
+                };
+                C::SetOwner {
+                    state,
+                    realm: realm_or(owner)?,
+                }
+            }
+            CommandEffect::SetProvinceController {
+                province,
+                controller,
+            } => {
+                let province = match province {
+                    None => scope.province.ok_or("province が束縛されていません")?,
+                    Some(e) => match crate::script::evaluate(self, e, scope) {
+                        Ok(Value::Province(p)) => p,
+                        Ok(v) => return Err(format!("province 以外の値 {}", self.format_value(v))),
+                        Err(e) => return Err(e.to_string()),
+                    },
+                };
+                C::SetController {
+                    province,
+                    realm: realm_or(controller)?,
+                }
+            }
+            CommandEffect::Annex { target } => C::Annex {
+                target: self.eval_realm(scope, target)?,
+                by: realm,
+            },
+            CommandEffect::SetParent { parent } => {
+                let parent = match crate::script::evaluate(self, parent, scope) {
+                    Ok(Value::Realm(r)) => (r.0 != 0).then_some(r),
+                    Ok(v) => return Err(format!("realm 以外の値 {}", self.format_value(v))),
+                    Err(e) => return Err(e.to_string()),
+                };
+                C::SetParent { realm, parent }
+            }
+            CommandEffect::ProposePeace { target, terms } => C::ProposePeace {
+                from: realm,
+                to: self.eval_realm(scope, target)?,
+                terms: *terms,
+            },
+            CommandEffect::Pair { kind, target } => {
+                let t = self.eval_realm(scope, target)?;
+                match kind {
+                    PairCommand::FormAlliance => C::FormAlliance { a: realm, b: t },
+                    PairCommand::ProposeAlliance => C::ProposeAlliance { from: realm, to: t },
+                    PairCommand::BreakAlliance => C::BreakAlliance { a: realm, b: t },
+                    PairCommand::JoinCoalition => C::JoinCoalition { realm, target: t },
+                    PairCommand::LeaveCoalition => C::LeaveCoalition { realm, target: t },
+                }
+            }
+        })
     }
 
     // ---- M5a: on_actions ----
@@ -1507,6 +2131,7 @@ impl World {
         action: OnAction,
         realm: RealmId,
         province: Option<crate::types::ProvinceId>,
+        other: Option<RealmId>,
         events: &mut Vec<WorldEvent>,
     ) {
         if realm.0 == 0 || self.match_outcome.is_some() {
@@ -1531,10 +2156,13 @@ impl World {
         );
         let scope = Bindings {
             realm: Some(realm),
+            root: Some(realm),
             province,
+            other,
             ..Bindings::default()
         };
-        self.run_effects_in(scope, effects, action.name(), 0, events);
+        let mut budget = EffectBudget::new();
+        self.run_effects_in(scope, effects, action.name(), 0, &mut budget, events);
     }
 
     /// `on_startup` / `on_monthly` の対象: 脱落していない最上位陣営 (ID 昇順)。
@@ -1554,7 +2182,7 @@ impl World {
         }
         let mut events = Vec::new();
         for realm in self.on_action_realms() {
-            self.run_on_action(OnAction::Startup, realm, None, &mut events);
+            self.run_on_action(OnAction::Startup, realm, None, None, &mut events);
         }
         self.dispatch_on_actions(&mut events, 0);
     }
@@ -1569,7 +2197,7 @@ impl World {
             return;
         }
         for realm in self.on_action_realms() {
-            self.run_on_action(OnAction::Monthly, realm, None, events);
+            self.run_on_action(OnAction::Monthly, realm, None, None, events);
         }
     }
 
@@ -1616,8 +2244,12 @@ impl World {
             for i in start..end {
                 match events[i] {
                     WorldEvent::WarDeclared { a, b } => {
-                        self.run_on_action(OnAction::WarDeclared, a, None, events);
-                        self.run_on_action(OnAction::WarDeclared, b, None, events);
+                        self.run_on_action(OnAction::WarDeclared, a, None, Some(b), events);
+                        self.run_on_action(OnAction::WarDeclared, b, None, Some(a), events);
+                    }
+                    WorldEvent::PeaceConcluded { a, b, .. } => {
+                        self.run_on_action(OnAction::Peace, a, None, Some(b), events);
+                        self.run_on_action(OnAction::Peace, b, None, Some(a), events);
                     }
                     WorldEvent::ProvinceControllerChanged {
                         province,
@@ -1625,19 +2257,19 @@ impl World {
                         new_controller,
                     } => {
                         let action = OnAction::ProvinceControllerChanged;
-                        self.run_on_action(action, old_controller, Some(province), events);
+                        self.run_on_action(action, old_controller, Some(province), None, events);
                         if new_controller != old_controller {
-                            self.run_on_action(action, new_controller, Some(province), events);
+                            self.run_on_action(action, new_controller, Some(province), None, events);
                         }
                     }
                     WorldEvent::RealmEliminated { realm } => {
-                        self.run_on_action(OnAction::RealmEliminated, realm, None, events);
+                        self.run_on_action(OnAction::RealmEliminated, realm, None, None, events);
                     }
                     WorldEvent::ProvinceOwnerChanged { province, from, to } => {
                         let action = OnAction::ProvinceOwnerChanged;
-                        self.run_on_action(action, from, Some(province), events);
+                        self.run_on_action(action, from, Some(province), None, events);
                         if to != from {
-                            self.run_on_action(action, to, Some(province), events);
+                            self.run_on_action(action, to, Some(province), None, events);
                         }
                     }
                     _ => {}
@@ -1910,3 +2542,7 @@ impl World {
 #[cfg(test)]
 #[path = "scripted_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "effects_tests.rs"]
+mod effects_tests;

@@ -340,6 +340,13 @@ pub enum WorldEvent {
         a: RealmId,
         b: RealmId,
     },
+    /// M7c-1: 講和が成立した (`MakePeace` の成功。割譲・占領の返還・追放の後、イベント列の最後)。
+    /// `SetParent` / `Annex` / 降伏による自動終了では出ない。`on_peace` の発火元。
+    PeaceConcluded {
+        a: RealmId,
+        b: RealmId,
+        terms: crate::cession::PeaceTerms,
+    },
     /// 戦闘が始まった (直後に参加ユニットの `UnitJoinedBattle` が続く)。
     BattleStarted {
         battle: BattleId,
