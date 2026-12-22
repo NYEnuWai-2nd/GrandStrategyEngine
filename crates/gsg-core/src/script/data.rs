@@ -572,7 +572,6 @@ fn reads(world: &World, expr: &Expr) -> (bool, BTreeSet<u32>, BTreeSet<u32>) {
                 if inside { &mut through } else { &mut direct }.insert(v);
             }
             // M7d-2: 施設の開始時のレベルは、初期値より先に決まっている。
-            StaticRef::Building(_) => {}
             StaticRef::Formula(i) => world.script.formulas[i as usize].expr.static_refs(&mut next),
             StaticRef::Stat(s) => {
                 (evaluated, enters) = (true, true);
@@ -659,7 +658,7 @@ fn find_cycle(script: &Script) -> Option<String> {
                 .filter_map(|r| match r {
                     StaticRef::Formula(i) => Some(i),
                     // 数値と修正値を通る循環は、それらの式を型付けした後に調べる (`modifiers::link`)。
-                    StaticRef::Stat(_) | StaticRef::Modifier(_) | StaticRef::Building(_) | StaticRef::Var(_) => None,
+                    StaticRef::Stat(_) | StaticRef::Modifier(_) | StaticRef::Var(_) => None,
                 })
                 .collect()
         })

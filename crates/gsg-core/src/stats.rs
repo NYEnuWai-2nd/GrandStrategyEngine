@@ -414,8 +414,6 @@ fn evaluation_order(world: &World, mods: &Modifiers) -> Result<Vec<EvalNode>, St
                     .when
                     .is_some()
                     .then(|| modifier_node(m)),
-                // M7d-2: 施設のレベルは式からは決まらないが、レベルを通した循環も誤りとして扱う (決定)。
-                StaticRef::Building(b) => Some(modifier_node(mods.building_index(b))),
                 // 変数の値は、評価の前に決まっている。
                 StaticRef::Var(_) => None,
             })

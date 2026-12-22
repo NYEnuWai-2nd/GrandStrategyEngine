@@ -119,7 +119,7 @@
   - 道具: コンソールの `buildings`、`gsg-mcp` の `list_buildings`、`observe` の `buildings`。
   - 画面が使う読み取り: `World::buildings`・`place_buildings`・`place_building`・`building_level`・`building_slots`・`building_slot_usage`・`building_modifier`・`building_effects`・`building_places`・`building_totals`。
   - 負荷: 定義がなければ増えない（日本 8 地方は変更前との差 1% 未満で、測定のばらつきの範囲）。施設 4 種・プロジェクト 5 種の合成データ（3,000 県・300 ステート・60 国、開始時に 1,300 か所）は 1 日あたり約 1.3 ms 増える。
-  - 指示書にない点の扱い（要確認）: 強さの式で自分自身のレベルを読むと、循環としてロードエラーになる。`building` の予約は `buildings.json` のあるシナリオだけ。取り除く施設が無い場所では、そのプロジェクトを一覧に出さない（`project_visible`）。
+  - 指示書にない点の扱い（要確認）: `building` の予約は `buildings.json` のあるシナリオだけ。取り除く施設が無い場所では、そのプロジェクトを一覧に出さない（`project_visible`）。
   - テスト **1148 件通過**（2 ignored）、clippy（native / wasm32）警告なし。
 - M7c-2 のレビュー後の修正までのテスト **1056 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7c-1 時点のテスト **1021 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7b 時点のテスト **999 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7a-2 時点のテスト **990 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7a 時点のテスト **981 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M6・Wave 2 の時点はテスト **967 件通過**（2 ignored）、clippy（native / wasm32）警告なし。`assets/prototype`・`assets/examples/fictional_continent`・`Cargo.lock` 無変更、`data_hash`（`assets/` `0x412409b7a4d549b9`・`fictional_continent` `0xb1a464a88c0645b6`）・`diplomacy: None` の状態ハッシュは同じ、セーブ形式は **v11**（v5〜v10 も読める）。
 

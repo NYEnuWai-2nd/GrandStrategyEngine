@@ -878,7 +878,7 @@ fn slot_and_strength_expressions_are_checked() {
 }
 
 #[test]
-fn cycles_through_levels_are_load_errors() {
+fn strengths_may_read_levels_but_not_loop_through_stats() {
     let data = |a: &str, b: &str| {
         format!(
             r#"{{ "buildings": [
@@ -890,16 +890,17 @@ fn cycles_through_levels_are_load_errors() {
     // 数値を通して自分に戻る。
     let (_, e) = load_err(&data(r#""state.stat.x""#, "1"), &[("modifiers", &stat("1"))]);
     assert!(e.contains("state.stat.x -> building a -> state.stat.x"), "{e}");
-    // 施設のレベルどうし。
-    let (file, e) = load_err(&data(r#""state.building.b""#, r#""state.building.a""#), &[("modifiers", &stat("1"))]);
-    assert!(e.contains("building a -> building b -> building a"), "{e}");
-    assert!(file.ends_with(".json"), "{file}");
-    // 自分のレベル。
-    let (_, e) = load_err(&data(r#""state.building.a""#, "1"), &[("modifiers", &stat("1"))]);
-    assert!(e.contains("building a -> building a"), "{e}");
-    // 循環しなければ読める。
-    let w = load_files(&[("buildings", &data(r#""state.building.b""#, "1")), ("modifiers", &stat("2"))]);
-    assert!(w.buildings().is_present());
+    // レベルは式では決まらないので、自分のレベルも、互いのレベルも読める。
+    let a = r#""if(state.building.a >= 3, 2, 1)""#;
+    let mut w = load_files(&[("buildings", &data(a, r#""state.building.a""#)), ("modifiers", &stat("0"))]);
+    let x = |w: &World| w.eval_expr("state.stat.x", Bindings::for_key(st(1).key())).unwrap();
+    change(&mut w, st(1), "a", 2);
+    days(&mut w, 1);
+    assert_eq!(x(&w), Value::Fixed(fx("2")), "1 × 2 レベル");
+    change(&mut w, st(1), "a", 1);
+    change(&mut w, st(1), "b", 1);
+    days(&mut w, 1);
+    assert_eq!(x(&w), Value::Fixed(fx("9")), "2 × 3 レベル + 3 × 1 レベル");
 }
 
 #[test]

@@ -85,8 +85,6 @@ pub(crate) enum StaticRef {
     Stat(u16),
     /// M7c-2: 修正値が付いているか (`has_modifier`)。`when` を持つ修正値だけが、式から決まる。
     Modifier(u16),
-    /// M7d-2: 施設のレベル (`building`)。
-    Building(u16),
     /// カスタム変数。式からは決まらない (初期値を決める順序だけに使う)。
     Var(u32),
 }
@@ -143,10 +141,8 @@ impl Expr {
                         | Builtin::StateHasModifier(m)
                         | Builtin::ProvinceHasModifier(m),
                     ) => out.push(StaticRef::Modifier(*m)),
-                    FieldSrc::Builtin(Builtin::StateBuilding(b) | Builtin::ProvinceBuilding(b)) => {
-                        out.push(StaticRef::Building(*b));
-                    }
                     FieldSrc::Var(i) => out.push(StaticRef::Var(*i)),
+                    // M7d-2 の施設のレベルも、式では決まらないのでここに入る。
                     FieldSrc::Builtin(_) => {}
                 }
                 if let Some(b) = base {
