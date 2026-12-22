@@ -101,7 +101,7 @@ pub struct ShareSummary {
     pub headline: String,
     pub accent: [u8; 3],
     pub subtitle: String,
-    /// シナリオの名前とバージョン (`シンプル v1.0`)。
+    /// シナリオの名前とバージョン (`日本 8 地方 v1.0`)。
     pub scenario_name: String,
     pub winner_name: Option<String>,
     pub player_name: Option<String>,
@@ -710,8 +710,9 @@ mod tests {
         let mut world = World::empty([10, 20, 30]);
         world.scenario.display = Some(gsg_core::ScenarioDisplay {
             name: "テスト用シナリオ".into(),
-            version: "1.0".into(),
-            category: gsg_core::ScenarioCategory::Light,
+            version: Some("1.0".into()),
+            category: Some(gsg_core::ScenarioCategory::Light),
+            sea_color: None,
         });
         world.realms.push(Realm {
             id: RealmId(1),

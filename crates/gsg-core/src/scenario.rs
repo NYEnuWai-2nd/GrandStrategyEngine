@@ -12,7 +12,7 @@
 //!   "labels": { "realm": "国家", "state": "地方", "province": "県" },
 //!   "seed": 0,
 //!   "rules": { "unit_speed": 18 },
-//!   "display": { "name": "日本 8 地方", "version": "1.0", "category": "light" }
+//!   "display": { "name": "日本 8 地方", "version": "1.0", "category": "light", "sea_color": [154, 178, 198] }
 //! }
 //! ```
 //!
@@ -46,7 +46,7 @@
 //! M6 の `diplomacy` (任意) は防衛同盟と包囲網の規則 ([`DiplomacyRules`]、[`crate::diplomacy`])。
 //! 書いたときだけ外交の仕組みが動き、`data_hash` に書く。
 //!
-//! M7a の `display` (任意) は表示名・バージョン・区分 ([`ScenarioDisplay`])。表示専用で、ハッシュの対象外。
+//! M7a の `display` (任意) は表示名・バージョン・区分・海の色 ([`ScenarioDisplay`])。表示専用で、ハッシュの対象外。
 //!
 //! `seed` (任意。既定 `0`) は **実行パラメータ** 扱いで `data_hash` に含めない
 //! (リプレイログ側に記録する)。`World::reseed` / CLI の `--seed` で上書きできる。
@@ -521,7 +521,7 @@ pub enum ScenarioCategory {
 /// `display.name` の長さの上限 (文字数)。
 pub const MAX_SCENARIO_NAME_CHARS: usize = 40;
 
-/// シナリオの表示名・バージョン・区分 (`scenario.json` の任意の `display`。書くなら 3 項目とも必須)。
+/// シナリオの表示名・バージョン・区分・海の色 (`scenario.json` の任意の `display`。書くなら `name` だけが必須)。
 ///
 /// 表示専用で、`data_hash` と `state_hash` の対象にしない (名前や番号を変えただけで、既存のセーブと
 /// リプレイが読めなくなるのを防ぐ)。
@@ -531,9 +531,16 @@ pub struct ScenarioDisplay {
     /// 日本語の表示名 (前後の空白を除いて 1〜[`MAX_SCENARIO_NAME_CHARS`] 文字)。
     /// ほかの言語の名前は `loc/<言語>.json` の `scenario.name`。
     pub name: String,
-    /// シナリオのバージョン (`<整数>.<整数>`。エンジンの版とは別)。
-    pub version: String,
-    pub category: ScenarioCategory,
+    /// シナリオのバージョン (`<整数>.<整数>` か `<整数>.<整数>.<整数>`。エンジンの版とは別)。無ければ表示しない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// 遊び方の区分。無ければ表示しない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<ScenarioCategory>,
+    /// 地図の海と地図の外の色 (sRGB の `[r, g, b]`)。無ければ画面側の既定の色。
+    /// `provinces.json` の `sea_rgb` は地図画像の識別色で、これとは別。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sea_color: Option<[u8; 3]>,
 }
 
 impl ScenarioDisplay {
@@ -558,16 +565,14 @@ impl ScenarioDisplay {
         let is_number = |s: &str| {
             !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'))
         };
-        if !self
-            .version
-            .split_once('.')
-            .is_some_and(|(major, minor)| is_number(major) && is_number(minor))
-        {
-            return Err(invalid(
-                "version",
-                &self.version,
-                "`1.0` のような <整数>.<整数> / <integer>.<integer> without `v` or leading zeros",
-            ));
+        if let Some(version) = &self.version {
+            if !matches!(version.split('.').count(), 2 | 3) || !version.split('.').all(is_number) {
+                return Err(invalid(
+                    "version",
+                    version,
+                    "`1.0` か `1.0.0` のように、整数 2〜3 個をドットで区切る / 2 or 3 dot-separated integers without `v` or leading zeros",
+                ));
+            }
         }
         self.name = name.to_string();
         Ok(self)
@@ -924,9 +929,22 @@ mod tests {
         };
         let d = with(" 日本・本格 ", "1.12").unwrap().display.unwrap();
         assert_eq!(
-            (d.name.as_str(), d.version.as_str(), d.category),
-            ("日本・本格", "1.12", ScenarioCategory::Full)
+            (d.name.as_str(), d.version.as_deref(), d.category),
+            ("日本・本格", Some("1.12"), Some(ScenarioCategory::Full))
         );
+        for ok in ["0.0", "1.0.0", "0.10.2", "2026.12.22"] {
+            assert_eq!(with("a", ok).unwrap().display.unwrap().version.as_deref(), Some(ok));
+        }
+        // 必須なのは名前だけ。バージョンと区分は、片方だけでも書ける。
+        let only = |json: &str| parse(json).unwrap().display.unwrap();
+        let d = only(r#"{ "display": { "name": "a" } }"#);
+        assert_eq!((d.version, d.category), (None, None));
+        let d = only(r#"{ "display": { "name": "a", "version": "1.0" } }"#);
+        assert_eq!((d.version.as_deref(), d.category), (Some("1.0"), None));
+        let d = only(r#"{ "display": { "name": "a", "category": "light" } }"#);
+        assert_eq!((d.version, d.category, d.sea_color), (None, Some(ScenarioCategory::Light), None));
+        let d = only(r#"{ "display": { "name": "a", "sea_color": [154, 178, 198] } }"#);
+        assert_eq!(d.sea_color, Some([154, 178, 198]));
         assert!(with(&"あ".repeat(40), "0.9").is_ok());
         for (name, version, key) in [
             ("", "1.0", "name"),
@@ -937,7 +955,13 @@ mod tests {
             ("a", "1", "version"),
             ("a", "01.0", "version"),
             ("a", "1.00", "version"),
-            ("a", "1.0.0", "version"),
+            ("a", "1.0.0.0", "version"),
+            ("a", "1.0.", "version"),
+            ("a", "1..0", "version"),
+            ("a", "1.0.01", "version"),
+            ("a", "1.0-rc1", "version"),
+            ("a", "1.0\n", "version"),
+            ("a", "１.０", "version"),
             ("a", "1.", "version"),
             ("a", ".5", "version"),
             ("a", " 1.0", "version"),
@@ -949,14 +973,15 @@ mod tests {
                 other => panic!("{name:?} {version:?}: {other:?}"),
             }
         }
-        // 項目の欠落・未知の区分・未知のキーは JSON の段階で拒否する。
+        // 名前の欠落・未知の区分・未知のキーは JSON の段階で拒否する。
         for bad in [
             r#"{ "display": {} }"#,
             r#"{ "display": { "version": "1.0", "category": "light" } }"#,
-            r#"{ "display": { "name": "a", "category": "light" } }"#,
-            r#"{ "display": { "name": "a", "version": "1.0" } }"#,
             r#"{ "display": { "name": "a", "version": 1.0, "category": "light" } }"#,
             r#"{ "display": { "name": "a", "version": "1.0", "category": "casual" } }"#,
+            r#"{ "display": { "name": "a", "sea_color": [1, 2] } }"#,
+            r#"{ "display": { "name": "a", "sea_color": [1, 2, 256] } }"#,
+            r##"{ "display": { "name": "a", "sea_color": "#9AB2C6" } }"##,
             r#"{ "display": { "name": "a", "version": "1.0", "category": "light", "author": "b" } }"#,
         ] {
             assert!(serde_json::from_str::<ScenarioFile>(bad).is_err(), "{bad}");

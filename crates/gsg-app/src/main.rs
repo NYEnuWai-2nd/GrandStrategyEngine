@@ -702,10 +702,7 @@ impl GsgApp {
             None => console.push(LogKind::Error, "日本語フォントが見つかりません (文字化けの可能性)"),
         }
 
-        let custom_shader = assets.as_ref().ok().and_then(|dir| {
-            let p = dir.join("shaders").join("map.wgsl");
-            gsg_core::vfs::read_to_string(&p).ok()
-        });
+        let custom_shader = assets.as_ref().ok().and_then(|dir| render::custom_shader(dir));
 
         let gpu_ready = match &cc.wgpu_render_state {
             Some(rs) => {
@@ -1002,6 +999,8 @@ impl GsgApp {
                 // 外交マップは、開くたびに自国を中心にして始める。
                 if self.map_mode != mode {
                     self.diplomacy_pick = None;
+                    // ほかのモードを出していた間の領土の変化は、外交マップの内容に入っていない。
+                    self.diplomacy_scene.invalidate();
                 }
                 self.map_mode = mode;
                 Ok(format!("マップモードを {} に変更しました", mode.as_str()))
@@ -1070,6 +1069,7 @@ impl GsgApp {
                     self.console.push(LogKind::Info, format!("警告: {warning}"));
                 }
                 self.reload_loc_table(false);
+                self.diplomacy_scene.invalidate();
                 self.mute_bell_for_restored_event();
                 self.gfx_generation = self.gfx_generation.wrapping_add(1);
                 self.validate_ids();
@@ -1559,6 +1559,7 @@ impl GsgApp {
                     self.hovered.0,
                     self.selected.0,
                     self.focused_realm_id(),
+                    render::sea_color(self.world.scenario().display.as_ref()),
                 );
                 if self.map_mode == MapView::Diplomacy {
                     uniforms.flags |= render::FLAG_DIPLOMACY;

@@ -135,9 +135,9 @@ SEA_ROUTES = [
 ]
 
 # シナリオの規則のうち、プロトタイプから変えるもの。
-# 表示名・バージョン・区分 (`scenario.json` の `display`)。ルールやバランスを変えたら version を上げる
+# 表示名・バージョン・区分・海の色 (`scenario.json` の `display`)。ルールやバランスを変えたら version を上げる
 # (上げ方は docs/scenario_quickstart.md)。英語名は loc/en.json に書く。
-DISPLAY = {"name": "日本 8 地方", "version": "1.1", "category": "light"}
+DISPLAY = {"name": "日本 8 地方", "version": "1.1", "category": "light", "sea_color": [154, 178, 198]}
 EN_SCENARIO = {"scenario.name": "Japan 8 Regions", "scenario.short_name": "8 Regions"}
 
 RULE_OVERRIDES = {
@@ -187,8 +187,6 @@ COPIES = [
     "data/modifiers.json",
     "data/events.json",
     "data/variables.json",
-    "loc/ja.json",
-    "shaders/map.wgsl",
     "gfx/events/homeland_defense.png",
     "gfx/events/war_weariness.png",
     "gfx/icons/decision_policy.png",
@@ -500,7 +498,7 @@ def build_data(provinces: list[dict]) -> dict[str, bytes]:
     adj += [{"from": a, "to": b, "kind": "strait", "cost_multiplier": m} for a, b, m in SEA_ROUTES]
     files["data/adjacencies.json"] = dump_json(adj)
     scen = read_json(SRC / "data" / "scenario.json")
-    # プロトタイプの表示名 (「シンプル」) が残らないよう、必ず上書きする。
+    # プロトタイプの表示名 (「シンプルモード」) が残らないよう、必ず上書きする。
     scen["display"] = DISPLAY
     scen["rules"].update(RULE_OVERRIDES)
     scen["ai_profiles"]["default"]["alliance"] = ALLIANCE_PROFILE
@@ -518,6 +516,9 @@ def build_data(provinces: list[dict]) -> dict[str, bytes]:
     for pid in sorted(names):
         en[f"province.{pid}"] = names[pid]
     files["loc/en.json"] = dump_json(dict(sorted(en.items(), key=lambda kv: loc_order(kv[0]))))
+    # 日本語の文言はプロトタイプと同じ。シナリオ自身の名前 (`scenario.*`) だけは写さない。
+    ja = read_json(SRC / "loc" / "ja.json")
+    files["loc/ja.json"] = dump_json({k: v for k, v in ja.items() if not k.startswith("scenario.")})
     return files
 
 

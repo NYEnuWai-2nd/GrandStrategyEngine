@@ -3404,8 +3404,8 @@ fn launcher_names_the_scenario_and_reads_the_victory_condition_from_the_rules() 
     let mut t = 1.0;
     let size = egui::vec2(1280.0, 720.0);
     let text = all_text(&settle(&ctx, &mut app, size, &mut t));
-    let version = &app.world.scenario().display.as_ref().expect("display").version;
-    assert!(text.contains("シンプル") && text.contains(&format!("手軽 v{version}")), "シナリオ名・区分・バージョン:\n{text}");
+    let version = app.world.scenario().display.as_ref().and_then(|d| d.version.as_deref()).expect("version");
+    assert!(text.contains("シンプルモード") && text.contains(&format!("手軽 v{version}")), "シナリオ名・区分・バージョン:\n{text}");
     let rules = app.world.scenario().rules.clone();
     assert_eq!((rules.victory_land_ratio, rules.max_days), (Some(gsg_core::Fixed::from_milli(880)), Some(900)), "試作シナリオのルール");
     assert!(text.contains("勝利条件"), "{text}");
@@ -5790,6 +5790,93 @@ fn diplomacy_map_opens_on_the_player_and_recenters_by_tap() {
     settle(&ctx, &mut app, size, &mut t);
     assert_eq!(app.diplomacy_scene.center(), Some(ejp));
     assert_eq!(app.world.state_hash(), before, "表示の操作で state_hash は変わらない");
+}
+
+/// 国家モードを出している間に領土が変わり、GPU への転送で `lookup_dirty` が下りていても、外交マップへ戻ると
+/// 線の端・中心の国が今の領土に合う。関係 (戦争・停戦・同盟・包囲網) は変わらない場合で確かめる。
+#[test]
+fn diplomacy_map_follows_land_changes_made_in_other_modes_and_world_swaps() {
+    use crate::ui::diplomacy_map::MapView;
+    let size = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut app = regions_app("diplomap_stale", "TOH");
+    let _cleanup = TestTempDir(app.saves_dir.clone());
+    let (toh, kan, chu) = (realm(&app, "TOH"), realm(&app, "KAN"), realm(&app, "CHU"));
+    let mut t = 1.0;
+    // 1 フレーム描いて転送した後の状態にする (`render::sync_world` が下ろすフラグ)。
+    let mut draw = |app: &mut GsgApp| {
+        settle(&ctx, app, size, &mut t);
+        app.world.lookup_dirty = false;
+    };
+    // 線の端は、どれもその国が今所有する県の中にある。
+    let ends_on_own_land = |app: &GsgApp| {
+        app.top_realms().into_iter().all(|r| match app.diplomacy_scene.anchor(r) {
+            Some(uv) => app.world.top_realm(app.world.province_owner(app.world.pick_province_uv(uv[0], uv[1]))) == r,
+            None => app.world.provinces.iter().all(|p| p.kind != ProvinceKind::Land || app.world.province_owner(p.id) != r),
+        })
+    };
+    let give = |app: &mut GsgApp, from: RealmId, to: RealmId| {
+        let states: Vec<_> = app
+            .world
+            .states
+            .iter()
+            .filter(|s| s.provinces.iter().any(|&p| app.world.province_owner(p) == from))
+            .map(|s| s.id)
+            .collect();
+        for state in states {
+            dev(app, SimCommand::SetOwner { state, realm: to });
+        }
+    };
+
+    app.set_map_mode(MapView::Diplomacy);
+    draw(&mut app);
+    assert!(ends_on_own_land(&app));
+    app.quick_save();
+
+    // 国家モードの間に CHU の領土がすべて KAN のものになる。
+    app.set_map_mode(gsg_core::MapMode::Country);
+    let relations = (app.world.wars().clone(), app.world.truces().clone(), app.world.alliances().clone());
+    give(&mut app, chu, kan);
+    draw(&mut app);
+    assert_eq!(relations, (app.world.wars().clone(), app.world.truces().clone(), app.world.alliances().clone()));
+    let before = app.diplomacy_scene.generation();
+    app.set_map_mode(MapView::Diplomacy);
+    draw(&mut app);
+    assert!(app.diplomacy_scene.generation() > before, "世代番号は進む");
+    assert_eq!(app.diplomacy_scene.anchor(chu), None);
+    assert!(ends_on_own_land(&app), "外交マップへ戻ったら今の領土に合う");
+
+    // 領土をすべて失った国は中心にできない (自国に戻る)。
+    app.diplomacy_pick = Some(chu);
+    draw(&mut app);
+    assert_eq!(app.diplomacy_scene.center(), Some(toh));
+
+    // 外交マップを出したままのセーブの読み込み・データの読み直し・やり直しと新しい対局。
+    // どれも `lookup_dirty` に頼らずに作り直すことを確かめる。
+    type Swap = fn(&mut GsgApp);
+    let swaps: [(&str, Swap); 3] = [
+        ("セーブの読み込み", |app| app.quick_load()),
+        ("reload", |app| {
+            app.reload_data().unwrap();
+        }),
+        ("やり直しと新しい対局", |app| {
+            app.restart();
+            let toh = realm(app, "TOH");
+            app.begin_match(Some(toh));
+        }),
+    ];
+    for (what, swap) in swaps {
+        give(&mut app, chu, kan);
+        draw(&mut app);
+        assert_eq!(app.diplomacy_scene.anchor(chu), None, "{what}: 準備");
+        let before = app.diplomacy_scene.generation();
+        swap(&mut app);
+        app.world.lookup_dirty = false;
+        draw(&mut app);
+        assert!(app.diplomacy_scene.generation() > before, "{what}: 世代番号は進む");
+        assert!(app.diplomacy_scene.anchor(chu).is_some() && ends_on_own_land(&app), "{what}");
+    }
 }
 
 /// 1 フレーム回し、`area` の中で「…」に省略された文字を返す。

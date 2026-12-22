@@ -17,9 +17,9 @@ struct Uniforms {
     selected_prov_id: u32,      // offset 40
     flags: u32,                 // offset 44: bit0 = レンダーターゲットが sRGB フォーマット
     focused_realm_id: u32,      // offset 48: 陣営選択中に二重輪郭で強調する最上位 RealmId (0 = なし)
-    _pad0: u32,                 // offset 52
-    _pad1: u32,                 // offset 56
-    _pad2: u32,                 // offset 60 → 合計 64 bytes
+    sea_r: f32,                 // offset 52: 海と地図の外の表示色 (sRGB、0〜1)。scenario.json の display.sea_color
+    sea_g: f32,                 // offset 56
+    sea_b: f32,                 // offset 60 → 合計 64 bytes
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -38,14 +38,12 @@ const PROV_FLAG_SEA: u32 = 1u;        // gsg_core::PROVINCE_FLAG_SEA (海・湖�
 const PROV_FLAG_LAKE: u32 = 2u;       // gsg_core::PROVINCE_FLAG_LAKE (SEA と併用)
 const PROV_FLAG_IMPASSABLE: u32 = 4u; // gsg_core::PROVINCE_FLAG_IMPASSABLE
 
-const SEA_DISPLAY_COLOR: vec3<f32> = vec3<f32>(0.680, 0.820, 0.930);
 // 湖: 海より明るく緑寄りの水色 (海岸線の処理は海と同じ)。
 const LAKE_DISPLAY_COLOR: vec3<f32> = vec3<f32>(0.800, 0.945, 0.975);
 // 通行不可: 所有色を暗く沈め、占領斜線と逆向き (x - y) の細い暗灰色の線を重ねる。
 const IMPASSABLE_DARKEN: f32 = 0.50;
 const IMPASSABLE_TINT: vec3<f32> = vec3<f32>(0.300, 0.290, 0.280);
 const IMPASSABLE_HATCH_COLOR: vec3<f32> = vec3<f32>(0.110, 0.105, 0.100);
-const BACKGROUND: vec3<f32> = vec3<f32>(0.680, 0.820, 0.930);
 const COAST_COLOR: vec3<f32> = vec3<f32>(0.260, 0.390, 0.510);
 const COUNTRY_COLOR: vec3<f32> = vec3<f32>(0.150, 0.170, 0.210);
 const FRONT_COLOR: vec3<f32> = vec3<f32>(0.680, 0.110, 0.110);
@@ -116,6 +114,11 @@ fn prov_flags(id: u32) -> u32 {
     return textureLoad(flags_lut, lut_coord(id), 0).r;
 }
 
+// 海と地図の外の表示色 (シナリオごとに変えられる)。
+fn sea_color() -> vec3<f32> {
+    return vec3<f32>(u.sea_r, u.sea_g, u.sea_b);
+}
+
 fn is_sea_id(id: u32) -> bool {
     return id == 0u || (prov_flags(id) & PROV_FLAG_SEA) != 0u;
 }
@@ -146,12 +149,12 @@ fn luma_of(c: vec3<f32>) -> f32 {
 
 fn base_color_for_id(id: u32, stripe: f32, hatch: f32, selected_state_id: u32) -> vec3<f32> {
     if (id == 0u) {
-        return SEA_DISPLAY_COLOR;
+        return sea_color();
     }
     let pflags = prov_flags(id);
     var color: vec3<f32>;
     if ((pflags & PROV_FLAG_SEA) != 0u) {
-        color = select(SEA_DISPLAY_COLOR, LAKE_DISPLAY_COLOR, (pflags & PROV_FLAG_LAKE) != 0u);
+        color = select(sea_color(), LAKE_DISPLAY_COLOR, (pflags & PROV_FLAG_LAKE) != 0u);
     } else {
         let primary = textureLoad(primary_lut, lut_coord(id), 0);
         color = primary.rgb;
@@ -204,7 +207,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let hatch = smoothstep(0.75 - aa, 0.75 + aa, tri2);
 
     if (!in_map(uv)) {
-        return finish(BACKGROUND);
+        return finish(sea_color());
     }
 
     let id = id_at(uv);
@@ -241,12 +244,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let r_state = mix(0.90, 1.25, detail_t);
 
     // 海岸線: 8方向の海/陸クロス割合から滑らかな線幅を算出 (二値の太い縁取り・小島潰れを防止)。
-    // 外交マップで輪郭を調べる画素を絞るのに、隣の県が近くにあるかも覚えておく。
-    var near_border = false;
     var coast_hits = 0.0;
     for (var i = 0; i < 8; i++) {
         let n = id_at(uv + dirs8[i] * (r_coast * u.uv_per_px));
-        near_border = near_border || n != id;
         if (is_sea != is_sea_id(n)) {
             coast_hits += 1.0;
         }
@@ -265,7 +265,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let impassable = (prov_flags(id) & PROV_FLAG_IMPASSABLE) != 0u;
     for (var i = 0; i < 8; i++) {
         let n = id_at(uv + dirs8[i] * (r_country * u.uv_per_px));
-        near_border = near_border || n != id;
         if (n != id && !is_sea && !is_sea_id(n)) {
             let hn = hier(n);
             if (hn.y != h.y) {
@@ -318,7 +317,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     var focus_white_alpha = 0.0;
     var focus_black_alpha = 0.0;
-    if (u.focused_realm_id != 0u && (near_border || (u.flags & FLAG_DIPLOMACY) == 0u)) {
+    if (u.focused_realm_id != 0u) {
         // 同じ県の中では結果が変わらないので、ID だけを比べて LUT の参照を省く。
         let in_focus = is_focused_realm(id);
         let r_focus_in = mix(1.35, 1.85, detail_t);

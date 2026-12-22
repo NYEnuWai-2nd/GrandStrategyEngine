@@ -5,6 +5,8 @@
 //!
 //! 宣戦・講和・同盟・包囲網の変化では `World::lookup_dirty` が立たないので、[`Scene`] が元になった関係の写しを持ち、
 //! 違いが出たときだけ作り直して世代番号を進める。`render.rs` は世代番号が変わったときだけ LUT を転送する。
+//! ほかのモードを表示している間の領土の変化は写しに残らないので、外交マップへ切り替えるときと `World` を入れ替えたときは
+//! [`Scene::invalidate`] で必ず作り直させる。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -141,7 +143,10 @@ impl Source {
 #[derive(Clone, Debug, Default)]
 pub struct Scene {
     source: Source,
+    /// 作り直すたびに 1 増える (`invalidate` でも戻さない。`render.rs` が転送済みの LUT と比べるため)。
     generation: u64,
+    /// 関係が同じでも、次の [`Scene::refresh`] で作り直すか。
+    stale: bool,
     center: Option<RealmId>,
     /// 最上位 Realm の ID (添字) ごとの関係。
     relations: Vec<Relation>,
@@ -151,12 +156,21 @@ pub struct Scene {
 }
 
 impl Scene {
+    /// 次の [`Scene::refresh`] で必ず作り直す。
+    ///
+    /// `World::lookup_dirty` は、外交マップを出していない間も GPU への転送で下りる。そのため、開き直したときに関係が
+    /// 同じだと領土の変化に気づけない。`World` の入れ替え (`reload`・セーブの読み込み・新しい対局) と、
+    /// ほかのモードからの切り替えで呼ぶ。
+    pub fn invalidate(&mut self) {
+        self.stale = true;
+    }
+
     /// 関係か領土が変わっていれば作り直す。`pick` は地図で選んだ国、`home` は選んでいないときの中心。
     ///
     /// 領土の変化は `World::lookup_dirty` で知る。GPU への転送 (フラグを下ろす) より前に呼ぶこと。
     pub fn refresh(&mut self, world: &World, pick: Option<RealmId>, home: Option<RealmId>) {
         let (pick, home) = (pick.map(|r| world.top_realm(r)), home.map(|r| world.top_realm(r)));
-        if self.generation != 0 && !world.lookup_dirty && self.source.matches(world, pick, home) {
+        if self.generation != 0 && !self.stale && !world.lookup_dirty && self.source.matches(world, pick, home) {
             return;
         }
         self.source = Source {
@@ -168,6 +182,7 @@ impl Scene {
             coalitions: world.coalitions().clone(),
         };
         self.generation += 1;
+        self.stale = false;
         self.anchors = realm_anchors(world);
         // 選んだ国が滅んで領土を失ったら、自国に戻す。
         self.center = pick.filter(|&r| self.anchor(r).is_some()).or(home);
@@ -205,7 +220,8 @@ impl Scene {
         self.relations.get(usize::from(realm.0)).copied().unwrap_or_default()
     }
 
-    fn anchor(&self, realm: RealmId) -> Option<[f32; 2]> {
+    /// 最上位 Realm `realm` の線の端の位置 (UV)。領土がなければ `None`。
+    pub fn anchor(&self, realm: RealmId) -> Option<[f32; 2]> {
         self.anchors.get(usize::from(realm.0)).copied().flatten()
     }
 
@@ -799,6 +815,30 @@ mod tests {
         step(&w, Some(kan), false, "変化なし");
         w.lookup_dirty = true;
         step(&w, Some(kan), true, "領土");
+    }
+
+    /// `invalidate` の後は、関係が同じで `lookup_dirty` が下りていても 1 回だけ作り直す。世代番号は戻らない。
+    #[test]
+    fn invalidate_forces_one_rebuild_and_keeps_the_generation_increasing() {
+        let mut w = load("japan_regions");
+        let [toh, kan, chu] = ["TOH", "KAN", "CHU"].map(|t| tag(&w, t));
+        let mut scene = Scene::default();
+        scene.refresh(&w, Some(chu), Some(toh));
+        let (first, old) = (scene.generation(), scene.anchor(kan));
+        // ほかのモードを表示中に CHU が KAN に取り込まれ、`sync_world` がフラグを下ろした状態。
+        let states: Vec<_> = w.states.iter().filter(|s| s.provinces.iter().any(|&p| w.province_owner(p) == chu)).map(|s| s.id).collect();
+        for state in states {
+            run(&mut w, SimCommand::SetOwner { state, realm: kan });
+        }
+        w.lookup_dirty = false;
+        scene.invalidate();
+        scene.invalidate();
+        assert_eq!(scene.generation(), first, "作り直すのは refresh のとき");
+        scene.refresh(&w, Some(chu), Some(toh));
+        assert_eq!((scene.generation(), scene.center(), scene.anchor(chu)), (first + 1, Some(toh), None));
+        assert_ne!(scene.anchor(kan), old, "線の端が新しい領土に合う");
+        scene.refresh(&w, Some(chu), Some(toh));
+        assert_eq!(scene.generation(), first + 1, "変化がなければ作り直さない");
     }
 
     /// 選んだ国が領土をすべて失ったら自国に戻る。線の端は、その国が所有する県の中にある。

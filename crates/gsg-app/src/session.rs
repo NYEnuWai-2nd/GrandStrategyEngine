@@ -226,6 +226,7 @@ impl GsgApp {
         self.tick_driver.paused = true;
         self.selected = ProvinceId(0);
         self.diplomacy_pick = None;
+        self.diplomacy_scene.invalidate();
         self.selection.clear();
         self.army_panel_open = false;
         self.diplomacy_open = false;
@@ -520,6 +521,7 @@ impl GsgApp {
         self.cut_replay("セーブを読み込んだ");
         self.validate_ids();
         self.diplomacy_pick = None;
+        self.diplomacy_scene.invalidate();
         self.active_path = None;
         self.move_pick = false;
         self.confirm = None;
@@ -562,6 +564,7 @@ impl GsgApp {
             Ok((world, _warnings)) => {
                 let previous = self.player;
                 self.world = world;
+                self.diplomacy_scene.invalidate();
                 self.camera.set_wrap(self.world.wrap_x, self.world.wrap_y);
                 self.selected = ProvinceId(0);
                 self.hovered = ProvinceId(0);

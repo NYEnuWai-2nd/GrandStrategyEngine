@@ -5,6 +5,10 @@
 
 **画面に見える変化**: シナリオ名の横か下に「手軽」「v1.0」が付く。対局の結果は変わらない。
 
+> **レビュー後の変更（2026-12-22）**: 次の 2 点は、この指示書の記述ではなく現在の実装が正しい。
+> - **「シンプルモード」の改称は取りやめた。** 正式な表示名は「シンプルモード」/「Simple Mode」のままとし、幅の狭い切替ボタン用の `scenario.short_name` だけを「シンプル」/「Simple」にする。README・`index.html`・メニュー・結果共有カードは正式名で書く。
+> - **`display` で必須なのは `name` だけ。** `version` と `category` は任意で、`version` は `X.Y` のほか `X.Y.Z` も書ける。書式と表示の規則は [`docs/scenario_quickstart.md`](scenario_quickstart.md)。
+
 ## 範囲
 
 | Step | 内容 | 適性 | 依存 |

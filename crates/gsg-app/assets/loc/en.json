@@ -79,7 +79,7 @@
   "menu.restart": "Restart from Beginning",
   "menu.quit": "Quit Game",
   "menu.section.scenario": "Scenario",
-  "menu.scenario.row": "{name} v{version} ({category})",
+  "menu.scenario.row": "{name} ({category})",
   "scenario.category.light": "Casual",
   "scenario.category.full": "In-depth",
   "menu.scenario.selected": "Selected",
