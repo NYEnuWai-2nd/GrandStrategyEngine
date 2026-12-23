@@ -2339,6 +2339,12 @@ impl GsgApp {
                         CardAction::Back => self.inspect.back(),
                         CardAction::Select(next) => self.inspect.select(next),
                         CardAction::Go(next) => self.inspect.push(next),
+                        // M7d-2: 施設の一覧から、その場所で始められるものの一覧へ。
+                        CardAction::OpenProjects(place) => {
+                            self.inspect.close();
+                            self.project_nav.open(ui::projects::Page::Place(place));
+                            self.close_other_popups(ctx, Popup::Projects);
+                        }
                     }
                 }
             } else if let Some(page) = self.inspect.preview() {
@@ -2620,7 +2626,7 @@ impl GsgApp {
             income: format!("+{}", ui::format_fixed1(world.daily_income(p))),
             // M5a: 編成費は修正値込み。
             recruit_cost: ui::hud::amounts_text(world, &world.recruit_costs(p, UnitTypeId(0))),
-            breakdown: world.modifiers().is_present(),
+            breakdown: ui::has_breakdowns(world),
             extras: (1..world.catalog.resources.len())
                 .map(|i| {
                     let r = ResourceId(i as u16);

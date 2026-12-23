@@ -369,6 +369,19 @@ fn effect_value(format: NumberFormat, add: Fixed, mult: Fixed) -> String {
     }
 }
 
+/// M7d-2: 施設の効果 1 件の表示 `(名前, 値, 損得)`。強さがまだ評価されていなければ値は `—`。
+pub(super) fn effect_row(world: &World, t: ModifierTarget, strength: Option<(Fixed, Fixed)>) -> (String, String, Tone) {
+    let label = format!("{}{}", target_label(world, t), unit_label(world, t.kind));
+    match strength {
+        Some((add, mult)) => (
+            label,
+            effect_value(NumberFormat::of(world, t.kind), add, mult),
+            tone_of(good_direction(world, t.kind), add, mult),
+        ),
+        None => (label, "—".to_string(), Tone::Neutral),
+    }
+}
+
 /// 寄与の出どころの 1 行 (`東京（首都）`)。付与された修正値 (`Active`) は期限だけを返す。
 fn source_text(world: &World, source: &ModifierSource, mode: UiMode) -> String {
     match source {
@@ -812,7 +825,16 @@ pub fn source_view(world: &World, state: BreakdownState, modifier: &str, source:
     let index = world.modifiers().find(modifier);
     let def = index.and_then(|i| world.modifiers().get(i));
     // M7c-2: 理由の文 (シナリオの文言の表 `modifier.<id>.desc`)。
-    let desc = def.map(|m| loc::t(&format!("{}.desc", m.name), "")).unwrap_or_default();
+    // M7d-2: 施設の説明のキーは `name` を上書きしても `building.<id>.desc`。
+    let desc_key = match source {
+        ModifierSource::Building { .. } => modifier
+            .strip_prefix("building.")
+            .and_then(|id| world.buildings().index(id))
+            .and_then(|i| world.buildings().get(i))
+            .map(|b| b.desc.clone()),
+        _ => def.map(|m| format!("{}.desc", m.name)),
+    };
+    let desc = desc_key.map(|k| loc::t(&k, "")).unwrap_or_default();
     if !desc.is_empty() {
         body.push(Line::Text { text: desc, tone: Tone::Neutral, emphasis: true });
     }

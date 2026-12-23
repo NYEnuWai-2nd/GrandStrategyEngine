@@ -27,6 +27,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 ICONS_DIR = REPO_ROOT / "crates" / "gsg-app" / "assets" / "icons"
 
 ALL_ICONS = [
+    "arms",
     "artillery",
     "cavalry",
     "city",
@@ -34,7 +35,9 @@ ALL_ICONS = [
     "compass",
     "crown",
     "dove",
+    "factory",
     "flag",
+    "fort",
     "globe",
     "helmet",
     "hourglass",
@@ -45,6 +48,7 @@ ALL_ICONS = [
     "map_ter",
     "pause",
     "policy",
+    "port",
     "progress",
     "shield",
     "star",
@@ -418,8 +422,61 @@ def draw_dove() -> Image.Image:
     return img
 
 
+def draw_factory() -> Image.Image:
+    """Factory: a saw-tooth roofed hall with a tall chimney and two window slots."""
+    img, draw = _new_canvas()
+    draw.rectangle([_s(4.0), _s(6.0), _s(16.0), _s(40.0)], fill=255)  # chimney
+    draw.polygon(
+        _pts([(4.0, 34.0), (22.0, 34.0), (41.0, 22.0), (41.0, 34.0), (60.0, 22.0), (60.0, 58.0), (4.0, 58.0)]),
+        fill=255,
+    )
+    for x in (13.0, 37.0):
+        draw.rectangle([_s(x), _s(42.0), _s(x + 14.0), _s(50.0)], fill=0)
+    return img
+
+
+def draw_arms() -> Image.Image:
+    """Munitions: two upright shells (pointed tip, body and a separated base band)."""
+    img, draw = _new_canvas()
+    for cx in (18.0, 46.0):
+        shell = [(cx, 2.0), (cx + 8.0, 12.0), (cx + 11.0, 22.0), (cx + 11.0, 46.0),
+                 (cx - 11.0, 46.0), (cx - 11.0, 22.0), (cx - 8.0, 12.0)]
+        draw.polygon(_pts(shell), fill=255)
+        draw.rectangle([_s(cx - 11.0), _s(52.0), _s(cx + 11.0), _s(62.0)], fill=255)
+    return img
+
+
+def draw_fort() -> Image.Image:
+    """Fort: one wide rampart with three merlons and a gate (unlike the three separate towers of `city`)."""
+    img, draw = _new_canvas()
+    draw.rectangle([_s(4.0), _s(24.0), _s(60.0), _s(58.0)], fill=255)
+    for x0, x1 in ((4.0, 16.0), (26.0, 38.0), (48.0, 60.0)):
+        draw.rectangle([_s(x0), _s(8.0), _s(x1), _s(24.0)], fill=255)
+    draw.rectangle([_s(24.0), _s(38.0), _s(40.0), _s(58.0)], fill=0)
+    return img
+
+
+def draw_port() -> Image.Image:
+    """Port: an anchor (ring, stock, shank and curved arms)."""
+    img, draw = _new_canvas()
+    # Curved arms: lower half of a thick ring, with a fluke at each end.
+    draw.pieslice([_s(7.0), _s(14.0), _s(57.0), _s(62.0)], 0, 180, fill=255)
+    draw.pieslice([_s(15.0), _s(22.0), _s(49.0), _s(54.0)], 0, 180, fill=0)
+    draw.polygon(_pts([(2.0, 40.0), (11.0, 26.0), (20.0, 40.0)]), fill=255)
+    draw.polygon(_pts([(44.0, 40.0), (53.0, 26.0), (62.0, 40.0)]), fill=255)
+    draw.rectangle([_s(28.0), _s(16.0), _s(36.0), _s(58.0)], fill=255)  # shank
+    draw.rectangle([_s(17.0), _s(23.0), _s(47.0), _s(30.0)], fill=255)  # stock
+    _circle(draw, 32.0, 11.0, 9.5, fill=255)
+    _circle(draw, 32.0, 11.0, 4.0, fill=0)
+    return img
+
+
 GENERATORS: dict[str, Callable[[], Image.Image]] = {
+    "arms": draw_arms,
     "artillery": draw_artillery,
+    "factory": draw_factory,
+    "fort": draw_fort,
+    "port": draw_port,
     "cavalry": draw_cavalry,
     "city": draw_city,
     "coalition": draw_coalition,

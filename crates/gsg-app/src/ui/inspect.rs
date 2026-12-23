@@ -14,6 +14,7 @@ use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, StrokeKind, V
 use gsg_core::{ModifierSource, PeaceTerms, RealmId, World};
 
 use super::breakdown::{self, BreakdownState};
+use super::buildings::{self, BuildingRow, SlotsView};
 use super::icons::{self, Icon as Picto};
 use super::loc;
 use super::diplomacy::{self, AllianceTerm};
@@ -36,6 +37,10 @@ pub enum InspectPage {
     Stats { province: gsg_core::ProvinceId },
     /// M7d-1: 仕事の 1 日の進みを決めている数値の一覧 (2 つ以上あるとき)。
     ProjectSpeed { realm: RealmId, project: usize, target: gsg_core::ProjectTarget },
+    /// M7d-2: 県から開く施設の一覧 (この県とステート)。`player` は始められるものへの入口に使う。
+    Buildings { province: gsg_core::ProvinceId, player: Option<RealmId> },
+    /// M7d-2: 施設 1 種の説明。
+    Building { province: gsg_core::ProvinceId, place: gsg_core::ModifierPlace, building: usize },
     /// 講和の提案の受諾の見込みの内訳 (`proposer` が `target` に `terms` を提案したとき)。
     Peace { proposer: RealmId, target: RealmId, terms: PeaceTerms },
     /// 受諾の見込みの 1 要因 (値と 1 行の決まり)。
@@ -94,6 +99,14 @@ pub enum Line {
     Row(RowView),
     /// 折り返す説明の文。`emphasis` は本文の大きさ・濃さ、そうでなければ小さく淡い補足。
     Text { text: String, tone: Tone, emphasis: bool },
+    /// M7d-2: 区切りの見出し (薄い面)。
+    Section(String),
+    /// M7d-2: 枠の四角と数。
+    Slots(SlotsView),
+    /// M7d-2: 施設の 1 行。
+    Building(BuildingRow),
+    /// M7d-2: その場所で始められるものの一覧への入口。
+    Jobs { place: super::projects::Place, label: String, value: String },
 }
 
 impl Line {
@@ -130,6 +143,8 @@ pub fn build(world: &World, page: &InspectPage, mode: UiMode) -> CardView {
         InspectPage::Source { state, modifier, source } => breakdown::source_view(world, *state, modifier, source, mode),
         InspectPage::Stats { province } => breakdown::stats_view(world, *province, mode),
         InspectPage::ProjectSpeed { realm, project, target } => breakdown::project_speed_view(world, *realm, *project, *target, mode),
+        InspectPage::Buildings { province, player } => buildings::list_view(world, *province, *player, mode),
+        InspectPage::Building { place, building, .. } => buildings::building_view(world, *place, *building, mode),
         InspectPage::Peace { proposer, target, terms } => peace::build_view(world, *proposer, *target, *terms, mode),
         InspectPage::PeaceTerm { proposer, target, terms, term } => {
             peace::term_view(world, *proposer, *target, *terms, *term, mode)
@@ -289,6 +304,8 @@ pub enum CardAction {
     Select(InspectPage),
     /// 次のページへ進む (履歴に積む)。
     Go(InspectPage),
+    /// M7d-2: その場所で始められるものの一覧を開く。
+    OpenProjects(super::projects::Place),
 }
 
 // ---------------------------------------------------------------------------
@@ -348,6 +365,9 @@ fn line_h(painter: &egui::Painter, line: &Line, inner_w: f32) -> f32 {
             let g = painter.layout(text.clone(), text_font(*emphasis), Color32::BLACK, wrap);
             widgets::ceil4(g.size().y) + 2.0 * theme::SPACE_XS
         }
+        Line::Section(_) => theme::STRIP_H,
+        Line::Slots(_) | Line::Jobs { .. } => theme::MIN_TOUCH,
+        Line::Building(b) => b.height(),
     }
 }
 
@@ -426,16 +446,71 @@ fn paint_row(ui: &mut egui::Ui, row: &RowView, key: usize, interactive: bool) ->
     }
 }
 
-fn paint_line(ui: &mut egui::Ui, line: &Line, key: usize, interactive: bool) -> Option<InspectPage> {
+/// 区切りの見出し (薄い面)。
+fn paint_section(ui: &mut egui::Ui, text: &str) {
+    let rect = widgets::snap_rect(widgets::full_width_rect(ui, theme::STRIP_H));
+    ui.painter().rect_filled(rect, CornerRadius::ZERO, theme::SURFACE_SUNK);
+    let max = (rect.width() - 2.0 * theme::SPACE_SM).max(20.0);
+    let g = widgets::layout_truncated(ui.painter(), text, &theme::small(), theme::TEXT_SECONDARY, max);
+    let pos = Pos2::new(rect.left() + theme::SPACE_SM, rect.center().y - g.size().y * 0.5);
+    ui.painter().galley(widgets::snap_pos(pos), g, theme::TEXT_SECONDARY);
+}
+
+/// 始められるものの一覧への入口 (名前と件数の行)。押されたら `true`。
+fn paint_jobs(ui: &mut egui::Ui, label: &str, value: &str, interactive: bool) -> bool {
+    let row = RowView { name: label.to_string(), sub: None, value: value.to_string(), tone: Tone::Neutral, remaining_days: None, go: None };
+    let rect = widgets::snap_rect(widgets::full_width_rect(ui, theme::MIN_TOUCH));
+    let mut hot = false;
+    let mut fired = false;
+    if interactive {
+        let tip = HoiTooltip::new(row.name.clone()).hint(loc::t("projects.open_hint", "タップで詳細を開く"));
+        let t = widgets::touch(ui, rect, "insp_jobs", tip, TouchKind::Action);
+        hot = t.hovered || t.pressed;
+        fired = t.fired;
+        if hot {
+            widgets::paint_row_hover(ui.painter(), rect);
+        }
+    }
+    let painter = ui.painter();
+    painter.line_segment([rect.left_top(), rect.right_top()], theme::PANEL_STROKE);
+    let mut right = rect.right() - theme::SPACE_SM;
+    if interactive {
+        let color = if hot { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY };
+        widgets::paint_chevron_right(painter, rect, right, color);
+        right -= widgets::CHEVRON_SLOT;
+    }
+    let atlas = icons::atlas(painter.ctx());
+    let x = widgets::paint_row_icon(painter, &atlas, rect, Picto::Progress, theme::TEXT_PRIMARY);
+    widgets::paint_text_right(painter, rect, right, &row.value, &theme::mono_small(), theme::TEXT_PRIMARY);
+    let vw = widgets::text_width(painter, &row.value, &theme::mono_small());
+    let max = (right - vw - theme::SPACE_SM - x).max(20.0);
+    let g = widgets::layout_truncated(painter, &row.name, &theme::body(), theme::TEXT_PRIMARY, max);
+    painter.galley(widgets::snap_pos(Pos2::new(x, rect.center().y - g.size().y * 0.5)), g, theme::TEXT_PRIMARY);
+    fired
+}
+
+fn paint_line(ui: &mut egui::Ui, line: &Line, key: usize, interactive: bool) -> Option<CardAction> {
     match line {
         Line::Value { label, value, tone, strong } => {
             paint_value_line(ui, label, value, *tone, *strong);
             None
         }
-        Line::Row(row) => paint_row(ui, row, key, interactive),
+        Line::Row(row) => paint_row(ui, row, key, interactive).map(CardAction::Go),
         Line::Text { .. } => {
             paint_text_line(ui, line);
             None
+        }
+        Line::Section(text) => {
+            paint_section(ui, text);
+            None
+        }
+        Line::Slots(slots) => {
+            buildings::paint_slots(ui, slots);
+            None
+        }
+        Line::Building(row) => buildings::paint_building_row(ui, row, key, interactive).map(CardAction::Go),
+        Line::Jobs { place, label, value } => {
+            paint_jobs(ui, label, value, interactive).then_some(CardAction::OpenProjects(*place))
         }
     }
 }
@@ -618,23 +693,23 @@ pub fn card(ctx: &egui::Context, view: &CardView, compact: bool, mode: CardMode)
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 let mut key = 0;
                 for line in &view.head {
-                    if let Some(p) = paint_line(ui, line, key, interactive) {
-                        action = CardAction::Go(p);
+                    if let Some(a) = paint_line(ui, line, key, interactive) {
+                        action = a;
                     }
                     key += 1;
                 }
                 egui::ScrollArea::vertical().max_height(body_max).auto_shrink([false, true]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
                     for line in &view.body {
-                        if let Some(p) = paint_line(ui, line, key, interactive) {
-                            action = CardAction::Go(p);
+                        if let Some(a) = paint_line(ui, line, key, interactive) {
+                            action = a;
                         }
                         key += 1;
                     }
                 });
                 for line in &view.foot {
-                    if let Some(p) = paint_line(ui, line, key, interactive) {
-                        action = CardAction::Go(p);
+                    if let Some(a) = paint_line(ui, line, key, interactive) {
+                        action = a;
                     }
                     key += 1;
                 }

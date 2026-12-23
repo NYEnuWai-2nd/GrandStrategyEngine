@@ -56,6 +56,8 @@ pub const HEADER_BG: Color32 = Color32::from_rgb(0x11, 0x11, 0x11);
 pub const HEADER_FG: Color32 = Color32::WHITE;
 /// 見出し帯の補助文字色 (`#CCCCCC`)。
 pub const HEADER_MUTED: Color32 = Color32::from_rgb(0xCC, 0xCC, 0xCC);
+/// M7d-2: 建設中の枠の塗り (無彩色の灰色)。
+pub const SLOT_PENDING: Color32 = HEADER_MUTED;
 
 /// 主本文・数値 (`#111111`)。
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0x11, 0x11, 0x11);

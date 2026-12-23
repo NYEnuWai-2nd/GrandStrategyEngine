@@ -171,6 +171,28 @@ const PROJECT_SHOTS: [Shot; 19] = [
     shot("09_project_speed_844x390", None, PHONE),
 ];
 
+/// M7d-2: 施設 (`buildings.json`) を定義したシナリオで撮る場面。[`PROJECT_SHOTS`] と同じく試験用のデータで使う。
+const BUILDING_SHOTS: [Shot; 18] = [
+    shot("01_province_panel", Some(400), DESKTOP),
+    shot("01_province_panel_1280x720", None, LAPTOP),
+    shot("01_province_panel_844x390", None, PHONE),
+    shot("02_building_list", Some(401), DESKTOP),
+    shot("02_building_list_1280x720", None, LAPTOP),
+    shot("02_building_list_844x390", None, PHONE),
+    shot("03_building_detail", Some(402), DESKTOP),
+    shot("03_building_detail_1280x720", None, LAPTOP),
+    shot("03_building_detail_844x390", None, PHONE),
+    shot("04_building_occupied", Some(403), DESKTOP),
+    shot("04_building_occupied_1280x720", None, LAPTOP),
+    shot("04_building_occupied_844x390", None, PHONE),
+    shot("05_project_completion", Some(404), DESKTOP),
+    shot("05_project_completion_1280x720", None, LAPTOP),
+    shot("05_project_completion_844x390", None, PHONE),
+    shot("06_projects_of_province", Some(405), DESKTOP),
+    shot("06_projects_of_province_1280x720", None, LAPTOP),
+    shot("06_projects_of_province_844x390", None, PHONE),
+];
+
 /// M6 Step 3: 日本 8 地方 (外交有効シナリオ) で撮る場面。
 const DIPLOMACY_SHOTS: [Shot; 37] = [
     shot("01_nation_select", Some(0), DESKTOP),
@@ -304,7 +326,9 @@ impl Capture {
         }
         ctx.request_repaint();
         let shots: &'static [Shot] = self.shots.get_or_insert_with(|| {
-            if crate::ui::projects::enabled(&app.world) {
+            if app.world.buildings().is_present() {
+                &BUILDING_SHOTS
+            } else if crate::ui::projects::enabled(&app.world) {
                 &PROJECT_SHOTS
             } else if app.world.modifiers().stats.iter().any(|s| s.display.is_some()) {
                 &STAT_SHOTS
@@ -1226,6 +1250,7 @@ fn setup(step: usize, app: &mut GsgApp, dir: &Path) -> Result<(), String> {
         // 国家ビュー (日本 8 地方)。
         120..=126 => nation_scene(app, step)?,
         300..=308 => project_scene(app, step)?,
+        400..=405 => building_scene(app, step)?,
         // 架空の大陸などの開発者モード (内部 ID と隣接線)。
         10 => {
             app.ui_mode = crate::ui::UiMode::Developer;
@@ -1298,6 +1323,60 @@ fn project_scene(app: &mut GsgApp, step: usize) -> Result<(), String> {
         if let Some(page) = crate::ui::breakdown::project_speed_page(&app.world, me, state, here, app.ui_mode) {
             app.inspect.pin(page);
         }
+    }
+    app.notices.clear();
+    Ok(())
+}
+
+/// 400: 県パネル / 401: 施設の一覧 / 402: 要塞 (県の施設) の説明 / 403: 一部占領の一覧 / 404: 転換の「完了時」/
+/// 405: 県から開いた始められるものの一覧。首都のステートで建設と転換を進めた状態にする。
+fn building_scene(app: &mut GsgApp, step: usize) -> Result<(), String> {
+    use crate::ui::projects::{Page, Place};
+    use gsg_core::{ModifierPlace, ProjectTarget, ProjectTargetType};
+    let tops = app.top_realms();
+    let [me, foe] = tops.first_chunk::<2>().copied().ok_or_else(|| "陣営が 2 つありません".to_string())?;
+    app.restart();
+    app.guide.seen = true;
+    app.begin_match(Some(me));
+    app.camera.reset();
+    app.inspect.close();
+    app.confirm = None;
+    app.project_nav.close();
+    let capital = own_capital(app).ok_or_else(|| "首都がありません".to_string())?;
+    let state = app.world.province(capital).and_then(|p| p.state_id).ok_or("ステートがありません")?;
+    let data = app.world.projects();
+    let find = |f: &dyn Fn(&gsg_core::Project) -> bool| data.projects().iter().position(f);
+    let build = find(&|p| p.target_type == ProjectTargetType::State && p.builds.is_some() && p.removes.is_none());
+    let convert = find(&|p| p.target_type == ProjectTargetType::State && p.builds.is_some() && p.removes.is_some());
+    let build = build.ok_or_else(|| "施設を建てるものがありません".to_string())?;
+    let convert = convert.ok_or_else(|| "施設を転換するものがありません".to_string())?;
+    let here = ProjectTarget::State(state);
+    app.start_project(build, here);
+    app.start_project(convert, here);
+    for _ in 0..24 {
+        app.world.step();
+    }
+    app.selected = capital;
+    if step == 403 {
+        let other = app
+            .world
+            .state(state)
+            .and_then(|s| s.provinces.iter().copied().find(|&p| p != capital))
+            .ok_or_else(|| "首都のステートに県が 1 つしかありません".to_string())?;
+        app.apply_sim(SimCommand::DeclareWar { a: me, b: foe }).map_err(|e| format!("DeclareWar failed: {e}"))?;
+        app.apply_sim(SimCommand::SetController { province: other, realm: foe }).map_err(|e| format!("SetController failed: {e}"))?;
+    }
+    match step {
+        401 | 403 => app.inspect.pin(InspectPage::Buildings { province: capital, player: Some(me) }),
+        402 => {
+            let place = ModifierPlace::Province(capital);
+            let fort = app.world.place_buildings(place).first().map(|b| b.building).ok_or("県の施設がありません")?;
+            app.inspect.pin(InspectPage::Buildings { province: capital, player: Some(me) });
+            app.inspect.push(InspectPage::Building { province: capital, place, building: fort });
+        }
+        404 => app.project_nav.open(Page::Detail { project: convert, target: here }),
+        405 => app.project_nav.open(Page::Place(Place::Province(capital))),
+        _ => {}
     }
     app.notices.clear();
     Ok(())
