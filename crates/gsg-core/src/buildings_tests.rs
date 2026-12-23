@@ -631,13 +631,43 @@ fn ai_builds_within_limits_and_never_removes_without_a_weight() {
     assert!(!outcomes(&events).iter().any(|(p, _)| p == "raze" || p.starts_with("to_")));
     assert_eq!(w.active_projects(DDD).count(), 0);
 
-    // 重みを書けば、取り除くプロジェクトも選ぶ。プロファイル別の重みだけを書いたときも、書いていないものは 0。
-    let p = PROJECTS.replace(r#""id": "raze","#, r#""id": "raze", "ai_weight": "9","#);
-    let mut w = load_files(&[("buildings", &buildings()), ("projects", &p)]);
-    change(&mut w, st(4), "mill", 1);
-    apply(&mut w, SimCommand::SetRealmAi { realm: DDD, enabled: true });
-    let events = days(&mut w, 1);
-    assert!(events.iter().any(|e| matches!(e, WorldEvent::ProjectStarted { project, .. } if project == "raze")));
+    // 重みを書けば、取り除くプロジェクトも選ぶ。プロファイル別の重みだけを書いたときも、ほかのプロファイルでは 0。
+    for (weight, razes) in [
+        (r#""ai_weight": "9""#, true),
+        (r#""ai_weight_by_profile": { "bold": "9" }"#, true),
+        (r#""ai_weight_by_profile": { "other": "9" }"#, false),
+    ] {
+        let p = PROJECTS.replace(r#""id": "raze","#, &format!(r#""id": "raze", {weight},"#));
+        let scenario = SCENARIO.replace(r#""default": {"#, r#""bold": {}, "other": {}, "default": {"#);
+        let d = dir(&[("buildings", &buildings()), ("projects", &p), ("scenario", &scenario)]);
+        let realms = std::fs::read_to_string(d.join("data/realms.json")).unwrap();
+        let bold = realms.replace(r#""tag":"DDD""#, r#""tag":"DDD","ai_profile":"bold""#);
+        assert_ne!(realms, bold);
+        std::fs::write(d.join("data/realms.json"), bold).unwrap();
+        let mut w = World::load_from_dir(&d).unwrap();
+        change(&mut w, st(4), "mill", 1);
+        apply(&mut w, SimCommand::SetRealmAi { realm: DDD, enabled: true });
+        let events = days(&mut w, 1);
+        let started = |e: &WorldEvent| matches!(e, WorldEvent::ProjectStarted { project, .. } if project == "raze");
+        assert_eq!(events.iter().any(started), razes, "{weight}");
+    }
+}
+
+#[test]
+fn reload_starts_from_the_new_initial_levels_and_keeps_the_world_on_failure() {
+    let with = |mills: u32| {
+        let initial = format!(r#", "initial": [ {{ "state": 1, "levels": {{ "mill": {mills} }} }} ] }}"#);
+        format!("{}{initial}", buildings().trim_end().strip_suffix('}').unwrap())
+    };
+    let d = dir(&[("buildings", &with(1)), ("projects", PROJECTS)]);
+    let mut w = World::load_from_dir(&d).unwrap();
+    change(&mut w, st(2), "mill", 2);
+    std::fs::write(d.join("data/buildings.json"), with(4)).unwrap();
+    assert!(w.reload_from_dir(&d).is_err(), "枠は 3");
+    assert_eq!((level(&w, st(1), "mill"), level(&w, st(2), "mill")), (1, 2));
+    std::fs::write(d.join("data/buildings.json"), with(3)).unwrap();
+    w.reload_from_dir(&d).unwrap();
+    assert_eq!((level(&w, st(1), "mill"), level(&w, st(2), "mill")), (3, 0));
 }
 
 #[test]

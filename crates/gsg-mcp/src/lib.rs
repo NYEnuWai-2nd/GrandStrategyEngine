@@ -1183,7 +1183,8 @@ fn list_buildings(args: &Value) -> Result<Value, ToolError> {
     let totals: BTreeMap<&str, BTreeMap<&str, u64>> = world
         .realms
         .iter()
-        .filter(|r| r.id.0 != 0 && data.is_present())
+        // 属国の分は宗主に数えてあるので、最上位の陣営だけを出す。
+        .filter(|r| r.id.0 != 0 && r.parent.is_none() && data.is_present())
         .map(|r| {
             let ids = data.buildings().iter().map(|b| b.id.as_str());
             (r.tag.as_str(), ids.zip(all[usize::from(r.id.0)].iter().copied()).collect())
