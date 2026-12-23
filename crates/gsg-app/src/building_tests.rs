@@ -377,7 +377,7 @@ fn headings_slots_status_and_occupation_lines() {
     let us = ui::realm_display(&fx.app.world, fx.me, UiMode::Player);
     let occupied: Vec<&String> = lines.iter().filter(|l| l.starts_with("占領中: ")).collect();
     assert_eq!(occupied.len(), 1, "{lines:?}");
-    assert!(occupied[0].contains(&them) && occupied[0].contains(&us) && occupied[0].ends_with("が使っています"));
+    assert!(occupied[0].contains(&format!("{them} 1/")) && !occupied[0].contains(&us));
 }
 
 /// 枠の四角の数を塗り色ごとに数える。

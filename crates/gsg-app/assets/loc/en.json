@@ -845,7 +845,7 @@
   "buildings.converting_from": "Converting from {name} +{n}",
   "buildings.converting_to": "Converting to {name} −{n}",
   "buildings.removing": "Demolishing −{n}",
-  "buildings.occupied": "Occupied: used by {names}",
+  "buildings.occupied": "Occupied by {names}",
   "buildings.level": "Level",
   "buildings.none": "No buildings",
   "buildings.on_complete": "On completion",

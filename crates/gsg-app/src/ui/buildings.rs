@@ -309,26 +309,28 @@ fn effect_rows(world: &World, place: ModifierPlace, building: usize) -> Vec<(Str
         .collect()
 }
 
-/// 占領されているときの「誰が使っているか」の 1 行。
+/// 占領されているときの 1 行: 占領している国と、ステートならその国が占領している陸の県の数 (`1/7`)。
 fn occupant_text(world: &World, place: ModifierPlace, mode: UiMode) -> Option<String> {
     let ids: Vec<ProvinceId> = match place {
         ModifierPlace::Province(p) => vec![p],
         ModifierPlace::State(s) => world.state(s)?.provinces.clone(),
     };
     let land: Vec<_> = ids.iter().filter_map(|&p| world.province(p)).filter(|p| p.kind == ProvinceKind::Land).collect();
-    if !land.iter().any(|p| is_occupied(world, p)) {
-        return None;
-    }
-    let mut users: Vec<RealmId> = Vec::new();
-    for p in land {
-        let holder = p.controller.unwrap_or_else(|| world.province_owner(p.id));
-        if holder.0 != 0 && !users.contains(&holder) {
-            users.push(holder);
+    let mut occupiers: BTreeMap<RealmId, usize> = BTreeMap::new();
+    for p in land.iter().filter(|p| is_occupied(world, p)) {
+        if let Some(r) = p.controller {
+            *occupiers.entry(r).or_default() += 1;
         }
     }
-    let names: Vec<String> = users.iter().map(|&r| realm_display(world, r, mode)).collect();
+    let names: Vec<String> = occupiers
+        .iter()
+        .map(|(&r, n)| match place {
+            ModifierPlace::Province(_) => realm_display(world, r, mode),
+            ModifierPlace::State(_) => format!("{} {n}/{}", realm_display(world, r, mode), land.len()),
+        })
+        .collect();
     let names = names.join(&loc::t("hud.list_sep", "・"));
-    Some(loc::tf("buildings.occupied", "占領中: {names}が使っています", &[("names", &names)]))
+    (!names.is_empty()).then(|| loc::tf("buildings.occupied", "占領中: {names}", &[("names", &names)]))
 }
 
 fn building_row(world: &World, province: ProvinceId, place: ModifierPlace, building: usize, level: u32) -> Option<BuildingRow> {
