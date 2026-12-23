@@ -113,12 +113,22 @@
   - 指示書にない点の扱い（要確認）: 決着後は進まない。`once` のものは、別の対象で進めている間も 2 つ目を始められない。AI は決定の後にプロジェクトを始める。
   - **残り**: Step 4（画面）は、国家ビューの PR の後に別の PR で作る。
   - テスト **1086 件通過**（2 ignored）、clippy（native / wasm32）警告なし。
+- **M7d-2（施設）の Core 完了（2026-12-23、作業用ブランチのローカルのコミットまで）。画面（Step 4）は下の項。** 指示書は `docs/milestone7d2_instructions.md` の Step 1〜3 と 5、書き方は `docs/m7d2_reference.md`。同梱シナリオのデータ・`data_hash`・対局結果は変わらない（3 シナリオ × シード `1..64` の `observe --json` が `749f86a` と完全一致）。
+  - `gsg_core::buildings` を新設。任意の `data/buildings.json`（枠のまとまり・施設・開始時のレベル）、`projects.json` の `builds`・`removes`、効果 `change_building`、式 `state.building.<id>`・`province.building.<id>`、`WorldEvent::BuildingChanged`。効果は修正値の仕組みをそのまま使う（内訳の出どころは `ModifierSource::Building { level }`）。
+  - セーブ形式は **v13**（v5〜v12 も読める）。`STATE_HASH_VERSION` は 7 のまま。
+  - 道具: コンソールの `buildings`、`gsg-mcp` の `list_buildings`、`observe` の `buildings`。
+  - 画面が使う読み取り: `World::buildings`・`place_buildings`・`place_building`・`building_level`・`building_slots`・`building_slot_usage`・`building_modifier`・`building_effects`・`building_places`・`building_totals`。
+  - 負荷: 定義がなければ増えない（日本 8 地方は変更前との差 1% 未満で、測定のばらつきの範囲）。施設 4 種・プロジェクト 5 種の合成データ（3,000 県・300 ステート・60 国、開始時に 1,300 か所）は 1 日あたり約 1.3 ms 増える。
+  - 指示書にない点の扱い（要確認）: `building` の予約は `buildings.json` のあるシナリオだけ。取り除く施設が無い場所では、そのプロジェクトを一覧に出さない（`project_visible`）。
+  - テスト **1148 件通過**（2 ignored）、clippy（native / wasm32）警告なし。
 - M7c-2 のレビュー後の修正までのテスト **1056 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7c-1 時点のテスト **1021 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7b 時点のテスト **999 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7a-2 時点のテスト **990 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M7a 時点のテスト **981 件通過**（2 ignored）、clippy（native / wasm32）警告なし。M6・Wave 2 の時点はテスト **967 件通過**（2 ignored）、clippy（native / wasm32）警告なし。`assets/prototype`・`assets/examples/fictional_continent`・`Cargo.lock` 無変更、`data_hash`（`assets/` `0x412409b7a4d549b9`・`fictional_continent` `0xb1a464a88c0645b6`）・`diplomacy: None` の状態ハッシュは同じ、セーブ形式は **v11**（v5〜v10 も読める）。
 
 - **国家ビュー（`docs/nation_view_instructions.md`）の Step 1〜4 を実装（2026-12-22）。** 関係の相手は国名ではなく国旗で並べ、関係の種類・状態・操作の行にアイコンを付けた。 `gsg-app` と文書だけの変更で、`gsg-core`・`assets/`・`Cargo.lock` は変えていない。外交の窓は「一覧」と「国」の 2 ページ（`ui/nation_view.rs`、履歴は `DipNav`）になり、操作は国のページに集めた。テストは全 1065 件通過（2 ignored）、clippy（native / wasm32）警告なし。画面 1 行ルールは「国を押すと、その国の外交関係と、その国に対してできることが出る」。
   - 指示書にない点の扱い（確認が必要なら直す）: 外交マップで自国の部隊を押したとき、範囲選択したとき、上端の「部隊」「戦闘」と首都へ移る操作では、窓を閉じて左のパネルを見せる。外交マップの間は「地図で見る」を出さない。滅んだ国のページを出している間は、外交マップの中心もその国のままにする。
   - 公開後の確認: Web 版とスマホの実機で、国家ビューの押しやすさとスクロールを確かめる。
 - **M7d-1 の画面（Step 4）を実装（2026-12-22）。** `ui/projects.rs`（一覧・詳細・中止の確認）、上端のボタン、県パネルと国家ビューの行、通知。「1日の進み」を押すと、速さを決めている数値の内訳が開く（Core に読み取り専用の `World::project_speed_stats` を追加。計算は変えていない）。県と国から開く一覧は、いま始められるものだけを出す。**上端の「交戦」は、相手の名前ではなく国旗で出す**（3 国まで、残りは `+N`、旗の画像が無い国は名前を添える。ユーザー決定）。同梱シナリオの表示も変わる。844×390 で右上の段に届くときは、仕事のボタンをアイコンと数だけにする。仕事を定義したシナリオの撮影は `--capture-dir` で別の場面の組（`PROJECT_SHOTS`）になる。テストは全 1116 件通過（2 ignored）、clippy（native / wasm32）警告なし。`observe` のシード `1..16` は変更前と一致（prototype・japan_regions）。同梱シナリオの画像 118 枚の違いは、上端の 2 段目と、それに合わせて寄る通知だけ。負荷: 仕事 20 種の合成データ（3,000 県・300 ステート・60 国、枠と条件に県数の集計を使う）で、1 フレームの CPU 時間（描画命令を作るまで）の中央値は、窓を閉じて 0.27 ms、県から開いた一覧 0.60 ms、国家ビュー 0.36 ms。残り: スマホの実機と Web 版での確認。
+- **M7d-2 の画面（Step 4）を実装（2026-12-23、作業用ブランチのローカルのコミットまで）。** `ui/buildings.rs`（県パネルの行、インスペクトカードの一覧と説明、枠の四角）、プロジェクトの「完了時」と一覧のアイコン、ピクトグラム `factory`・`arms`・`fort`・`port`、圧縮レイアウトの県パネルのスクロール。`gsg-core`・`assets/`・`Cargo.lock`・セーブ形式は変えていない。同梱シナリオの撮影画像 118 枚は `749f86a` と完全に一致。内訳は、`modifiers.json` が無く `buildings.json` だけのシナリオでも開く。書き方は `docs/m7d2_reference.md` の 9 節。画面のレビュー後に、小さい画面の県パネルのはみ出し、計算できない枠の表示（`?`）、再読み込みで消えた施設のページを直した。全体のテスト **1165 件通過**（2 ignored）、clippy（native / wasm32）警告なし。残り: スマホの実機と Web 版での確認。
+  - 指示書にない点の扱い（要確認）: レベルも枠も無くても、建設中のものがあれば行を出す。枠の `4/6` は建っている数（建設中は `+1` で別）。
 
 ## 決定済み（v0.2.0）
 
@@ -127,8 +137,7 @@
 
 ## 次の作業
 
-- **M7d-1 の画面**: `docs/milestone7d1_instructions.md` の Step 4（一覧・詳細・県パネルの行・通知）。国家ビューの PR の後に始める。
-- **M7d-2（施設）**: プロジェクトが終わった後に残るもの。範囲は `docs/architecture.md` の「M7 の段階と依存関係」と設計メモ。指示書はこれから書く。
+- **M7d-2 の画面の確認**: スマホの実機と Web 版で、施設の行・県パネルのスクロール・一覧の押しやすさを確かめる。
 - **M7b の公開後の確認**: Web 版とスマホの実機で、外交マップの色・線・凡例の読みやすさと、国のタップでの切り替えを確かめる。
 - **M7a・M7a-2 の公開後の確認**: `#regions`・`#simple`・`#fictional` で起動し、陣営選択とメニューの名前・バージョン、日英の切り替え、更新前に保存したセーブを開いたときの案内（日本 8 地方とシンプルモードは読み込めず、架空の大陸は読める）、Actions に出る wasm のサイズ（3.5 MiB 以下）を確かめる。
 - **Web デモでの M6 外交実機確認**: 公開版の日本 8 地方（既定 `#regions`）で、防衛同盟（提案・内訳・破棄確認・AI 提案カード）・包囲網（大国出現時の参加/離脱）・宣戦確認ダイアログの自動参戦予告・`844×390` レイアウト（日英）を確認。あわせてシンプルモード（`#simple` / 旧 `#prototype`）・架空の大陸（`#fictional`）への切替と非干渉も確認。

@@ -1299,8 +1299,13 @@ impl GsgApp {
             }
             if matches!(e, WorldEvent::ModifierAdded { .. } | WorldEvent::ModifierRemoved { .. }) {
                 self.report_modifier_event(e);
-            } else if matches!(e, WorldEvent::PlaceModifierAdded { .. } | WorldEvent::PlaceModifierRemoved { .. }) {
-                // M7c-2: ステートと県の修正値は一度に多数付きうるので、開発者モードのログだけに出す (県のパネルから見える)。
+            } else if matches!(
+                e,
+                WorldEvent::PlaceModifierAdded { .. }
+                    | WorldEvent::PlaceModifierRemoved { .. }
+                    | WorldEvent::BuildingChanged { .. }
+            ) {
+                // M7c-2: ステートと県の修正値 (M7d-2 の施設も) は一度に多数付きうるので、開発者モードのログだけに出す (県のパネルから見える)。
                 if let Some(text) = event_note(&self.world, e, UiMode::Developer) {
                     self.console.push(LogKind::Info, text);
                 }
@@ -2316,6 +2321,11 @@ impl GsgApp {
                         && world.is_ai(world.top_realm(*target))
                         && ui::diplomacy::is_inspectable_verdict(&gsg_core::alliance_acceptance(world, *proposer, *target))
                 }
+                // M7d-2: データの読み直しで無くなった施設と県のページは閉じる。
+                InspectPage::Buildings { province, .. } => ui::buildings::page_is_current(world, *province, None),
+                InspectPage::Building { province, place, building } => {
+                    ui::buildings::page_is_current(world, *province, Some((*place, *building)))
+                }
                 _ => true,
             });
             if self.inspect.is_open() {
@@ -2334,6 +2344,12 @@ impl GsgApp {
                         CardAction::Back => self.inspect.back(),
                         CardAction::Select(next) => self.inspect.select(next),
                         CardAction::Go(next) => self.inspect.push(next),
+                        // M7d-2: 施設の一覧から、その場所で始められるものの一覧へ。
+                        CardAction::OpenProjects(place) => {
+                            self.inspect.close();
+                            self.project_nav.open(ui::projects::Page::Place(place));
+                            self.close_other_popups(ctx, Popup::Projects);
+                        }
                     }
                 }
             } else if let Some(page) = self.inspect.preview() {
@@ -2615,7 +2631,7 @@ impl GsgApp {
             income: format!("+{}", ui::format_fixed1(world.daily_income(p))),
             // M5a: 編成費は修正値込み。
             recruit_cost: ui::hud::amounts_text(world, &world.recruit_costs(p, UnitTypeId(0))),
-            breakdown: world.modifiers().is_present(),
+            breakdown: ui::has_breakdowns(world),
             extras: (1..world.catalog.resources.len())
                 .map(|i| {
                     let r = ResourceId(i as u16);

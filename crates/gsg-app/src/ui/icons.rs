@@ -1,4 +1,4 @@
-//! 組み込みピクトグラム (24 種の 64×64 `.a8` アルファマスク) の読み込みと描画。
+//! 組み込みピクトグラム (28 種の 64×64 `.a8` アルファマスク) の読み込みと描画。
 //!
 //! 外部画像デコーダを増やさず `include_bytes!` で 4,096 bytes の生アルファマスクを埋め込み、
 //! 初回使用時に白 RGB + α テクスチャとして 1 回だけ `egui::Context` にアップロードする。
@@ -11,7 +11,7 @@ pub const ICON_DIM: usize = 64;
 /// 1 ファイルあたりの生バイト数 (`64 × 64`)。
 pub const ICON_BYTES: usize = ICON_DIM * ICON_DIM;
 
-/// UI で使う 24 種類のピクトグラム。
+/// UI で使う 28 種類のピクトグラム。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
     Supply,
@@ -46,10 +46,18 @@ pub enum Icon {
     Progress,
     /// 停止中 (2 本の縦棒)。
     Pause,
+    /// 施設: 工場 (のこぎり屋根と煙突)。
+    Factory,
+    /// 施設: 軍需 (2 発の砲弾)。
+    Arms,
+    /// 施設: 要塞 (銃眼のある城壁)。
+    Fort,
+    /// 施設: 港 (錨)。
+    Port,
 }
 
 impl Icon {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 28] = [
         Self::Supply,
         Self::Flag,
         Self::Crown,
@@ -74,6 +82,10 @@ impl Icon {
         Self::Dove,
         Self::Progress,
         Self::Pause,
+        Self::Factory,
+        Self::Arms,
+        Self::Fort,
+        Self::Port,
     ];
 
     const fn index(self) -> usize {
@@ -102,6 +114,10 @@ impl Icon {
             Self::Dove => 21,
             Self::Progress => 22,
             Self::Pause => 23,
+            Self::Factory => 24,
+            Self::Arms => 25,
+            Self::Fort => 26,
+            Self::Port => 27,
         }
     }
 
@@ -131,6 +147,10 @@ impl Icon {
             Self::Dove => "dove",
             Self::Progress => "progress",
             Self::Pause => "pause",
+            Self::Factory => "factory",
+            Self::Arms => "arms",
+            Self::Fort => "fort",
+            Self::Port => "port",
         }
     }
 
@@ -160,18 +180,22 @@ impl Icon {
             Self::Dove => include_bytes!("../../assets/icons/dove.a8"),
             Self::Progress => include_bytes!("../../assets/icons/progress.a8"),
             Self::Pause => include_bytes!("../../assets/icons/pause.a8"),
+            Self::Factory => include_bytes!("../../assets/icons/factory.a8"),
+            Self::Arms => include_bytes!("../../assets/icons/arms.a8"),
+            Self::Fort => include_bytes!("../../assets/icons/fort.a8"),
+            Self::Port => include_bytes!("../../assets/icons/port.a8"),
         }
     }
 }
 
-/// 24 種のピクトグラムの GPU テクスチャハンドル一式 (`Arc` 共有のため軽量 `Clone`)。
+/// 28 種のピクトグラムの GPU テクスチャハンドル一式 (`Arc` 共有のため軽量 `Clone`)。
 #[derive(Clone)]
 pub struct PictogramAtlas {
-    textures: [TextureHandle; 24],
+    textures: [TextureHandle; 28],
 }
 
 impl PictogramAtlas {
-    /// 全 22 枚の 64×64 `.a8` マスクを白 RGB + α テクスチャとしてアップロードする。
+    /// 全 28 枚の 64×64 `.a8` マスクを白 RGB + α テクスチャとしてアップロードする。
     pub fn load(ctx: &egui::Context) -> Self {
         let textures = Icon::ALL.map(|icon| {
             let pixels: Vec<Color32> = icon

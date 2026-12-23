@@ -611,6 +611,12 @@ impl Evaluator<'_> {
             Builtin::ProvinceHasModifier(k) => {
                 Value::Bool(w.modifier_in_effect(k, ScopeKey::Province(province(owner)?)))
             }
+            Builtin::StateBuilding(b) => {
+                fx(i64::from(w.level_at(ScopeKey::State(state(owner)?), b)))
+            }
+            Builtin::ProvinceBuilding(b) => {
+                fx(i64::from(w.level_at(ScopeKey::Province(province(owner)?), b)))
+            }
             Builtin::ProvinceVictoryPoints => {
                 fx(i64::from(w.province_victory_points(province(owner)?)))
             }

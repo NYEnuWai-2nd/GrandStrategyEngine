@@ -238,7 +238,7 @@ pub struct Realm {
     pub parent: Option<RealmId>,
 }
 
-/// M7c-2: 修正値を付けたステートか県。
+/// M7c-2: 修正値を付けたステートか県。M7d-2: 施設を置く場所。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModifierPlace {
@@ -588,6 +588,13 @@ pub enum WorldEvent {
         project: String,
         target: crate::projects::ProjectTarget,
         reason: crate::projects::ProjectCancelReason,
+    },
+    /// M7d-2: 県かステートの施設のレベルが変わった (プロジェクトの完了か、効果 `change_building`)。
+    BuildingChanged {
+        place: ModifierPlace,
+        building: String,
+        from: u32,
+        to: u32,
     },
 }
 

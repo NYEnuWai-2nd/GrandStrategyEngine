@@ -25,7 +25,7 @@ Windows では `"command": "target/release/gsg-mcp.exe"` にしてください�
 
 ## 道具
 
-全 5 道具が `tools/list` で `outputSchema` を返します。
+全 6 道具が `tools/list` で `outputSchema` を返します。
 
 | 道具 | 内容 |
 | --- | --- |
@@ -33,7 +33,8 @@ Windows では `"command": "target/release/gsg-mcp.exe"` にしてください�
 | `simulate` | シードと tick 数を指定して進め、`state_hash`・`match_outcome`（`tick`・`day` を含む）・陣営ごとの陸地・式の値を返す（`gsg-cli run --ai-all` と同じ `state_hash`）。`start_tick` より前のコマンドは開始時に即時実行され、終了 tick 以降の未実行コマンドは `rejected` に入る。`diagnostics: true` でスクリプト診断を返す |
 | `observe` | 複数シードの AI 対 AI の集計（`gsg-cli observe` と同じ関数）。バランスの基準の合否を `checks_passed` で返す |
 | `list_decisions` | 決定（`desc`・`cooldown_days`・`once`・`cost`・`available`・`visible`・`effects_count`）・イベント（`has_trigger`・`options_count` 等）・陣営ごとの可否一覧 `availability` を構造化して返す（互換のため `lines` も残す） |
-| `list_projects` | プロジェクトのグループ `groups` と定義 `projects`（`target_type`・`work`・`speed`・`cost`・`refund_permille`・`once` 等）・陣営ごとの枠 `slots`・始められる対象 `availability`（始められないときは `reason`）を返す。`projects.json` のないシナリオでは空 |
+| `list_projects` | プロジェクトのグループ `groups` と定義 `projects`（`target_type`・`work`・`speed`・`cost`・`refund_permille`・`once`・`builds`・`removes` 等）・陣営ごとの枠 `slots`・始められる対象 `availability`（始められないときは `reason`）を返す。`projects.json` のないシナリオでは空 |
+| `list_buildings` | 施設の枠のまとまり `slot_groups` と定義 `buildings`・開始時点の場所ごとの枠とレベル `places`・陣営ごとの合計 `totals` を返す。`buildings.json` のないシナリオでは空 |
 
 ## エラーコードと安全
 

@@ -25,6 +25,7 @@
 //! - `setstrength <unit_id> <value>` / `set_strength` (デバッグ: 兵力の設定)
 //! - `recruit <realm_tag> <province_id>` (部隊編成。資源を払う)
 //! - `realms` (問い合わせ: Realm ごとの資源・支配率と決着)
+//! - `buildings [province_id | state <state_id>]` (問い合わせ: M7d-2 の施設の枠・レベル・建設中)
 //! - `projects [realm_tag]` (問い合わせ: M7d-1 のプロジェクトの枠・進行中・始められるもの)、
 //!   `start_project <realm_tag> <project_id> [target]` / `cancel_project <realm_tag> <project_id> [target]`
 //!   (対象はステートか県の番号、または相手国のタグ)
@@ -35,7 +36,7 @@
 use crate::cession::PeaceTerms;
 use crate::command::SimCommand;
 use crate::projects::{ProjectTarget, ProjectTargetType};
-use crate::types::{ParseError, ProvinceId, RealmId, StateId, UnitId};
+use crate::types::{ModifierPlace, ParseError, ProvinceId, RealmId, StateId, UnitId};
 use crate::world::World;
 
 /// 状態を変えない問い合わせ。型は `gsg-core` が持ち、実行は呼び出し側 (`gsg-app`) が行う。
@@ -71,6 +72,8 @@ pub enum Query {
     Decisions(Option<RealmId>),
     /// `projects [realm_tag]` (M7d-1): プロジェクトの枠・進行中のもの・始められるものの一覧。
     Projects(Option<RealmId>),
+    /// `buildings [province_id | state <state_id>]` (M7d-2): 施設の枠・レベル・建設中の一覧。
+    Buildings(Option<ModifierPlace>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,6 +91,7 @@ const COMMAND_NAMES: &[&str] = &[
     "ally",
     "annex",
     "battles",
+    "buildings",
     "cancel_project",
     "choose",
     "coalition",
@@ -166,6 +170,7 @@ fn canonical_command(name: &str) -> Option<&'static str> {
         "decide" | "decision" | "execute_decision" => Some("decide"),
         "choose" | "choose_event_option" => Some("choose"),
         "decisions" | "events" => Some("decisions"),
+        "buildings" => Some("buildings"),
         "projects" => Some("projects"),
         "start_project" => Some("start_project"),
         "cancel_project" => Some("cancel_project"),
@@ -195,7 +200,7 @@ fn arg_kind(command: &str, idx: usize) -> Option<ArgKind> {
             0 | 1,
         )
         | ("units" | "projects" | "start_project" | "cancel_project", 0) => Some(ArgKind::Realm),
-        ("setcontroller", 0) | ("info", 0) | ("adj", 0) | ("spawn" | "move" | "recruit", 1) => {
+        ("setcontroller", 0) | ("info", 0) | ("adj", 0) | ("buildings", 0) | ("spawn" | "move" | "recruit", 1) => {
             Some(ArgKind::ProvinceId)
         }
         ("move" | "stop" | "disband" | "setstrength", 0) => Some(ArgKind::Unit),
@@ -243,6 +248,7 @@ pub fn help_text() -> &'static str {
      \x20 decisions [TAG]                     決定と保留中のイベントを表示 / list decisions & pending events\n\
      \x20 decide <TAG> <decision_id>          決定を実行 / execute a decision\n\
      \x20 choose <TAG> <pending_id> <option>  イベントの選択肢を選ぶ (0 始まり) / choose an event option\n\
+     \x20 buildings [id | state <id>]         県 (とそのステート) かステートの施設を表示 / list buildings\n\
      \x20 projects [TAG]                      プロジェクトの枠・進行中・始められるものを表示 / list projects\n\
      \x20 start_project <TAG> <id> [target]   プロジェクトを始める (対象: 番号かタグ) / start a project\n\
      \x20 cancel_project <TAG> <id> [target]  プロジェクトをやめる / cancel a project\n\
@@ -674,6 +680,24 @@ pub fn parse_console_line(world: &World, input: &str) -> Result<ConsoleAction, P
             };
             Ok(ConsoleAction::Query(Query::Projects(realm)))
         }
+        "buildings" => {
+            expect_max(command, &args, 2)?;
+            let place = match args.first() {
+                None => None,
+                Some(&"state") => {
+                    let id = StateId(parse_u16(command, "state_id", arg(command, &args, 1, "state_id")?)?);
+                    if id.0 == 0 || world.state(id).is_none() {
+                        return Err(ParseError::UnknownState(id));
+                    }
+                    Some(ModifierPlace::State(id))
+                }
+                Some(_) => {
+                    expect_max(command, &args, 1)?;
+                    Some(ModifierPlace::Province(province_arg(command, &args, 0, "province_id", world)?))
+                }
+            };
+            Ok(ConsoleAction::Query(Query::Buildings(place)))
+        }
         "start_project" | "cancel_project" => {
             expect_max(command, &args, 3)?;
             let realm = realm_arg(world, command, &args, 0, "realm_tag")?;
@@ -1034,7 +1058,7 @@ mod tests {
         assert_eq!(
             autocomplete_candidates(&w, ""),
             vec![
-                "adj", "ai", "ally", "annex", "battles", "cancel_project", "choose", "coalition", "decide", "decisions",
+                "adj", "ai", "ally", "annex", "battles", "buildings", "cancel_project", "choose", "coalition", "decide", "decisions",
                 "disband", "eval", "hash", "info", "leave_coalition", "move", "path", "peace", "projects", "propose",
                 "propose_ally", "realms", "recruit", "respond", "respond_ally", "setcontroller", "setowner",
                 "setparent", "setstrength", "setvar", "spawn", "start_project", "stop", "unally", "units", "war"

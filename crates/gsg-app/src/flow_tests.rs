@@ -5747,6 +5747,7 @@ fn english_diplomacy_screens_notes_errors_and_cards_have_no_japanese_and_fit_844
                 crate::ui::inspect::Line::Value { label, value, .. } => strings.extend([label.clone(), value.clone()]),
                 crate::ui::inspect::Line::Row(r) => strings.extend([r.name.clone(), r.value.clone()]),
                 crate::ui::inspect::Line::Text { text, .. } => strings.push(text.clone()),
+                _ => panic!("外交のカードに施設の行は出ない: {l:?}"),
             }
         }
     }
@@ -6654,3 +6655,6 @@ fn the_most_crowded_nation_view_fits_844x390_in_japanese_and_english() {
         assert!(row[0].1.right() < row[1].1.left() && row[1].1.right() + 20.0 <= row[2].1.left(), "{row:?}");
     }
 }
+
+#[path = "building_tests.rs"]
+mod building_tests;

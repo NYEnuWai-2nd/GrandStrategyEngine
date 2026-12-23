@@ -16,7 +16,8 @@
 //! `terrain.<id>` は M4d で宣言する静的データの名前として予約する。M4b-1 の時点で使えるのは
 //! 既定の資源 [`DEFAULT_RESOURCE_ID`] の量 `realm.resource.main` だけで、カスタム変数や式の名前には
 //! 使えない。M7d-1 の `realm.project_done_count.<id>` (完了した回数) と `realm.project_active_count.<id>`
-//! (進行中の数。[`crate::projects`]) も予約する。
+//! (進行中の数。[`crate::projects`]) も予約する。M7d-2 の `state.building.<id>`・`province.building.<id>`
+//! (施設のレベル。[`crate::buildings`]) は、`buildings.json` があるときだけ予約する。
 //!
 //! # 型
 //! スカラー型だけ: `Fixed` / `Bool` / `Token` (`'name'`。`tokens` で宣言したものだけ) /
@@ -349,6 +350,10 @@ pub(crate) enum Builtin {
     RealmProjectDoneCount(u16),
     /// M7d-1: `realm.project_active_count.<id>` (その陣営が進めている数。プロジェクトの番号)。
     RealmProjectActiveCount(u16),
+    /// M7d-2: `state.building.<id>` (ステートの施設のレベル。施設の番号)。
+    StateBuilding(u16),
+    /// M7d-2: `province.building.<id>` (県の施設のレベル。施設の番号)。
+    ProvinceBuilding(u16),
 }
 
 /// 組み込みのフィールドの表 (スコープ・名前・型・中身)。ここが組み込み状態の唯一の登録先。
@@ -516,6 +521,8 @@ pub struct Script {
     pub(crate) daily: Vec<DailyChange>,
     /// M7d-1: プロジェクトの id (昇順。添字がプロジェクトの番号。`realm.project_done_count.<id>` などを引く)。
     pub(crate) project_ids: Vec<String>,
+    /// M7d-2: 施設のスコープと id (`Buildings::buildings` の順の写し。`<スコープ>.building.<id>` を引く)。
+    pub(crate) building_ids: Vec<(ScopeKind, String)>,
 }
 
 impl Script {
@@ -601,6 +608,17 @@ impl Script {
                 return Some(FieldInfo {
                     ty: ValueType::Fixed,
                     src: FieldSrc::Stat(k as u16),
+                    access: Access::Readonly,
+                });
+            }
+        }
+        if let Some(id) = name.strip_prefix("building.") {
+            if let Some(k) = self.building_ids.iter().position(|(s, b)| *s == scope && b == id) {
+                let k = k as u16;
+                let src = if scope == ScopeKind::State { Builtin::StateBuilding(k) } else { Builtin::ProvinceBuilding(k) };
+                return Some(FieldInfo {
+                    ty: ValueType::Fixed,
+                    src: FieldSrc::Builtin(src),
                     access: Access::Readonly,
                 });
             }

@@ -196,9 +196,28 @@ fn translate_project_reason(reason: &str) -> Option<String> {
     Some(loc::t(key, text))
 }
 
+/// M7d-2: 施設の条件の理由 (id が入る) を、表示名の入った文言にする。知らないものは `None`。
+fn translate_building_reason(world: &World, reason: &str) -> Option<String> {
+    let data = world.buildings();
+    let inner = |head: &str, tail: &str| reason.strip_prefix(head)?.strip_suffix(tail);
+    let building = |id: &str| data.index(id).and_then(|i| data.get(i)).map(super::buildings::building_name);
+    let group = |id: &str| data.group_index(id).map(|i| loc::t(&data.groups()[i].name, id));
+    let (key, text, name) = if let Some(id) = inner("取り除く施設 `", "` がありません") {
+        ("error.project.nothing_to_remove", "取り除く{name}がありません", building(id)?)
+    } else if let Some(id) = inner("施設 `", "` は最大レベルです (建設中を含む)") {
+        ("error.project.max_level", "{name}は最大レベルです（建設中を含む）", building(id)?)
+    } else {
+        let id = inner("施設の枠 `", "` が空いていません")?;
+        ("error.project.no_building_slot", "{name}の枠が空いていません", group(id)?)
+    };
+    Some(loc::tf(key, text, &[("name", &name)]))
+}
+
 /// プロジェクトを始められない理由の 1 行。資源不足は不足した資源と必要量・現在量を添える。
 pub fn project_block_text(world: &World, realm: RealmId, cost: &[Fixed], reason: &str) -> String {
-    translate_project_reason(reason).unwrap_or_else(|| decision_block_text(world, realm, cost, reason))
+    translate_building_reason(world, reason)
+        .or_else(|| translate_project_reason(reason))
+        .unwrap_or_else(|| decision_block_text(world, realm, cost, reason))
 }
 
 #[cfg(test)]

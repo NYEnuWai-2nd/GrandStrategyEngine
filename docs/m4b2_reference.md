@@ -52,6 +52,7 @@ M4b-2 では宣言的な Trigger / Effect でイベント（出来事）とデ�
 | `add_resource` | `resource`（省略で既定の資源）, `amount`（式） | 資源を増減する。0 未満と上限を超えた分は切る |
 | `set_variable` | `variable`, `value`（式） | `readwrite` のカスタム変数を書き換える。realm と global スコープはどこでも、province と state スコープは県・ステートが束縛されている場所（`every`・`best`・`with` の中、県を束縛する `on_actions`）で書ける（M7c-1） |
 | `add_modifier` / `remove_modifier` | `id`、`add_modifier` は任意の `days` | 修正値を付ける・外す。付ける先は修正値の `scope` で決まり、ステートと県の修正値は束縛中のステート・県に付く（束縛されていなければロードエラー。M7c-2。[`m7c2_reference.md`](m7c2_reference.md)） |
+| `change_building` | `id`、`by`（数か `fixed` の式） | 束縛中のステートか県で、施設のレベルを増減する。0・最大レベル・枠で止まる（束縛されていなければロードエラー。M7d-2。[`m7d2_reference.md`](m7d2_reference.md)） |
 | `reinforce_units` | `amount`（式） | 戦闘中でない部隊の兵力を戻す（種類の上限まで） |
 | `spawn_units` | `unit_type`（省略で既定）, `count`（1〜64） | 陣営が所有して支配している戦闘のない陸のうち ID の最も小さいところに部隊を置く |
 | `declare_war` / `make_peace` | `target`（realm の式、例 `@KYU`）。`make_peace` は任意の `terms`（`white` 既定 / `cede_occupied`。M5b） | 宣戦・講和。検証はコマンドと同じ（停戦中の宣戦は失敗） |

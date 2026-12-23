@@ -4,6 +4,7 @@ pub mod anchors;
 pub mod battles;
 pub mod brand;
 pub mod breakdown;
+pub mod buildings;
 pub mod console;
 pub mod country_labels;
 pub mod diplomacy;
@@ -235,6 +236,11 @@ pub fn is_occupied(world: &World, prov: &gsg_core::Province) -> bool {
         && prov
             .controller
             .is_some_and(|c| !world.same_top_realm(world.province_owner(prov.id), c))
+}
+
+/// 数値の内訳を開けるシナリオか (修正値か、M7d-2 の施設の効果がある)。
+pub fn has_breakdowns(world: &World) -> bool {
+    world.modifiers().is_present() || world.buildings().is_present()
 }
 
 /// プロヴィンス種別の表示名。

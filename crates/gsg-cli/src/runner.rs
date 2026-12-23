@@ -346,6 +346,7 @@ fn event_kind_name(event: &WorldEvent) -> Option<&'static str> {
         WorldEvent::ModifierRemoved { .. } => Some("ModifierRemoved"),
         WorldEvent::PlaceModifierAdded { .. } => Some("PlaceModifierAdded"),
         WorldEvent::PlaceModifierRemoved { .. } => Some("PlaceModifierRemoved"),
+        WorldEvent::BuildingChanged { .. } => Some("BuildingChanged"),
         WorldEvent::TemporaryCapitalChanged { .. } => Some("TemporaryCapitalChanged"),
         WorldEvent::PeaceProposed { .. } => Some("PeaceProposed"),
         WorldEvent::PeaceAnswered { .. } => Some("PeaceAnswered"),

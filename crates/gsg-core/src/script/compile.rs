@@ -142,6 +142,7 @@ impl Expr {
                         | Builtin::ProvinceHasModifier(m),
                     ) => out.push(StaticRef::Modifier(*m)),
                     FieldSrc::Var(i) => out.push(StaticRef::Var(*i)),
+                    // M7d-2 の施設のレベルも、式では決まらないのでここに入る。
                     FieldSrc::Builtin(_) => {}
                 }
                 if let Some(b) = base {

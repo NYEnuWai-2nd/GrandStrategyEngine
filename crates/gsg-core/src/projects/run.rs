@@ -1,9 +1,10 @@
 //! M7d-1: プロジェクトの進行 (始める・毎日の進み・やめる・AI) と、画面や道具が使う読み取り。
 
 use std::cell::OnceCell;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::{Amount, Project, ProjectTarget, ProjectTargetType, Projects};
+use super::{whole_count, Amount, Project, ProjectTarget, ProjectTargetType, Projects};
 use crate::catalog::ResourceId;
 use crate::fixed::Fixed;
 use crate::script::{evaluate_with_counts, Bindings, Expr, RealmCounts, ScopeKey, Value};
@@ -126,8 +127,8 @@ impl World {
     /// `realm` がグループで同時に進められる数 (枠)。式の評価に失敗したら、その理由。
     pub fn project_slots(&self, realm: RealmId, group: usize) -> Result<u32, String> {
         let g = self.projects.groups.get(group).ok_or("グループがありません")?;
-        let v = self.project_amount(&g.slots, Bindings::realm(realm), &OnceCell::new())?;
-        Ok(u32::try_from(v.floor_int().max(0)).unwrap_or(u32::MAX))
+        let v = self.eval_amount(&g.slots, Bindings::realm(realm), &OnceCell::new())?;
+        Ok(whole_count(v))
     }
 
     /// 今日の 1 日の進み (0 以上。占領で止まっているかどうかは見ない)。式の評価に失敗したら、その理由。
@@ -215,13 +216,18 @@ impl World {
         all.into_iter().filter(|&t| self.check_project_target(realm, t).is_ok()).collect()
     }
 
-    /// 一覧に出すか (`visible` が真で、`once` で使い切っていない)。
+    /// 一覧に出すか (`visible` が真で、`once` で使い切っておらず、M7d-2 の取り除く施設が対象の場所にある)。
     pub fn project_visible(&self, realm: RealmId, project: usize, target: ProjectTarget) -> bool {
         let Some(p) = self.projects.get(project) else {
             return false;
         };
         if p.target_type != target.target_type() || (p.once && self.project_done_count(realm, project) > 0) {
             return false;
+        }
+        if let (Some(b), Some(place)) = (p.removes, target.place()) {
+            if self.building_level(place, b) == 0 {
+                return false;
+            }
         }
         let counts = OnceCell::new();
         p.visible
@@ -255,6 +261,9 @@ impl World {
             return Err("枠が空いていません".into());
         }
         self.check_project_target(realm, target)?;
+        if let Some(place) = target.place().filter(|_| p.changes_buildings()) {
+            self.check_project_buildings(p, target, &self.building_works(place.key()))?;
+        }
         self.check_project_conditions(p, bindings(realm, target), &OnceCell::new())?;
         self.check_costs(realm, &p.cost).map_err(|e| e.to_string())
     }
@@ -403,19 +412,34 @@ impl World {
         self.realm(r).is_none_or(|x| x.parent.is_some()) || self.eliminated_realms.contains(&r) || self.has_fallen(r)
     }
 
+    /// M7d-2: 取り除く施設が足りないか。同じ場所で同じ施設を取り除いているもののうち、番号の小さいものから
+    /// 今のレベルの数だけが残る。対象のすべての県を所有していることを確かめた後に呼ぶ (だから、同じ場所を
+    /// 対象にしたほかの陣営のものは、どれも対象を失っていて、数えなくてよい)。
+    fn removal_is_short(&self, (realm, k, target): ProjectKey) -> bool {
+        let list = &self.projects.projects;
+        let removes = list[usize::from(k)].removes;
+        let (Some(b), Some(place)) = (removes, target.place()) else {
+            return false;
+        };
+        let ahead = self
+            .active_projects
+            .range((realm, 0, ProjectTarget::None)..(realm, k, ProjectTarget::None))
+            .filter(|(&(_, k, t), _)| t == target && list[usize::from(k)].removes == removes)
+            .count();
+        ahead as u64 >= u64::from(self.building_level(place, b))
+    }
+
     /// 進行中のものが消えるか。`gone` は、陣営が独立を失ったか脱落したかの判定。
-    fn project_loss(
-        &self,
-        realm: RealmId,
-        target: ProjectTarget,
-        gone: impl Fn(RealmId) -> bool,
-    ) -> Option<ProjectCancelReason> {
+    fn project_loss(&self, key: ProjectKey, gone: impl Fn(RealmId) -> bool) -> Option<ProjectCancelReason> {
+        let (realm, _, target) = key;
         if gone(realm) {
             return Some(ProjectCancelReason::RealmGone);
         }
         let lost = match target {
             ProjectTarget::Realm(r) => gone(r),
-            _ => self.find_target_province(target, |p| !self.owns(realm, p)).is_some(),
+            _ => {
+                self.find_target_province(target, |p| !self.owns(realm, p)).is_some() || self.removal_is_short(key)
+            }
         };
         lost.then_some(ProjectCancelReason::TargetLost)
     }
@@ -424,7 +448,7 @@ impl World {
         self.bool_result(evaluate_with_counts(self, e, scope, counts))
     }
 
-    fn project_amount(&self, a: &Amount, scope: Bindings, counts: &OnceCell<RealmCounts>) -> Result<Fixed, String> {
+    pub(crate) fn eval_amount(&self, a: &Amount, scope: Bindings, counts: &OnceCell<RealmCounts>) -> Result<Fixed, String> {
         match a {
             Amount::Value(v) => Ok(*v),
             Amount::Expr(e) => self.fixed_result(evaluate_with_counts(self, e, scope, counts)),
@@ -439,7 +463,7 @@ impl World {
         counts: &OnceCell<RealmCounts>,
     ) -> Result<Fixed, String> {
         let p = self.projects.get(project).ok_or("プロジェクトがありません")?;
-        Ok(self.project_amount(&p.speed, bindings(realm, target), counts)?.max(Fixed::ZERO))
+        Ok(self.eval_amount(&p.speed, bindings(realm, target), counts)?.max(Fixed::ZERO))
     }
 
     // ---- コマンド ----
@@ -561,8 +585,8 @@ impl World {
     ///
     /// 1. すべてについて、消えるか・止まっているか・進むかを判定し、進みを足す。完了の効果はまだ実行しないので、
     ///    ほかの完了によってその日の進みが変わることはない。
-    /// 2. 消滅と完了を (陣営, 番号, 対象) の昇順に適用する。前に適用した効果で陣営や対象が失われていることが
-    ///    あるので、直前に確かめ直す。
+    /// 2. 消滅と完了を (陣営, 番号, 対象) の昇順に適用する。前に適用した効果で陣営や対象や取り除く施設 (M7d-2) が
+    ///    失われていることがあるので、直前に確かめ直す。
     pub(crate) fn run_projects(&mut self, events: &mut Vec<WorldEvent>) {
         if self.active_projects.is_empty() || self.match_outcome.is_some() {
             return;
@@ -578,7 +602,7 @@ impl World {
             let gone = |r: RealmId| {
                 self.realm(r).is_none_or(|x| x.parent.is_some()) || self.eliminated_realms.contains(&r)
             };
-            if let Some(reason) = self.project_loss(realm, target, gone) {
+            if let Some(reason) = self.project_loss(key, gone) {
                 verdicts.push((key, Verdict::Lost(reason)));
                 continue;
             }
@@ -610,7 +634,7 @@ impl World {
                 Verdict::Lost(reason) => Some(reason),
                 Verdict::Completed => None,
             };
-            let loss = self.project_loss(realm, target, |r| self.project_realm_gone(r)).or(judged);
+            let loss = self.project_loss(key, |r| self.project_realm_gone(r)).or(judged);
             if let Some(reason) = loss {
                 self.drop_project(key, reason, events);
                 continue;
@@ -624,6 +648,7 @@ impl World {
                 project: p.id.clone(),
                 target,
             });
+            self.finish_project_buildings(p, target, events);
             self.run_project_effects(key, &p.on_complete, &format!("project {} on_complete", p.id), events);
         }
     }
@@ -644,10 +669,19 @@ impl World {
         // 始めるときには効果を実行しないので、県の支配・所有と部隊はこの間変わらず、候補と集計を使い回せる。
         let counts = OnceCell::new();
         let index: OnceCell<TargetIndex> = OnceCell::new();
+        // M7d-2: 場所ごとの、施設を増減させる進行中のプロジェクト (始めるたびに足す)。
+        let mut works: BTreeMap<ProjectTarget, Vec<u16>> = BTreeMap::new();
+        if data.changes_buildings {
+            for &(_, k, target) in self.active_projects.keys() {
+                if data.projects[usize::from(k)].changes_buildings() {
+                    works.entry(target).or_default().push(k);
+                }
+            }
+        }
         for realm in ai {
             let free: Vec<bool> = (0..data.groups.len())
                 .map(|g| {
-                    let slots = self.project_amount(&data.groups[g].slots, Bindings::realm(realm), &counts);
+                    let slots = self.eval_amount(&data.groups[g].slots, Bindings::realm(realm), &counts);
                     slots.is_ok_and(|v| v.floor_int() > self.project_group_active(realm, g) as i64)
                 })
                 .collect();
@@ -663,6 +697,10 @@ impl World {
                 }
                 let mut consider = |target: ProjectTarget| {
                     if self.active_projects.contains_key(&(realm, k as u16, target)) {
+                        return;
+                    }
+                    let place_works = works.get(&target).map_or(&[][..], Vec::as_slice);
+                    if self.check_project_buildings(p, target, place_works).is_err() {
                         return;
                     }
                     let scope = bindings(realm, target);
@@ -700,7 +738,12 @@ impl World {
             }
             if let Some((_, k, target)) = best {
                 match self.cmd_start_project(realm, &data.projects[k].id, target) {
-                    Ok((_, ev)) => events.extend(ev),
+                    Ok((_, ev)) => {
+                        events.extend(ev);
+                        if data.projects[k].changes_buildings() {
+                            works.entry(target).or_default().push(k as u16);
+                        }
+                    }
                     Err(e) => events.push(WorldEvent::AiCommandFailed {
                         realm,
                         reason: e.to_string(),

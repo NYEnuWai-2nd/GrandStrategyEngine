@@ -10,6 +10,7 @@ use eframe::egui::{self, CornerRadius, Pos2, Rect, Sense, StrokeKind, Vec2};
 use gsg_core::{ActiveProject, Fixed, Project, ProjectTarget, ProjectTargetType, ProvinceId, ProvinceKind, RealmId, World};
 
 use super::breakdown;
+use super::buildings;
 use super::inspect::InspectPage;
 use super::icons::{self, Icon as Picto, PictogramAtlas};
 use super::nation_view::{self, DipNav};
@@ -252,6 +253,15 @@ pub fn province_counts(world: &World, player: Option<RealmId>, province: Provinc
     (counts != (0, 0)).then_some(counts)
 }
 
+/// 県パネルなどの入口の行の値 (進行中があればその数、無ければ始められる数)。
+pub fn row_value(running: usize, startable: usize) -> String {
+    if running > 0 {
+        loc::tf("projects.row_running", "進行中 {n}", &[("n", &running.to_string())])
+    } else {
+        loc::tf("projects.row_startable", "{n} 件", &[("n", &startable.to_string())])
+    }
+}
+
 /// 国家ビューの操作の段に出す行の数: (進行中, 始められる数)。行を出さないときは `None`。
 pub fn realm_counts(world: &World, player: RealmId, other: RealmId) -> Option<(usize, usize)> {
     if !enabled(world) || !world.projects().projects().iter().any(|p| p.target_type == ProjectTargetType::Realm) {
@@ -460,6 +470,53 @@ fn row_tip(c: &WindowCtx<'_>, project: usize, target: ProjectTarget) -> HoiToolt
         .hint(loc::t("projects.open_hint", "タップで詳細を開く"))
 }
 
+/// M7d-2: 施設を建てる・取り除くものは、行の先頭を施設のアイコンにする (転換は `A → B`)。次の文字の左端を返す。
+/// アイコンの無い施設が混じるときは `None` (ふつうの先頭にする)。
+fn building_lead(painter: &egui::Painter, atlas: &PictogramAtlas, world: &World, rect: Rect, p: &Project) -> Option<f32> {
+    let icon = |b: usize| world.buildings().get(b).and_then(|b| buildings::picto(b.icon.as_deref()));
+    let (first, second) = match (p.removes, p.builds) {
+        (Some(a), Some(b)) => (icon(a)?, Some(icon(b)?)),
+        (Some(a), None) => (icon(a)?, None),
+        (None, Some(b)) => (icon(b)?, None),
+        (None, None) => return None,
+    };
+    let x = widgets::paint_row_icon(painter, atlas, rect, first, theme::TEXT_PRIMARY);
+    let Some(second) = second else {
+        return Some(x);
+    };
+    let arrow = "→";
+    let w = widgets::paint_text_left(painter, rect, x - theme::SPACE_XS, arrow, &theme::small(), theme::TEXT_SECONDARY);
+    let left = x - theme::SPACE_XS + w + theme::SPACE_XS;
+    let ic = Rect::from_center_size(Pos2::new(left + widgets::GLYPH_PX * 0.5, rect.center().y), Vec2::splat(widgets::GLYPH_PX));
+    icons::paint_icon(painter, atlas, second, widgets::snap_rect(ic), theme::TEXT_PRIMARY);
+    Some(left + widgets::GLYPH_PX + theme::SPACE_SM)
+}
+
+/// M7d-2: 詳細の「完了時」: 減る施設と増える施設。
+fn completion_facts(ui: &mut egui::Ui, atlas: &PictogramAtlas, world: &World, p: &Project) {
+    if !p.changes_buildings() {
+        return;
+    }
+    section(ui, &loc::t("buildings.on_complete", "完了時"));
+    let changes = [(p.removes, "−1"), (p.builds, "+1")];
+    for (b, delta) in changes {
+        let Some(def) = b.and_then(|b| world.buildings().get(b)) else {
+            continue;
+        };
+        let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::INFO_ROW_H));
+        let painter = ui.painter();
+        widgets::paint_row_divider(painter, row);
+        let x = match buildings::picto(def.icon.as_deref()) {
+            Some(icon) => widgets::paint_row_icon(painter, atlas, row, icon, theme::TEXT_PRIMARY),
+            None => row.left() + theme::SPACE_SM,
+        };
+        let right = row.right() - theme::SPACE_SM;
+        widgets::paint_text_right(painter, row, right, delta, &theme::mono(), theme::TEXT_PRIMARY);
+        let max = right - widgets::text_width(painter, delta, &theme::mono()) - theme::SPACE_SM - x;
+        truncated(painter, row, x, &buildings::building_name(def), &theme::body(), theme::TEXT_PRIMARY, max);
+    }
+}
+
 /// 進行中の 1 行。
 fn running_row(ui: &mut egui::Ui, c: &WindowCtx<'_>, atlas: &PictogramAtlas, a: ActiveProject, action: &mut Option<Action>) {
     let world = c.world;
@@ -471,7 +528,10 @@ fn running_row(ui: &mut egui::Ui, c: &WindowCtx<'_>, atlas: &PictogramAtlas, a: 
     let (row, t) = row_base(ui, ("prj_run", a.project, a.target), h, row_tip(c, a.project, a.target));
     let painter = ui.painter();
     let top = line(row, 0.0, 6.0 * theme::U);
-    let x = lead(painter, atlas, c, top, p.target_type, a.target, occupied.is_some());
+    let x = (occupied.is_none() && !matches!(a.target, ProjectTarget::Realm(_)))
+        .then(|| building_lead(painter, atlas, world, top, p))
+        .flatten()
+        .unwrap_or_else(|| lead(painter, atlas, c, top, p.target_type, a.target, occupied.is_some()));
     let edge = row.right() - theme::SPACE_SM;
     widgets::paint_chevron_right(painter, top, edge, theme::TEXT_SECONDARY);
     let mut right = edge - widgets::CHEVRON_SLOT;
@@ -525,7 +585,8 @@ fn candidate_row(
     let (row, t) = row_base(ui, ("prj_new", project, target), h, row_tip(c, project, target));
     let painter = ui.painter();
     let top = if block.is_some() { line(row, 0.0, 7.0 * theme::U) } else { row };
-    let x = lead(painter, atlas, c, top, p.target_type, target, false);
+    let x = building_lead(painter, atlas, world, top, p)
+        .unwrap_or_else(|| lead(painter, atlas, c, top, p.target_type, target, false));
     let edge = row.right() - theme::SPACE_SM;
     widgets::paint_chevron_right(painter, top, edge, theme::TEXT_SECONDARY);
     let mut right = edge - widgets::CHEVRON_SLOT;
@@ -753,6 +814,7 @@ fn detail_page(
             truncated(ui.painter(), row, x, &name, &theme::body(), theme::TEXT_PRIMARY, row.right() - x - theme::SPACE_SM);
         }
         paragraph(ui, &loc::scenario_text(&p.desc).unwrap_or_default(), theme::TEXT_SECONDARY);
+        completion_facts(ui, atlas, world, p);
         if let Some(a) = running {
             let row = widgets::snap_rect(widgets::full_width_rect(ui, theme::INFO_ROW_H));
             let painter = ui.painter();

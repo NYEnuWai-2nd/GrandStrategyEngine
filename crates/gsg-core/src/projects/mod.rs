@@ -21,14 +21,14 @@
 //! - `groups`: 同時に進められる数 (枠) を分け合うまとまり。`slots` は数か `realm` の `fixed` の式
 //!   (小数は切り捨て、0 より小さければ 0)。
 //! - `projects`: `target_type` (対象の種類)・`work` (必要な量)・`speed` (1 日の進み)・`cost`・`refund_permille`・
-//!   `visible`・`available`・`once`・`on_complete`・`on_cancel`・`ai_weight`・`ai_weight_by_profile`。
+//!   `visible`・`available`・`once`・`builds`・`removes`・`on_complete`・`on_cancel`・`ai_weight`・`ai_weight_by_profile`。
 //!
 //! 式と効果では、始めた陣営が `realm` と `root` に、対象が `state` か `province` に束縛される
 //! (`target_type: "realm"` の相手国は `other`)。誤りはまとめて `LoadError::Script` で返す。
 //!
 //! # 進み方
 //! [`SimCommand::StartProject`](crate::SimCommand::StartProject) で費用を全額払って始め、日次処理のたびに `speed` だけ進み、
-//! `work` に届いた日に `on_complete` を実行する。対象の陸の県を 1 つでも占領されている間は止まる
+//! `work` に届いた日に、施設を取り除き (`removes`)、建て (`builds`。M7d-2 の [`crate::buildings`])、`on_complete` を実行する。対象の陸の県を 1 つでも占領されている間は止まる
 //! ([`World::project_occupied_province`](crate::World::project_occupied_province))。`on_cancel` は、
 //! [`SimCommand::CancelProject`](crate::SimCommand::CancelProject) で自分でやめたときと、対象を失って消えたときに実行する
 //! (始めた陣営が脱落するか属国になって消えたときは実行しない)。
@@ -45,10 +45,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::fixed::Fixed;
-use crate::script::{Expr, ValueType};
+use crate::script::{Expr, ScopeKind, ValueType};
 use crate::scripted::{check_id, resolve_cost, CompileScope, CostDef, Ctx, Effect, EffectDef, Weight, MAX_ENTRIES};
 use crate::stats::StrengthDef;
-use crate::types::{ProvinceId, RealmId, StateId};
+use crate::types::{ModifierPlace, ProvinceId, RealmId, StateId};
 use crate::world::World;
 
 pub use run::{ActiveProject, ProjectCancelReason};
@@ -103,6 +103,12 @@ pub struct ProjectDef {
     pub available: Option<String>,
     #[serde(default)]
     pub once: bool,
+    /// M7d-2: 完成すると、対象の場所でレベルが 1 上がる施設の id。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builds: Option<String>,
+    /// M7d-2: 完成すると、対象の場所でレベルが 1 下がる施設の id。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removes: Option<String>,
     #[serde(default)]
     pub on_complete: Vec<EffectDef>,
     #[serde(default)]
@@ -149,6 +155,15 @@ impl ProjectTarget {
         }
     }
 
+    /// M7d-2: 対象がステートか県なら、その場所。
+    pub(crate) fn place(self) -> Option<ModifierPlace> {
+        match self {
+            ProjectTarget::State(s) => Some(ModifierPlace::State(s)),
+            ProjectTarget::Province(p) => Some(ModifierPlace::Province(p)),
+            ProjectTarget::None | ProjectTarget::Realm(_) => None,
+        }
+    }
+
     pub(crate) fn is_none(&self) -> bool {
         *self == ProjectTarget::None
     }
@@ -161,6 +176,11 @@ impl ProjectTarget {
 pub(crate) enum Amount {
     Value(Fixed),
     Expr(Expr),
+}
+
+/// 枠の数 (小数は切り捨て、0 より小さければ 0)。
+pub(crate) fn whole_count(v: Fixed) -> u32 {
+    u32::try_from(v.floor_int().max(0)).unwrap_or(u32::MAX)
 }
 
 /// グループ (検証済み)。
@@ -189,12 +209,23 @@ pub struct Project {
     pub cost: Vec<Fixed>,
     pub refund_permille: u32,
     pub once: bool,
+    /// M7d-2: 完成すると対象の場所で 1 レベル上がる施設の番号 ([`crate::Buildings::buildings`] の添字)。
+    pub builds: Option<usize>,
+    /// M7d-2: 完成すると対象の場所で 1 レベル下がる施設の番号。
+    pub removes: Option<usize>,
     pub(crate) speed: Amount,
     pub(crate) visible: Option<Expr>,
     pub(crate) available: Option<Expr>,
     pub(crate) on_complete: Vec<Effect>,
     pub(crate) on_cancel: Vec<Effect>,
     pub(crate) weight: Weight,
+}
+
+impl Project {
+    /// M7d-2: 施設を建てるか取り除くか。
+    pub fn changes_buildings(&self) -> bool {
+        self.builds.is_some() || self.removes.is_some()
+    }
 }
 
 /// プロジェクトの静的データ (`data/projects.json`)。
@@ -210,11 +241,17 @@ pub struct Projects {
     projects: Vec<Project>,
     /// 定義の順に並べたプロジェクトの番号。
     order: Vec<usize>,
+    /// M7d-2: 施設を建てるか取り除くプロジェクトが 1 つでもあるか。
+    changes_buildings: bool,
 }
 
 impl Projects {
     pub fn is_present(&self) -> bool {
         self.present
+    }
+
+    pub(crate) fn changes_buildings(&self) -> bool {
+        self.changes_buildings
     }
 
     /// グループ (定義の順)。
@@ -254,7 +291,27 @@ pub(crate) fn sorted_ids(file: &ProjectsFile) -> Vec<String> {
     ids
 }
 
-fn amount(ctx: &mut Ctx<'_>, at: &str, def: &StrengthDef) -> Option<Amount> {
+/// `builds`・`removes` の施設の番号 (無い施設と、対象の種類が違うものは誤り)。
+fn building(world: &World, at: &str, target: ProjectTargetType, id: &str, errors: &mut Vec<String>) -> Option<usize> {
+    let data = &world.buildings;
+    let Some(b) = data.index(id) else {
+        errors.push(format!("{at}: 施設 `{id}` は buildings.json にありません"));
+        return None;
+    };
+    let scope = data.buildings()[b].scope;
+    let same = match target {
+        ProjectTargetType::State => scope == ScopeKind::State,
+        ProjectTargetType::Province => scope == ScopeKind::Province,
+        ProjectTargetType::None | ProjectTargetType::Realm => false,
+    };
+    if !same {
+        errors.push(format!("{at}: 施設 `{id}` は {0} に置くので、target_type を {0} にしてください", scope.name()));
+        return None;
+    }
+    Some(b)
+}
+
+pub(crate) fn amount(ctx: &mut Ctx<'_>, at: &str, def: &StrengthDef) -> Option<Amount> {
     match def {
         StrengthDef::Value(v) => Some(Amount::Value(*v)),
         StrengthDef::Expr(src) => ctx.expr(at, src, ValueType::Fixed).map(Amount::Expr),
@@ -309,9 +366,19 @@ pub(crate) fn compile(world: &World, file: &ProjectsFile) -> Result<Projects, Ve
         };
         let visible = condition("visible", &p.visible);
         let available = condition("available", &p.available);
+        let mut place = |name: &str, id: &Option<String>| {
+            id.as_ref().and_then(|id| building(world, &format!("{at}.{name}"), p.target_type, id, &mut ctx.errors))
+        };
+        let builds = place("builds", &p.builds);
+        let removes = place("removes", &p.removes);
+        if p.builds.is_some() && p.builds == p.removes {
+            ctx.errors.push(format!("{at}: builds と removes に同じ施設は書けません"));
+        }
         let on_complete = ctx.effects(&format!("{at}.on_complete"), &p.on_complete, 0);
         let on_cancel = ctx.effects(&format!("{at}.on_cancel"), &p.on_cancel, 0);
-        let weight = ctx.weight(&at, &p.ai_weight, &p.ai_weight_by_profile);
+        // M7d-2: 取り除くものは、重みを書かなければ AI は選ばない (書き忘れで壊し続けないように)。
+        let default_weight = p.removes.as_ref().map(|_| "0".to_string());
+        let weight = ctx.weight(&at, &p.ai_weight.clone().or(default_weight), &p.ai_weight_by_profile);
         ctx.scope = CompileScope::default();
         // どちらかが無いときは、エラーを積んである。
         let (Some(group), Some(speed)) = (group, speed) else {
@@ -327,6 +394,8 @@ pub(crate) fn compile(world: &World, file: &ProjectsFile) -> Result<Projects, Ve
             cost,
             refund_permille: p.refund_permille,
             once: p.once,
+            builds,
+            removes,
             speed,
             visible,
             available,
@@ -343,6 +412,7 @@ pub(crate) fn compile(world: &World, file: &ProjectsFile) -> Result<Projects, Ve
         present: true,
         canonical: serde_json::to_vec(file).unwrap_or_default(),
         groups,
+        changes_buildings: projects.iter().any(Project::changes_buildings),
         projects,
         order: Vec::new(),
     };

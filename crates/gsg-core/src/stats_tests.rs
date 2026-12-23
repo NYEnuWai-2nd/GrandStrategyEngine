@@ -824,7 +824,7 @@ fn scenarios_without_evaluated_values_keep_hashes_and_saves() {
     for key in ["place_modifiers", "held_modifiers", "stat_bases"] {
         assert!(!text.contains(key));
     }
-    let v10 = text.replace(r#""save_format_version": 12"#, r#""save_format_version": 10"#);
+    let v10 = text.replace(r#""save_format_version": 13"#, r#""save_format_version": 10"#);
     let mut x = w.clone();
     x.apply_save(&WorldSave::from_json(&v10).unwrap()).unwrap();
     assert_eq!(x.state_hash(), w.state_hash());

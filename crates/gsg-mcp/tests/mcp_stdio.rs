@@ -137,7 +137,7 @@ fn handshake_list_and_tools() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["validate_assets", "simulate", "observe", "list_decisions", "list_projects"]);
+    assert_eq!(names, ["validate_assets", "simulate", "observe", "list_decisions", "list_projects", "list_buildings"]);
 
     let v = &replies[2]["result"]["structuredContent"];
     assert_eq!(v["ok"], true);
@@ -447,9 +447,10 @@ fn all_tools_declare_output_schema_matching_results() {
         call(4, "observe", json!({ "assets": proto, "seeds": "0..0" })),
         call(5, "list_decisions", json!({ "assets": proto })),
         call(6, "list_projects", json!({ "assets": proto })),
+        call(7, "list_buildings", json!({ "assets": proto })),
     ]);
     let tools = replies[0]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 6);
     for (tool, reply) in tools.iter().zip(replies[1..].iter()) {
         let name = tool["name"].as_str().unwrap();
         let schema = tool.get("outputSchema").unwrap_or_else(|| panic!("{name} に outputSchema がない"));
@@ -543,6 +544,51 @@ fn list_projects_returns_definitions_slots_and_targets() {
     // `observe` は、定義のあるシナリオだけ完了の数を出す。
     let text = replies[3]["result"]["structuredContent"].to_string();
     assert!(text.contains("projects_completed"), "{text}");
+}
+
+/// M7d-2: 施設の定義・場所ごとの枠とレベル・陣営ごとの合計。
+#[test]
+fn list_buildings_returns_definitions_places_and_totals() {
+    let temp = TempDir::new("gsg_mcp_buildings");
+    copy_dir_recursive(Path::new(&assets("prototype")), &temp.0);
+    fs::write(
+        temp.0.join("data/buildings.json"),
+        r#"{ "slot_groups": [ { "id": "industry", "scope": "state", "slots": "2 + 1" } ],
+             "buildings": [
+               { "id": "works", "scope": "state", "slot_group": "industry", "icon": "gear",
+                 "effects": [ { "target": "resource_income", "add": 1 } ] },
+               { "id": "fort", "scope": "province", "max_level": 3 } ],
+             "initial": [ { "state": 1, "levels": { "works": 2 } } ] }"#,
+    )
+    .unwrap();
+    let replies = initialized_session(&[
+        json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/list" }),
+        call(1, "list_buildings", json!({ "assets": temp.0 })),
+        call(2, "list_buildings", json!({ "assets": assets("prototype") })),
+        call(3, "observe", json!({ "assets": temp.0, "seeds": "1..1", "days": 2 })),
+    ]);
+    let tools = replies[0]["result"]["tools"].as_array().unwrap();
+    let schema = &tools.iter().find(|t| t["name"] == "list_buildings").unwrap()["outputSchema"];
+    let d = &replies[1]["result"]["structuredContent"];
+    assert_matches_schema(d, schema, "list_buildings");
+    assert_eq!(d["slot_groups"][0]["slots"], "2 + 1");
+    // 定義の順で返す (番号の順ではない)。
+    assert_eq!(d["buildings"][0]["id"], "works");
+    assert_eq!(d["buildings"][0]["icon"], "gear");
+    assert_eq!(d["buildings"][1]["max_level"], 3);
+    assert_eq!(
+        d["places"],
+        json!([{ "scope": "state", "id": 1, "levels": { "works": 2 },
+                 "slots": [{ "group": "industry", "slots": 3, "used": 2, "reason": null }] }])
+    );
+    let sum: u64 = d["totals"].as_object().unwrap().values().map(|r| r["works"].as_u64().unwrap()).sum();
+    assert_eq!(sum, 2, "{d}");
+
+    let none = &replies[2]["result"]["structuredContent"];
+    assert_eq!((&none["buildings"], &none["places"], &none["totals"]), (&json!([]), &json!([]), &json!({})));
+    // `observe` は、定義のあるシナリオだけ施設の合計を出す。
+    let text = replies[3]["result"]["structuredContent"].to_string();
+    assert!(text.contains("\"works\":2"), "{text}");
 }
 
 #[test]

@@ -447,6 +447,19 @@ fn event_note(world: &World, e: &gsg_core::WorldEvent, mode: UiMode) -> Option<S
             };
             modifier_note(world, kind, &name, modifier, days, mode)
         }
+        // M7d-2: 施設のレベル (開発者モードのログだけ)。
+        WorldEvent::BuildingChanged { place: at, ref building, from, to } => {
+            if !mode.is_developer() {
+                return None;
+            }
+            let name = match at {
+                gsg_core::ModifierPlace::Province(p) => place(p),
+                gsg_core::ModifierPlace::State(s) => {
+                    format!("{} ({})", world.state(s).map_or("?", |s| s.name.as_str()), s.0)
+                }
+            };
+            format!("{name}の施設 {building} がレベル {from} から {to} になりました")
+        }
         // M5a Step 4: 遷都 (本来の首都を失った陣営の臨時首都ができた・移った) と、本来の首都の奪還 (臨時首都が消えた)。
         WorldEvent::TemporaryCapitalChanged { realm: r, to, .. } => {
             let name = realm(r);

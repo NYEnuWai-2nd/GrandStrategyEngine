@@ -264,6 +264,9 @@ pub struct RealmSummary {
     /// M7d-1: 完了したプロジェクトの数の合計 (`projects.json` のあるシナリオだけ。0 件でも出す)。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub projects_completed: Option<u64>,
+    /// M7d-2: 終了時に使っていた施設のレベルの、全局の合計 (`buildings.json` のあるシナリオだけ。施設の id ごと)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buildings: Option<BTreeMap<String, u64>>,
 }
 
 /// 1 局の結果。
@@ -347,6 +350,9 @@ pub struct RealmGameReport {
     /// M7d-1: この陣営が完了したプロジェクトの数 (`projects.json` のあるシナリオだけ。0 件でも出す)。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub projects_completed: Option<u64>,
+    /// M7d-2: 終了時に使っていた施設のレベルの合計 (`buildings.json` のあるシナリオだけ。施設の id ごと。0 も出す)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buildings: Option<BTreeMap<String, u64>>,
 }
 
 /// 宣戦 1 件。
@@ -697,6 +703,8 @@ fn run_game(
     };
     let counts = world.side_land_counts();
     let outcome = world.match_outcome().copied();
+    let buildings = world.buildings();
+    let building_totals = buildings.is_present().then(|| world.building_totals());
     let realms = {
         let mut list: Vec<RealmGameReport> = trackers
             .iter()
@@ -709,6 +717,10 @@ fn run_game(
                 stockpile_capped_days: t.capped_days,
                 decisions_taken: t.decisions,
                 projects_completed: world.projects().is_present().then_some(t.projects),
+                buildings: building_totals.as_ref().map(|all| {
+                    let levels = all.get(usize::from(t.realm.0)).cloned().unwrap_or_default();
+                    buildings.buildings().iter().map(|b| b.id.clone()).zip(levels).collect()
+                }),
             })
             .collect();
         list.sort_by(|a, b| a.tag.cmp(&b.tag));
@@ -859,6 +871,12 @@ fn summarize(games: &[GameReport], diplomacy_enabled: bool) -> Summary {
             if let Some(n) = r.projects_completed {
                 *s.projects_completed.get_or_insert(0) += n;
             }
+            if let Some(levels) = &r.buildings {
+                let sum = s.buildings.get_or_insert_with(BTreeMap::new);
+                for (id, n) in levels {
+                    *sum.entry(id.clone()).or_insert(0) += n;
+                }
+            }
         }
     }
     let n = games.len() as u64;
@@ -998,6 +1016,11 @@ pub fn format_human(r: &ObserveReport) -> String {
         .collect();
     if !projects.is_empty() {
         let _ = writeln!(out, "完了したプロジェクト: {}", join(&projects));
+    }
+    for (tag, x) in &s.realms {
+        if let Some(levels) = x.buildings.as_ref().filter(|l| !l.is_empty()) {
+            let _ = writeln!(out, "終了時の施設 {tag}: {}", join(levels));
+        }
     }
     let _ = writeln!(out, "\n陣営       勝ち 生存 戦争 最大支配(平均/最大) 資源枯渇日 上限日");
     for (tag, x) in &s.realms {

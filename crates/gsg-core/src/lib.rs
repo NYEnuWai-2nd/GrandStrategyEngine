@@ -23,6 +23,7 @@
 //! - [`modifiers`][]: 修正値レイヤー・州タグ・内訳 (M5a。`data/modifiers.json`)
 //! - [`stats`][]: 宣言する数値・式で決まる強さ・条件・ステートと県の修正値・変数の毎日の変化 (M7c-2)
 //! - [`projects`][]: 日数のかかる仕事 (M7d-1。`data/projects.json`)
+//! - [`buildings`][]: 建った後に県やステートに残る施設 (M7d-2。`data/buildings.json`)
 //! - [`diagnostics`][]: スクリプトの構造化診断 (M5a。I/O は CLI・MCP 側)
 //! - [`capitals`][]: 勝利点と臨時首都 (M5a Step 4)
 //! - [`cession`][]: 県ごとの所有の上書き・割譲講和・停戦 (M5b Step 1)
@@ -31,6 +32,7 @@
 pub mod adjacency;
 pub mod ai;
 pub mod ai_profile;
+pub mod buildings;
 pub mod capitals;
 pub mod catalog;
 pub mod cession;
@@ -96,6 +98,7 @@ pub use modifiers::{
     ModifierKind, ModifierSource, ModifierTarget, Modifiers, MODIFIERS_FILE,
 };
 pub use pathfind::{PathResult, Pathfinder};
+pub use buildings::{Building, BuildingSlots, Buildings, PlaceBuilding, SlotGroup, BUILDINGS_FILE};
 pub use projects::{
     ActiveProject, Project, ProjectCancelReason, ProjectGroup, ProjectTarget, ProjectTargetType, Projects,
     PROJECTS_FILE,

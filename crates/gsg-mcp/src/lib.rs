@@ -14,11 +14,13 @@
 //! - `observe`: 複数シードの AI 対 AI の集計 (`gsg-cli observe`)。バランスの基準の合否も返す。
 //! - `list_decisions`: 決定 (政策)・イベントの定義と陣営ごとの可否一覧 (コンソールの `decisions` 相当)。
 //! - `list_projects`: M7d-1 のプロジェクトの定義と、陣営ごとの枠・始められる対象の一覧 (コンソールの `projects` 相当)。
+//! - `list_buildings`: M7d-2 の施設の定義と、開始時点での場所ごとの枠・レベル、陣営ごとの合計 (コンソールの `buildings` 相当)。
 //!
 //! # 安全
 //! どの道具もアセットを読むだけで、ファイルを書かない。重い呼び出しを避けるため、`simulate` の
 //! tick 数と `observe` のシード数に上限を置く。
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use gsg_core::{
@@ -470,6 +472,8 @@ pub fn tool_definitions() -> Value {
                                 "once": { "type": "boolean" },
                                 "visible": { "type": ["string", "null"] },
                                 "available": { "type": ["string", "null"] },
+                                "builds": { "type": ["string", "null"] },
+                                "removes": { "type": ["string", "null"] },
                                 "on_complete_count": { "type": "integer" },
                                 "on_cancel_count": { "type": "integer" }
                             },
@@ -508,6 +512,82 @@ pub fn tool_definitions() -> Value {
                 "required": ["groups", "projects", "slots", "availability", "lines"]
             },
             "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "list_buildings",
+            "description": "シナリオの施設 (建った後に県かステートに残り、レベルに応じて効果が出るもの) の定義と、開始時点での場所ごとの枠・レベル、陣営ごとの合計を返す。",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "assets": assets },
+                "required": ["assets"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "slot_groups": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "name": { "type": "string" },
+                                "scope": { "type": "string", "enum": ["state", "province"] },
+                                "slots": { "type": ["string", "number"] }
+                            },
+                            "required": ["id", "name", "scope", "slots"]
+                        }
+                    },
+                    "buildings": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "name": { "type": "string" },
+                                "desc": { "type": "string" },
+                                "icon": { "type": ["string", "null"] },
+                                "scope": { "type": "string", "enum": ["state", "province"] },
+                                "slot_group": { "type": ["string", "null"] },
+                                "max_level": { "type": ["integer", "null"] },
+                                "effects": { "type": "array", "items": { "type": "object" } }
+                            },
+                            "required": ["id", "name", "desc", "icon", "scope", "slot_group", "max_level", "effects"]
+                        }
+                    },
+                    "places": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "scope": { "type": "string", "enum": ["state", "province"] },
+                                "id": { "type": "integer" },
+                                "slots": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "group": { "type": "string" },
+                                            "slots": { "type": ["integer", "null"] },
+                                            "used": { "type": ["integer", "null"] },
+                                            "reason": { "type": ["string", "null"] }
+                                        },
+                                        "required": ["group", "slots", "used", "reason"]
+                                    }
+                                },
+                                "levels": { "type": "object", "additionalProperties": { "type": "integer" } }
+                            },
+                            "required": ["scope", "id", "slots", "levels"]
+                        }
+                    },
+                    "totals": {
+                        "type": "object",
+                        "additionalProperties": { "type": "object", "additionalProperties": { "type": "integer" } }
+                    },
+                    "lines": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["slot_groups", "buildings", "places", "totals", "lines"]
+            },
+            "annotations": { "readOnlyHint": true }
         }
     ])
 }
@@ -544,6 +624,7 @@ fn call_tool_checked(params: &Value) -> Result<Value, ToolError> {
         "observe" => observe(args)?,
         "list_decisions" => list_decisions(args)?,
         "list_projects" => list_projects(args)?,
+        "list_buildings" => list_buildings(args)?,
         other => return Err(ToolError::InvalidParams(format!("不明な道具です: {other}"))),
     };
     Ok(json!({
@@ -977,6 +1058,8 @@ fn list_projects(args: &Value) -> Result<Value, ToolError> {
                 "once": p.once,
                 "visible": def.visible,
                 "available": def.available,
+                "builds": def.builds,
+                "removes": def.removes,
                 "on_complete_count": def.on_complete.len(),
                 "on_cancel_count": def.on_cancel.len(),
             })
@@ -1031,6 +1114,88 @@ fn list_projects(args: &Value) -> Result<Value, ToolError> {
         "slots": slots,
         "availability": availability,
         "lines": world.project_lines(realm),
+    }))
+}
+
+fn list_buildings(args: &Value) -> Result<Value, ToolError> {
+    use gsg_core::buildings::BuildingsFile;
+    use gsg_core::script::ScopeKind;
+    use gsg_core::{ModifierPlace, BUILDINGS_FILE};
+
+    let dir = assets_arg(args)?;
+    let world = load_dir(&dir)?;
+    let file: BuildingsFile =
+        read_optional_json(&dir.join(BUILDINGS_FILE), |t| serde_json::from_str(t))?.unwrap_or_default();
+    let data = world.buildings();
+    let slot_groups: Vec<Value> = file
+        .slot_groups
+        .iter()
+        .zip(data.groups())
+        .map(|(def, g)| json!({ "id": g.id, "name": g.name, "scope": g.scope, "slots": def.slots }))
+        .collect();
+    let buildings: Vec<Value> = file
+        .buildings
+        .iter()
+        .zip(data.definition_order())
+        .map(|(def, &b)| {
+            let b = &data.buildings()[b];
+            json!({
+                "id": b.id,
+                "name": b.name,
+                "desc": b.desc,
+                "icon": b.icon,
+                "scope": b.scope,
+                "slot_group": def.slot_group,
+                "max_level": b.max_level,
+                "effects": def.effects,
+            })
+        })
+        .collect();
+    let places: Vec<Value> = world
+        .building_places()
+        .into_iter()
+        .map(|place| {
+            let (scope, id) = match place {
+                ModifierPlace::State(s) => (ScopeKind::State, s.0),
+                ModifierPlace::Province(p) => (ScopeKind::Province, p.0),
+            };
+            let groups = data.groups().iter().enumerate().filter(|(_, g)| g.scope == scope);
+            let slots: Vec<Value> = groups
+                .map(|(i, g)| {
+                    let usage = world.building_slot_usage(place, i);
+                    json!({
+                        "group": g.id,
+                        "slots": usage.as_ref().ok().map(|u| u.slots),
+                        "used": usage.as_ref().ok().map(|u| u.used()),
+                        "reason": usage.as_ref().err(),
+                    })
+                })
+                .collect();
+            let levels: BTreeMap<&str, u32> = world
+                .place_buildings(place)
+                .into_iter()
+                .map(|b| (data.buildings()[b.building].id.as_str(), b.level))
+                .collect();
+            json!({ "scope": scope, "id": id, "slots": slots, "levels": levels })
+        })
+        .collect();
+    let all = world.building_totals();
+    let totals: BTreeMap<&str, BTreeMap<&str, u64>> = world
+        .realms
+        .iter()
+        // 属国の分は宗主に数えてあるので、最上位の陣営だけを出す。
+        .filter(|r| r.id.0 != 0 && r.parent.is_none() && data.is_present())
+        .map(|r| {
+            let ids = data.buildings().iter().map(|b| b.id.as_str());
+            (r.tag.as_str(), ids.zip(all[usize::from(r.id.0)].iter().copied()).collect())
+        })
+        .collect();
+    Ok(json!({
+        "slot_groups": slot_groups,
+        "buildings": buildings,
+        "places": places,
+        "totals": totals,
+        "lines": world.building_lines(None),
     }))
 }
 

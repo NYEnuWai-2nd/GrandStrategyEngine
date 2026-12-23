@@ -427,7 +427,7 @@ mod tests {
         assert_eq!(
             autocomplete_candidates(&w, ""),
             vec![
-                "adj", "ai", "ally", "annex", "battles", "cancel_project", "choose", "clear", "coalition", "decide",
+                "adj", "ai", "ally", "annex", "battles", "buildings", "cancel_project", "choose", "clear", "coalition", "decide",
                 "decisions", "disband", "eval", "hash", "help", "info", "leave_coalition", "mapmode",
                 "move", "path", "pause", "peace", "projects", "propose", "propose_ally", "realms", "recruit", "reload",
                 "replay", "respond", "respond_ally", "setcontroller", "setowner", "setparent", "setstrength",

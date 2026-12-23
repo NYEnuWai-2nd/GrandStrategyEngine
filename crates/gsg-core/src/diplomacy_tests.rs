@@ -921,7 +921,7 @@ fn diplomacy_state_survives_save_load() {
     assert!(w.at_war(AAA, DDD), "攻勢の包囲網で DDD も参戦している");
     let save = w.to_save();
     assert_eq!(save.save_format_version, SAVE_FORMAT_VERSION);
-    assert_eq!(SAVE_FORMAT_VERSION, 12);
+    assert_eq!(SAVE_FORMAT_VERSION, 13);
     let text = save.to_json_pretty();
     for key in ["\"alliances\"", "\"alliance_proposals\"", "\"alliance_cooldowns\"", "\"coalitions\""] {
         assert!(text.contains(key), "{key}: {text}");

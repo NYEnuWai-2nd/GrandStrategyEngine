@@ -745,7 +745,7 @@ fn scenarios_without_projects_keep_their_saves_and_read_v11() {
     days(&mut w, 2);
     let text = w.to_save().to_json_pretty();
     assert!(!text.contains("project"));
-    let v11 = text.replace(r#""save_format_version": 12"#, r#""save_format_version": 11"#);
+    let v11 = text.replace(r#""save_format_version": 13"#, r#""save_format_version": 11"#);
     assert_ne!(v11, text);
     let mut x = w.clone();
     days(&mut x, 1);
