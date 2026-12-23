@@ -102,15 +102,16 @@ pub fn panel_row(world: &World, province: ProvinceId) -> Option<PanelRow> {
     let mut any = false;
     for place in places(world, province) {
         for b in world.place_buildings(place) {
-            any = true;
+            any |= b.level > 0 || b.constructing > 0;
             row.constructing += b.constructing;
             if let Some(def) = world.buildings().get(b.building).filter(|_| b.level > 0) {
                 row.items.push((picto(def.icon.as_deref()), building_name(def), b.level));
             }
         }
-        for (_, usage) in slot_lines(world, place) {
+        // 式が評価できない枠は、空きが分からないので数えない。
+        for u in slot_lines(world, place).into_iter().filter_map(|(_, u)| u) {
             any = true;
-            row.free += usage.map_or(0, |u| u.free());
+            row.free += u.free();
         }
     }
     any.then_some(row)
@@ -213,9 +214,9 @@ pub struct SlotsView {
 }
 
 impl SlotsView {
-    /// `4/6`。
+    /// `4/6` (枠の数が分からなければ `?`)。
     pub fn count(&self) -> String {
-        format!("{}/{}", self.built, self.slots.map_or_else(|| "?".to_string(), |s| s.to_string()))
+        self.slots.map_or_else(|| "?".to_string(), |s| format!("{}/{s}", self.built))
     }
 
     /// `+1` (建設中が無ければ `None`)。
@@ -430,7 +431,11 @@ pub fn building_view(world: &World, place: ModifierPlace, building: usize, mode:
         "ここにある施設の効果です。施設のある場所を支配している側に効きます。",
     )));
     CardView {
-        icon: def.and_then(|d| picto(d.icon.as_deref())).unwrap_or(Picto::Factory),
+        // アイコンの無い施設では、置く場所の種類のアイコン。
+        icon: def.and_then(|d| picto(d.icon.as_deref())).unwrap_or(match place {
+            ModifierPlace::State(_) => Picto::MapReg,
+            ModifierPlace::Province(_) => Picto::MapTer,
+        }),
         title: def.map(building_name).unwrap_or_default(),
         subtitle: Some(place_name(world, place, mode)),
         switchers: Vec::new(),
@@ -438,6 +443,18 @@ pub fn building_view(world: &World, place: ModifierPlace, building: usize, mode:
         body,
         foot: Vec::new(),
     }
+}
+
+/// 施設のページの県と施設がまだあるか (データの読み直しで古くなったページを閉じるため)。
+pub fn page_is_current(world: &World, province: ProvinceId, building: Option<(ModifierPlace, usize)>) -> bool {
+    let places = places(world, province);
+    world.buildings().is_present()
+        && match building {
+            None => !places.is_empty(),
+            Some((place, b)) => {
+                places.contains(&place) && world.buildings().get(b).is_some_and(|d| (d.scope == gsg_core::script::ScopeKind::State) == matches!(place, ModifierPlace::State(_)))
+            }
+        }
 }
 
 // ---- カードの描画 ----

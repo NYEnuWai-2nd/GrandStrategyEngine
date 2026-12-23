@@ -2321,6 +2321,11 @@ impl GsgApp {
                         && world.is_ai(world.top_realm(*target))
                         && ui::diplomacy::is_inspectable_verdict(&gsg_core::alliance_acceptance(world, *proposer, *target))
                 }
+                // M7d-2: データの読み直しで無くなった施設と県のページは閉じる。
+                InspectPage::Buildings { province, .. } => ui::buildings::page_is_current(world, *province, None),
+                InspectPage::Building { province, place, building } => {
+                    ui::buildings::page_is_current(world, *province, Some((*place, *building)))
+                }
                 _ => true,
             });
             if self.inspect.is_open() {

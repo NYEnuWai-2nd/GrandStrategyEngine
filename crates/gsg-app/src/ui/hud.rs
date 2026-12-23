@@ -2886,28 +2886,26 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                     }
 
                 };
-                // 圧縮レイアウトの高さ。前のフレームの (間の行, 下の段) の高さから、スクロールが要るかを決める。
-                let heights_id = egui::Id::unique("gsg_province_heights");
-                let prev = ui.ctx().data(|d| d.get_temp::<(f32, f32)>(heights_id)).unwrap_or_default();
+                // 圧縮レイアウトでは、間の行を「画面の残り − 下の段」までに収める。下の段の高さは前のフレームの値を使う
+                // (初めてのときは 1 行ぶん)。間の行が収まる県ではスクロールしない。
+                let bottom_id = egui::Id::unique("gsg_province_bottom_h");
+                let prev = ui.ctx().data(|d| d.get_temp::<f32>(bottom_id)).unwrap_or(theme::ACTION_H);
                 let safe = theme::safe_insets(ui.ctx());
                 let room = ui.ctx().content_rect().height() - safe.top - safe.bottom - theme::LEFT_TOP
                     - theme::WIN_HEAD_H - 2.0 * theme::PANEL_BORDER_WIDTH - theme::SPACE_XS;
-                let rows_h = if c.compact && prev.0 + prev.1 > room + 0.5 {
-                    let out = egui::ScrollArea::vertical()
+                if c.compact {
+                    egui::ScrollArea::vertical()
                         .id_salt(("prov_scroll", p.id))
-                        .max_height((room - prev.1).max(theme::INFO_ROW_H))
+                        .max_height((room - prev).max(theme::INFO_ROW_H))
                         .min_scrolled_height(theme::INFO_ROW_H)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing = Vec2::ZERO;
                             rows(ui, &mut actions);
                         });
-                    out.content_size.y
                 } else {
-                    let top = ui.cursor().top();
                     rows(ui, &mut actions);
-                    ui.cursor().top() - top
-                };
+                }
                 let bottom_top = ui.cursor().top();
 
                 // 3. 行動枠 (36): 部隊編成 / 不可理由 / 宣戦布告
@@ -3010,9 +3008,9 @@ pub fn province_panel(ctx: &egui::Context, c: &InspectorCtx<'_>) -> Vec<Inspecto
                     widgets::paint_text_left(ui.painter(), dev_r, dev_r.left() + theme::SPACE_SM, &s_txt, &theme::mono_small(), theme::TEXT_SECONDARY);
                 }
                 if c.compact {
-                    let now = (rows_h, ui.cursor().top() - bottom_top);
+                    let now = ui.cursor().top() - bottom_top;
                     if now != prev {
-                        ui.ctx().data_mut(|d| d.insert_temp(heights_id, now));
+                        ui.ctx().data_mut(|d| d.insert_temp(bottom_id, now));
                         ui.ctx().request_repaint();
                     }
                 }

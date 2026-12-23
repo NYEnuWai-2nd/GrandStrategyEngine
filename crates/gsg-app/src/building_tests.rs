@@ -305,11 +305,20 @@ fn with_every_row_on_the_phone_the_header_and_actions_stay_visible() {
         let me = fx.me;
         fx.app.begin_match(Some(me));
         fx.app.guide.page = None;
-        fx.app.selected = fx.capital;
+        let screen = Rect::from_min_size(Pos2::ZERO, COMPACT);
+        // 行の少ない県 (他国) から切り替えた最初のフレームでも、行動の段は見える (下の段が 2 行に増えるときだけ、
+        // 1 フレームの間、増えた分がはみ出す)。
+        let quiet = fx.app.world.provinces.iter().find(|p| p.controller == Some(fx.other)).unwrap().id;
+        fx.app.selected = quiet;
         let mut t = 1.0;
+        texts(&ctx, &mut fx.app, COMPACT, &mut t);
+        fx.app.selected = fx.capital;
+        t += 0.05;
+        frame_sized(&ctx, &mut fx.app, COMPACT, vec![], t);
+        let first = ctx.memory(|m| m.area_rect(hud::province_panel_id())).unwrap();
+        assert!(first.bottom() <= COMPACT.y + theme::SPACE_SM, "{lang:?}: 最初のフレーム {first:?}");
         let all = texts(&ctx, &mut fx.app, COMPACT, &mut t);
         let rect = ctx.memory(|m| m.area_rect(hud::province_panel_id())).unwrap();
-        let screen = Rect::from_min_size(Pos2::ZERO, COMPACT);
         assert!(screen.contains_rect(rect), "{lang:?}: {rect:?}");
         assert!(rect.top() >= theme::LEFT_TOP - 0.5, "{lang:?}: 上の段に重なる {rect:?}");
         // 行動の段 (この場面では編成の行か、編成できない理由) はパネルの中に丸ごと見える。
@@ -429,6 +438,49 @@ fn slots_lowered_below_the_use_stay_shown_as_over() {
     run_days(&mut fx.app, 2);
     let lines = page_lines(&fx, fx.capital);
     assert!(lines.contains(&"工業 4/2".to_string()), "{lines:?}");
+}
+
+#[test]
+fn slots_that_cannot_be_evaluated_show_a_question_mark() {
+    let v = SlotsView { name: "工業".into(), built: 0, constructing: 0, slots: None };
+    assert_eq!((v.count().as_str(), v.plus(), v.cells(), v.over()), ("?", None, 0, false));
+    let text = BUILDINGS.replace("\"slots\": \"state.industry_slots\"", "\"slots\": \"6 / (state.industry_slots - 2)\"");
+    assert_ne!(text, BUILDINGS);
+    let mut fx = fixture_with("bad_slots", Lang::Ja, &text.replace("\"civil_factory\": 3, \"arms_factory\": 1", "\"civil_factory\": 1"), true);
+    // 枠の式の分母が 0 になる。
+    let shrink = index(&fx, "shrink");
+    fx.app.start_project(shrink, ProjectTarget::State(fx.state));
+    run_days(&mut fx.app, 2);
+    let lines = page_lines(&fx, fx.capital);
+    assert!(lines.contains(&"工業 ?".to_string()), "{lines:?}");
+    // ステートの枠が分からず、何も無い県では、行を出さない (「空き 0」と言わない)。
+    let row = buildings::panel_row(&fx.app.world, fx.capital).unwrap();
+    assert_eq!(row.free, 0);
+    assert!(!row.items.is_empty());
+}
+
+#[test]
+fn pages_of_vanished_buildings_close_after_a_reload() {
+    let ctx = ui_ctx();
+    let mut fx = fixture("reload", Lang::Ja);
+    fx.app.selected = fx.capital;
+    let place = gsg_core::ModifierPlace::Province(fx.capital);
+    fx.app.inspect.pin(InspectPage::Buildings { province: fx.capital, player: Some(fx.me) });
+    fx.app.inspect.push(InspectPage::Building { province: fx.capital, place, building: building(&fx, "fort") });
+    let mut t = 1.0;
+    texts(&ctx, &mut fx.app, DESKTOP, &mut t);
+    assert_eq!(fx.app.inspect.depth(), 2);
+    // 施設の並びが変わり、同じ番号がステートの施設になった。
+    let world = std::mem::replace(
+        &mut fx.app.world,
+        gsg_core::load_from_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/prototype")).unwrap(),
+    );
+    texts(&ctx, &mut fx.app, DESKTOP, &mut t);
+    assert!(!fx.app.inspect.is_open(), "施設の定義が無くなった");
+    let civil = world.buildings().index("civil_factory").unwrap();
+    assert!(!buildings::page_is_current(&world, fx.capital, Some((place, civil))));
+    assert!(!buildings::page_is_current(&world, fx.capital, Some((place, 99))));
+    assert!(!buildings::page_is_current(&world, ProvinceId(0), None));
 }
 
 #[test]
